@@ -1,0 +1,10 @@
+fn main() -> i32 {
+    const scale = 2 + 3
+    let side: i32 = scale + 1
+
+    // A square of tiles and one additional row.
+    var total = side * side
+    total += side
+
+    return total
+}

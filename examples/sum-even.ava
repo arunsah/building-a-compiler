@@ -1,0 +1,13 @@
+fn main() -> i32 {
+    var total = 0
+    var number = 1
+
+    while number <= 12 {
+        if number % 2 == 0 {
+            total += number
+        }
+        number += 1
+    }
+
+    return total
+}
