@@ -524,6 +524,374 @@ static bool next_token(Lexer *lexer, Token *token) {
     return true;
 }
 
+typedef enum {
+    EXPR_LEAF,
+    EXPR_UNARY,
+    EXPR_BINARY,
+    EXPR_CAST
+} ExpressionKind;
+
+typedef struct {
+    ExpressionKind kind;
+    Token token;
+    size_t operand;
+    size_t left;
+    size_t right;
+    Token target_type;
+} Expression;
+
+typedef struct {
+    Expression *nodes;
+    size_t count;
+    size_t capacity;
+} Expressions;
+
+typedef struct {
+    Lexer lexer;
+    Token current;
+    Expressions *expressions;
+} Parser;
+
+static bool advance_token(Parser *parser) {
+    return next_token(&parser->lexer, &parser->current);
+}
+
+static bool expect_token(Parser *parser, TokenKind kind, const char *message) {
+    if (parser->current.kind != kind) {
+        fprintf(stderr, "%s:%zu:%zu: %s\n", parser->lexer.source->path,
+                parser->current.line, parser->current.column, message);
+        return false;
+    }
+    return advance_token(parser);
+}
+
+typedef struct {
+    size_t value_index;
+} ReturnStatement;
+
+typedef struct {
+    ReturnStatement statement;
+} Block;
+
+typedef struct {
+    Token name;
+    Token return_type;
+    Block body;
+    Expressions expressions;
+} Function;
+
+static bool take_token(Parser *parser, TokenKind kind, const char *message,
+                       Token *result) {
+    Token token = parser->current;
+    if (!expect_token(parser, kind, message)) {
+        return false;
+    }
+    *result = token;
+    return true;
+}
+
+static bool append_expression(Expressions *list, Expression node, size_t *index) {
+    if (list->count == list->capacity) {
+        if (list->capacity > SIZE_MAX / sizeof node / 2) {
+            fputs("expression tree is too large\n", stderr);
+            return false;
+        }
+
+        size_t capacity = list->capacity == 0 ? 8 : list->capacity * 2;
+        Expression *nodes = realloc(list->nodes, capacity * sizeof node);
+        if (nodes == NULL) {
+            perror("realloc");
+            return false;
+        }
+        list->nodes = nodes;
+        list->capacity = capacity;
+    }
+
+    *index = list->count;
+    list->nodes[*index] = node;
+    list->count++;
+    return true;
+}
+
+enum {
+    PREC_NONE,
+    PREC_OR,
+    PREC_AND,
+    PREC_COMPARE,
+    PREC_BIT_OR,
+    PREC_BIT_XOR,
+    PREC_BIT_AND,
+    PREC_SHIFT,
+    PREC_SUM,
+    PREC_PRODUCT,
+
+    PREC_LOWEST = PREC_OR
+};
+
+static const struct {
+    TokenKind kind;
+    int precedence;
+} binary_operators[] = {
+    {TOKEN_OR,            PREC_OR},
+    {TOKEN_AND,           PREC_AND},
+
+    {TOKEN_EQUAL,         PREC_COMPARE},
+    {TOKEN_NOT_EQUAL,     PREC_COMPARE},
+    {TOKEN_LESS,          PREC_COMPARE},
+    {TOKEN_LESS_EQUAL,    PREC_COMPARE},
+    {TOKEN_GREATER,       PREC_COMPARE},
+    {TOKEN_GREATER_EQUAL, PREC_COMPARE},
+
+    {TOKEN_BIT_OR,        PREC_BIT_OR},
+    {TOKEN_BIT_XOR,       PREC_BIT_XOR},
+    {TOKEN_BIT_AND,       PREC_BIT_AND},
+    {TOKEN_SHIFT_LEFT,    PREC_SHIFT},
+    {TOKEN_SHIFT_RIGHT,   PREC_SHIFT},
+
+    {TOKEN_PLUS,          PREC_SUM},
+    {TOKEN_MINUS,         PREC_SUM},
+    {TOKEN_STAR,          PREC_PRODUCT},
+    {TOKEN_SLASH,         PREC_PRODUCT},
+    {TOKEN_PERCENT,       PREC_PRODUCT},
+};
+
+static int binary_precedence(TokenKind kind) {
+    size_t count = sizeof binary_operators / sizeof binary_operators[0];
+    for (size_t i = 0; i < count; i++) {
+        if (binary_operators[i].kind == kind) {
+            return binary_operators[i].precedence;
+        }
+    }
+    return PREC_NONE;
+}
+
+static bool parse_expression(Parser *parser, int minimum, size_t *index,
+                             const char *expected);
+
+static bool parse_prefix(Parser *parser, size_t *index, const char *expected) {
+    Token token = parser->current;
+    switch (token.kind) {
+    case TOKEN_INTEGER:
+    case TOKEN_TRUE:
+    case TOKEN_FALSE:
+    case TOKEN_IDENTIFIER: {
+        Expression leaf = {.kind = EXPR_LEAF, .token = token};
+        return advance_token(parser)
+            && append_expression(parser->expressions, leaf, index);
+    }
+
+    case TOKEN_PLUS:
+    case TOKEN_MINUS:
+    case TOKEN_BIT_NOT:
+    case TOKEN_NOT: {
+        if (!advance_token(parser)) {
+            return false;
+        }
+
+        size_t operand;
+        if (!parse_prefix(parser, &operand, "expected an operand after prefix operator")) {
+            return false;
+        }
+
+        Expression unary = {.kind = EXPR_UNARY, .token = token, .operand = operand};
+        return append_expression(parser->expressions, unary, index);
+    }
+
+    case TOKEN_LEFT_PAREN:
+        return advance_token(parser)
+            && parse_expression(parser, PREC_LOWEST, index, "expected an expression after '('")
+            && expect_token(parser, TOKEN_RIGHT_PAREN, "expected ')' after expression");
+
+    default:
+        fprintf(stderr, "%s:%zu:%zu: %s\n", parser->lexer.source->path,
+                token.line, token.column, expected);
+        return false;
+    }
+}
+
+static bool parse_cast(Parser *parser, size_t *index, const char *expected) {
+    size_t operand;
+    if (!parse_prefix(parser, &operand, expected)) {
+        return false;
+    }
+
+    while (parser->current.kind == TOKEN_AS) {
+        Token keyword = parser->current;
+        if (!advance_token(parser)) {
+            return false;
+        }
+
+        Token type;
+        if (!take_token(parser, TOKEN_IDENTIFIER,
+                        "expected a type name after 'as'", &type)) {
+            return false;
+        }
+
+        Expression cast = {
+            .kind = EXPR_CAST,
+            .token = keyword,
+            .operand = operand,
+            .target_type = type,
+        };
+
+        if (!append_expression(parser->expressions, cast, &operand)) {
+            return false;
+        }
+    }
+
+    *index = operand;
+    return true;
+}
+
+static bool parse_expression(Parser *parser, int minimum, size_t *index,
+                             const char *expected) {
+    size_t left;
+    if (!parse_cast(parser, &left, expected)) {
+        return false;
+    }
+
+    while (true) {
+        Token op = parser->current;
+        int precedence = binary_precedence(op.kind);
+        if (precedence < minimum) {
+            break;
+        }
+        if (!advance_token(parser)) {
+            return false;
+        }
+
+        size_t right;
+        int right_minimum = precedence + 1;
+        if (!parse_expression(parser, right_minimum, &right,
+                              "expected an expression after binary operator")) {
+            return false;
+        }
+
+        Token next = parser->current;
+        if (precedence == PREC_COMPARE &&
+            binary_precedence(next.kind) == PREC_COMPARE) {
+            fprintf(stderr, "%s:%zu:%zu: chained comparisons require explicit grouping\n",
+                    parser->lexer.source->path, next.line, next.column);
+            return false;
+        }
+
+        Expression binary = {
+            .kind = EXPR_BINARY,
+            .token = op,
+            .left = left,
+            .right = right,
+        };
+        if (!append_expression(parser->expressions, binary, &left)) {
+            return false;
+        }
+    }
+
+    *index = left;
+    return true;
+}
+
+static bool parse_block(Parser *parser, Block *block) {
+    return expect_token(parser, TOKEN_LEFT_BRACE, "expected '{' before function body")
+        && expect_token(parser, TOKEN_RETURN, "expected 'return'")
+        && parse_expression(parser, PREC_LOWEST, &block->statement.value_index,
+                            "expected an expression after 'return'")
+        && expect_token(parser, TOKEN_RIGHT_BRACE, "expected '}' after return value");
+}
+
+static bool parse_function(Parser *parser, Function *function) {
+    return expect_token(parser, TOKEN_FN, "expected 'fn'")
+        && take_token(parser, TOKEN_IDENTIFIER, "expected a function name", &function->name)
+        && expect_token(parser, TOKEN_LEFT_PAREN, "expected '(' after function name")
+        && expect_token(parser, TOKEN_RIGHT_PAREN, "expected ')'")
+        && expect_token(parser, TOKEN_ARROW, "expected '->' before return type")
+        && take_token(parser, TOKEN_IDENTIFIER, "expected a return type", &function->return_type)
+        && parse_block(parser, &function->body);
+}
+
+static void print_indent(int depth) {
+    for (int i = 0; i < depth; i++) {
+        fputs("  ", stdout);
+    }
+}
+
+static void print_named_token(const Source *source, int depth, const char *label,
+                              Token token) {
+    print_indent(depth);
+    printf("%s ", label);
+    fwrite(&source->bytes[token.start], 1, token.length, stdout);
+    putchar('\n');
+}
+
+static void print_expression(const Source *source, const Expressions *list,
+                             size_t index, int depth) {
+    const Expression *node = &list->nodes[index];
+
+    if (node->kind == EXPR_UNARY) {
+        print_named_token(source, depth, "unary", node->token);
+        print_expression(source, list, node->operand, depth + 1);
+        return;
+    }
+
+    if (node->kind == EXPR_CAST) {
+        print_named_token(source, depth, "cast to", node->target_type);
+        print_expression(source, list, node->operand, depth + 1);
+        return;
+    }
+
+    if (node->kind == EXPR_BINARY) {
+        print_named_token(source, depth, "binary", node->token);
+        print_expression(source, list, node->left, depth + 1);
+        print_expression(source, list, node->right, depth + 1);
+        return;
+    }
+
+    const char *label = "integer";
+    if (node->token.kind == TOKEN_IDENTIFIER) {
+        label = "name";
+    } else if (node->token.kind == TOKEN_TRUE || node->token.kind == TOKEN_FALSE) {
+        label = "boolean";
+    }
+
+    print_named_token(source, depth, label, node->token);
+}
+
+static void print_function(const Source *source, const Function *function) {
+    print_named_token(source, 0, "function", function->name);
+    print_named_token(source, 1, "return type", function->return_type);
+    print_indent(1);
+    puts("block");
+    print_indent(2);
+    puts("return");
+    print_expression(source, &function->expressions,
+                     function->body.statement.value_index, 3);
+}
+
+static int show_parsed(const Source *source, bool want_ast) {
+    Function function = {0};
+    Parser parser = {
+        .lexer = {.source = source, .line = 1, .column = 1},
+        .expressions = &function.expressions,
+    };
+
+    bool ok = advance_token(&parser) && parse_function(&parser, &function);
+    if (ok && parser.current.kind != TOKEN_EOF) {
+        fprintf(stderr, "%s:%zu:%zu: expected end of file after function\n",
+                source->path, parser.current.line, parser.current.column);
+        ok = false;
+    }
+
+    if (ok) {
+        if (want_ast) {
+            print_function(source, &function);
+        } else {
+            puts("syntax ok");
+        }
+    }
+
+    free(function.expressions.nodes);
+    return ok ? 0 : 1;
+}
+
 static int show_tokens(const Source *source) {
     Lexer lexer = {.source = source, .line = 1, .column = 1};
     Token token;
@@ -552,14 +920,17 @@ static int show_tokens(const Source *source) {
 }
 
 int main(int argc, char *argv[]) {
+    const char *usage = "Usage: ava show {source|tokens|syntax|ast} SOURCE_FILE\n";
     if (argc != 4 || !string_equals(argv[1], "show")) {
-        fprintf(stderr, "Usage: ava show {source|tokens} SOURCE_FILE\n");
+        fputs(usage, stderr);
         return 1;
     }
 
     bool want_tokens = string_equals(argv[2], "tokens");
-    if (!want_tokens && !string_equals(argv[2], "source")) {
-        fprintf(stderr, "Usage: ava show {source|tokens} SOURCE_FILE\n");
+    bool want_syntax = string_equals(argv[2], "syntax");
+    bool want_ast = string_equals(argv[2], "ast");
+    if (!want_tokens && !want_syntax && !want_ast && !string_equals(argv[2], "source")) {
+        fputs(usage, stderr);
         return 1;
     }
 
@@ -568,8 +939,13 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    if (want_tokens) {
-        int status = show_tokens(&source);
+    if (want_ast || want_syntax || want_tokens) {
+        int status;
+        if (want_tokens) {
+            status = show_tokens(&source);
+        } else {
+            status = show_parsed(&source, want_ast);
+        }
         free(source.bytes);
         return status;
     }
