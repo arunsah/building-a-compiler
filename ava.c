@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: 2026 Arun Sah
+// SPDX-License-Identifier: MIT
+// Author: https://arunsah.com/
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
