@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 // Author: https://arunsah.com/
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -524,11 +525,45 @@ static bool next_token(Lexer *lexer, Token *token) {
     return true;
 }
 
+
+typedef enum {
+    STMT_DECLARATION,
+    STMT_ASSIGNMENT,
+    STMT_RETURN,
+    STMT_DISCARD,
+    STMT_RESULT,
+    STMT_WHILE,
+    STMT_CONDITIONAL,
+    STMT_BREAK,
+    STMT_CONTINUE
+} StatementKind;
+
+typedef struct {
+    StatementKind kind;
+    Token keyword;
+    Token name;
+    bool has_type;
+    Token type;
+    size_t target_index;
+    Token assignment_operator;
+    size_t value_index;
+    size_t condition_index;
+    size_t body_index;
+} Statement;
+
+typedef struct {
+    Statement *statements;
+    size_t count;
+    size_t capacity;
+} Block;
+
 typedef enum {
     EXPR_LEAF,
     EXPR_UNARY,
     EXPR_BINARY,
-    EXPR_CAST
+    EXPR_CAST,
+    EXPR_BLOCK,
+    EXPR_IF
 } ExpressionKind;
 
 typedef struct {
@@ -538,6 +573,11 @@ typedef struct {
     size_t left;
     size_t right;
     Token target_type;
+    Block block;
+    size_t condition_index;
+    size_t then_index;
+    bool has_else;
+    size_t else_index;
 } Expression;
 
 typedef struct {
@@ -549,11 +589,24 @@ typedef struct {
 typedef struct {
     Lexer lexer;
     Token current;
+    bool line_break_before;
+    bool ignore_line_breaks;
     Expressions *expressions;
 } Parser;
 
 static bool advance_token(Parser *parser) {
-    return next_token(&parser->lexer, &parser->current);
+    size_t previous_end_line = parser->lexer.line;
+
+    if (!next_token(&parser->lexer, &parser->current)) {
+        return false;
+    }
+
+    parser->line_break_before = parser->current.line > previous_end_line;
+    return true;
+}
+
+static bool at_expression_boundary(const Parser *parser) {
+    return parser->line_break_before && !parser->ignore_line_breaks;
 }
 
 static bool expect_token(Parser *parser, TokenKind kind, const char *message) {
@@ -564,14 +617,6 @@ static bool expect_token(Parser *parser, TokenKind kind, const char *message) {
     }
     return advance_token(parser);
 }
-
-typedef struct {
-    size_t value_index;
-} ReturnStatement;
-
-typedef struct {
-    ReturnStatement statement;
-} Block;
 
 typedef struct {
     Token name;
@@ -668,9 +713,87 @@ static int binary_precedence(TokenKind kind) {
 static bool parse_expression(Parser *parser, int minimum, size_t *index,
                              const char *expected);
 
+static bool parse_block(Parser *parser, Block *block);
+
+static bool parse_block_expression(Parser *parser, size_t *index) {
+    Expression node = {
+        .kind = EXPR_BLOCK,
+        .token = parser->current,
+    };
+
+    bool saved = parser->ignore_line_breaks;
+    parser->ignore_line_breaks = false;
+    bool ok = parse_block(parser, &node.block);
+    parser->ignore_line_breaks = saved;
+
+    if (ok) {
+        ok = append_expression(parser->expressions, node, index);
+    }
+
+    if (!ok) {
+        free(node.block.statements);
+    }
+
+    return ok;
+}
+
+static bool parse_if(Parser *parser, size_t *index) {
+    Expression node = {
+        .kind = EXPR_IF,
+        .token = parser->current,
+    };
+
+    if (!advance_token(parser)) {
+        return false;
+    }
+
+    if (!parse_expression(parser, PREC_LOWEST, &node.condition_index,
+                          "expected a condition after 'if'")) {
+        return false;
+    }
+
+    Token next = parser->current;
+    if (next.kind != TOKEN_LEFT_BRACE) {
+        fprintf(stderr, "%s:%zu:%zu: expected '{' after if condition\n",
+                parser->lexer.source->path, next.line, next.column);
+        return false;
+    }
+
+    if (!parse_block_expression(parser, &node.then_index)) {
+        return false;
+    }
+
+    if (parser->current.kind == TOKEN_ELSE) {
+        node.has_else = true;
+
+        if (!advance_token(parser)) {
+            return false;
+        }
+
+        Token branch = parser->current;
+        if (branch.kind == TOKEN_IF) {
+            if (!parse_if(parser, &node.else_index)) {
+                return false;
+            }
+        } else if (branch.kind == TOKEN_LEFT_BRACE) {
+            if (!parse_block_expression(parser, &node.else_index)) {
+                return false;
+            }
+        } else {
+            fprintf(stderr, "%s:%zu:%zu: expected '{' or 'if' after 'else'\n",
+                    parser->lexer.source->path, branch.line, branch.column);
+            return false;
+        }
+    }
+
+    return append_expression(parser->expressions, node, index);
+}
+
 static bool parse_prefix(Parser *parser, size_t *index, const char *expected) {
     Token token = parser->current;
     switch (token.kind) {
+    case TOKEN_IF:
+        return parse_if(parser, index);
     case TOKEN_INTEGER:
     case TOKEN_TRUE:
     case TOKEN_FALSE:
@@ -697,10 +820,22 @@ static bool parse_prefix(Parser *parser, size_t *index, const char *expected) {
         return append_expression(parser->expressions, unary, index);
     }
 
-    case TOKEN_LEFT_PAREN:
-        return advance_token(parser)
-            && parse_expression(parser, PREC_LOWEST, index, "expected an expression after '('")
-            && expect_token(parser, TOKEN_RIGHT_PAREN, "expected ')' after expression");
+    case TOKEN_LEFT_PAREN: {
+        bool saved = parser->ignore_line_breaks;
+        parser->ignore_line_breaks = true;
+
+        bool ok = advance_token(parser)
+            && parse_expression(parser, PREC_LOWEST, index,
+                                "expected an expression after '('")
+            && expect_token(parser, TOKEN_RIGHT_PAREN,
+                            "expected ')' after expression");
+
+        parser->ignore_line_breaks = saved;
+        return ok;
+    }
+
+    case TOKEN_LEFT_BRACE:
+        return parse_block_expression(parser, index);
 
     default:
         fprintf(stderr, "%s:%zu:%zu: %s\n", parser->lexer.source->path,
@@ -715,7 +850,8 @@ static bool parse_cast(Parser *parser, size_t *index, const char *expected) {
         return false;
     }
 
-    while (parser->current.kind == TOKEN_AS) {
+    while (!at_expression_boundary(parser) &&
+        parser->current.kind == TOKEN_AS) {
         Token keyword = parser->current;
         if (!advance_token(parser)) {
             return false;
@@ -750,12 +886,14 @@ static bool parse_expression(Parser *parser, int minimum, size_t *index,
         return false;
     }
 
-    while (true) {
+    while (!at_expression_boundary(parser)) {
         Token op = parser->current;
         int precedence = binary_precedence(op.kind);
+
         if (precedence < minimum) {
             break;
         }
+
         if (!advance_token(parser)) {
             return false;
         }
@@ -769,6 +907,7 @@ static bool parse_expression(Parser *parser, int minimum, size_t *index,
 
         Token next = parser->current;
         if (precedence == PREC_COMPARE &&
+            !at_expression_boundary(parser) &&
             binary_precedence(next.kind) == PREC_COMPARE) {
             fprintf(stderr, "%s:%zu:%zu: chained comparisons require explicit grouping\n",
                     parser->lexer.source->path, next.line, next.column);
@@ -781,6 +920,7 @@ static bool parse_expression(Parser *parser, int minimum, size_t *index,
             .left = left,
             .right = right,
         };
+
         if (!append_expression(parser->expressions, binary, &left)) {
             return false;
         }
@@ -790,12 +930,255 @@ static bool parse_expression(Parser *parser, int minimum, size_t *index,
     return true;
 }
 
+static bool append_statement(Block *block, Statement statement) {
+    if (block->count == block->capacity) {
+        if (block->capacity > SIZE_MAX / sizeof statement / 2) {
+            fputs("block is too large\n", stderr);
+            return false;
+        }
+
+        size_t capacity = block->capacity == 0 ? 8 : block->capacity * 2;
+        Statement *statements = realloc(block->statements,
+                                        capacity * sizeof statement);
+
+        if (statements == NULL) {
+            perror("realloc");
+            return false;
+        }
+
+        block->statements = statements;
+        block->capacity = capacity;
+    }
+
+    block->statements[block->count] = statement;
+    block->count++;
+    return true;
+}
+
+static bool parse_declaration(Parser *parser, Statement *statement) {
+    statement->kind = STMT_DECLARATION;
+    statement->keyword = parser->current;
+
+    if (!advance_token(parser)) {
+        return false;
+    }
+
+    if (!take_token(parser, TOKEN_IDENTIFIER, "expected a name",
+                    &statement->name)) {
+        return false;
+    }
+
+    if (parser->current.kind == TOKEN_COLON) {
+        statement->has_type = true;
+
+        if (!advance_token(parser)) {
+            return false;
+        }
+
+        if (!take_token(parser, TOKEN_IDENTIFIER, "expected a type after ':'",
+                        &statement->type)) {
+            return false;
+        }
+    }
+
+    return expect_token(parser, TOKEN_ASSIGN, "expected '=' in declaration")
+        && parse_expression(parser, PREC_LOWEST, &statement->value_index,
+                            "expected an initial value after '='");
+}
+
+static bool is_assignment_operator(TokenKind kind) {
+    switch (kind) {
+    case TOKEN_ASSIGN:
+    case TOKEN_PLUS_ASSIGN:
+    case TOKEN_MINUS_ASSIGN:
+    case TOKEN_STAR_ASSIGN:
+    case TOKEN_SLASH_ASSIGN:
+    case TOKEN_PERCENT_ASSIGN:
+    case TOKEN_BIT_AND_ASSIGN:
+    case TOKEN_BIT_OR_ASSIGN:
+    case TOKEN_BIT_XOR_ASSIGN:
+    case TOKEN_SHIFT_LEFT_ASSIGN:
+    case TOKEN_SHIFT_RIGHT_ASSIGN:
+        return true;
+
+    default:
+        return false;
+    }
+}
+
+static bool parse_expression_entry(Parser *parser, Statement *statement) {
+    Token start = parser->current;
+    size_t expression_index;
+
+    if (!parse_expression(parser, PREC_LOWEST, &expression_index,
+                          "expected a statement or expression")) {
+        return false;
+    }
+
+    Token next = parser->current;
+
+    if (next.kind == TOKEN_SEMICOLON || next.kind == TOKEN_RIGHT_BRACE) {
+        if (next.kind == TOKEN_SEMICOLON) {
+            statement->kind = STMT_DISCARD;
+        } else {
+            statement->kind = STMT_RESULT;
+        }
+
+        statement->value_index = expression_index;
+        return true;
+    }
+
+    if (next.kind == TOKEN_EOF) {
+        fprintf(stderr, "%s:%zu:%zu: expected '}' after block\n",
+                parser->lexer.source->path, next.line, next.column);
+        return false;
+    }
+
+    const Expression *root = &parser->expressions->nodes[expression_index];
+
+    if (start.kind == TOKEN_IF &&
+        root->kind == EXPR_IF &&
+        at_expression_boundary(parser)) {
+        statement->kind = STMT_CONDITIONAL;
+        statement->value_index = expression_index;
+        return true;
+    }
+
+    if (is_assignment_operator(next.kind) && at_expression_boundary(parser)) {
+        fprintf(stderr,
+                "%s:%zu:%zu: put the assignment operator on the same line as its target\n",
+                parser->lexer.source->path, next.line, next.column);
+        return false;
+    }
+
+    if (!is_assignment_operator(next.kind)) {
+        fprintf(stderr,
+                "%s:%zu:%zu: expected ';' to discard the expression "
+                "or '}' to end the block\n",
+                parser->lexer.source->path, next.line, next.column);
+        return false;
+    }
+
+    const Expression *target = &parser->expressions->nodes[expression_index];
+
+    if (target->kind != EXPR_LEAF ||
+        target->token.kind != TOKEN_IDENTIFIER) {
+        fprintf(stderr,
+                "%s:%zu:%zu: expected a name on the left of an assignment\n",
+                parser->lexer.source->path, start.line, start.column);
+        return false;
+    }
+
+    statement->kind = STMT_ASSIGNMENT;
+    statement->target_index = expression_index;
+    statement->assignment_operator = next;
+
+    return advance_token(parser)
+        && parse_expression(parser, PREC_LOWEST, &statement->value_index,
+                            "expected a value after assignment operator");
+}
+
+static bool parse_while(Parser *parser, Statement *statement) {
+    statement->kind = STMT_WHILE;
+    statement->keyword = parser->current;
+
+    if (!advance_token(parser)) {
+        return false;
+    }
+
+    if (!parse_expression(parser, PREC_LOWEST, &statement->condition_index,
+                          "expected a condition after 'while'")) {
+        return false;
+    }
+
+    Token next = parser->current;
+    if (next.kind != TOKEN_LEFT_BRACE) {
+        fprintf(stderr, "%s:%zu:%zu: expected '{' after while condition\n",
+                parser->lexer.source->path, next.line, next.column);
+        return false;
+    }
+
+    return parse_block_expression(parser, &statement->body_index);
+}
+
+static bool parse_statement(Parser *parser, Statement *statement) {
+    Token token = parser->current;
+
+    switch (token.kind) {
+    case TOKEN_CONST:
+    case TOKEN_LET:
+    case TOKEN_VAR:
+        return parse_declaration(parser, statement);
+    case TOKEN_ELSE:
+        fprintf(stderr, "%s:%zu:%zu: 'else' has no matching 'if' here\n",
+                parser->lexer.source->path, token.line, token.column);
+        return false;
+    case TOKEN_WHILE:
+        return parse_while(parser, statement);
+    case TOKEN_BREAK:
+        statement->kind = STMT_BREAK;
+        statement->keyword = token;
+        return advance_token(parser);
+
+    case TOKEN_CONTINUE:
+        statement->kind = STMT_CONTINUE;
+        statement->keyword = token;
+        return advance_token(parser);
+    case TOKEN_RETURN:
+        statement->kind = STMT_RETURN;
+        statement->keyword = token;
+
+        return advance_token(parser)
+            && parse_expression(parser, PREC_LOWEST,
+                                &statement->value_index,
+                                "expected an expression after 'return'");
+
+    default:
+        return parse_expression_entry(parser, statement);
+    }
+}
+
 static bool parse_block(Parser *parser, Block *block) {
-    return expect_token(parser, TOKEN_LEFT_BRACE, "expected '{' before function body")
-        && expect_token(parser, TOKEN_RETURN, "expected 'return'")
-        && parse_expression(parser, PREC_LOWEST, &block->statement.value_index,
-                            "expected an expression after 'return'")
-        && expect_token(parser, TOKEN_RIGHT_BRACE, "expected '}' after return value");
+    if (!expect_token(parser, TOKEN_LEFT_BRACE,
+                      "expected '{' before function body")) {
+        return false;
+    }
+
+    while (parser->current.kind != TOKEN_RIGHT_BRACE &&
+           parser->current.kind != TOKEN_EOF) {
+
+        if (parser->current.kind == TOKEN_SEMICOLON) {
+            if (!advance_token(parser)) {
+                return false;
+            }
+            continue;
+        }
+
+        Statement statement = {0};
+
+        if (!parse_statement(parser, &statement)) {
+            return false;
+        }
+
+        if (!append_statement(block, statement)) {
+            return false;
+        }
+
+        Token next = parser->current;
+
+        if (!parser->line_break_before &&
+            next.kind != TOKEN_SEMICOLON &&
+            next.kind != TOKEN_RIGHT_BRACE &&
+            next.kind != TOKEN_EOF) {
+            fprintf(stderr,
+                    "%s:%zu:%zu: expected a newline or ';' between statements\n",
+                    parser->lexer.source->path, next.line, next.column);
+            return false;
+        }
+    }
+
+    return expect_token(parser, TOKEN_RIGHT_BRACE,
+                        "expected '}' after block");
 }
 
 static bool parse_function(Parser *parser, Function *function) {
@@ -822,9 +1205,33 @@ static void print_named_token(const Source *source, int depth, const char *label
     putchar('\n');
 }
 
+static void print_block(const Source *source, const Expressions *expressions,
+                        const Block *block, int depth);
+
 static void print_expression(const Source *source, const Expressions *list,
                              size_t index, int depth) {
     const Expression *node = &list->nodes[index];
+
+    if (node->kind == EXPR_IF) {
+        print_indent(depth);
+        puts("if");
+
+        print_expression(source, list, node->condition_index, depth + 1);
+        print_expression(source, list, node->then_index, depth + 1);
+
+        if (node->has_else) {
+            print_indent(depth + 1);
+            puts("else");
+            print_expression(source, list, node->else_index, depth + 2);
+        }
+
+        return;
+    }
+
+    if (node->kind == EXPR_BLOCK) {
+        print_block(source, list, &node->block, depth);
+        return;
+    }
 
     if (node->kind == EXPR_UNARY) {
         print_named_token(source, depth, "unary", node->token);
@@ -855,15 +1262,88 @@ static void print_expression(const Source *source, const Expressions *list,
     print_named_token(source, depth, label, node->token);
 }
 
+static void print_statement(const Source *source,
+                            const Expressions *expressions,
+                            const Statement *statement, int depth) {
+    if (statement->kind == STMT_BREAK || statement->kind == STMT_CONTINUE) {
+        print_indent(depth);
+
+        if (statement->kind == STMT_BREAK) {
+            puts("break");
+        } else {
+            puts("continue");
+        }
+
+        return;
+    }
+    if (statement->kind == STMT_CONDITIONAL) {
+        print_expression(source, expressions, statement->value_index, depth);
+        return;
+    }
+    if (statement->kind == STMT_WHILE) {
+        print_indent(depth);
+        puts("while");
+
+        print_expression(source, expressions,
+                         statement->condition_index, depth + 1);
+        print_expression(source, expressions,
+                         statement->body_index, depth + 1);
+        return;
+    }
+    if (statement->kind == STMT_ASSIGNMENT) {
+        print_named_token(source, depth, "assignment",
+                          statement->assignment_operator);
+
+        print_expression(source, expressions,
+                         statement->target_index, depth + 1);
+
+    } else if (statement->kind == STMT_RETURN) {
+        print_indent(depth);
+        puts("return");
+
+    } else if (statement->kind == STMT_DISCARD) {
+        print_indent(depth);
+        puts("discard");
+
+    } else if (statement->kind == STMT_RESULT) {
+        print_indent(depth);
+        puts("result");
+
+    } else {
+        print_indent(depth);
+
+        Token keyword = statement->keyword;
+        Token name = statement->name;
+
+        fwrite(&source->bytes[keyword.start], 1, keyword.length, stdout);
+        putchar(' ');
+        fwrite(&source->bytes[name.start], 1, name.length, stdout);
+        putchar('\n');
+
+        if (statement->has_type) {
+            print_named_token(source, depth + 1, "type", statement->type);
+        }
+    }
+
+    print_expression(source, expressions, statement->value_index,
+                     depth + 1);
+}
+
+static void print_block(const Source *source, const Expressions *expressions,
+                        const Block *block, int depth) {
+    print_indent(depth);
+    puts("block");
+
+    for (size_t i = 0; i < block->count; i++) {
+        print_statement(source, expressions, &block->statements[i],
+                        depth + 1);
+    }
+}
+
 static void print_function(const Source *source, const Function *function) {
     print_named_token(source, 0, "function", function->name);
     print_named_token(source, 1, "return type", function->return_type);
-    print_indent(1);
-    puts("block");
-    print_indent(2);
-    puts("return");
-    print_expression(source, &function->expressions,
-                     function->body.statement.value_index, 3);
+    print_block(source, &function->expressions, &function->body, 1);
 }
 
 static int show_parsed(const Source *source, bool want_ast) {
@@ -888,6 +1368,15 @@ static int show_parsed(const Source *source, bool want_ast) {
         }
     }
 
+    for (size_t i = 0; i < function.expressions.count; i++) {
+        Expression *node = &function.expressions.nodes[i];
+
+        if (node->kind == EXPR_BLOCK) {
+            free(node->block.statements);
+        }
+    }
+
+    free(function.body.statements);
     free(function.expressions.nodes);
     return ok ? 0 : 1;
 }
