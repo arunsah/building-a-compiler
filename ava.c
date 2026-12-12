@@ -2994,9 +2994,15 @@ static bool emit_ir(IrProgram *program, IrInstruction instruction) {
 }
 
 typedef struct {
+    size_t condition;
+    size_t last_break;
+} Loop;
+
+typedef struct {
     const Source *source;
     const Function *function;
     IrProgram *program;
+    Loop *loop;
     // Indexed by binding ID. A let names a result, a var names a slot.
     size_t *locations;
     bool terminated; // No path falls through the expression being lowered.
@@ -3306,6 +3312,47 @@ static bool emit_return(Lowering *lowering, size_t value) {
     return true;
 }
 
+static bool emit_jump(IrProgram *program, size_t target) {
+    IrInstruction jump = {.opcode = IR_JUMP, .target = target};
+    return emit_ir(program, jump);
+}
+
+static bool lower_while(Lowering *lowering, const Statement *statement) {
+    IrProgram *program = lowering->program;
+    if (!emit_jump(program, program->count + 1)) return false;
+    size_t condition_block = program->count;
+    if (!start_block(lowering, TYPE_UNKNOWN, NULL)) return false;
+
+    size_t condition;
+    if (!lower_expression(lowering, statement->condition_index, &condition)) return false;
+    if (lowering->terminated) return true;
+
+    size_t branch = program->count;
+    IrInstruction test = {.opcode = IR_BRANCH, .operand = condition, .target = branch + 1};
+    if (!emit_ir(program, test)) return false;
+    if (!start_block(lowering, TYPE_UNKNOWN, NULL)) return false;
+
+    Loop loop = {.condition = condition_block, .last_break = SIZE_MAX};
+    Loop *outer = lowering->loop;
+    lowering->loop = &loop;
+    size_t discarded;
+    bool ok = lower_expression(lowering, statement->body_index, &discarded);
+    lowering->loop = outer;
+    if (!ok) return false;
+    if (!lowering->terminated && !emit_jump(program, condition_block)) return false;
+
+    size_t exit_block = program->count;
+    program->instructions[branch].otherwise = exit_block;
+    // Until the exit is known, each break points to the previous break.
+    size_t jump = loop.last_break;
+    while (jump != SIZE_MAX) {
+        size_t previous = program->instructions[jump].target;
+        program->instructions[jump].target = exit_block;
+        jump = previous;
+    }
+    return start_block(lowering, TYPE_UNKNOWN, NULL);
+}
+
 static bool lower_block(Lowering *lowering, const Block *block, size_t *result) {
     for (size_t i = 0; i < block->count; i++) {
         const Statement *statement = &block->statements[i];
@@ -3317,6 +3364,19 @@ static bool lower_block(Lowering *lowering, const Block *block, size_t *result) 
         case STMT_ASSIGNMENT:
             if (!lower_assignment(lowering, statement)) return false;
             break;
+        case STMT_WHILE:
+            if (!lower_while(lowering, statement)) return false;
+            break;
+        case STMT_BREAK: {
+            size_t jump = lowering->program->count;
+            if (!emit_jump(lowering->program, lowering->loop->last_break)) return false;
+            lowering->loop->last_break = jump;
+            lowering->terminated = true;
+            return true;
+        }
+        case STMT_CONTINUE:
+            lowering->terminated = true;
+            return emit_jump(lowering->program, lowering->loop->condition);
         case STMT_CONDITIONAL:
         case STMT_DISCARD:
             if (!lower_expression(lowering, statement->value_index, &value)) return false;
