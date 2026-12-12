@@ -75,8 +75,17 @@ typedef enum {
     TOKEN_NOT_EQUAL
 } TokenKind;
 
+typedef enum {
+    TYPE_UNKNOWN,
+    TYPE_BOOL,
+    TYPE_I8, TYPE_I16, TYPE_I32, TYPE_I64,
+    TYPE_U8, TYPE_U16, TYPE_U32, TYPE_U64,
+    TYPE_USIZE
+} TypeKind;
+
 typedef struct {
     TokenKind kind;
+    TypeKind suffix_type;
     size_t start;
     size_t length;
     size_t line;
@@ -226,12 +235,27 @@ static bool is_digit_in_base(unsigned char byte, int base) {
                           (byte >= 'A' && byte <= 'F'));
 }
 
-static bool read_integer_suffix(Lexer *lexer) {
-    static const char *const suffixes[] = {
-        "i8", "i16", "i32", "i64",
-        "u8", "u16", "u32", "u64", "usize",
-    };
+static const char *const type_names[] = {
+    [TYPE_BOOL] = "bool",
+    [TYPE_I8] = "i8",   [TYPE_I16] = "i16",
+    [TYPE_I32] = "i32", [TYPE_I64] = "i64",
+    [TYPE_U8] = "u8",   [TYPE_U16] = "u16",
+    [TYPE_U32] = "u32", [TYPE_U64] = "u64",
+    [TYPE_USIZE] = "usize"
+};
 
+static TypeKind lookup_type(const Source *source, Token token) {
+    size_t count = sizeof type_names / sizeof type_names[0];
+    for (size_t i = 0; i < count; i++) {
+        const char *name = type_names[i];
+        if (name != NULL && spelling_equals(source, &token, name)) {
+            return (TypeKind)i;
+        }
+    }
+    return TYPE_UNKNOWN;
+}
+
+static bool read_integer_suffix(Lexer *lexer, Token *integer) {
     const Source *source = lexer->source;
     Token suffix = {
         .start = lexer->position,
@@ -245,11 +269,10 @@ static bool read_integer_suffix(Lexer *lexer) {
     }
     suffix.length = lexer->position - suffix.start;
 
-    size_t count = sizeof suffixes / sizeof suffixes[0];
-    for (size_t i = 0; i < count; i++) {
-        if (spelling_equals(source, &suffix, suffixes[i])) {
-            return true;
-        }
+    TypeKind kind = lookup_type(source, suffix);
+    if (kind != TYPE_UNKNOWN && kind != TYPE_BOOL) {
+        integer->suffix_type = kind;
+        return true;
     }
 
     fprintf(stderr, "%s:%zu:%zu: unknown integer suffix '",
@@ -300,7 +323,7 @@ static bool scan_integer(Lexer *lexer, Token *token) {
                     source->path, lexer->line, lexer->column, next, base);
             return false;
         }
-        if (is_ascii_letter(next) && !read_integer_suffix(lexer)) {
+        if (is_ascii_letter(next) && !read_integer_suffix(lexer, token)) {
             return false;
         }
     }
@@ -525,7 +548,6 @@ static bool next_token(Lexer *lexer, Token *token) {
     return true;
 }
 
-
 typedef enum {
     STMT_DECLARATION,
     STMT_ASSIGNMENT,
@@ -549,6 +571,7 @@ typedef struct {
     size_t value_index;
     size_t condition_index;
     size_t body_index;
+    size_t binding_index;
 } Statement;
 
 typedef struct {
@@ -568,6 +591,8 @@ typedef enum {
 
 typedef struct {
     ExpressionKind kind;
+    TypeKind type;
+    uint64_t magnitude;
     Token token;
     size_t operand;
     size_t left;
@@ -578,6 +603,7 @@ typedef struct {
     size_t then_index;
     bool has_else;
     size_t else_index;
+    size_t binding_index;
 } Expression;
 
 typedef struct {
@@ -620,9 +646,28 @@ static bool expect_token(Parser *parser, TokenKind kind, const char *message) {
 
 typedef struct {
     Token name;
+    Token keyword;
+    TypeKind type;
+} Binding;
+
+typedef struct {
+    Binding *items;
+    size_t count;
+} Bindings;
+
+typedef struct {
+    size_t *indices;
+    size_t count;
+    size_t loop_depth;
+} ActiveBindings;
+
+typedef struct {
+    Token name;
     Token return_type;
+    TypeKind result_kind;
     Block body;
     Expressions expressions;
+    Bindings bindings;
 } Function;
 
 static bool take_token(Parser *parser, TokenKind kind, const char *message,
@@ -1191,162 +1236,1113 @@ static bool parse_function(Parser *parser, Function *function) {
         && parse_block(parser, &function->body);
 }
 
+static size_t count_declarations(const Block *block) {
+    size_t count = 0;
+
+    for (size_t i = 0; i < block->count; i++) {
+        if (block->statements[i].kind == STMT_DECLARATION) {
+            count++;
+        }
+    }
+
+    return count;
+}
+
+static size_t count_bindings(const Function *function) {
+    size_t count = count_declarations(&function->body);
+    const Expressions *expressions = &function->expressions;
+
+    for (size_t i = 0; i < expressions->count; i++) {
+        const Expression *node = &expressions->nodes[i];
+
+        if (node->kind == EXPR_BLOCK) {
+            count += count_declarations(&node->block);
+        }
+    }
+
+    return count;
+}
+
+static void record_binding(Bindings *bindings, ActiveBindings *active,
+                           Statement *statement, TypeKind type) {
+    size_t index = bindings->count;
+    bindings->items[index] = (Binding){
+        .name = statement->name,
+        .keyword = statement->keyword,
+        .type = type,
+    };
+    bindings->count++;
+
+    active->indices[active->count] = index;
+    active->count++;
+    statement->binding_index = index;
+}
+
+static bool same_name(const Source *source, Token left, Token right) {
+    if (left.length != right.length) {
+        return false;
+    }
+
+    const unsigned char *left_bytes = &source->bytes[left.start];
+    const unsigned char *right_bytes = &source->bytes[right.start];
+    return memcmp(left_bytes, right_bytes, left.length) == 0;
+}
+
+static bool find_binding(const Source *source, const Bindings *bindings,
+                         const ActiveBindings *active, Token name,
+                         size_t *binding_index) {
+    size_t remaining = active->count;
+
+    while (remaining > 0) {
+        remaining--;
+        size_t index = active->indices[remaining];
+        if (same_name(source, name, bindings->items[index].name)) {
+            *binding_index = index;
+            return true;
+        }
+    }
+
+    return false;
+}
+
+static bool resolve_name(const Source *source, const Bindings *bindings,
+                         const ActiveBindings *active, Expression *node) {
+    Token name = node->token;
+    if (find_binding(source, bindings, active, name, &node->binding_index)) {
+        node->type = bindings->items[node->binding_index].type;
+        return true;
+    }
+
+    fprintf(stderr, "%s:%zu:%zu: error: unknown name '",
+            source->path, name.line, name.column);
+    fwrite(&source->bytes[name.start], 1, name.length, stderr);
+    fputs("'\n", stderr);
+    return false;
+}
+
+static bool check_declaration_name(const Source *source, const Bindings *bindings,
+                                   const ActiveBindings *active, size_t scope_start,
+                                   Token name) {
+    for (size_t i = scope_start; i < active->count; i++) {
+        size_t index = active->indices[i];
+        Token previous = bindings->items[index].name;
+        if (same_name(source, name, previous)) {
+            fprintf(stderr, "%s:%zu:%zu: error: '",
+                    source->path, name.line, name.column);
+            fwrite(&source->bytes[name.start], 1, name.length, stderr);
+            fputs("' is already declared in this block\n", stderr);
+            fprintf(stderr, "%s:%zu:%zu: note: previous declaration is here\n",
+                    source->path, previous.line, previous.column);
+            return false;
+        }
+    }
+
+    return true;
+}
+
+static bool check_assignment_target(const Source *source, Function *function,
+                                    const ActiveBindings *active, size_t target_index) {
+    Expression *target = &function->expressions.nodes[target_index];
+    if (!resolve_name(source, &function->bindings, active, target)) {
+        return false;
+    }
+
+    const Binding *binding = &function->bindings.items[target->binding_index];
+    Token keyword = binding->keyword;
+    if (keyword.kind == TOKEN_VAR) {
+        return true;
+    }
+
+    Token name = target->token;
+    fprintf(stderr, "%s:%zu:%zu: error: cannot assign to immutable binding '",
+            source->path, name.line, name.column);
+    fwrite(&source->bytes[name.start], 1, name.length, stderr);
+    fputs("'\n", stderr);
+
+    fprintf(stderr, "%s:%zu:%zu: note: declared here using '",
+            source->path, keyword.line, keyword.column);
+    fwrite(&source->bytes[keyword.start], 1, keyword.length, stderr);
+    fputs("'\n", stderr);
+    fputs("help: use 'var' if you intend to reassign this name\n", stderr);
+    return false;
+}
+
+static bool visit_block(const Source *source, Function *function,
+                        ActiveBindings *active, Block *block);
+
+static unsigned digit_value(unsigned char byte) {
+    if (is_ascii_digit(byte)) {
+        return byte - '0';
+    }
+    if (byte >= 'a' && byte <= 'f') {
+        return 10 + (byte - 'a');
+    }
+    return 10 + (byte - 'A');
+}
+
+static bool read_integer_magnitude(const Source *source, Expression *node) {
+    Token token = node->token;
+    Lexer cursor = {
+        .source = source, .position = token.start,
+        .line = token.line, .column = token.column,
+    };
+    unsigned base = read_integer_base(&cursor);
+    size_t end = token.start + token.length;
+    uint64_t value = 0;
+
+    for (size_t i = cursor.position; i < end; i++) {
+        unsigned char byte = source->bytes[i];
+        if (byte == '_') {
+            continue;
+        }
+        if (!is_digit_in_base(byte, base)) {
+            break;
+        }
+
+        unsigned digit = digit_value(byte);
+        if (value > (UINT64_MAX - digit) / base) {
+            fprintf(stderr, "%s:%zu:%zu: error: integer magnitude exceeds 64 bits\n",
+                    source->path, token.line, token.column);
+            return false;
+        }
+        value = value * base + digit;
+    }
+
+    uint64_t limit = UINT64_MAX;
+    switch (node->type){
+    case TYPE_U8:  limit = UINT8_MAX;  break;
+    case TYPE_U16: limit = UINT16_MAX; break;
+    case TYPE_U32: limit = UINT32_MAX; break;
+    default: break;
+    }
+    if (value > limit) {
+        fprintf(stderr, "%s:%zu:%zu: error: integer literal is too large for '%s'\n",
+                source->path, token.line, token.column, type_names[node->type]);
+        return false;
+    }
+
+    node->magnitude = value;
+    return true;
+}
+
+static bool check_integer_literal(const Source *source, Expression *literal,
+                                  bool directly_negated) {
+    if (literal->token.suffix_type != TYPE_UNKNOWN) {
+        literal->type = literal->token.suffix_type;
+    } else if (literal->type == TYPE_UNKNOWN) {
+        literal->type = TYPE_I32;
+    }
+    if (!read_integer_magnitude(source, literal)) {
+        return false;
+    }
+
+    uint64_t limit;
+    switch (literal->type) {
+    case TYPE_I8:  limit = INT8_MAX;  break;
+    case TYPE_I16: limit = INT16_MAX; break;
+    case TYPE_I32: limit = INT32_MAX; break;
+    case TYPE_I64: limit = INT64_MAX; break;
+    default: return true;
+    }
+
+    if (directly_negated) {
+        limit++;
+    }
+    if (literal->magnitude > limit) {
+        Token token = literal->token;
+        fprintf(stderr, "%s:%zu:%zu: error: integer literal is out of range for '%s'\n",
+                source->path, token.line, token.column, type_names[literal->type]);
+        return false;
+    }
+    return true;
+}
+
+static bool is_shift(TokenKind kind) {
+    return kind == TOKEN_SHIFT_LEFT || kind == TOKEN_SHIFT_RIGHT ||
+           kind == TOKEN_SHIFT_LEFT_ASSIGN || kind == TOKEN_SHIFT_RIGHT_ASSIGN;
+}
+
+static bool takes_matching_integers(TokenKind kind) {
+    switch (kind) {
+    case TOKEN_PLUS:    case TOKEN_PLUS_ASSIGN:
+    case TOKEN_MINUS:   case TOKEN_MINUS_ASSIGN:
+    case TOKEN_STAR:    case TOKEN_STAR_ASSIGN:
+    case TOKEN_SLASH:   case TOKEN_SLASH_ASSIGN:
+    case TOKEN_PERCENT: case TOKEN_PERCENT_ASSIGN:
+    case TOKEN_BIT_AND: case TOKEN_BIT_AND_ASSIGN:
+    case TOKEN_BIT_OR:  case TOKEN_BIT_OR_ASSIGN:
+    case TOKEN_BIT_XOR: case TOKEN_BIT_XOR_ASSIGN:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool check_integer_operands(const Source *source, Token op,
+                                   TypeKind left, TypeKind right) {
+    const char *spelling = (const char *)&source->bytes[op.start];
+    int length = (int)op.length;
+
+    if (left == TYPE_BOOL || right == TYPE_BOOL) {
+        fprintf(stderr, "%s:%zu:%zu: error: '%.*s' requires integer operands\n",
+                source->path, op.line, op.column, length, spelling);
+        return false;
+    }
+    if (left != TYPE_UNKNOWN && right != TYPE_UNKNOWN && left != right) {
+        fprintf(stderr, "%s:%zu:%zu: error: '%.*s' has operands of different types: '%s' and '%s'\n",
+                source->path, op.line, op.column, length, spelling,
+                type_names[left], type_names[right]);
+        return false;
+    }
+    return true;
+}
+
+static Expression *unsuffixed_integer(Function *function, size_t index) {
+    Expression *node = &function->expressions.nodes[index];
+    if (node->kind == EXPR_LEAF && node->token.kind == TOKEN_INTEGER &&
+        node->token.suffix_type == TYPE_UNKNOWN) {
+        return node;
+    }
+    return NULL;
+}
+
+static const Statement *block_result(const Block *block) {
+    if (block->count == 0) {
+        return NULL;
+    }
+
+    const Statement *last = &block->statements[block->count - 1];
+    if (last->kind == STMT_RESULT) {
+        return last;
+    }
+    return NULL;
+}
+
+typedef enum {
+    FLOW_VALUE,
+    FLOW_MISSING_VALUE,
+    FLOW_EXITS
+} ValueFlow;
+
+static ValueFlow expression_flow(const Function *function, size_t index);
+
+static bool needs_integer_type(Function *function, size_t index) {
+    Expression *literal = unsuffixed_integer(function, index);
+    if (literal != NULL) {
+        return literal->type == TYPE_UNKNOWN;
+    }
+
+    const Expression *node = &function->expressions.nodes[index];
+    if (node->kind == EXPR_UNARY && node->token.kind != TOKEN_NOT) {
+        return needs_integer_type(function, node->operand);
+    }
+    if (node->kind == EXPR_IF && node->has_else) {
+        ValueFlow then_flow = expression_flow(function, node->then_index);
+        ValueFlow else_flow = expression_flow(function, node->else_index);
+
+        if (then_flow == FLOW_EXITS) {
+            return else_flow == FLOW_VALUE
+                && needs_integer_type(function, node->else_index);
+        }
+        if (else_flow == FLOW_EXITS) {
+            return then_flow == FLOW_VALUE
+                && needs_integer_type(function, node->then_index);
+        }
+
+        return then_flow == FLOW_VALUE && else_flow == FLOW_VALUE
+            && needs_integer_type(function, node->then_index)
+            && needs_integer_type(function, node->else_index);
+    }
+    if (node->kind == EXPR_BLOCK) {
+        const Statement *result = block_result(&node->block);
+        return result != NULL && expression_flow(function, index) == FLOW_VALUE
+            && needs_integer_type(function, result->value_index);
+    }
+    if (node->kind == EXPR_BINARY && is_shift(node->token.kind)) {
+        return needs_integer_type(function, node->left);
+    }
+    if (node->kind == EXPR_BINARY && takes_matching_integers(node->token.kind)) {
+        return needs_integer_type(function, node->left)
+            && needs_integer_type(function, node->right);
+    }
+    return false;
+}
+
+static void supply_integer_type(Function *function, size_t index, TypeKind type) {
+    Expression *literal = unsuffixed_integer(function, index);
+    if (literal != NULL) {
+        literal->type = type;
+        return;
+    }
+
+    const Expression *node = &function->expressions.nodes[index];
+    if (node->kind == EXPR_UNARY && node->token.kind != TOKEN_NOT) {
+        supply_integer_type(function, node->operand, type);
+        return;
+    }
+    if (node->kind == EXPR_IF) {
+        if (expression_flow(function, node->then_index) == FLOW_VALUE) {
+            supply_integer_type(function, node->then_index, type);
+        }
+        if (expression_flow(function, node->else_index) == FLOW_VALUE) {
+            supply_integer_type(function, node->else_index, type);
+        }
+        return;
+    }
+    if (node->kind == EXPR_BLOCK) {
+        const Statement *result = block_result(&node->block);
+        supply_integer_type(function, result->value_index, type);
+        return;
+    }
+    supply_integer_type(function, node->left, type);
+    if (!is_shift(node->token.kind)) {
+        supply_integer_type(function, node->right, type);
+    }
+}
+
+static bool visit_expected_expression(const Source *source, Function *function,
+                                      ActiveBindings *active, size_t index,
+                                      TypeKind expected, const char *role);
+
+static bool check_shift(const Source *source, Function *function, ActiveBindings *active,
+                        Token op, TypeKind value_type, size_t count_index) {
+    if (value_type == TYPE_BOOL) {
+        fprintf(stderr, "%s:%zu:%zu: error: cannot shift a Boolean value\n",
+                source->path, op.line, op.column);
+        return false;
+    }
+    return visit_expected_expression(source, function, active, count_index,
+                                     TYPE_USIZE, "the shift count");
+}
+
+static TypeKind operand_value_type(const Function *function, size_t index) {
+    if (expression_flow(function, index) == FLOW_EXITS) {
+        return TYPE_UNKNOWN;
+    }
+    return function->expressions.nodes[index].type;
+}
+
+static bool check_comparison(const Source *source, Function *function,
+                             ActiveBindings *active, Expression *node) {
+    size_t first = node->left;
+    size_t second = node->right;
+    if (needs_integer_type(function, first) && !needs_integer_type(function, second)) {
+        first = node->right;
+        second = node->left;
+    }
+
+    if (!visit_expected_expression(source, function, active, first,
+                                   TYPE_UNKNOWN, "a comparison operand")) {
+        return false;
+    }
+    TypeKind first_type = operand_value_type(function, first);
+    if (!visit_expected_expression(source, function, active, second,
+                                   first_type, "a comparison operand")) {
+        return false;
+    }
+
+    Token op = node->token;
+    bool is_equality = op.kind == TOKEN_EQUAL || op.kind == TOKEN_NOT_EQUAL;
+    if (!is_equality) {
+        TypeKind left = operand_value_type(function, node->left);
+        TypeKind right = operand_value_type(function, node->right);
+        if (!check_integer_operands(source, op, left, right)) {
+            return false;
+        }
+    }
+
+    node->type = TYPE_BOOL;
+    return true;
+}
+
+static bool visit_expression(const Source *source, Function *function,
+                             ActiveBindings *active, size_t index) {
+    Expression *node = &function->expressions.nodes[index];
+
+    switch (node->kind) {
+    case EXPR_LEAF:
+        if (node->token.kind == TOKEN_IDENTIFIER) {
+            return resolve_name(source, &function->bindings, active, node);
+        }
+        if (node->token.kind == TOKEN_TRUE || node->token.kind == TOKEN_FALSE) {
+            node->type = TYPE_BOOL;
+        } else if (node->token.kind == TOKEN_INTEGER) {
+            return check_integer_literal(source, node, false);
+        }
+        return true;
+
+    case EXPR_UNARY: {
+        Token op = node->token;
+        if (op.kind == TOKEN_NOT) {
+            if (!visit_expected_expression(source, function, active, node->operand,
+                                           TYPE_BOOL, "the operand of 'not'")) {
+                return false;
+            }
+            node->type = TYPE_BOOL;
+            return true;
+        }
+
+        Expression *operand = &function->expressions.nodes[node->operand];
+        bool is_integer_literal = operand->kind == EXPR_LEAF
+                               && operand->token.kind == TOKEN_INTEGER;
+
+        if (op.kind == TOKEN_MINUS && is_integer_literal) {
+            // The magnitude in -128i8 is valid only with this minus sign.
+            if (!check_integer_literal(source, operand, true)) {
+                return false;
+            }
+        } else if (!visit_expected_expression(source, function, active, node->operand,
+                                              TYPE_UNKNOWN, "the unary operand")) {
+            return false;
+        }
+
+        if (expression_flow(function, node->operand) == FLOW_EXITS) {
+            return true;
+        }
+        if (operand->type == TYPE_BOOL || operand->type == TYPE_UNKNOWN) {
+            char symbol = (char)source->bytes[op.start];
+            fprintf(stderr, "%s:%zu:%zu: error: '%c' requires an integer operand\n",
+                    source->path, op.line, op.column, symbol);
+            return false;
+        }
+
+        node->type = operand->type;
+        return true;
+    }
+
+    case EXPR_CAST: {
+        Token target = node->target_type;
+        TypeKind target_kind = lookup_type(source, target);
+        if (target_kind == TYPE_UNKNOWN) {
+            fprintf(stderr, "%s:%zu:%zu: error: unknown type '",
+                    source->path, target.line, target.column);
+            fwrite(&source->bytes[target.start], 1, target.length, stderr);
+            fputs("' after 'as'\n", stderr);
+            return false;
+        }
+        if (target_kind == TYPE_BOOL) {
+            fprintf(stderr, "%s:%zu:%zu: error: 'as' requires an integer target type\n",
+                    source->path, target.line, target.column);
+            return false;
+        }
+
+        if (!visit_expected_expression(source, function, active, node->operand,
+                                       TYPE_UNKNOWN, "the operand of 'as'")) {
+            return false;
+        }
+
+        const Expression *operand = &function->expressions.nodes[node->operand];
+        if (expression_flow(function, node->operand) == FLOW_VALUE) {
+            if (operand->type == TYPE_BOOL || operand->type == TYPE_UNKNOWN) {
+                Token at = operand->token;
+                fprintf(stderr, "%s:%zu:%zu: error: 'as' requires an integer operand\n",
+                        source->path, at.line, at.column);
+                return false;
+            }
+        }
+
+        node->type = target_kind;
+        return true;
+    }
+    case EXPR_BINARY: {
+        if (node->token.kind == TOKEN_AND || node->token.kind == TOKEN_OR) {
+            if (!visit_expected_expression(source, function, active, node->left,
+                                           TYPE_BOOL, "the left logical operand") ||
+                !visit_expected_expression(source, function, active, node->right,
+                                           TYPE_BOOL, "the right logical operand")) {
+                return false;
+            }
+            node->type = TYPE_BOOL;
+            return true;
+        }
+        if (binary_precedence(node->token.kind) == PREC_COMPARE) {
+            return check_comparison(source, function, active, node);
+        }
+        if (is_shift(node->token.kind)) {
+            if (!visit_expected_expression(source, function, active, node->left,
+                                           TYPE_UNKNOWN, "the value to shift")) {
+                return false;
+            }
+
+            TypeKind value_type = operand_value_type(function, node->left);
+            if (!check_shift(source, function, active, node->token, value_type, node->right)) {
+                return false;
+            }
+            node->type = value_type;
+            return true;
+        }
+
+        size_t first = node->left;
+        size_t second = node->right;
+        if (needs_integer_type(function, first) && !needs_integer_type(function, second)) {
+            first = node->right;
+            second = node->left;
+        }
+
+        if (!visit_expected_expression(source, function, active, first,
+                                       TYPE_UNKNOWN, "an integer operand")) {
+            return false;
+        }
+
+        TypeKind first_type = operand_value_type(function, first);
+        if (first_type != TYPE_BOOL && first_type != TYPE_UNKNOWN &&
+            needs_integer_type(function, second)) {
+            supply_integer_type(function, second, first_type);
+        }
+        if (!visit_expected_expression(source, function, active, second,
+                                       TYPE_UNKNOWN, "an integer operand")) {
+            return false;
+        }
+
+        TypeKind left = operand_value_type(function, node->left);
+        TypeKind right = operand_value_type(function, node->right);
+        if (!check_integer_operands(source, node->token, left, right)) {
+            return false;
+        }
+        if (left == right) {
+            node->type = left;
+        }
+        return true;
+    }
+    case EXPR_BLOCK: {
+        if (!visit_block(source, function, active, &node->block)) {
+            return false;
+        }
+
+        const Statement *result = block_result(&node->block);
+        if (result != NULL && expression_flow(function, index) == FLOW_VALUE) {
+            node->type = function->expressions.nodes[result->value_index].type;
+        }
+        return true;
+    }
+    case EXPR_IF: {
+        if (!visit_expected_expression(source, function, active, node->condition_index,
+                                       TYPE_BOOL, "the if condition")) {
+            return false;
+        }
+
+        size_t first = node->then_index;
+        if (!node->has_else) {
+            return visit_expression(source, function, active, first);
+        }
+
+        size_t second = node->else_index;
+        if (needs_integer_type(function, first) && !needs_integer_type(function, second)) {
+            first = node->else_index;
+            second = node->then_index;
+        }
+
+        size_t branches[] = {first, second};
+        TypeKind result_type = TYPE_UNKNOWN;
+
+        for (size_t i = 0; i < 2; i++) {
+            size_t branch = branches[i];
+
+            if (expression_flow(function, branch) == FLOW_VALUE) {
+                if (!visit_expected_expression(source, function, active, branch,
+                                               result_type, "a branch of 'if'")) {
+                    return false;
+                }
+                if (result_type == TYPE_UNKNOWN) {
+                    result_type = function->expressions.nodes[branch].type;
+                }
+            } else if (!visit_expression(source, function, active, branch)) {
+                return false;
+            }
+        }
+
+        node->type = result_type;
+        return true;
+    }
+    }
+
+    return false;
+}
+
+static ValueFlow block_flow(const Function *function, const Block *block) {
+    for (size_t i = 0; i < block->count; i++) {
+        const Statement *statement = &block->statements[i];
+
+        switch (statement->kind) {
+        case STMT_RETURN:
+        case STMT_BREAK:
+        case STMT_CONTINUE:
+            return FLOW_EXITS;
+
+        case STMT_RESULT:
+            return expression_flow(function, statement->value_index);
+
+        case STMT_WHILE:
+            // The condition runs even when the body runs zero times.
+            if (expression_flow(function, statement->condition_index) == FLOW_EXITS) {
+                return FLOW_EXITS;
+            }
+            break;
+
+        case STMT_DECLARATION:
+        case STMT_ASSIGNMENT:
+        case STMT_DISCARD:
+        case STMT_CONDITIONAL:
+            if (expression_flow(function, statement->value_index) == FLOW_EXITS) {
+                return FLOW_EXITS;
+            }
+            break;
+        }
+    }
+
+    return FLOW_MISSING_VALUE;
+}
+
+static ValueFlow expression_flow(const Function *function, size_t index) {
+    const Expression *node = &function->expressions.nodes[index];
+
+    switch (node->kind) {
+    case EXPR_LEAF:
+        return FLOW_VALUE;
+
+    case EXPR_UNARY:
+    case EXPR_CAST:
+        return expression_flow(function, node->operand);
+
+    case EXPR_BINARY: {
+        ValueFlow left = expression_flow(function, node->left);
+        if (left != FLOW_VALUE) {
+            return left;
+        }
+
+        ValueFlow right = expression_flow(function, node->right);
+        bool short_circuits = node->token.kind == TOKEN_AND || node->token.kind == TOKEN_OR;
+        if (short_circuits && right == FLOW_EXITS) {
+            // Skipping the right operand also gives a Boolean result.
+            return FLOW_VALUE;
+        }
+        return right;
+    }
+
+    case EXPR_BLOCK:
+        return block_flow(function, &node->block);
+
+    case EXPR_IF: {
+        ValueFlow condition = expression_flow(function, node->condition_index);
+        if (condition != FLOW_VALUE) {
+            return condition;
+        }
+
+        ValueFlow then_flow = expression_flow(function, node->then_index);
+        ValueFlow else_flow = FLOW_MISSING_VALUE;
+        if (node->has_else) {
+            else_flow = expression_flow(function, node->else_index);
+        }
+
+        if (then_flow == FLOW_EXITS) {
+            return else_flow;
+        }
+        if (else_flow == FLOW_EXITS) {
+            return then_flow;
+        }
+        if (then_flow == FLOW_MISSING_VALUE || else_flow == FLOW_MISSING_VALUE) {
+            return FLOW_MISSING_VALUE;
+        }
+        return FLOW_VALUE;
+    }
+    }
+
+    return FLOW_MISSING_VALUE;
+}
+
+static bool visit_expected_expression(const Source *source, Function *function,
+                                      ActiveBindings *active, size_t index,
+                                      TypeKind expected, const char *role) {
+    Expression *value = &function->expressions.nodes[index];
+    if (needs_integer_type(function, index)) {
+        TypeKind literal_type = TYPE_I32;
+        if (expected != TYPE_UNKNOWN && expected != TYPE_BOOL) {
+            literal_type = expected;
+        }
+        supply_integer_type(function, index, literal_type);
+    }
+
+    if (!visit_expression(source, function, active, index)) {
+        return false;
+    }
+
+    ValueFlow flow = expression_flow(function, index);
+    if (flow == FLOW_EXITS) {
+        return true;
+    }
+    if (flow == FLOW_MISSING_VALUE) {
+        Token at = value->token;
+        fprintf(stderr, "%s:%zu:%zu: error: %s can finish without a value\n",
+                source->path, at.line, at.column, role);
+        return false;
+    }
+
+    if (expected != TYPE_UNKNOWN && value->type != TYPE_UNKNOWN &&
+        value->type != expected) {
+        Token at = value->token;
+        fprintf(stderr, "%s:%zu:%zu: error: expected '%s' as %s, found '%s'\n",
+                source->path, at.line, at.column,
+                type_names[expected], role, type_names[value->type]);
+        return false;
+    }
+    return true;
+}
+
+static bool visit_block(const Source *source, Function *function,
+                        ActiveBindings *active, Block *block) {
+    size_t saved_count = active->count;
+    bool ok = true;
+
+    for (size_t i = 0; i < block->count && ok; i++) {
+        Statement *statement = &block->statements[i];
+        switch (statement->kind) {
+        case STMT_DECLARATION: {
+            ok = check_declaration_name(source, &function->bindings, active,
+                                        saved_count, statement->name);
+            if (!ok) {
+                break;
+            }
+
+            TypeKind expected = TYPE_UNKNOWN;
+            if (statement->has_type) {
+                Token annotation = statement->type;
+                expected = lookup_type(source, annotation);
+                if (expected == TYPE_UNKNOWN) {
+                    fprintf(stderr, "%s:%zu:%zu: error: unknown type '",
+                            source->path, annotation.line, annotation.column);
+                    fwrite(&source->bytes[annotation.start], 1, annotation.length, stderr);
+                    fputs("'\n", stderr);
+                    ok = false;
+                    break;
+                }
+            }
+
+            ok = visit_expected_expression(source, function, active, statement->value_index,
+                                           expected, "the initialiser");
+            if (ok) {
+                TypeKind binding_type = expected;
+                if (binding_type == TYPE_UNKNOWN) {
+                    const Expression *initialiser =
+                        &function->expressions.nodes[statement->value_index];
+                    binding_type = initialiser->type;
+                }
+                record_binding(&function->bindings, active, statement, binding_type);
+            }
+            break;
+        }
+        case STMT_ASSIGNMENT: {
+            ok = check_assignment_target(source, function, active, statement->target_index);
+            if (!ok) {
+                break;
+            }
+
+            Token op = statement->assignment_operator;
+            const Expression *target = &function->expressions.nodes[statement->target_index];
+            if (op.kind == TOKEN_ASSIGN || takes_matching_integers(op.kind)) {
+                ok = visit_expected_expression(source, function, active, statement->value_index,
+                                               target->type, "the assigned value");
+                if (ok && op.kind != TOKEN_ASSIGN) {
+                    TypeKind right = operand_value_type(function, statement->value_index);
+                    ok = check_integer_operands(source, op, target->type, right);
+                }
+            } else {
+                ok = check_shift(source, function, active, op, target->type,
+                                 statement->value_index);
+            }
+            break;
+        }
+        case STMT_RETURN:
+        case STMT_RESULT: {
+            bool returns_from_function = statement->kind == STMT_RETURN
+                                      || block == &function->body;
+            if (returns_from_function) {
+                ok = visit_expected_expression(source, function, active, statement->value_index,
+                                               function->result_kind, "the function result");
+            } else {
+                ok = visit_expression(source, function, active, statement->value_index);
+            }
+            break;
+        }
+        case STMT_DISCARD:
+        case STMT_CONDITIONAL:
+            ok = visit_expression(source, function, active, statement->value_index);
+            break;
+        case STMT_WHILE:
+            ok = visit_expected_expression(source, function, active, statement->condition_index,
+                                           TYPE_BOOL, "the while condition");
+            if (ok) {
+                active->loop_depth++;
+                ok = visit_expression(source, function, active, statement->body_index);
+                active->loop_depth--;
+            }
+            break;
+        case STMT_BREAK:
+        case STMT_CONTINUE:
+            if (active->loop_depth == 0) {
+                Token keyword = statement->keyword;
+                const char *name = statement->kind == STMT_BREAK ? "break" : "continue";
+                fprintf(stderr, "%s:%zu:%zu: error: '%s' requires an enclosing loop body\n",
+                        source->path, keyword.line, keyword.column, name);
+                ok = false;
+            }
+            break;
+        }
+    }
+
+    active->count = saved_count;
+    return ok;
+}
+
+static bool check_entry_signature(const Source *source, Function *function) {
+    Token name = function->name;
+    if (!spelling_equals(source, &name, "main")) {
+        fprintf(stderr, "%s:%zu:%zu: error: expected the entry function to be named 'main'\n",
+                source->path, name.line, name.column);
+        return false;
+    }
+
+    Token result = function->return_type;
+    function->result_kind = lookup_type(source, result);
+    if (function->result_kind == TYPE_UNKNOWN) {
+        fprintf(stderr, "%s:%zu:%zu: error: unknown type '",
+                source->path, result.line, result.column);
+        fwrite(&source->bytes[result.start], 1, result.length, stderr);
+        fputs("'\n", stderr);
+        return false;
+    }
+
+    if (function->result_kind != TYPE_I32) {
+        fprintf(stderr, "%s:%zu:%zu: error: main must declare 'i32' as its return type\n",
+                source->path, result.line, result.column);
+        return false;
+    }
+    return true;
+}
+
+static bool resolve_names(const Source *source, Function *function) {
+    size_t capacity = count_bindings(function);
+    Bindings *bindings = &function->bindings;
+    ActiveBindings active = {0};
+
+    if (capacity > 0) {
+        bindings->items = calloc(capacity, sizeof *bindings->items);
+        active.indices = calloc(capacity, sizeof *active.indices);
+        if (bindings->items == NULL || active.indices == NULL) {
+            perror("calloc");
+            free(active.indices);
+            return false;
+        }
+    }
+
+    bool ok = visit_block(source, function, &active, &function->body);
+    free(active.indices);
+
+    if (ok && block_flow(function, &function->body) == FLOW_MISSING_VALUE) {
+        Token at = function->return_type;
+        fprintf(stderr, "%s:%zu:%zu: error: function can finish without returning '%s'\n",
+                source->path, at.line, at.column, type_names[function->result_kind]);
+        return false;
+    }
+    return ok;
+}
+
 static void print_indent(int depth) {
     for (int i = 0; i < depth; i++) {
         fputs("  ", stdout);
     }
 }
 
+static void print_spelling(const Source *source, Token token) {
+    fwrite(&source->bytes[token.start], 1, token.length, stdout);
+}
+
 static void print_named_token(const Source *source, int depth, const char *label,
                               Token token) {
     print_indent(depth);
     printf("%s ", label);
-    fwrite(&source->bytes[token.start], 1, token.length, stdout);
+    print_spelling(source, token);
     putchar('\n');
 }
 
-static void print_block(const Source *source, const Expressions *expressions,
-                        const Block *block, int depth);
+typedef struct {
+    const Source *source;
+    const Function *function;
+    bool typed;
+} TreePrinter;
 
-static void print_expression(const Source *source, const Expressions *list,
-                             size_t index, int depth) {
-    const Expression *node = &list->nodes[index];
+static void print_statements(const TreePrinter *printer, const Block *block, int depth);
 
-    if (node->kind == EXPR_IF) {
-        print_indent(depth);
-        puts("if");
+static void print_expression(const TreePrinter *printer, size_t index, int depth) {
+    const Expression *node = &printer->function->expressions.nodes[index];
+    const char *label;
+    const Token *spelling = &node->token;
 
-        print_expression(source, list, node->condition_index, depth + 1);
-        print_expression(source, list, node->then_index, depth + 1);
+    switch (node->kind) {
+    case EXPR_IF:
+        label = "if";
+        spelling = NULL;
+        break;
+    case EXPR_BLOCK:
+        label = "block";
+        spelling = NULL;
+        break;
+    case EXPR_UNARY:
+        label = "unary";
+        break;
+    case EXPR_BINARY:
+        label = "binary";
+        break;
+    case EXPR_CAST:
+        label = "cast to";
+        spelling = &node->target_type;
+        break;
+    case EXPR_LEAF:
+        if (node->token.kind == TOKEN_IDENTIFIER) {
+            label = "name";
+        } else if (node->token.kind == TOKEN_INTEGER) {
+            label = "integer";
+        } else {
+            label = "boolean";
+        }
+        break;
+    default:
+        return;
+    }
 
+    print_indent(depth);
+    fputs(label, stdout);
+    if (spelling != NULL) {
+        putchar(' ');
+        print_spelling(printer->source, *spelling);
+    }
+    if (printer->typed) {
+        if (node->kind == EXPR_LEAF && node->token.kind == TOKEN_IDENTIFIER) {
+            printf(" [binding %zu]", node->binding_index);
+        }
+        ValueFlow flow = expression_flow(printer->function, index);
+        if (flow == FLOW_EXITS) {
+            fputs(" [exits]", stdout);
+        } else if (flow == FLOW_MISSING_VALUE) {
+            fputs(" [may finish without a value]", stdout);
+        } else if (node->type != TYPE_UNKNOWN) {
+            printf(" : %s", type_names[node->type]);
+        } else {
+            fputs(" [type unknown]", stdout);
+        }
+    }
+    putchar('\n');
+
+    switch (node->kind) {
+    case EXPR_IF:
+        print_expression(printer, node->condition_index, depth + 1);
+        print_expression(printer, node->then_index, depth + 1);
         if (node->has_else) {
             print_indent(depth + 1);
             puts("else");
-            print_expression(source, list, node->else_index, depth + 2);
+            print_expression(printer, node->else_index, depth + 2);
         }
-
-        return;
+        break;
+    case EXPR_BLOCK:
+        print_statements(printer, &node->block, depth + 1);
+        break;
+    case EXPR_UNARY:
+    case EXPR_CAST:
+        print_expression(printer, node->operand, depth + 1);
+        break;
+    case EXPR_BINARY:
+        print_expression(printer, node->left, depth + 1);
+        print_expression(printer, node->right, depth + 1);
+        break;
+    case EXPR_LEAF:
+        break;
     }
-
-    if (node->kind == EXPR_BLOCK) {
-        print_block(source, list, &node->block, depth);
-        return;
-    }
-
-    if (node->kind == EXPR_UNARY) {
-        print_named_token(source, depth, "unary", node->token);
-        print_expression(source, list, node->operand, depth + 1);
-        return;
-    }
-
-    if (node->kind == EXPR_CAST) {
-        print_named_token(source, depth, "cast to", node->target_type);
-        print_expression(source, list, node->operand, depth + 1);
-        return;
-    }
-
-    if (node->kind == EXPR_BINARY) {
-        print_named_token(source, depth, "binary", node->token);
-        print_expression(source, list, node->left, depth + 1);
-        print_expression(source, list, node->right, depth + 1);
-        return;
-    }
-
-    const char *label = "integer";
-    if (node->token.kind == TOKEN_IDENTIFIER) {
-        label = "name";
-    } else if (node->token.kind == TOKEN_TRUE || node->token.kind == TOKEN_FALSE) {
-        label = "boolean";
-    }
-
-    print_named_token(source, depth, label, node->token);
 }
 
-static void print_statement(const Source *source,
-                            const Expressions *expressions,
-                            const Statement *statement, int depth) {
-    if (statement->kind == STMT_BREAK || statement->kind == STMT_CONTINUE) {
+static void print_statement(const TreePrinter *printer, const Statement *statement,
+                            int depth) {
+    const Source *source = printer->source;
+    switch (statement->kind) {
+    case STMT_BREAK:
+    case STMT_CONTINUE:
         print_indent(depth);
-
-        if (statement->kind == STMT_BREAK) {
-            puts("break");
-        } else {
-            puts("continue");
-        }
-
+        print_spelling(source, statement->keyword);
+        putchar('\n');
         return;
-    }
-    if (statement->kind == STMT_CONDITIONAL) {
-        print_expression(source, expressions, statement->value_index, depth);
+    case STMT_CONDITIONAL:
+        print_expression(printer, statement->value_index, depth);
         return;
-    }
-    if (statement->kind == STMT_WHILE) {
+    case STMT_WHILE:
         print_indent(depth);
         puts("while");
-
-        print_expression(source, expressions,
-                         statement->condition_index, depth + 1);
-        print_expression(source, expressions,
-                         statement->body_index, depth + 1);
+        print_expression(printer, statement->condition_index, depth + 1);
+        print_expression(printer, statement->body_index, depth + 1);
         return;
-    }
-    if (statement->kind == STMT_ASSIGNMENT) {
-        print_named_token(source, depth, "assignment",
-                          statement->assignment_operator);
-
-        print_expression(source, expressions,
-                         statement->target_index, depth + 1);
-
-    } else if (statement->kind == STMT_RETURN) {
+    case STMT_ASSIGNMENT:
+        print_named_token(source, depth, "assignment", statement->assignment_operator);
+        print_expression(printer, statement->target_index, depth + 1);
+        break;
+    case STMT_RETURN:
         print_indent(depth);
         puts("return");
-
-    } else if (statement->kind == STMT_DISCARD) {
+        break;
+    case STMT_DISCARD:
         print_indent(depth);
         puts("discard");
-
-    } else if (statement->kind == STMT_RESULT) {
+        break;
+    case STMT_RESULT:
         print_indent(depth);
         puts("result");
-
-    } else {
+        break;
+    case STMT_DECLARATION:
         print_indent(depth);
-
-        Token keyword = statement->keyword;
-        Token name = statement->name;
-
-        fwrite(&source->bytes[keyword.start], 1, keyword.length, stdout);
+        print_spelling(source, statement->keyword);
         putchar(' ');
-        fwrite(&source->bytes[name.start], 1, name.length, stdout);
+        print_spelling(source, statement->name);
+        if (printer->typed) {
+            size_t index = statement->binding_index;
+            TypeKind type = printer->function->bindings.items[index].type;
+            printf(" [binding %zu]", index);
+            if (type != TYPE_UNKNOWN) {
+                printf(" : %s", type_names[type]);
+            } else {
+                fputs(" [type unknown]", stdout);
+            }
+            if (statement->keyword.kind == TOKEN_CONST) {
+                fputs(" [compile-time evaluation pending]", stdout);
+            }
+        }
         putchar('\n');
-
-        if (statement->has_type) {
+        if (!printer->typed && statement->has_type) {
             print_named_token(source, depth + 1, "type", statement->type);
         }
+        break;
     }
-
-    print_expression(source, expressions, statement->value_index,
-                     depth + 1);
+    print_expression(printer, statement->value_index, depth + 1);
 }
 
-static void print_block(const Source *source, const Expressions *expressions,
-                        const Block *block, int depth) {
-    print_indent(depth);
-    puts("block");
-
+static void print_statements(const TreePrinter *printer, const Block *block, int depth) {
     for (size_t i = 0; i < block->count; i++) {
-        print_statement(source, expressions, &block->statements[i],
-                        depth + 1);
+        print_statement(printer, &block->statements[i], depth);
     }
 }
 
-static void print_function(const Source *source, const Function *function) {
+static void print_function(const Source *source, const Function *function, bool typed) {
+    TreePrinter printer = {.source = source, .function = function, .typed = typed};
     print_named_token(source, 0, "function", function->name);
     print_named_token(source, 1, "return type", function->return_type);
-    print_block(source, &function->expressions, &function->body, 1);
+    print_indent(1);
+    puts("block");
+    print_statements(&printer, &function->body, 2);
 }
 
-static int show_parsed(const Source *source, bool want_ast) {
+typedef enum {
+    SHOW_SYNTAX,
+    SHOW_AST,
+    SHOW_TYPED,
+    CHECK_PROGRAM
+} ParsedAction;
+
+static int process_function(const Source *source, ParsedAction action) {
     Function function = {0};
     Parser parser = {
         .lexer = {.source = source, .line = 1, .column = 1},
@@ -1361,10 +2357,25 @@ static int show_parsed(const Source *source, bool want_ast) {
     }
 
     if (ok) {
-        if (want_ast) {
-            print_function(source, &function);
-        } else {
+        switch (action) {
+        case SHOW_SYNTAX:
             puts("syntax ok");
+            break;
+        case SHOW_AST:
+            print_function(source, &function, false);
+            break;
+        case SHOW_TYPED:
+        case CHECK_PROGRAM:
+            ok = check_entry_signature(source, &function);
+            if (ok) {
+                ok = resolve_names(source, &function);
+            }
+            if (ok && action == SHOW_TYPED) {
+                print_function(source, &function, true);
+            } else if (ok) {
+                puts("check ok");
+            }
+            break;
         }
     }
 
@@ -1376,6 +2387,7 @@ static int show_parsed(const Source *source, bool want_ast) {
         }
     }
 
+    free(function.bindings.items);
     free(function.body.statements);
     free(function.expressions.nodes);
     return ok ? 0 : 1;
@@ -1409,16 +2421,31 @@ static int show_tokens(const Source *source) {
 }
 
 int main(int argc, char *argv[]) {
-    const char *usage = "Usage: ava show {source|tokens|syntax|ast} SOURCE_FILE\n";
+    const char *usage = "Usage: ava check SOURCE_FILE\n"
+                        "       ava show {source|tokens|syntax|ast|typed} SOURCE_FILE\n";
+    if (argc == 3 && string_equals(argv[1], "check")) {
+        Source source = {.path = argv[2]};
+        if (read_source(&source) != 0) {
+            return 1;
+        }
+        int status = process_function(&source, CHECK_PROGRAM);
+        free(source.bytes);
+        return status;
+    }
     if (argc != 4 || !string_equals(argv[1], "show")) {
         fputs(usage, stderr);
         return 1;
     }
 
-    bool want_tokens = string_equals(argv[2], "tokens");
-    bool want_syntax = string_equals(argv[2], "syntax");
-    bool want_ast = string_equals(argv[2], "ast");
-    if (!want_tokens && !want_syntax && !want_ast && !string_equals(argv[2], "source")) {
+    const char *view = argv[2];
+    bool want_source = string_equals(view, "source");
+    bool want_tokens = string_equals(view, "tokens");
+    ParsedAction action = SHOW_SYNTAX;
+    if (string_equals(view, "ast")) {
+        action = SHOW_AST;
+    } else if (string_equals(view, "typed")) {
+        action = SHOW_TYPED;
+    } else if (!want_source && !want_tokens && !string_equals(view, "syntax")) {
         fputs(usage, stderr);
         return 1;
     }
@@ -1427,14 +2454,8 @@ int main(int argc, char *argv[]) {
     if (read_source(&source) != 0) {
         return 1;
     }
-
-    if (want_ast || want_syntax || want_tokens) {
-        int status;
-        if (want_tokens) {
-            status = show_tokens(&source);
-        } else {
-            status = show_parsed(&source, want_ast);
-        }
+    if (!want_source) {
+        int status = want_tokens ? show_tokens(&source) : process_function(&source, action);
         free(source.bytes);
         return status;
     }

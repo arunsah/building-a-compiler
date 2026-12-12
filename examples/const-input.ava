@@ -1,0 +1,5 @@
+fn main() -> i32 {
+    let base = 40
+    const answer = base + 2
+    return answer
+}
