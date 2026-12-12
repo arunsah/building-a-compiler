@@ -2805,6 +2805,7 @@ typedef struct {
     IrProgram *program;
     // Indexed by binding ID. A let names a result, a var names a slot.
     size_t *locations;
+    bool terminated; // The current instruction sequence ends in a return.
 } Lowering;
 
 static IrOpcode binary_opcode(TokenKind kind) {
@@ -2839,11 +2840,17 @@ static bool emit_result(IrProgram *program, IrInstruction instruction, size_t *r
     return true;
 }
 
+static bool lower_block(Lowering *lowering, const Block *block, size_t *result);
+
 static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
     const Source *source = lowering->source;
     const Expressions *expressions = &lowering->function->expressions;
     const Expression *node = &expressions->nodes[index];
     IrInstruction instruction = {.type = node->type, .token = node->token};
+
+    if (node->kind == EXPR_BLOCK) {
+        return lower_block(lowering, &node->block, result);
+    }
 
     if (node->kind == EXPR_LEAF && node->token.kind == TOKEN_IDENTIFIER) {
         const Binding *binding = &lowering->function->bindings.items[node->binding_index];
@@ -2875,6 +2882,7 @@ static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
         if (!lower_expression(lowering, node->operand, &instruction.operand)) {
             return false;
         }
+        if (lowering->terminated) return true;
     } else if (node->kind == EXPR_UNARY && node->token.kind == TOKEN_PLUS) {
         return lower_expression(lowering, node->operand, result);
     } else if (node->kind == EXPR_UNARY && node->token.kind == TOKEN_MINUS) {
@@ -2889,6 +2897,7 @@ static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
             if (!lower_expression(lowering, node->operand, &instruction.operand)) {
                 return false;
             }
+            if (lowering->terminated) return true;
         }
     } else if (node->kind == EXPR_BINARY) {
         instruction.opcode = binary_opcode(node->token.kind);
@@ -2905,9 +2914,11 @@ static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
         if (!lower_expression(lowering, node->left, &instruction.left)) {
             return false;
         }
+        if (lowering->terminated) return true;
         if (!lower_expression(lowering, node->right, &instruction.right)) {
             return false;
         }
+        if (lowering->terminated) return true;
     } else {
         fprintf(stderr, "%s:%zu:%zu: expression not supported by IR generation yet\n",
                 source->path, node->token.line, node->token.column);
@@ -2940,6 +2951,7 @@ static bool lower_declaration(Lowering *lowering, const Statement *statement) {
     if (!lower_expression(lowering, statement->value_index, &value)) {
         return false;
     }
+    if (lowering->terminated) return true;
 
     size_t binding = statement->binding_index;
     if (keyword.kind == TOKEN_LET) {
@@ -2965,6 +2977,7 @@ static bool lower_assignment(Lowering *lowering, const Statement *statement) {
         if (!lower_expression(lowering, statement->value_index, &value)) {
             return false;
         }
+        if (lowering->terminated) return true;
     } else {
         // Read the old value before evaluating the right operand.
         IrInstruction operation = {
@@ -2978,6 +2991,7 @@ static bool lower_assignment(Lowering *lowering, const Statement *statement) {
         if (!lower_expression(lowering, statement->value_index, &operation.right)) {
             return false;
         }
+        if (lowering->terminated) return true;
         if (!emit_result(lowering->program, operation, &value)) {
             return false;
         }
@@ -2985,10 +2999,23 @@ static bool lower_assignment(Lowering *lowering, const Statement *statement) {
     return emit_store(lowering->program, slot, value, op);
 }
 
-static bool lower_body(Lowering *lowering, const Block *body) {
-    for (size_t i = 0; i < body->count; i++) {
-        const Statement *statement = &body->statements[i];
-        size_t result;
+static bool emit_return(Lowering *lowering, size_t value) {
+    IrInstruction ret = {
+        .opcode = IR_RETURN,
+        .type = lowering->function->result_kind,
+        .operand = value
+    };
+    if (!emit_ir(lowering->program, ret)) {
+        return false;
+    }
+    lowering->terminated = true;
+    return true;
+}
+
+static bool lower_block(Lowering *lowering, const Block *block, size_t *result) {
+    for (size_t i = 0; i < block->count; i++) {
+        const Statement *statement = &block->statements[i];
+        size_t value;
         switch (statement->kind) {
         case STMT_DECLARATION:
             if (!lower_declaration(lowering, statement)) return false;
@@ -2997,25 +3024,25 @@ static bool lower_body(Lowering *lowering, const Block *body) {
             if (!lower_assignment(lowering, statement)) return false;
             break;
         case STMT_DISCARD:
-            if (!lower_expression(lowering, statement->value_index, &result)) return false;
+            if (!lower_expression(lowering, statement->value_index, &value)) return false;
             break;
+        case STMT_RESULT:
+            // A final expression supplies a value to the enclosing expression.
+            return lower_expression(lowering, statement->value_index, result);
         case STMT_RETURN:
-        case STMT_RESULT: {
-            if (!lower_expression(lowering, statement->value_index, &result)) return false;
-            IrInstruction ret = {
-                .opcode = IR_RETURN,
-                .type = lowering->function->result_kind,
-                .operand = result
-            };
-            return emit_ir(lowering->program, ret);
-        }
+            if (!lower_expression(lowering, statement->value_index, &value)) return false;
+            if (lowering->terminated) return true;
+            return emit_return(lowering, value);
         default:
             fprintf(stderr, "%s:%zu:%zu: statement not supported by IR generation yet\n",
                     lowering->source->path, statement->keyword.line, statement->keyword.column);
             return false;
         }
+        if (lowering->terminated) return true;
     }
-    return false;
+
+    // A discarded block may finish without producing a value.
+    return true;
 }
 
 static bool lower_function(const Source *source, const Function *function,
@@ -3032,7 +3059,12 @@ static bool lower_function(const Source *source, const Function *function,
             return false;
         }
     }
-    bool ok = lower_body(&lowering, &function->body);
+    size_t result;
+    bool ok = lower_block(&lowering, &function->body, &result);
+    if (ok && !lowering.terminated) {
+        // The checker guarantees a final value when main falls through.
+        ok = emit_return(&lowering, result);
+    }
     free(lowering.locations);
     return ok;
 }
