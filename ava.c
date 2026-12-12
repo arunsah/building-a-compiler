@@ -2370,6 +2370,9 @@ typedef enum {
     IR_LE,
     IR_GT,
     IR_GE,
+    IR_BLOCK,
+    IR_BRANCH,
+    IR_JUMP,
     IR_RETURN
 } IrOpcode;
 
@@ -2382,6 +2385,8 @@ typedef struct {
     size_t operand;
     size_t left;
     size_t right;
+    size_t target;
+    size_t otherwise;
     Token token;
 } IrInstruction;
 
@@ -2465,7 +2470,7 @@ static void print_value(Value value) {
 
 static bool verify_operand(size_t pc, size_t operand, size_t next_value,
                            const TypeKind types[], TypeKind expected) {
-    if (operand >= next_value) {
+    if (operand >= next_value || types[operand] == TYPE_UNKNOWN) {
         fprintf(stderr, "IR error at instruction %zu: undefined value %%%zu\n", pc, operand);
         return false;
     }
@@ -2477,18 +2482,109 @@ static bool verify_operand(size_t pc, size_t operand, size_t next_value,
     return true;
 }
 
-static bool verify_instructions(const IrProgram *program, TypeKind types[], bool initialised[]) {
-    // In this single block, results are numbered in definition order.
-    size_t next_value = 0;
+// With forward edges, every predecessor has been visited when we reach a label.
+typedef struct {
+    TypeKind *types;
+    bool *initialised;
+    size_t count;
+} BlockInputs;
 
+static bool merge_inputs(const IrProgram *program, size_t pc, size_t target,
+                         TypeKind argument, BlockInputs *inputs,
+                         const TypeKind types[], size_t count, const bool initialised[]) {
+    if (target <= pc || target >= program->count ||
+        program->instructions[target].opcode != IR_BLOCK ||
+        program->instructions[target].type != argument) {
+        fprintf(stderr, "IR error at instruction %zu: invalid target or block argument\n", pc);
+        return false;
+    }
+
+    BlockInputs *in = &inputs[target];
+    if (in->types == NULL) {
+        // Reserve one entry even when no values have been defined yet.
+        in->types = calloc(count + 1, sizeof *in->types);
+        if (in->types == NULL) {
+            perror("calloc");
+            return false;
+        }
+        in->count = count;
+        memcpy(in->types, types, count * sizeof *types);
+        if (program->local_count > 0) {
+            in->initialised = calloc(program->local_count, sizeof *in->initialised);
+            if (in->initialised == NULL) {
+                perror("calloc");
+                return false;
+            }
+            memcpy(in->initialised, initialised, program->local_count * sizeof *initialised);
+        }
+    } else {
+        // Only facts shared by every incoming path survive the join.
+        for (size_t i = 0; i < in->count; i++) {
+            if (types[i] == TYPE_UNKNOWN) in->types[i] = TYPE_UNKNOWN;
+        }
+        for (size_t i = 0; i < program->local_count; i++) {
+            in->initialised[i] = in->initialised[i] && initialised[i];
+        }
+    }
+    return true;
+}
+
+static bool verify_instructions(const IrProgram *program, TypeKind types[],
+                                bool initialised[], BlockInputs inputs[]) {
+    size_t next_value = 0;
+    bool terminated = false;
     for (size_t pc = 0; pc < program->count; pc++) {
         IrInstruction instruction = program->instructions[pc];
         TypeKind type = instruction.type;
+        IrOpcode op = instruction.opcode;
+
+        if (op == IR_BLOCK) {
+            BlockInputs *in = &inputs[pc];
+            if (!terminated || in->types == NULL) {
+                fprintf(stderr, "IR error: missing terminator or unreachable block at %zu\n", pc);
+                return false;
+            }
+            memcpy(types, in->types, in->count * sizeof *types);
+            for (size_t i = in->count; i < next_value; i++) types[i] = TYPE_UNKNOWN;
+            if (program->local_count > 0) {
+                memcpy(initialised, in->initialised, program->local_count * sizeof *initialised);
+            }
+            free(in->types);
+            free(in->initialised);
+            *in = (BlockInputs){0};
+            terminated = false;
+            if (type == TYPE_UNKNOWN) continue;
+        } else if (terminated) {
+            fprintf(stderr, "IR error: instruction %zu follows a terminator\n", pc);
+            return false;
+        }
+
+        if (op == IR_BRANCH) {
+            if (!verify_operand(pc, instruction.operand, next_value, types, TYPE_BOOL) ||
+                !merge_inputs(program, pc, instruction.target, TYPE_UNKNOWN, inputs,
+                              types, next_value, initialised) ||
+                !merge_inputs(program, pc, instruction.otherwise, TYPE_UNKNOWN, inputs,
+                              types, next_value, initialised)) {
+                return false;
+            }
+            terminated = true;
+            continue;
+        }
+        if (op == IR_JUMP) {
+            if (type != TYPE_UNKNOWN &&
+                (type < TYPE_BOOL || type > TYPE_USIZE ||
+                 !verify_operand(pc, instruction.operand, next_value, types, type))) {
+                return false;
+            }
+            if (!merge_inputs(program, pc, instruction.target, type, inputs,
+                              types, next_value, initialised)) return false;
+            terminated = true;
+            continue;
+        }
         if (type < TYPE_BOOL || type > TYPE_USIZE) {
             fprintf(stderr, "IR error at instruction %zu: invalid type\n", pc);
             return false;
         }
-        IrOpcode op = instruction.opcode;
         if (op == IR_LOAD || op == IR_STORE) {
             size_t slot = instruction.slot;
             if (slot >= program->local_count || program->local_types[slot] != type) {
@@ -2507,12 +2603,14 @@ static bool verify_instructions(const IrProgram *program, TypeKind types[], bool
                 return false;
             }
         }
-        if (type == TYPE_BOOL && op != IR_LOAD && op != IR_CONST && op != IR_NOT && op != IR_EQ && op != IR_NE) {
+        if (type == TYPE_BOOL && op != IR_BLOCK && op != IR_LOAD &&
+            op != IR_CONST && op != IR_NOT && op != IR_EQ && op != IR_NE) {
             fprintf(stderr, "IR error at instruction %zu: expected an integer type\n", pc);
             return false;
         }
 
         switch (instruction.opcode) {
+        case IR_BLOCK:
         case IR_LOAD:
             break;
         case IR_CONST:
@@ -2522,7 +2620,7 @@ static bool verify_instructions(const IrProgram *program, TypeKind types[], bool
             }
             break;
         case IR_CAST:
-            if (instruction.operand >= next_value || types[instruction.operand] == TYPE_BOOL) {
+            if (instruction.operand >= next_value || types[instruction.operand] <= TYPE_BOOL) {
                 fprintf(stderr, "IR error at instruction %zu: expected an integer operand\n", pc);
                 return false;
             }
@@ -2563,19 +2661,13 @@ static bool verify_instructions(const IrProgram *program, TypeKind types[], bool
             break;
         }
         case IR_RETURN:
-            if (next_value != program->value_count) {
-                fputs("IR error: incorrect value count\n", stderr);
-                return false;
-            }
-            if (pc + 1 != program->count) {
-                fprintf(stderr, "IR error at instruction %zu: instructions after return\n", pc);
-                return false;
-            }
             if (type != TYPE_I32) {
                 fputs("IR error: main must return i32\n", stderr);
                 return false;
             }
-            return verify_operand(pc, instruction.operand, next_value, types, type);
+            if (!verify_operand(pc, instruction.operand, next_value, types, type)) return false;
+            terminated = true;
+            continue;
         default:
             fprintf(stderr, "IR error at instruction %zu: unknown opcode\n", pc);
             return false;
@@ -2590,8 +2682,11 @@ static bool verify_instructions(const IrProgram *program, TypeKind types[], bool
         next_value++;
     }
 
-    fputs("IR error: missing return instruction\n", stderr);
-    return false;
+    if (!terminated || next_value != program->value_count) {
+        fputs("IR error: missing terminator or incorrect value count\n", stderr);
+        return false;
+    }
+    return true;
 }
 
 static bool verify_ir(const IrProgram *program) {
@@ -2614,7 +2709,19 @@ static bool verify_ir(const IrProgram *program) {
             return false;
         }
     }
-    bool ok = verify_instructions(program, types, initialised);
+    BlockInputs *inputs = calloc(program->count, sizeof *inputs);
+    if (inputs == NULL) {
+        perror("calloc");
+        free(initialised);
+        free(types);
+        return false;
+    }
+    bool ok = verify_instructions(program, types, initialised, inputs);
+    for (size_t i = 0; i < program->count; i++) {
+        free(inputs[i].types);
+        free(inputs[i].initialised);
+    }
+    free(inputs);
     free(initialised);
     free(types);
     return ok;
@@ -2697,11 +2804,24 @@ static bool compare_values(IrOpcode op, Value left, Value right) {
 
 static bool interpret_ir(const Source *source, const IrProgram *program,
                          Value values[], Value locals[], Value *result) {
-    for (size_t pc = 0; pc < program->count; pc++) {
-        IrInstruction instruction = program->instructions[pc];
+    size_t pc = 0;
+    while (pc < program->count) {
+        IrInstruction instruction = program->instructions[pc++];
         TypeKind type = instruction.type;
         uint64_t bits;
         switch (instruction.opcode) {
+        case IR_BLOCK:
+            continue;
+        case IR_BRANCH:
+            pc = values[instruction.operand].bits ? instruction.target : instruction.otherwise;
+            continue;
+        case IR_JUMP:
+            pc = instruction.target;
+            if (type != TYPE_UNKNOWN) {
+                size_t parameter = program->instructions[pc].result;
+                values[parameter] = values[instruction.operand];
+            }
+            continue;
         case IR_LOAD:
             values[instruction.result] = locals[instruction.slot];
             continue;
@@ -2805,7 +2925,7 @@ typedef struct {
     IrProgram *program;
     // Indexed by binding ID. A let names a result, a var names a slot.
     size_t *locations;
-    bool terminated; // The current instruction sequence ends in a return.
+    bool terminated; // No path falls through the expression being lowered.
 } Lowering;
 
 static IrOpcode binary_opcode(TokenKind kind) {
@@ -2842,11 +2962,74 @@ static bool emit_result(IrProgram *program, IrInstruction instruction, size_t *r
 
 static bool lower_block(Lowering *lowering, const Block *block, size_t *result);
 
+static bool lower_expression(Lowering *lowering, size_t index, size_t *result);
+
+static bool start_block(Lowering *lowering, TypeKind type, size_t *result) {
+    lowering->terminated = false;
+    IrInstruction label = {.opcode = IR_BLOCK, .type = type};
+    if (type == TYPE_UNKNOWN) return emit_ir(lowering->program, label);
+    return emit_result(lowering->program, label, result);
+}
+
+static bool jump_to_join(Lowering *lowering, TypeKind type, size_t value, size_t *jump) {
+    *jump = lowering->program->count;
+    IrInstruction instruction = {.opcode = IR_JUMP, .type = type, .operand = value};
+    return emit_ir(lowering->program, instruction);
+}
+
+static bool lower_if(Lowering *lowering, size_t index, size_t *result) {
+    const Expression *node = &lowering->function->expressions.nodes[index];
+    IrProgram *program = lowering->program;
+    size_t condition;
+    if (!lower_expression(lowering, node->condition_index, &condition)) return false;
+    if (lowering->terminated) return true;
+
+    // Keep indices because emitting an instruction can move the array.
+    size_t branch = program->count;
+    IrInstruction test = {.opcode = IR_BRANCH, .operand = condition, .token = node->token};
+    if (!emit_ir(program, test)) return false;
+
+    TypeKind join_type = TYPE_UNKNOWN;
+    if (expression_flow(lowering->function, index) == FLOW_VALUE) {
+        join_type = node->type;
+    }
+
+    program->instructions[branch].target = program->count;
+    if (!start_block(lowering, TYPE_UNKNOWN, NULL)) return false;
+    size_t then_value = 0;
+    if (!lower_expression(lowering, node->then_index, &then_value)) return false;
+    bool then_returns = lowering->terminated;
+    size_t then_jump = 0;
+    if (!then_returns && !jump_to_join(lowering, join_type, then_value, &then_jump)) return false;
+
+    program->instructions[branch].otherwise = program->count;
+    size_t else_jump = 0;
+    bool else_returns = false;
+    if (node->has_else) {
+        if (!start_block(lowering, TYPE_UNKNOWN, NULL)) return false;
+        size_t else_value = 0;
+        if (!lower_expression(lowering, node->else_index, &else_value)) return false;
+        else_returns = lowering->terminated;
+        if (!else_returns && !jump_to_join(lowering, join_type, else_value, &else_jump)) return false;
+    }
+
+    if (then_returns && else_returns) return true;
+
+    size_t join = program->count;
+    if (!then_returns) program->instructions[then_jump].target = join;
+    if (node->has_else && !else_returns) program->instructions[else_jump].target = join;
+    return start_block(lowering, join_type, result);
+}
+
 static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
     const Source *source = lowering->source;
     const Expressions *expressions = &lowering->function->expressions;
     const Expression *node = &expressions->nodes[index];
     IrInstruction instruction = {.type = node->type, .token = node->token};
+
+    if (node->kind == EXPR_IF) {
+        return lower_if(lowering, index, result);
+    }
 
     if (node->kind == EXPR_BLOCK) {
         return lower_block(lowering, &node->block, result);
@@ -3023,6 +3206,7 @@ static bool lower_block(Lowering *lowering, const Block *block, size_t *result) 
         case STMT_ASSIGNMENT:
             if (!lower_assignment(lowering, statement)) return false;
             break;
+        case STMT_CONDITIONAL:
         case STMT_DISCARD:
             if (!lower_expression(lowering, statement->value_index, &value)) return false;
             break;
@@ -3094,6 +3278,20 @@ static void print_ir(const IrProgram *program) {
         IrInstruction instruction = program->instructions[i];
         const char *type = type_names[instruction.type];
         switch (instruction.opcode) {
+        case IR_BLOCK:
+            printf("\nblock%zu", i);
+            if (instruction.type != TYPE_UNKNOWN) printf("(%%%zu: %s)", instruction.result, type);
+            puts(":");
+            break;
+        case IR_BRANCH:
+            printf("    branch %%%zu, block%zu, block%zu\n", instruction.operand,
+                   instruction.target, instruction.otherwise);
+            break;
+        case IR_JUMP:
+            printf("    jump block%zu", instruction.target);
+            if (instruction.type != TYPE_UNKNOWN) printf("(%%%zu)", instruction.operand);
+            putchar('\n');
+            break;
         case IR_UNSUPPORTED:
             abort();
         case IR_LOAD:
