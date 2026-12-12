@@ -2468,131 +2468,220 @@ static void print_value(Value value) {
     }
 }
 
-static bool verify_operand(size_t pc, size_t operand, size_t next_value,
-                           const TypeKind types[], TypeKind expected) {
-    if (operand >= next_value || types[operand] == TYPE_UNKNOWN) {
-        fprintf(stderr, "IR error at instruction %zu: undefined value %%%zu\n", pc, operand);
-        return false;
-    }
-    if (types[operand] != expected) {
-        fprintf(stderr, "IR error at instruction %zu: expected %s, got %s for %%%zu\n",
-                pc, type_names[expected], type_names[types[operand]], operand);
-        return false;
-    }
-    return true;
-}
-
-// With forward edges, every predecessor has been visited when we reach a label.
 typedef struct {
-    TypeKind *types;
-    bool *initialised;
-    size_t count;
-} BlockInputs;
+    size_t pc;
+    TypeKind type;
+} Definition;
 
-static bool merge_inputs(const IrProgram *program, size_t pc, size_t target,
-                         TypeKind argument, BlockInputs *inputs,
-                         const TypeKind types[], size_t count, const bool initialised[]) {
-    if (target <= pc || target >= program->count ||
-        program->instructions[target].opcode != IR_BLOCK ||
+typedef struct {
+    size_t start;
+    size_t end;
+    size_t successors[2];
+    size_t successor_count;
+    bool reachable;
+    bool *dominators;
+    bool *initialised;
+} BasicBlock;
+
+typedef struct {
+    BasicBlock *blocks;
+    size_t count;
+    size_t *block_at;
+    Definition *definitions;
+    size_t value_count;
+} ControlFlow;
+
+static bool add_edge(const IrProgram *program, ControlFlow *flow, size_t pc,
+                     size_t target, TypeKind argument) {
+    if (target >= program->count || program->instructions[target].opcode != IR_BLOCK ||
         program->instructions[target].type != argument) {
         fprintf(stderr, "IR error at instruction %zu: invalid target or block argument\n", pc);
         return false;
     }
+    BasicBlock *block = &flow->blocks[flow->block_at[pc]];
+    block->successors[block->successor_count++] = flow->block_at[target];
+    return true;
+}
 
-    BlockInputs *in = &inputs[target];
-    if (in->types == NULL) {
-        // Reserve one entry even when no values have been defined yet.
-        in->types = calloc(count + 1, sizeof *in->types);
-        if (in->types == NULL) {
-            perror("calloc");
+static bool build_flow(const IrProgram *program, ControlFlow *flow) {
+    // Entry begins at instruction zero. Each later block starts at a label.
+    size_t block = 0;
+    bool terminated = false;
+    for (size_t pc = 0; pc < program->count; pc++) {
+        IrInstruction instruction = program->instructions[pc];
+        IrOpcode op = instruction.opcode;
+        if ((op == IR_BLOCK) != terminated) {
+            fprintf(stderr, "IR error at instruction %zu: misplaced label or terminator\n", pc);
             return false;
         }
-        in->count = count;
-        memcpy(in->types, types, count * sizeof *types);
-        if (program->local_count > 0) {
-            in->initialised = calloc(program->local_count, sizeof *in->initialised);
-            if (in->initialised == NULL) {
-                perror("calloc");
+        if (op == IR_BLOCK) {
+            block++;
+            flow->blocks[block].start = pc;
+        }
+        flow->block_at[pc] = block;
+        terminated = op == IR_BRANCH || op == IR_JUMP || op == IR_RETURN;
+        if (terminated) flow->blocks[block].end = pc;
+
+        if (op == IR_BRANCH || ((op == IR_BLOCK || op == IR_JUMP) &&
+                               instruction.type == TYPE_UNKNOWN)) continue;
+        if (instruction.type < TYPE_BOOL || instruction.type > TYPE_USIZE) {
+            fprintf(stderr, "IR error at instruction %zu: invalid type\n", pc);
+            return false;
+        }
+        if (op == IR_LOAD || op == IR_STORE) {
+            if (instruction.slot >= program->local_count ||
+                program->local_types[instruction.slot] != instruction.type) {
+                fprintf(stderr, "IR error at instruction %zu: invalid local or type\n", pc);
                 return false;
             }
-            memcpy(in->initialised, initialised, program->local_count * sizeof *initialised);
         }
-    } else {
-        // Only facts shared by every incoming path survive the join.
-        for (size_t i = 0; i < in->count; i++) {
-            if (types[i] == TYPE_UNKNOWN) in->types[i] = TYPE_UNKNOWN;
+        if (terminated || op == IR_STORE) continue;
+
+        if (instruction.result != flow->value_count) {
+            fprintf(stderr, "IR error at instruction %zu: expected result %%%zu, got %%%zu\n",
+                    pc, flow->value_count, instruction.result);
+            return false;
         }
-        for (size_t i = 0; i < program->local_count; i++) {
-            in->initialised[i] = in->initialised[i] && initialised[i];
+        TypeKind type = is_comparison(op) ? TYPE_BOOL : instruction.type;
+        flow->definitions[flow->value_count++] = (Definition){.pc = pc, .type = type};
+    }
+    if (!terminated || flow->value_count != program->value_count) {
+        fputs("IR error: missing terminator or incorrect value count\n", stderr);
+        return false;
+    }
+
+    // Resolve edges only after recording the position of every label.
+    for (size_t i = 0; i < flow->count; i++) {
+        size_t pc = flow->blocks[i].end;
+        IrInstruction last = program->instructions[pc];
+        if (last.opcode == IR_BRANCH) {
+            if (!add_edge(program, flow, pc, last.target, TYPE_UNKNOWN) ||
+                !add_edge(program, flow, pc, last.otherwise, TYPE_UNKNOWN)) return false;
+        } else if (last.opcode == IR_JUMP) {
+            if (!add_edge(program, flow, pc, last.target, last.type)) return false;
         }
     }
     return true;
 }
 
-static bool verify_instructions(const IrProgram *program, TypeKind types[],
-                                bool initialised[], BlockInputs inputs[]) {
-    size_t next_value = 0;
-    bool terminated = false;
+static bool analyse_paths(const IrProgram *program, ControlFlow *flow, bool stored[]) {
+    for (size_t i = 0; i < flow->count; i++) {
+        BasicBlock *block = &flow->blocks[i];
+        block->dominators = calloc(flow->count, sizeof *block->dominators);
+        if (program->local_count > 0) {
+            block->initialised = calloc(program->local_count, sizeof *block->initialised);
+        }
+        if (!block->dominators || (program->local_count && !block->initialised)) {
+            perror("calloc");
+            return false;
+        }
+
+        // Entry has no initialised locals. Elsewhere start with all candidates.
+        block->reachable = i == 0;
+        for (size_t b = 0; b < flow->count; b++) block->dominators[b] = i != 0 || b == 0;
+        for (size_t slot = 0; slot < program->local_count; slot++) {
+            block->initialised[slot] = i != 0;
+        }
+    }
+
+    bool changed;
+    do {
+        changed = false;
+        for (size_t i = 0; i < flow->count; i++) {
+            BasicBlock *block = &flow->blocks[i];
+            if (!block->reachable) continue;
+
+            // Only stores executed before leaving this block reach its successors.
+            for (size_t slot = 0; slot < program->local_count; slot++) {
+                stored[slot] = block->initialised[slot];
+            }
+            for (size_t pc = block->start; pc < block->end; pc++) {
+                IrInstruction instruction = program->instructions[pc];
+                if (instruction.opcode == IR_STORE) stored[instruction.slot] = true;
+            }
+
+            for (size_t edge = 0; edge < block->successor_count; edge++) {
+                size_t target = block->successors[edge];
+                BasicBlock *next = &flow->blocks[target];
+                if (!next->reachable) {
+                    next->reachable = true;
+                    changed = true;
+                }
+                // Every block dominates itself, even when reached by a back edge.
+                for (size_t b = 0; b < flow->count; b++) {
+                    if (b != target && next->dominators[b] && !block->dominators[b]) {
+                        next->dominators[b] = false;
+                        changed = true;
+                    }
+                }
+                for (size_t slot = 0; slot < program->local_count; slot++) {
+                    if (next->initialised[slot] && !stored[slot]) {
+                        next->initialised[slot] = false;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    } while (changed);
+
+    for (size_t i = 0; i < flow->count; i++) {
+        if (!flow->blocks[i].reachable) {
+            fprintf(stderr, "IR error: unreachable block%zu\n", flow->blocks[i].start);
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool available(const ControlFlow *flow, size_t pc, size_t operand) {
+    if (operand >= flow->value_count) {
+        fprintf(stderr, "IR error at instruction %zu: undefined value %%%zu\n", pc, operand);
+        return false;
+    }
+    size_t definition = flow->definitions[operand].pc;
+    size_t from = flow->block_at[definition];
+    size_t to = flow->block_at[pc];
+    if ((from == to && definition >= pc) || !flow->blocks[to].dominators[from]) {
+        fprintf(stderr, "IR error at instruction %zu: %%%zu defined at %zu does not dominate this use\n",
+                pc, operand, definition);
+        return false;
+    }
+    return true;
+}
+
+static bool verify_operand(const ControlFlow *flow, size_t pc, size_t operand, TypeKind expected) {
+    if (!available(flow, pc, operand)) return false;
+    TypeKind actual = flow->definitions[operand].type;
+    if (actual != expected) {
+        fprintf(stderr, "IR error at instruction %zu: expected %s, got %s for %%%zu\n",
+                pc, type_names[expected], type_names[actual], operand);
+        return false;
+    }
+    return true;
+}
+
+static bool verify_instructions(const IrProgram *program, const ControlFlow *flow, bool initialised[]) {
     for (size_t pc = 0; pc < program->count; pc++) {
         IrInstruction instruction = program->instructions[pc];
         TypeKind type = instruction.type;
         IrOpcode op = instruction.opcode;
-
-        if (op == IR_BLOCK) {
-            BlockInputs *in = &inputs[pc];
-            if (!terminated || in->types == NULL) {
-                fprintf(stderr, "IR error: missing terminator or unreachable block at %zu\n", pc);
-                return false;
-            }
-            memcpy(types, in->types, in->count * sizeof *types);
-            for (size_t i = in->count; i < next_value; i++) types[i] = TYPE_UNKNOWN;
-            if (program->local_count > 0) {
-                memcpy(initialised, in->initialised, program->local_count * sizeof *initialised);
-            }
-            free(in->types);
-            free(in->initialised);
-            *in = (BlockInputs){0};
-            terminated = false;
-            if (type == TYPE_UNKNOWN) continue;
-        } else if (terminated) {
-            fprintf(stderr, "IR error: instruction %zu follows a terminator\n", pc);
-            return false;
+        const BasicBlock *block = &flow->blocks[flow->block_at[pc]];
+        if (pc == block->start && program->local_count > 0) {
+            memcpy(initialised, block->initialised, program->local_count * sizeof *initialised);
         }
-
+        if (op == IR_BLOCK) continue;
         if (op == IR_BRANCH) {
-            if (!verify_operand(pc, instruction.operand, next_value, types, TYPE_BOOL) ||
-                !merge_inputs(program, pc, instruction.target, TYPE_UNKNOWN, inputs,
-                              types, next_value, initialised) ||
-                !merge_inputs(program, pc, instruction.otherwise, TYPE_UNKNOWN, inputs,
-                              types, next_value, initialised)) {
-                return false;
-            }
-            terminated = true;
+            if (!verify_operand(flow, pc, instruction.operand, TYPE_BOOL)) return false;
             continue;
         }
         if (op == IR_JUMP) {
-            if (type != TYPE_UNKNOWN &&
-                (type < TYPE_BOOL || type > TYPE_USIZE ||
-                 !verify_operand(pc, instruction.operand, next_value, types, type))) {
-                return false;
-            }
-            if (!merge_inputs(program, pc, instruction.target, type, inputs,
-                              types, next_value, initialised)) return false;
-            terminated = true;
+            if (type != TYPE_UNKNOWN && !verify_operand(flow, pc, instruction.operand, type)) return false;
             continue;
-        }
-        if (type < TYPE_BOOL || type > TYPE_USIZE) {
-            fprintf(stderr, "IR error at instruction %zu: invalid type\n", pc);
-            return false;
         }
         if (op == IR_LOAD || op == IR_STORE) {
             size_t slot = instruction.slot;
-            if (slot >= program->local_count || program->local_types[slot] != type) {
-                fprintf(stderr, "IR error at instruction %zu: invalid local.%zu or type\n", pc, slot);
-                return false;
-            }
             if (op == IR_STORE) {
-                if (!verify_operand(pc, instruction.operand, next_value, types, type)) {
+                if (!verify_operand(flow, pc, instruction.operand, type)) {
                     return false;
                 }
                 initialised[slot] = true;
@@ -2603,14 +2692,13 @@ static bool verify_instructions(const IrProgram *program, TypeKind types[],
                 return false;
             }
         }
-        if (type == TYPE_BOOL && op != IR_BLOCK && op != IR_LOAD &&
+        if (type == TYPE_BOOL && op != IR_LOAD &&
             op != IR_CONST && op != IR_NOT && op != IR_EQ && op != IR_NE) {
             fprintf(stderr, "IR error at instruction %zu: expected an integer type\n", pc);
             return false;
         }
 
         switch (instruction.opcode) {
-        case IR_BLOCK:
         case IR_LOAD:
             break;
         case IR_CONST:
@@ -2620,7 +2708,8 @@ static bool verify_instructions(const IrProgram *program, TypeKind types[],
             }
             break;
         case IR_CAST:
-            if (instruction.operand >= next_value || types[instruction.operand] <= TYPE_BOOL) {
+            if (!available(flow, pc, instruction.operand)) return false;
+            if (flow->definitions[instruction.operand].type == TYPE_BOOL) {
                 fprintf(stderr, "IR error at instruction %zu: expected an integer operand\n", pc);
                 return false;
             }
@@ -2633,7 +2722,7 @@ static bool verify_instructions(const IrProgram *program, TypeKind types[],
             // Fall through to the single-operand check.
         case IR_NEG:
         case IR_BIT_NOT:
-            if (!verify_operand(pc, instruction.operand, next_value, types, type)) {
+            if (!verify_operand(flow, pc, instruction.operand, type)) {
                 return false;
             }
             break;
@@ -2654,8 +2743,8 @@ static bool verify_instructions(const IrProgram *program, TypeKind types[],
         case IR_GT:
         case IR_GE: {
             TypeKind right_type = (op == IR_SHL || op == IR_SHR) ? TYPE_USIZE : type;
-            if (!verify_operand(pc, instruction.left, next_value, types, type) ||
-                !verify_operand(pc, instruction.right, next_value, types, right_type)) {
+            if (!verify_operand(flow, pc, instruction.left, type) ||
+                !verify_operand(flow, pc, instruction.right, right_type)) {
                 return false;
             }
             break;
@@ -2665,26 +2754,13 @@ static bool verify_instructions(const IrProgram *program, TypeKind types[],
                 fputs("IR error: main must return i32\n", stderr);
                 return false;
             }
-            if (!verify_operand(pc, instruction.operand, next_value, types, type)) return false;
-            terminated = true;
+            if (!verify_operand(flow, pc, instruction.operand, type)) return false;
             continue;
         default:
             fprintf(stderr, "IR error at instruction %zu: unknown opcode\n", pc);
             return false;
         }
 
-        if (instruction.result != next_value) {
-            fprintf(stderr, "IR error at instruction %zu: expected result %%%zu, got %%%zu\n",
-                    pc, next_value, instruction.result);
-            return false;
-        }
-        types[next_value] = is_comparison(op) ? TYPE_BOOL : type;
-        next_value++;
-    }
-
-    if (!terminated || next_value != program->value_count) {
-        fputs("IR error: missing terminator or incorrect value count\n", stderr);
-        return false;
     }
     return true;
 }
@@ -2694,36 +2770,34 @@ static bool verify_ir(const IrProgram *program) {
         fputs("IR error: missing return instruction\n", stderr);
         return false;
     }
-    // At most one definition per instruction, even if value_count is wrong.
-    TypeKind *types = calloc(program->count, sizeof *types);
-    if (types == NULL) {
-        perror("calloc");
-        return false;
+    ControlFlow flow = {.count = 1};
+    for (size_t i = 0; i < program->count; i++) {
+        if (program->instructions[i].opcode == IR_BLOCK) flow.count++;
     }
-    bool *initialised = NULL;
-    if (program->local_count > 0) {
-        initialised = calloc(program->local_count, sizeof *initialised);
-        if (initialised == NULL) {
-            perror("calloc");
-            free(types);
-            return false;
+    flow.blocks = calloc(flow.count, sizeof *flow.blocks);
+    flow.block_at = calloc(program->count, sizeof *flow.block_at);
+    flow.definitions = calloc(program->count, sizeof *flow.definitions);
+    bool *locals = NULL;
+    if (program->local_count > 0) locals = calloc(program->local_count, sizeof *locals);
+
+    bool ok = false;
+    if (!flow.blocks || !flow.block_at || !flow.definitions || (program->local_count && !locals)) {
+        perror("calloc");
+    } else {
+        ok = build_flow(program, &flow) && analyse_paths(program, &flow, locals)
+          && verify_instructions(program, &flow, locals);
+    }
+
+    if (flow.blocks) {
+        for (size_t i = 0; i < flow.count; i++) {
+            free(flow.blocks[i].dominators);
+            free(flow.blocks[i].initialised);
         }
     }
-    BlockInputs *inputs = calloc(program->count, sizeof *inputs);
-    if (inputs == NULL) {
-        perror("calloc");
-        free(initialised);
-        free(types);
-        return false;
-    }
-    bool ok = verify_instructions(program, types, initialised, inputs);
-    for (size_t i = 0; i < program->count; i++) {
-        free(inputs[i].types);
-        free(inputs[i].initialised);
-    }
-    free(inputs);
-    free(initialised);
-    free(types);
+    free(flow.blocks);
+    free(flow.block_at);
+    free(flow.definitions);
+    free(locals);
     return ok;
 }
 
