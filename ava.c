@@ -2404,6 +2404,8 @@ typedef enum {
     SHOW_IR,
     SHOW_MIR,
     SHOW_ASM,
+    SHOW_BYTES,
+    EMIT_BIN,
     RUN_PROGRAM
 } ParsedAction;
 
@@ -4425,6 +4427,548 @@ static bool verify_machine(const MachineProgram *program) {
     return true;
 }
 
+typedef struct {
+    uint8_t *bytes;
+    size_t count;
+    size_t capacity;
+} ByteBuffer;
+
+static bool emit_byte(ByteBuffer *buffer, uint8_t byte) {
+    if (buffer->count == buffer->capacity) {
+        if (buffer->capacity > SIZE_MAX / 2) {
+            fputs("machine code is too large\n", stderr);
+            return false;
+        }
+
+        size_t capacity = buffer->capacity == 0 ? 8 : buffer->capacity * 2;
+        uint8_t *bytes = realloc(buffer->bytes, capacity);
+        if (bytes == NULL) {
+            perror("realloc");
+            return false;
+        }
+        buffer->bytes = bytes;
+        buffer->capacity = capacity;
+    }
+
+    buffer->bytes[buffer->count] = byte;
+    buffer->count++;
+    return true;
+}
+
+static bool emit_u32_le(ByteBuffer *buffer, uint32_t value) {
+    for (size_t i = 0; i < 4; i++) {
+        uint8_t byte = value & 0xff;
+        if (!emit_byte(buffer, byte)) return false;
+        value >>= 8;
+    }
+    return true;
+}
+
+static uint8_t register_code(MachineRegister id) {
+    switch (id) {
+    case X64_RAX: return 0;
+    case X64_RCX: return 1;
+    case X64_RDX: return 2;
+    case X64_RSP: return 4;
+    case X64_RBP: return 5;
+    case X64_RSI: return 6;
+    case X64_RDI: return 7;
+    }
+    abort();
+}
+
+static uint8_t modrm(uint8_t mode, uint8_t reg_field, uint8_t rm_field) {
+    return (mode << 6) | (reg_field << 3) | rm_field;
+}
+
+enum { REX_W = 0x48, REGISTER_MODE = 3 };
+
+static bool emit_u64_le(ByteBuffer *buffer, uint64_t value) {
+    uint32_t low = (uint32_t)value;
+    uint32_t high = (uint32_t)(value >> 32);
+    return emit_u32_le(buffer, low) && emit_u32_le(buffer, high);
+}
+
+static bool fits_signed_32(uint64_t bits) {
+    return bits <= INT32_MAX || bits >= UINT64_MAX - INT32_MAX;
+}
+
+static bool encode_mov(ByteBuffer *buffer, MachineOperand destination,
+                       MachineOperand source) {
+    if (destination.kind != OPERAND_REGISTER ||
+        (source.kind != OPERAND_REGISTER && source.kind != OPERAND_IMMEDIATE)) {
+        fputs("encoder: unsupported mov form\n", stderr);
+        return false;
+    }
+
+    uint8_t dst = register_code(destination.reg);
+    bool wide = destination.width == WIDTH_64;
+    if (wide && !emit_byte(buffer, REX_W)) return false;
+
+    if (source.kind == OPERAND_REGISTER) {
+        uint8_t src = register_code(source.reg);
+        uint8_t operands = modrm(REGISTER_MODE, src, dst);
+        return emit_byte(buffer, 0x89) && emit_byte(buffer, operands);
+    }
+
+    uint64_t value = source.immediate;
+    uint8_t opcode = 0xb8 + dst;
+    if (!wide) {
+        return emit_byte(buffer, opcode)
+            && emit_u32_le(buffer, (uint32_t)value);
+    }
+
+    if (fits_signed_32(value)) {
+        uint8_t operands = modrm(REGISTER_MODE, 0, dst);
+        return emit_byte(buffer, 0xc7)
+            && emit_byte(buffer, operands)
+            && emit_u32_le(buffer, (uint32_t)value);
+    }
+
+    return emit_byte(buffer, opcode) && emit_u64_le(buffer, value);
+}
+
+static bool fits_signed_8(int32_t value) {
+    return value >= INT8_MIN && value <= INT8_MAX;
+}
+
+static bool emit_frame_operand(ByteBuffer *buffer, uint8_t opcode,
+                               uint8_t operands, int32_t value) {
+    if (!emit_byte(buffer, REX_W) ||
+        !emit_byte(buffer, opcode) ||
+        !emit_byte(buffer, operands)) {
+        return false;
+    }
+
+    if (fits_signed_8(value)) {
+        return emit_byte(buffer, (uint8_t)value);
+    }
+    return emit_u32_le(buffer, (uint32_t)value);
+}
+
+static bool encode_stack_move(ByteBuffer *buffer, uint8_t opcode,
+                              MachineRegister id, size_t offset) {
+    int32_t displacement = -(int32_t)offset;
+    bool short_form = fits_signed_8(displacement);
+    uint8_t mode = short_form ? 1 : 2;
+    uint8_t operands = modrm(mode, register_code(id), register_code(X64_RBP));
+
+    return emit_frame_operand(buffer, opcode, operands, displacement);
+}
+
+static bool encode_frame_reservation(ByteBuffer *buffer, uint64_t bytes) {
+    bool short_form = fits_signed_8((int32_t)bytes);
+    uint8_t opcode = short_form ? 0x83 : 0x81;
+    const uint8_t sub_extension = 5;
+    uint8_t operands = modrm(REGISTER_MODE, sub_extension, register_code(X64_RSP));
+
+    return emit_frame_operand(buffer, opcode, operands, (int32_t)bytes);
+}
+
+static bool encode_arithmetic(ByteBuffer *buffer, MachineInstruction instruction) {
+    MachineOperand first = instruction.first;
+    MachineOperand second = instruction.second;
+    MachineOpcode op = instruction.opcode;
+
+    if (op == X64_SUB && second.kind == OPERAND_IMMEDIATE) {
+        if (first.reg != X64_RSP) {
+            fputs("encoder: expected rsp for frame reservation\n", stderr);
+            return false;
+        }
+        return encode_frame_reservation(buffer, second.immediate);
+    }
+
+    if (first.width == WIDTH_64 && !emit_byte(buffer, REX_W)) {
+        return false;
+    }
+
+    uint8_t dst = register_code(first.reg);
+
+    if (op == X64_NEG || op == X64_NOT) {
+        uint8_t extension = op == X64_NEG ? 3 : 2;
+        uint8_t operands = modrm(REGISTER_MODE, extension, dst);
+        return emit_byte(buffer, 0xf7) && emit_byte(buffer, operands);
+    }
+
+    uint8_t src = register_code(second.reg);
+
+    if (op == X64_IMUL) {
+        uint8_t operands = modrm(REGISTER_MODE, dst, src);
+        return emit_byte(buffer, 0x0f)
+            && emit_byte(buffer, 0xaf)
+            && emit_byte(buffer, operands);
+    }
+
+    uint8_t opcode;
+    switch (op) {
+    case X64_ADD: opcode = 0x01; break;
+    case X64_SUB: opcode = 0x29; break;
+    case X64_AND: opcode = 0x21; break;
+    case X64_OR:  opcode = 0x09; break;
+    case X64_XOR: opcode = 0x31; break;
+    default: abort();
+    }
+
+    uint8_t operands = modrm(REGISTER_MODE, src, dst);
+    return emit_byte(buffer, opcode) && emit_byte(buffer, operands);
+}
+
+static bool encode_extension(ByteBuffer *buffer, MachineInstruction item) {
+    if (item.first.width == WIDTH_64 && !emit_byte(buffer, REX_W)) {
+        return false;
+    }
+
+    bool from_byte = item.second.width == WIDTH_8;
+    uint8_t opcode;
+    if (item.opcode == X64_MOVSX) {
+        opcode = from_byte ? 0xbe : 0xbf;
+    } else {
+        opcode = from_byte ? 0xb6 : 0xb7;
+    }
+
+    uint8_t dst = register_code(item.first.reg);
+    uint8_t src = register_code(item.second.reg);
+    return emit_byte(buffer, 0x0f)
+        && emit_byte(buffer, opcode)
+        && emit_byte(buffer, modrm(REGISTER_MODE, dst, src));
+}
+
+static bool encode_compare(ByteBuffer *buffer, MachineInstruction item) {
+    uint8_t left = register_code(item.first.reg);
+    if (!emit_byte(buffer, REX_W)) return false;
+
+    if (item.second.kind == OPERAND_REGISTER) {
+        uint8_t right = register_code(item.second.reg);
+        return emit_byte(buffer, 0x39)
+            && emit_byte(buffer, modrm(REGISTER_MODE, right, left));
+    }
+
+    uint32_t value = (uint32_t)item.second.immediate;
+    bool short_form = value <= INT8_MAX;
+    uint8_t opcode = short_form ? 0x83 : 0x81;
+    const uint8_t cmp_extension = 7;
+    uint8_t operands = modrm(REGISTER_MODE, cmp_extension, left);
+
+    if (!emit_byte(buffer, opcode) || !emit_byte(buffer, operands)) {
+        return false;
+    }
+    if (short_form) return emit_byte(buffer, (uint8_t)value);
+    return emit_u32_le(buffer, value);
+}
+
+static bool encode_condition(ByteBuffer *buffer, MachineInstruction item) {
+    uint8_t opcode;
+    switch (item.opcode) {
+    case X64_SETE:  opcode = 0x94; break;
+    case X64_SETNE: opcode = 0x95; break;
+    case X64_SETL:  opcode = 0x9c; break;
+    case X64_SETLE: opcode = 0x9e; break;
+    case X64_SETG:  opcode = 0x9f; break;
+    case X64_SETGE: opcode = 0x9d; break;
+    case X64_SETB:  opcode = 0x92; break;
+    case X64_SETBE: opcode = 0x96; break;
+    case X64_SETA:  opcode = 0x97; break;
+    case X64_SETAE: opcode = 0x93; break;
+    default: abort();
+    }
+
+    uint8_t dst = register_code(item.first.reg);
+    return emit_byte(buffer, 0x0f)
+        && emit_byte(buffer, opcode)
+        && emit_byte(buffer, modrm(REGISTER_MODE, 0, dst));
+}
+
+static bool encode_shift(ByteBuffer *buffer, MachineInstruction item) {
+    if (item.first.width == WIDTH_64 && !emit_byte(buffer, REX_W)) {
+        return false;
+    }
+
+    uint8_t extension;
+    switch (item.opcode) {
+    case X64_SHL: extension = 4; break;
+    case X64_SHR: extension = 5; break;
+    case X64_SAR: extension = 7; break;
+    default: abort();
+    }
+
+    uint8_t dst = register_code(item.first.reg);
+    return emit_byte(buffer, 0xd3)
+        && emit_byte(buffer, modrm(REGISTER_MODE, extension, dst));
+}
+
+static bool encode_division(ByteBuffer *buffer, MachineInstruction item) {
+    if (item.first.width == WIDTH_64 && !emit_byte(buffer, REX_W)) {
+        return false;
+    }
+
+    uint8_t extension = item.opcode == X64_IDIV ? 7 : 6;
+    uint8_t divisor = register_code(item.first.reg);
+    return emit_byte(buffer, 0xf7)
+        && emit_byte(buffer, modrm(REGISTER_MODE, extension, divisor));
+}
+
+static bool has_code_target(MachineOpcode op) {
+    return op == X64_CALL || op == X64_JMP || op == X64_JE
+        || op == X64_JNE || op == X64_JAE;
+}
+
+static bool encode_transfer(ByteBuffer *buffer, MachineOpcode op) {
+    if (op == X64_CALL || op == X64_JMP) {
+        uint8_t opcode = op == X64_CALL ? 0xe8 : 0xe9;
+        return emit_byte(buffer, opcode) && emit_u32_le(buffer, 0);
+    }
+
+    uint8_t opcode;
+    switch (op) {
+    case X64_JE:  opcode = 0x84; break;
+    case X64_JNE: opcode = 0x85; break;
+    case X64_JAE: opcode = 0x83; break;
+    default: abort();
+    }
+
+    return emit_byte(buffer, 0x0f)
+        && emit_byte(buffer, opcode)
+        && emit_u32_le(buffer, 0);
+}
+
+static bool encode_instruction(ByteBuffer *buffer, MachineInstruction instruction) {
+    MachineOperand first = instruction.first;
+    MachineOperand second = instruction.second;
+
+    if (has_code_target(instruction.opcode)) {
+        return encode_transfer(buffer, instruction.opcode);
+    }
+
+    switch (instruction.opcode) {
+    case MACHINE_LABEL:
+        return true;
+    case X64_CDQ:
+        return emit_byte(buffer, 0x99);
+    case X64_CQO:
+        return emit_byte(buffer, REX_W) && emit_byte(buffer, 0x99);
+    case X64_DIV:
+    case X64_IDIV:
+        return encode_division(buffer, instruction);
+    case X64_LEA: {
+        uint8_t dst = register_code(first.reg);
+        const uint8_t rip_relative = 5;
+        return emit_byte(buffer, REX_W)
+            && emit_byte(buffer, 0x8d)
+            && emit_byte(buffer, modrm(0, dst, rip_relative))
+            && emit_u32_le(buffer, 0);
+    }
+    case X64_MOVSX:
+    case X64_MOVZX:
+        return encode_extension(buffer, instruction);
+    case X64_CMP:
+        return encode_compare(buffer, instruction);
+    case X64_SETE:
+    case X64_SETNE:
+    case X64_SETL:
+    case X64_SETLE:
+    case X64_SETG:
+    case X64_SETGE:
+    case X64_SETB:
+    case X64_SETBE:
+    case X64_SETA:
+    case X64_SETAE:
+        return encode_condition(buffer, instruction);
+    case X64_SHL:
+    case X64_SHR:
+    case X64_SAR:
+        return encode_shift(buffer, instruction);
+    case X64_MOVSXD: {
+        uint8_t dst = register_code(first.reg);
+        uint8_t src = register_code(second.reg);
+        return emit_byte(buffer, REX_W)
+            && emit_byte(buffer, 0x63)
+            && emit_byte(buffer, modrm(REGISTER_MODE, dst, src));
+    }
+    case X64_PUSH:
+        return emit_byte(buffer, 0x50 + register_code(first.reg));
+    case X64_POP:
+        return emit_byte(buffer, 0x58 + register_code(first.reg));
+    case X64_ADD:
+    case X64_SUB:
+    case X64_IMUL:
+    case X64_NEG:
+    case X64_NOT:
+    case X64_AND:
+    case X64_OR:
+    case X64_XOR:
+        return encode_arithmetic(buffer, instruction);
+    case X64_MOV:
+        if (first.kind == OPERAND_STACK) {
+            return encode_stack_move(buffer, 0x89, second.reg, first.offset);
+        }
+        if (second.kind == OPERAND_STACK) {
+            return encode_stack_move(buffer, 0x8b, first.reg, second.offset);
+        }
+        return encode_mov(buffer, first, second);
+    case X64_RET:
+        return emit_byte(buffer, 0xc3);
+    case X64_SYSCALL:
+        return emit_byte(buffer, 0x0f) && emit_byte(buffer, 0x05);
+    default:
+        break;
+    }
+
+    fputs("encoder: unsupported instruction form\n", stderr);
+    return false;
+}
+
+static bool same_label(MachineOperand a, MachineOperand b) {
+    if (a.kind != b.kind) return false;
+    if (a.kind == OPERAND_LABEL) return string_equals(a.label, b.label);
+    return a.id == b.id;
+}
+
+static bool find_label(const MachineProgram *program, const size_t *offsets,
+                       MachineOperand label, size_t *target) {
+    bool found = false;
+    for (size_t i = 0; i < program->count; i++) {
+        MachineInstruction item = program->instructions[i];
+        if (item.opcode != MACHINE_LABEL || !same_label(item.first, label)) {
+            continue;
+        }
+        if (found) {
+            fputs("encoder: duplicate code label\n", stderr);
+            return false;
+        }
+        *target = offsets[i];
+        found = true;
+    }
+    if (!found) fputs("encoder: missing code label\n", stderr);
+    return found;
+}
+
+static bool patch_rel32(ByteBuffer *buffer, size_t next, size_t target) {
+    bool forward = target >= next;
+    size_t distance = forward ? target - next : next - target;
+    size_t limit = forward ? INT32_MAX : (size_t)INT32_MAX + 1;
+    if (distance > limit) {
+        fputs("encoder: relative target out of range\n", stderr);
+        return false;
+    }
+
+    int64_t delta = forward ? (int64_t)distance : -(int64_t)distance;
+    uint32_t bits = (uint32_t)delta;
+    size_t field = next - 4;
+    for (size_t i = 0; i < 4; i++) {
+        buffer->bytes[field + i] = (uint8_t)bits;
+        bits >>= 8;
+    }
+    return true;
+}
+
+static bool encode_code(const MachineProgram *program, ByteBuffer *buffer,
+                           size_t *offsets) {
+    for (size_t i = 0; i < program->count; i++) {
+        offsets[i] = buffer->count;
+        if (!encode_instruction(buffer, program->instructions[i])) return false;
+    }
+    offsets[program->count] = buffer->count;
+
+    for (size_t i = 0; i < program->count; i++) {
+        MachineInstruction item = program->instructions[i];
+        if (!has_code_target(item.opcode)) continue;
+
+        size_t target;
+        if (!find_label(program, offsets, item.first, &target)) return false;
+        if (!patch_rel32(buffer, offsets[i + 1], target)) return false;
+    }
+    return true;
+}
+
+typedef struct {
+    size_t next;
+    size_t data_offset;
+    const Diagnostic *message;
+} DataReference;
+
+typedef struct {
+    ByteBuffer code;
+    ByteBuffer data;
+    size_t *offsets;
+    DataReference *references;
+    size_t reference_count;
+} EncodedProgram;
+
+static void free_encoded(EncodedProgram *result) {
+    free(result->code.bytes);
+    free(result->data.bytes);
+    free(result->offsets);
+    free(result->references);
+}
+
+static bool collect_messages(const MachineProgram *program, EncodedProgram *result) {
+    size_t count = 0;
+    for (size_t i = 0; i < program->count; i++) {
+        if (program->instructions[i].opcode == X64_LEA) count++;
+    }
+    if (count == 0) return true;
+
+    result->references = calloc(count, sizeof *result->references);
+    if (!result->references) {
+        perror("calloc");
+        return false;
+    }
+
+    for (size_t i = 0; i < program->count; i++) {
+        MachineInstruction item = program->instructions[i];
+        if (item.opcode != X64_LEA) continue;
+
+        const Diagnostic *message = program->diagnostics;
+        while (message && !string_equals(message->data, item.second.label)) {
+            message = message->next;
+        }
+        if (!message) {
+            fprintf(stderr, "encoder: missing message '%s'\n", item.second.label);
+            return false;
+        }
+
+        DataReference ref = {
+            .next = result->offsets[i + 1],
+            .data_offset = result->data.count,
+            .message = message
+        };
+        result->references[result->reference_count++] = ref;
+
+        for (size_t j = 0; message->text[j] != '\0'; j++) {
+            if (!emit_byte(&result->data, (uint8_t)message->text[j])) return false;
+        }
+    }
+    return true;
+}
+
+static bool encode_program(const MachineProgram *program, EncodedProgram *result) {
+    result->offsets = calloc(program->count + 1, sizeof *result->offsets);
+    if (!result->offsets) {
+        perror("calloc");
+        return false;
+    }
+
+    return encode_code(program, &result->code, result->offsets)
+        && collect_messages(program, result);
+}
+
+static bool make_flat_image(const EncodedProgram *result, ByteBuffer *image) {
+    for (size_t i = 0; i < result->code.count; i++) {
+        if (!emit_byte(image, result->code.bytes[i])) return false;
+    }
+    size_t data_start = image->count;
+    for (size_t i = 0; i < result->data.count; i++) {
+        if (!emit_byte(image, result->data.bytes[i])) return false;
+    }
+
+    for (size_t i = 0; i < result->reference_count; i++) {
+        DataReference ref = result->references[i];
+        size_t target = data_start + ref.data_offset;
+        if (!patch_rel32(image, ref.next, target)) return false;
+    }
+    return true;
+}
+
 typedef enum {
     MACHINE_IR,
     MACHINE_ASSEMBLY
@@ -4520,6 +5064,46 @@ static void print_quoted_bytes(const char *text) {
     putchar('"');
 }
 
+static void print_instruction(MachineInstruction instruction, MachineView view) {
+    MachineOpcode opcode = instruction.opcode;
+    const char *name = machine_name(opcode);
+    bool two_operands = instruction.second.kind != OPERAND_NONE;
+    fputs("    ", stdout);
+    if (opcode == X64_LEA) {
+        if (view == MACHINE_ASSEMBLY) {
+            printf("lea %s, [rip + %s]", register_name(instruction.first), instruction.second.label);
+        } else {
+            printf("%s = address %s", register_name(instruction.first), instruction.second.label);
+        }
+    } else if (view == MACHINE_IR && (opcode == X64_NEG || opcode == X64_NOT)) {
+        print_operand(instruction.first);
+        printf(" = %s ", name);
+        print_operand(instruction.first);
+    } else if (view == MACHINE_IR && two_operands && opcode != X64_CMP) {
+        print_operand(instruction.first);
+        fputs(" = ", stdout);
+        if (opcode != X64_MOV) {
+            printf("%s ", name);
+            if (opcode != X64_MOVSX && opcode != X64_MOVZX && opcode != X64_MOVSXD) {
+                print_operand(instruction.first);
+                fputs(", ", stdout);
+            }
+        }
+        print_operand(instruction.second);
+    } else {
+        fputs(name, stdout);
+        if (instruction.first.kind != OPERAND_NONE) {
+            putchar(' ');
+            print_operand(instruction.first);
+        }
+        if (two_operands) {
+            fputs(", ", stdout);
+            print_operand(instruction.second);
+        }
+    }
+    putchar('\n');
+}
+
 static void print_machine(const MachineProgram *program, MachineView view) {
     if (view == MACHINE_ASSEMBLY) {
         puts(".intel_syntax noprefix");
@@ -4537,42 +5121,7 @@ static void print_machine(const MachineProgram *program, MachineView view) {
             continue;
         }
 
-        const char *name = machine_name(opcode);
-        bool two_operands = instruction.second.kind != OPERAND_NONE;
-        fputs("    ", stdout);
-        if (opcode == X64_LEA) {
-            if (view == MACHINE_ASSEMBLY) {
-                printf("lea %s, [rip + %s]", register_name(instruction.first), instruction.second.label);
-            } else {
-                printf("%s = address %s", register_name(instruction.first), instruction.second.label);
-            }
-        } else if (view == MACHINE_IR && (opcode == X64_NEG || opcode == X64_NOT)) {
-            print_operand(instruction.first);
-            printf(" = %s ", name);
-            print_operand(instruction.first);
-        } else if (view == MACHINE_IR && two_operands && opcode != X64_CMP) {
-            print_operand(instruction.first);
-            fputs(" = ", stdout);
-            if (opcode != X64_MOV) {
-                printf("%s ", name);
-                if (opcode != X64_MOVSX && opcode != X64_MOVZX && opcode != X64_MOVSXD) {
-                    print_operand(instruction.first);
-                    fputs(", ", stdout);
-                }
-            }
-            print_operand(instruction.second);
-        } else {
-            fputs(name, stdout);
-            if (instruction.first.kind != OPERAND_NONE) {
-                putchar(' ');
-                print_operand(instruction.first);
-            }
-            if (two_operands) {
-                fputs(", ", stdout);
-                print_operand(instruction.second);
-            }
-        }
-        putchar('\n');
+        print_instruction(instruction, view);
     }
     if (program->diagnostics) {
         puts(view == MACHINE_ASSEMBLY ? "\n.section .rodata" : "\ndata");
@@ -4584,7 +5133,83 @@ static void print_machine(const MachineProgram *program, MachineView view) {
     }
 }
 
-static bool process_ir(const Source *source, const Function *function, ParsedAction action) {
+static void print_listing(const MachineProgram *program,
+                          const EncodedProgram *result,
+                          const ByteBuffer *image) {
+    enum { BYTE_COLUMNS = 10 };
+    printf("code (%zu bytes)\n", result->code.count);
+
+    for (size_t i = 0; i < program->count; i++) {
+        MachineInstruction item = program->instructions[i];
+        size_t start = result->offsets[i];
+        size_t end = result->offsets[i + 1];
+
+        if (item.opcode == MACHINE_LABEL) {
+            print_operand(item.first);
+            puts(":");
+            continue;
+        }
+
+        printf("%04zx  ", start);
+        for (size_t j = start; j < end; j++) {
+            printf("%02x ", (unsigned)image->bytes[j]);
+        }
+        for (size_t j = end - start; j < BYTE_COLUMNS; j++) {
+            fputs("   ", stdout);
+        }
+        print_instruction(item, MACHINE_ASSEMBLY);
+    }
+
+    if (result->data.count == 0) return;
+    printf("\ndata (%zu bytes)\n", result->data.count);
+    for (size_t i = 0; i < result->reference_count; i++) {
+        DataReference ref = result->references[i];
+        size_t start = result->code.count + ref.data_offset;
+        printf("%04zx  %s: ", start, ref.message->data);
+        print_quoted_bytes(ref.message->text);
+        putchar('\n');
+    }
+}
+
+static bool write_binary(const char *path, const ByteBuffer *image) {
+    FILE *file = fopen(path, "wbx");
+    if (!file) {
+        perror(path);
+        return false;
+    }
+
+    size_t written = fwrite(image->bytes, 1, image->count, file);
+    int closed = fclose(file);
+    if (written != image->count || closed != 0) {
+        fprintf(stderr, "could not finish writing '%s'\n", path);
+        return false;
+    }
+    return true;
+}
+
+static bool output_bytes(const MachineProgram *program, const char *output_path) {
+    EncodedProgram result = {0};
+    ByteBuffer image = {0};
+    bool ok = encode_program(program, &result)
+           && make_flat_image(&result, &image);
+
+    if (ok && output_path) {
+        ok = write_binary(output_path, &image);
+    } else if (ok) {
+        print_listing(program, &result, &image);
+        if (fflush(stdout) == EOF || ferror(stdout)) {
+            fputs("could not finish writing listing\n", stderr);
+            ok = false;
+        }
+    }
+
+    free(image.bytes);
+    free_encoded(&result);
+    return ok;
+}
+
+static bool process_ir(const Source *source, const Function *function,
+                       ParsedAction action, const char *output_path) {
     size_t count = function->bindings.count;
     Value *constants = NULL;
     if (count > 0) {
@@ -4604,10 +5229,13 @@ static bool process_ir(const Source *source, const Function *function, ParsedAct
         ok = lower_program(source, function, constants, &program) && verify_ir(&program);
         if (ok && action == SHOW_IR) {
             print_ir(&program);
-        } else if (ok && (action == SHOW_MIR || action == SHOW_ASM)) {
+        } else if (ok && (action == SHOW_MIR || action == SHOW_ASM ||
+                          action == SHOW_BYTES || action == EMIT_BIN)) {
             MachineProgram machine = {.path = source->path};
             ok = select_machine(&program, &machine) && verify_machine(&machine);
-            if (ok) {
+            if (ok && (action == SHOW_BYTES || action == EMIT_BIN)) {
+                ok = output_bytes(&machine, output_path);
+            } else if (ok) {
                 MachineView view = action == SHOW_MIR ? MACHINE_IR : MACHINE_ASSEMBLY;
                 print_machine(&machine, view);
             }
@@ -4627,7 +5255,8 @@ static bool process_ir(const Source *source, const Function *function, ParsedAct
     return ok;
 }
 
-static int process_function(const Source *source, ParsedAction action) {
+static int process_function(const Source *source, ParsedAction action,
+                            const char *output_path) {
     Function function = {0};
     Parser parser = {
         .lexer = {.source = source, .line = 1, .column = 1},
@@ -4654,13 +5283,15 @@ static int process_function(const Source *source, ParsedAction action) {
         case SHOW_IR:
         case SHOW_MIR:
         case SHOW_ASM:
+        case SHOW_BYTES:
+        case EMIT_BIN:
         case RUN_PROGRAM:
             ok = check_entry_signature(source, &function);
             if (ok) {
                 ok = resolve_names(source, &function);
             }
             if (ok) {
-                ok = process_ir(source, &function, action);
+                ok = process_ir(source, &function, action, output_path);
             }
             break;
         }
@@ -4710,14 +5341,24 @@ static int show_tokens(const Source *source) {
 int main(int argc, char *argv[]) {
     const char *usage = "Usage: ava check SOURCE_FILE\n"
                         "       ava run SOURCE_FILE\n"
-                        "       ava show {source|tokens|syntax|ast|typed|ir|mir|asm} SOURCE_FILE\n";
+                        "       ava emit bin SOURCE_FILE OUTPUT_FILE\n"
+                        "       ava show {source|tokens|syntax|ast|typed|ir|mir|asm|bytes} SOURCE_FILE\n";
+    if (argc == 5 && string_equals(argv[1], "emit") &&
+        string_equals(argv[2], "bin")) {
+        Source source = {.path = argv[3]};
+        if (read_source(&source) != 0) return 1;
+        int status = process_function(&source, EMIT_BIN, argv[4]);
+        free(source.bytes);
+        return status;
+    }
+
     if (argc == 3 && (string_equals(argv[1], "check") || string_equals(argv[1], "run"))) {
         ParsedAction action = string_equals(argv[1], "run") ? RUN_PROGRAM : CHECK_PROGRAM;
         Source source = {.path = argv[2]};
         if (read_source(&source) != 0) {
             return 1;
         }
-        int status = process_function(&source, action);
+        int status = process_function(&source, action, NULL);
         free(source.bytes);
         return status;
     }
@@ -4740,6 +5381,8 @@ int main(int argc, char *argv[]) {
         action = SHOW_MIR;
     } else if (string_equals(view, "asm")) {
         action = SHOW_ASM;
+    } else if (string_equals(view, "bytes")) {
+        action = SHOW_BYTES;
     } else if (!want_source && !want_tokens && !string_equals(view, "syntax")) {
         fputs(usage, stderr);
         return 1;
@@ -4750,7 +5393,7 @@ int main(int argc, char *argv[]) {
         return 1;
     }
     if (!want_source) {
-        int status = want_tokens ? show_tokens(&source) : process_function(&source, action);
+        int status = want_tokens ? show_tokens(&source) : process_function(&source, action, NULL);
         free(source.bytes);
         return status;
     }
