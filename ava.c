@@ -2346,6 +2346,12 @@ typedef enum {
 
 typedef enum {
     IR_CONST,
+    IR_NEG,
+    IR_ADD,
+    IR_SUB,
+    IR_MUL,
+    IR_DIV,
+    IR_REM,
     IR_RETURN
 } IrOpcode;
 
@@ -2355,6 +2361,9 @@ typedef struct {
     size_t result;
     int32_t literal;
     size_t operand;
+    size_t left;
+    size_t right;
+    Token token;
 } IrInstruction;
 
 typedef struct {
@@ -2363,6 +2372,14 @@ typedef struct {
     size_t capacity;
     size_t value_count;
 } IrProgram;
+
+static bool verify_operand(size_t pc, size_t operand, size_t next_value) {
+    if (operand >= next_value) {
+        fprintf(stderr, "IR error at instruction %zu: undefined value %%%zu\n", pc, operand);
+        return false;
+    }
+    return true;
+}
 
 static bool verify_ir(const IrProgram *program) {
     // In this single block, results are numbered in definition order.
@@ -2377,47 +2394,100 @@ static bool verify_ir(const IrProgram *program) {
 
         switch (instruction.opcode) {
         case IR_CONST:
-            if (instruction.result != next_value) {
-                fprintf(stderr, "IR error at instruction %zu: expected result %%%zu, got %%%zu\n",
-                        pc, next_value, instruction.result);
+            break;
+        case IR_NEG:
+            if (!verify_operand(pc, instruction.operand, next_value)) {
                 return false;
             }
-            next_value++;
+            break;
+        case IR_ADD:
+        case IR_SUB:
+        case IR_MUL:
+        case IR_DIV:
+        case IR_REM:
+            if (!verify_operand(pc, instruction.left, next_value) ||
+                !verify_operand(pc, instruction.right, next_value)) {
+                return false;
+            }
             break;
         case IR_RETURN:
             if (next_value != program->value_count) {
                 fputs("IR error: incorrect value count\n", stderr);
                 return false;
             }
-            if (instruction.operand >= next_value) {
-                fprintf(stderr, "IR error at instruction %zu: undefined value %%%zu\n",
-                        pc, instruction.operand);
-                return false;
-            }
             if (pc + 1 != program->count) {
                 fprintf(stderr, "IR error at instruction %zu: instructions after return\n", pc);
                 return false;
             }
-            return true;
+            return verify_operand(pc, instruction.operand, next_value);
         default:
             fprintf(stderr, "IR error at instruction %zu: unknown opcode\n", pc);
             return false;
         }
+
+        if (instruction.result != next_value) {
+            fprintf(stderr, "IR error at instruction %zu: expected result %%%zu, got %%%zu\n",
+                    pc, next_value, instruction.result);
+            return false;
+        }
+        next_value++;
     }
 
     fputs("IR error: missing return instruction\n", stderr);
     return false;
 }
 
-static int32_t interpret_ir(const IrProgram *program, int32_t values[]) {
+static int32_t wrap_i32(int64_t value) {
+    // Keep the low 32 bits, then interpret the sign bit.
+    int64_t bits = (uint32_t)value;
+    if (bits > INT32_MAX) {
+        bits -= (int64_t)UINT32_MAX + 1;
+    }
+    return (int32_t)bits;
+}
+
+static bool interpret_ir(const Source *source, const IrProgram *program,
+                         int32_t values[], int32_t *result) {
     for (size_t pc = 0; pc < program->count; pc++) {
         IrInstruction instruction = program->instructions[pc];
         switch (instruction.opcode) {
         case IR_CONST:
             values[instruction.result] = instruction.literal;
             break;
+        case IR_NEG:
+            values[instruction.result] = wrap_i32(-(int64_t)values[instruction.operand]);
+            break;
+        case IR_ADD:
+        case IR_SUB:
+        case IR_MUL:
+        case IR_DIV:
+        case IR_REM: {
+            // Every product of two i32 values fits in i64.
+            int64_t left = values[instruction.left];
+            int64_t right = values[instruction.right];
+            int32_t answer;
+            if (instruction.opcode == IR_ADD) {
+                answer = wrap_i32(left + right);
+            } else if (instruction.opcode == IR_SUB) {
+                answer = wrap_i32(left - right);
+            } else if (instruction.opcode == IR_MUL) {
+                answer = wrap_i32(left * right);
+            } else {
+                Token op = instruction.token;
+                if (right == 0 || (left == INT32_MIN && right == -1)) {
+                    const char *reason = right == 0 ? "zero divisor" : "i32 quotient overflow";
+                    fprintf(stderr, "%s:%zu:%zu: runtime error: %s\n",
+                            source->path, op.line, op.column, reason);
+                    return false;
+                }
+                answer = instruction.opcode == IR_DIV ? left / right : left % right;
+            }
+            values[instruction.result] = answer;
+            break;
+        }
         case IR_RETURN:
-            return values[instruction.operand];
+            *result = values[instruction.operand];
+            return true;
         }
     }
 
@@ -2448,24 +2518,61 @@ static bool emit_ir(IrProgram *program, IrInstruction instruction) {
     return true;
 }
 
-static bool lower_expression(const Source *source, const Expression *node,
-                             IrProgram *program, size_t *result) {
-    if (node->kind != EXPR_LEAF || node->token.kind != TOKEN_INTEGER ||
-        node->type != TYPE_I32) {
-        fprintf(stderr, "%s:%zu:%zu: IR generation currently supports only i32 literals\n",
+static bool lower_expression(const Source *source, const Expressions *expressions,
+                             size_t index, IrProgram *program, size_t *result) {
+    const Expression *node = &expressions->nodes[index];
+    IrInstruction instruction = {.type = node->type, .token = node->token};
+
+    if (node->kind == EXPR_LEAF && node->token.kind == TOKEN_INTEGER) {
+        instruction.opcode = IR_CONST;
+        instruction.literal = (int32_t)node->magnitude;
+    } else if (node->kind == EXPR_UNARY && node->token.kind == TOKEN_PLUS) {
+        return lower_expression(source, expressions, node->operand, program, result);
+    } else if (node->kind == EXPR_UNARY && node->token.kind == TOKEN_MINUS) {
+        const Expression *operand = &expressions->nodes[node->operand];
+        // The magnitude of -2147483648 cannot stand alone as a positive i32.
+        if (operand->kind == EXPR_LEAF && operand->token.kind == TOKEN_INTEGER &&
+            operand->magnitude == (uint64_t)INT32_MAX + 1) {
+            instruction.opcode = IR_CONST;
+            instruction.literal = INT32_MIN;
+        } else {
+            instruction.opcode = IR_NEG;
+            if (!lower_expression(source, expressions, node->operand, program, &instruction.operand)) {
+                return false;
+            }
+        }
+    } else if (node->kind == EXPR_BINARY) {
+        switch (node->token.kind) {
+        case TOKEN_PLUS:    instruction.opcode = IR_ADD; break;
+        case TOKEN_MINUS:   instruction.opcode = IR_SUB; break;
+        case TOKEN_STAR:    instruction.opcode = IR_MUL; break;
+        case TOKEN_SLASH:   instruction.opcode = IR_DIV; break;
+        case TOKEN_PERCENT: instruction.opcode = IR_REM; break;
+        default:
+            fprintf(stderr, "%s:%zu:%zu: operator not supported by IR generation yet\n",
+                    source->path, node->token.line, node->token.column);
+            return false;
+        }
+
+        if (!lower_expression(source, expressions, node->left, program, &instruction.left)) {
+            return false;
+        }
+        if (!lower_expression(source, expressions, node->right, program, &instruction.right)) {
+            return false;
+        }
+    } else {
+        fprintf(stderr, "%s:%zu:%zu: IR generation currently supports only i32 arithmetic\n",
                 source->path, node->token.line, node->token.column);
         return false;
     }
 
-    *result = program->value_count;
+    instruction.result = program->value_count;
+    if (!emit_ir(program, instruction)) {
+        return false;
+    }
+    *result = instruction.result;
     program->value_count++;
-    IrInstruction constant = {
-        .opcode = IR_CONST,
-        .type = node->type,
-        .result = *result,
-        .literal = (int32_t)node->magnitude
-    };
-    return emit_ir(program, constant);
+    return true;
 }
 
 static bool lower_function(const Source *source, const Function *function,
@@ -2479,9 +2586,9 @@ static bool lower_function(const Source *source, const Function *function,
     }
 
     const Statement *statement = &body->statements[0];
-    const Expression *value = &function->expressions.nodes[statement->value_index];
     size_t result;
-    if (!lower_expression(source, value, program, &result)) {
+    if (!lower_expression(source, &function->expressions, statement->value_index,
+                          program, &result)) {
         return false;
     }
 
@@ -2494,6 +2601,10 @@ static bool lower_function(const Source *source, const Function *function,
 }
 
 static void print_ir(const IrProgram *program) {
+    static const char *names[] = {
+        [IR_ADD] = "add", [IR_SUB] = "sub", [IR_MUL] = "mul",
+        [IR_DIV] = "div", [IR_REM] = "rem"
+    };
     puts("fn main() -> i32 {");
     puts("entry:");
     for (size_t i = 0; i < program->count; i++) {
@@ -2503,6 +2614,17 @@ static void print_ir(const IrProgram *program) {
         case IR_CONST:
             printf("    %%%zu = const.%s %ld\n", instruction.result,
                    type, (long)instruction.literal);
+            break;
+        case IR_NEG:
+            printf("    %%%zu = neg.%s %%%zu\n", instruction.result, type, instruction.operand);
+            break;
+        case IR_ADD:
+        case IR_SUB:
+        case IR_MUL:
+        case IR_DIV:
+        case IR_REM:
+            printf("    %%%zu = %s.%s %%%zu, %%%zu\n", instruction.result,
+                   names[instruction.opcode], type, instruction.left, instruction.right);
             break;
         case IR_RETURN:
             printf("    return.%s %%%zu\n", type, instruction.operand);
@@ -2527,8 +2649,11 @@ static bool process_ir(const Source *source, const Function *function, ParsedAct
             perror("calloc");
             ok = false;
         } else {
-            int32_t result = interpret_ir(&program, values);
-            printf("%ld\n", (long)result);
+            int32_t result;
+            ok = interpret_ir(source, &program, values, &result);
+            if (ok) {
+                printf("%ld\n", (long)result);
+            }
             free(values);
         }
     }
