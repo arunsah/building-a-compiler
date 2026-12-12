@@ -3095,6 +3095,40 @@ static bool lower_if(Lowering *lowering, size_t index, size_t *result) {
     return start_block(lowering, join_type, result);
 }
 
+static bool lower_logical(Lowering *lowering, const Expression *node, size_t *result) {
+    IrProgram *program = lowering->program;
+    size_t left;
+    if (!lower_expression(lowering, node->left, &left)) return false;
+    if (lowering->terminated) return true;
+
+    size_t branch = program->count;
+    IrInstruction test = {.opcode = IR_BRANCH, .operand = left, .token = node->token};
+    if (!emit_ir(program, test)) return false;
+
+    // When we skip the right operand, the left value is already the answer.
+    size_t skip = program->count;
+    if (!start_block(lowering, TYPE_UNKNOWN, NULL)) return false;
+    size_t skip_jump;
+    if (!jump_to_join(lowering, TYPE_BOOL, left, &skip_jump)) return false;
+
+    size_t evaluate = program->count;
+    bool is_and = node->token.kind == TOKEN_AND;
+    program->instructions[branch].target = is_and ? evaluate : skip;
+    program->instructions[branch].otherwise = is_and ? skip : evaluate;
+    if (!start_block(lowering, TYPE_UNKNOWN, NULL)) return false;
+    size_t right;
+    if (!lower_expression(lowering, node->right, &right)) return false;
+    size_t right_jump = 0;
+    if (!lowering->terminated && !jump_to_join(lowering, TYPE_BOOL, right, &right_jump)) {
+        return false;
+    }
+
+    size_t join = program->count;
+    program->instructions[skip_jump].target = join;
+    if (!lowering->terminated) program->instructions[right_jump].target = join;
+    return start_block(lowering, TYPE_BOOL, result);
+}
+
 static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
     const Source *source = lowering->source;
     const Expressions *expressions = &lowering->function->expressions;
@@ -3157,6 +3191,9 @@ static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
             if (lowering->terminated) return true;
         }
     } else if (node->kind == EXPR_BINARY) {
+        if (node->token.kind == TOKEN_AND || node->token.kind == TOKEN_OR) {
+            return lower_logical(lowering, node, result);
+        }
         instruction.opcode = binary_opcode(node->token.kind);
         if (instruction.opcode == IR_UNSUPPORTED) {
             fprintf(stderr, "%s:%zu:%zu: operator not supported by IR generation yet\n",
