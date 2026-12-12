@@ -2355,6 +2355,18 @@ typedef enum {
     IR_MUL,
     IR_DIV,
     IR_REM,
+    IR_BIT_NOT,
+    IR_BIT_AND,
+    IR_BIT_OR,
+    IR_BIT_XOR,
+    IR_SHL,
+    IR_SHR,
+    IR_EQ,
+    IR_NE,
+    IR_LT,
+    IR_LE,
+    IR_GT,
+    IR_GE,
     IR_RETURN
 } IrOpcode;
 
@@ -2385,16 +2397,28 @@ static bool is_signed_integer(TypeKind type) {
     return type >= TYPE_I8 && type <= TYPE_I64;
 }
 
-static uint64_t value_mask(TypeKind type) {
+static unsigned value_width(TypeKind type) {
     switch (type) {
     case TYPE_BOOL: return 1;
-    case TYPE_I8:  case TYPE_U8:  return UINT8_MAX;
-    case TYPE_I16: case TYPE_U16: return UINT16_MAX;
-    case TYPE_I32: case TYPE_U32: return UINT32_MAX;
+    case TYPE_I8:  case TYPE_U8:  return 8;
+    case TYPE_I16: case TYPE_U16: return 16;
+    case TYPE_I32: case TYPE_U32: return 32;
     case TYPE_USIZE: // Our first target is x86-64 Linux.
-    case TYPE_I64: case TYPE_U64: return UINT64_MAX;
+    case TYPE_I64: case TYPE_U64: return 64;
     default: abort();
     }
+}
+
+static uint64_t value_mask(TypeKind type) {
+    unsigned width = value_width(type);
+    if (width == 64) {
+        return UINT64_MAX;
+    }
+    return (UINT64_C(1) << width) - 1;
+}
+
+static bool is_comparison(IrOpcode opcode) {
+    return opcode >= IR_EQ && opcode <= IR_GE;
 }
 
 static Value make_value(TypeKind type, uint64_t bits) {
@@ -2458,7 +2482,8 @@ static bool verify_instructions(const IrProgram *program, TypeKind types[]) {
             fprintf(stderr, "IR error at instruction %zu: invalid type\n", pc);
             return false;
         }
-        if (type == TYPE_BOOL && instruction.opcode != IR_CONST && instruction.opcode != IR_NOT) {
+        IrOpcode op = instruction.opcode;
+        if (type == TYPE_BOOL && op != IR_CONST && op != IR_NOT && op != IR_EQ && op != IR_NE) {
             fprintf(stderr, "IR error at instruction %zu: expected an integer type\n", pc);
             return false;
         }
@@ -2483,6 +2508,7 @@ static bool verify_instructions(const IrProgram *program, TypeKind types[]) {
             }
             // Fall through to the single-operand check.
         case IR_NEG:
+        case IR_BIT_NOT:
             if (!verify_operand(pc, instruction.operand, next_value, types, type)) {
                 return false;
             }
@@ -2492,11 +2518,24 @@ static bool verify_instructions(const IrProgram *program, TypeKind types[]) {
         case IR_MUL:
         case IR_DIV:
         case IR_REM:
+        case IR_BIT_AND:
+        case IR_BIT_OR:
+        case IR_BIT_XOR:
+        case IR_SHL:
+        case IR_SHR:
+        case IR_EQ:
+        case IR_NE:
+        case IR_LT:
+        case IR_LE:
+        case IR_GT:
+        case IR_GE: {
+            TypeKind right_type = (op == IR_SHL || op == IR_SHR) ? TYPE_USIZE : type;
             if (!verify_operand(pc, instruction.left, next_value, types, type) ||
-                !verify_operand(pc, instruction.right, next_value, types, type)) {
+                !verify_operand(pc, instruction.right, next_value, types, right_type)) {
                 return false;
             }
             break;
+        }
         case IR_RETURN:
             if (next_value != program->value_count) {
                 fputs("IR error: incorrect value count\n", stderr);
@@ -2521,7 +2560,7 @@ static bool verify_instructions(const IrProgram *program, TypeKind types[]) {
                     pc, next_value, instruction.result);
             return false;
         }
-        types[next_value] = type;
+        types[next_value] = is_comparison(op) ? TYPE_BOOL : type;
         next_value++;
     }
 
@@ -2574,6 +2613,52 @@ static bool divide_values(const Source *source, IrInstruction instruction,
     return true;
 }
 
+static bool shift_value(const Source *source, IrInstruction instruction,
+                        Value value, uint64_t count, uint64_t *bits) {
+    unsigned width = value_width(value.type);
+    if (count >= width) {
+        Token op = instruction.token;
+        fprintf(stderr, "%s:%zu:%zu: runtime error: shift count %" PRIu64
+                " must be less than %u for %s\n",
+                source->path, op.line, op.column, count, width, type_names[value.type]);
+        return false;
+    }
+
+    if (instruction.opcode == IR_SHL) {
+        *bits = value.bits << count;
+    } else {
+        *bits = value.bits >> count;
+        if (is_signed_integer(value.type) && signed_value(value) < 0) {
+            // Fill the vacated positions with copies of the original sign bit.
+            uint64_t mask = value_mask(value.type);
+            uint64_t fill = mask ^ (mask >> count);
+            *bits |= fill;
+        }
+    }
+    return true;
+}
+
+static bool compare_values(IrOpcode op, Value left, Value right) {
+    if (op == IR_EQ) return left.bits == right.bits;
+    if (op == IR_NE) return left.bits != right.bits;
+
+    bool less;
+    if (is_signed_integer(left.type)) {
+        less = signed_value(left) < signed_value(right);
+    } else {
+        less = left.bits < right.bits;
+    }
+
+    bool equal = left.bits == right.bits;
+    switch (op) {
+    case IR_LT: return less;
+    case IR_LE: return less || equal;
+    case IR_GT: return !less && !equal;
+    case IR_GE: return !less;
+    default: abort();
+    }
+}
+
 static bool interpret_ir(const Source *source, const IrProgram *program,
                          Value values[], Value *result) {
     for (size_t pc = 0; pc < program->count; pc++) {
@@ -2589,6 +2674,35 @@ static bool interpret_ir(const Source *source, const IrProgram *program,
             continue;
         case IR_NOT:
             bits = !values[instruction.operand].bits;
+            break;
+        case IR_BIT_NOT:
+            bits = ~values[instruction.operand].bits;
+            break;
+        case IR_BIT_AND:
+            bits = values[instruction.left].bits & values[instruction.right].bits;
+            break;
+        case IR_BIT_OR:
+            bits = values[instruction.left].bits | values[instruction.right].bits;
+            break;
+        case IR_BIT_XOR:
+            bits = values[instruction.left].bits ^ values[instruction.right].bits;
+            break;
+        case IR_SHL:
+        case IR_SHR:
+            if (!shift_value(source, instruction, values[instruction.left],
+                             values[instruction.right].bits, &bits)) {
+                return false;
+            }
+            break;
+        case IR_EQ:
+        case IR_NE:
+        case IR_LT:
+        case IR_LE:
+        case IR_GT:
+        case IR_GE:
+            bits = compare_values(instruction.opcode, values[instruction.left],
+                                  values[instruction.right]);
+            type = TYPE_BOOL;
             break;
         case IR_NEG:
             bits = 0 - values[instruction.operand].bits;
@@ -2656,8 +2770,13 @@ static bool lower_expression(const Source *source, const Expressions *expression
         instruction.opcode = IR_CONST;
         instruction.literal = node->token.kind == TOKEN_TRUE;
     } else if (node->kind == EXPR_CAST ||
-               (node->kind == EXPR_UNARY && node->token.kind == TOKEN_NOT)) {
-        instruction.opcode = node->kind == EXPR_CAST ? IR_CAST : IR_NOT;
+               (node->kind == EXPR_UNARY &&
+                (node->token.kind == TOKEN_NOT || node->token.kind == TOKEN_BIT_NOT))) {
+        if (node->kind == EXPR_CAST) {
+            instruction.opcode = IR_CAST;
+        } else {
+            instruction.opcode = node->token.kind == TOKEN_NOT ? IR_NOT : IR_BIT_NOT;
+        }
         if (!lower_expression(source, expressions, node->operand, program, &instruction.operand)) {
             return false;
         }
@@ -2678,17 +2797,32 @@ static bool lower_expression(const Source *source, const Expressions *expression
         }
     } else if (node->kind == EXPR_BINARY) {
         switch (node->token.kind) {
-        case TOKEN_PLUS:    instruction.opcode = IR_ADD; break;
-        case TOKEN_MINUS:   instruction.opcode = IR_SUB; break;
-        case TOKEN_STAR:    instruction.opcode = IR_MUL; break;
-        case TOKEN_SLASH:   instruction.opcode = IR_DIV; break;
-        case TOKEN_PERCENT: instruction.opcode = IR_REM; break;
+        case TOKEN_PLUS:          instruction.opcode = IR_ADD;     break;
+        case TOKEN_MINUS:         instruction.opcode = IR_SUB;     break;
+        case TOKEN_STAR:          instruction.opcode = IR_MUL;     break;
+        case TOKEN_SLASH:         instruction.opcode = IR_DIV;     break;
+        case TOKEN_PERCENT:       instruction.opcode = IR_REM;     break;
+        case TOKEN_BIT_AND:       instruction.opcode = IR_BIT_AND; break;
+        case TOKEN_BIT_OR:        instruction.opcode = IR_BIT_OR;  break;
+        case TOKEN_BIT_XOR:       instruction.opcode = IR_BIT_XOR; break;
+        case TOKEN_SHIFT_LEFT:    instruction.opcode = IR_SHL;     break;
+        case TOKEN_SHIFT_RIGHT:   instruction.opcode = IR_SHR;     break;
+        case TOKEN_EQUAL:         instruction.opcode = IR_EQ;      break;
+        case TOKEN_NOT_EQUAL:     instruction.opcode = IR_NE;      break;
+        case TOKEN_LESS:          instruction.opcode = IR_LT;      break;
+        case TOKEN_LESS_EQUAL:    instruction.opcode = IR_LE;      break;
+        case TOKEN_GREATER:       instruction.opcode = IR_GT;      break;
+        case TOKEN_GREATER_EQUAL: instruction.opcode = IR_GE;      break;
         default:
             fprintf(stderr, "%s:%zu:%zu: operator not supported by IR generation yet\n",
                     source->path, node->token.line, node->token.column);
             return false;
         }
 
+        // Comparison suffixes describe the operands. Their result is always bool.
+        if (is_comparison(instruction.opcode)) {
+            instruction.type = expressions->nodes[node->left].type;
+        }
         if (!lower_expression(source, expressions, node->left, program, &instruction.left)) {
             return false;
         }
@@ -2713,14 +2847,24 @@ static bool lower_expression(const Source *source, const Expressions *expression
 static bool lower_function(const Source *source, const Function *function,
                            IrProgram *program) {
     const Block *body = &function->body;
-    if (body->count != 1 ||
-        (body->statements[0].kind != STMT_RETURN && body->statements[0].kind != STMT_RESULT)) {
-        fprintf(stderr, "%s: IR generation currently requires a single return or result expression\n",
+    size_t index = 0;
+    while (index < body->count && body->statements[index].kind == STMT_DISCARD) {
+        size_t unused;
+        if (!lower_expression(source, &function->expressions,
+                              body->statements[index].value_index, program, &unused)) {
+            return false;
+        }
+        index++;
+    }
+
+    if (index == body->count || index + 1 != body->count ||
+        (body->statements[index].kind != STMT_RETURN && body->statements[index].kind != STMT_RESULT)) {
+        fprintf(stderr, "%s: IR generation currently requires a final return or result expression\n",
                 source->path);
         return false;
     }
 
-    const Statement *statement = &body->statements[0];
+    const Statement *statement = &body->statements[index];
     size_t result;
     if (!lower_expression(source, &function->expressions, statement->value_index,
                           program, &result)) {
@@ -2738,7 +2882,18 @@ static bool lower_function(const Source *source, const Function *function,
 static void print_ir(const IrProgram *program) {
     static const char *names[] = {
         [IR_ADD] = "add", [IR_SUB] = "sub", [IR_MUL] = "mul",
-        [IR_DIV] = "div", [IR_REM] = "rem"
+        [IR_DIV] = "div", [IR_REM] = "rem",
+        [IR_BIT_AND] = "bit_and",
+        [IR_BIT_OR] = "bit_or",
+        [IR_BIT_XOR] = "bit_xor",
+        [IR_SHL] = "shl",
+        [IR_SHR] = "shr",
+        [IR_EQ] = "eq",
+        [IR_NE] = "ne",
+        [IR_LT] = "lt",
+        [IR_LE] = "le",
+        [IR_GT] = "gt",
+        [IR_GE] = "ge",
     };
     puts("fn main() -> i32 {");
     puts("entry:");
@@ -2757,6 +2912,9 @@ static void print_ir(const IrProgram *program) {
         case IR_NOT:
             printf("    %%%zu = not.bool %%%zu\n", instruction.result, instruction.operand);
             break;
+        case IR_BIT_NOT:
+            printf("    %%%zu = bit_not.%s %%%zu\n", instruction.result, type, instruction.operand);
+            break;
         case IR_NEG:
             printf("    %%%zu = neg.%s %%%zu\n", instruction.result, type, instruction.operand);
             break;
@@ -2765,6 +2923,17 @@ static void print_ir(const IrProgram *program) {
         case IR_MUL:
         case IR_DIV:
         case IR_REM:
+        case IR_BIT_AND:
+        case IR_BIT_OR:
+        case IR_BIT_XOR:
+        case IR_SHL:
+        case IR_SHR:
+        case IR_EQ:
+        case IR_NE:
+        case IR_LT:
+        case IR_LE:
+        case IR_GT:
+        case IR_GE:
             printf("    %%%zu = %s.%s %%%zu, %%%zu\n", instruction.result,
                    names[instruction.opcode], type, instruction.left, instruction.right);
             break;
