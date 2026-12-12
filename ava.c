@@ -2339,8 +2339,203 @@ typedef enum {
     SHOW_SYNTAX,
     SHOW_AST,
     SHOW_TYPED,
-    CHECK_PROGRAM
+    CHECK_PROGRAM,
+    SHOW_IR,
+    RUN_PROGRAM
 } ParsedAction;
+
+typedef enum {
+    IR_CONST,
+    IR_RETURN
+} IrOpcode;
+
+typedef struct {
+    IrOpcode opcode;
+    TypeKind type;
+    size_t result;
+    int32_t literal;
+    size_t operand;
+} IrInstruction;
+
+typedef struct {
+    IrInstruction *instructions;
+    size_t count;
+    size_t capacity;
+    size_t value_count;
+} IrProgram;
+
+static bool verify_ir(const IrProgram *program) {
+    // In this single block, results are numbered in definition order.
+    size_t next_value = 0;
+
+    for (size_t pc = 0; pc < program->count; pc++) {
+        IrInstruction instruction = program->instructions[pc];
+        if (instruction.type != TYPE_I32) {
+            fprintf(stderr, "IR error at instruction %zu: expected i32\n", pc);
+            return false;
+        }
+
+        switch (instruction.opcode) {
+        case IR_CONST:
+            if (instruction.result != next_value) {
+                fprintf(stderr, "IR error at instruction %zu: expected result %%%zu, got %%%zu\n",
+                        pc, next_value, instruction.result);
+                return false;
+            }
+            next_value++;
+            break;
+        case IR_RETURN:
+            if (next_value != program->value_count) {
+                fputs("IR error: incorrect value count\n", stderr);
+                return false;
+            }
+            if (instruction.operand >= next_value) {
+                fprintf(stderr, "IR error at instruction %zu: undefined value %%%zu\n",
+                        pc, instruction.operand);
+                return false;
+            }
+            if (pc + 1 != program->count) {
+                fprintf(stderr, "IR error at instruction %zu: instructions after return\n", pc);
+                return false;
+            }
+            return true;
+        default:
+            fprintf(stderr, "IR error at instruction %zu: unknown opcode\n", pc);
+            return false;
+        }
+    }
+
+    fputs("IR error: missing return instruction\n", stderr);
+    return false;
+}
+
+static int32_t interpret_ir(const IrProgram *program, int32_t values[]) {
+    for (size_t pc = 0; pc < program->count; pc++) {
+        IrInstruction instruction = program->instructions[pc];
+        switch (instruction.opcode) {
+        case IR_CONST:
+            values[instruction.result] = instruction.literal;
+            break;
+        case IR_RETURN:
+            return values[instruction.operand];
+        }
+    }
+
+    // The verifier requires a final return.
+    abort();
+}
+
+static bool emit_ir(IrProgram *program, IrInstruction instruction) {
+    if (program->count == program->capacity) {
+        if (program->capacity > SIZE_MAX / sizeof instruction / 2) {
+            fputs("IR program is too large\n", stderr);
+            return false;
+        }
+
+        size_t capacity = program->capacity == 0 ? 8 : program->capacity * 2;
+        IrInstruction *instructions = realloc(program->instructions,
+                                              capacity * sizeof instruction);
+        if (instructions == NULL) {
+            perror("realloc");
+            return false;
+        }
+        program->instructions = instructions;
+        program->capacity = capacity;
+    }
+
+    program->instructions[program->count] = instruction;
+    program->count++;
+    return true;
+}
+
+static bool lower_expression(const Source *source, const Expression *node,
+                             IrProgram *program, size_t *result) {
+    if (node->kind != EXPR_LEAF || node->token.kind != TOKEN_INTEGER ||
+        node->type != TYPE_I32) {
+        fprintf(stderr, "%s:%zu:%zu: IR generation currently supports only i32 literals\n",
+                source->path, node->token.line, node->token.column);
+        return false;
+    }
+
+    *result = program->value_count;
+    program->value_count++;
+    IrInstruction constant = {
+        .opcode = IR_CONST,
+        .type = node->type,
+        .result = *result,
+        .literal = (int32_t)node->magnitude
+    };
+    return emit_ir(program, constant);
+}
+
+static bool lower_function(const Source *source, const Function *function,
+                           IrProgram *program) {
+    const Block *body = &function->body;
+    if (body->count != 1 ||
+        (body->statements[0].kind != STMT_RETURN && body->statements[0].kind != STMT_RESULT)) {
+        fprintf(stderr, "%s: IR generation currently requires a single return or result expression\n",
+                source->path);
+        return false;
+    }
+
+    const Statement *statement = &body->statements[0];
+    const Expression *value = &function->expressions.nodes[statement->value_index];
+    size_t result;
+    if (!lower_expression(source, value, program, &result)) {
+        return false;
+    }
+
+    IrInstruction ret = {
+        .opcode = IR_RETURN,
+        .type = function->result_kind,
+        .operand = result
+    };
+    return emit_ir(program, ret);
+}
+
+static void print_ir(const IrProgram *program) {
+    puts("fn main() -> i32 {");
+    puts("entry:");
+    for (size_t i = 0; i < program->count; i++) {
+        IrInstruction instruction = program->instructions[i];
+        const char *type = type_names[instruction.type];
+        switch (instruction.opcode) {
+        case IR_CONST:
+            printf("    %%%zu = const.%s %ld\n", instruction.result,
+                   type, (long)instruction.literal);
+            break;
+        case IR_RETURN:
+            printf("    return.%s %%%zu\n", type, instruction.operand);
+            break;
+        }
+    }
+    puts("}");
+}
+
+static bool process_ir(const Source *source, const Function *function, ParsedAction action) {
+    IrProgram program = {0};
+    bool ok = lower_function(source, function, &program);
+    if (ok) {
+        ok = verify_ir(&program);
+    }
+
+    if (ok && action == SHOW_IR) {
+        print_ir(&program);
+    } else if (ok) {
+        int32_t *values = calloc(program.value_count, sizeof *values);
+        if (values == NULL) {
+            perror("calloc");
+            ok = false;
+        } else {
+            int32_t result = interpret_ir(&program, values);
+            printf("%ld\n", (long)result);
+            free(values);
+        }
+    }
+
+    free(program.instructions);
+    return ok;
+}
 
 static int process_function(const Source *source, ParsedAction action) {
     Function function = {0};
@@ -2366,14 +2561,18 @@ static int process_function(const Source *source, ParsedAction action) {
             break;
         case SHOW_TYPED:
         case CHECK_PROGRAM:
+        case SHOW_IR:
+        case RUN_PROGRAM:
             ok = check_entry_signature(source, &function);
             if (ok) {
                 ok = resolve_names(source, &function);
             }
             if (ok && action == SHOW_TYPED) {
                 print_function(source, &function, true);
-            } else if (ok) {
+            } else if (ok && action == CHECK_PROGRAM) {
                 puts("check ok");
+            } else if (ok) {
+                ok = process_ir(source, &function, action);
             }
             break;
         }
@@ -2422,13 +2621,15 @@ static int show_tokens(const Source *source) {
 
 int main(int argc, char *argv[]) {
     const char *usage = "Usage: ava check SOURCE_FILE\n"
-                        "       ava show {source|tokens|syntax|ast|typed} SOURCE_FILE\n";
-    if (argc == 3 && string_equals(argv[1], "check")) {
+                        "       ava run SOURCE_FILE\n"
+                        "       ava show {source|tokens|syntax|ast|typed|ir} SOURCE_FILE\n";
+    if (argc == 3 && (string_equals(argv[1], "check") || string_equals(argv[1], "run"))) {
+        ParsedAction action = string_equals(argv[1], "run") ? RUN_PROGRAM : CHECK_PROGRAM;
         Source source = {.path = argv[2]};
         if (read_source(&source) != 0) {
             return 1;
         }
-        int status = process_function(&source, CHECK_PROGRAM);
+        int status = process_function(&source, action);
         free(source.bytes);
         return status;
     }
@@ -2445,6 +2646,8 @@ int main(int argc, char *argv[]) {
         action = SHOW_AST;
     } else if (string_equals(view, "typed")) {
         action = SHOW_TYPED;
+    } else if (string_equals(view, "ir")) {
+        action = SHOW_IR;
     } else if (!want_source && !want_tokens && !string_equals(view, "syntax")) {
         fputs(usage, stderr);
         return 1;
