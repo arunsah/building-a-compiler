@@ -649,6 +649,7 @@ typedef struct {
     Token name;
     Token keyword;
     TypeKind type;
+    bool inside_constant;
     size_t initialiser_index;
 } Binding;
 
@@ -1272,6 +1273,7 @@ static void record_binding(Bindings *bindings, ActiveBindings *active,
     bindings->items[index] = (Binding){
         .name = statement->name,
         .keyword = statement->keyword,
+        .inside_constant = active->constant != NULL,
         .initialiser_index = statement->value_index,
         .type = type,
     };
@@ -2202,9 +2204,17 @@ static void print_named_token(const Source *source, int depth, const char *label
 }
 
 typedef struct {
+    TypeKind type;
+    uint64_t bits;
+} Value;
+
+static void print_value(Value value);
+
+typedef struct {
     const Source *source;
     const Function *function;
     bool typed;
+    const Value *constants;
 } TreePrinter;
 
 static void print_statements(const TreePrinter *printer, const Block *block, int depth);
@@ -2345,7 +2355,12 @@ static void print_statement(const TreePrinter *printer, const Statement *stateme
                 fputs(" [type unknown]", stdout);
             }
             if (statement->keyword.kind == TOKEN_CONST) {
-                fputs(" [compile-time evaluation pending]", stdout);
+                if (printer->function->bindings.items[index].inside_constant) {
+                    fputs(" [evaluated with enclosing const]", stdout);
+                } else {
+                    fputs(" = ", stdout);
+                    print_value(printer->constants[index]);
+                }
             }
         }
         putchar('\n');
@@ -2363,8 +2378,11 @@ static void print_statements(const TreePrinter *printer, const Block *block, int
     }
 }
 
-static void print_function(const Source *source, const Function *function, bool typed) {
-    TreePrinter printer = {.source = source, .function = function, .typed = typed};
+static void print_function(const Source *source, const Function *function,
+                           bool typed, const Value *constants) {
+    TreePrinter printer = {
+        .source = source, .function = function, .typed = typed, .constants = constants
+    };
     print_named_token(source, 0, "function", function->name);
     print_named_token(source, 1, "return type", function->return_type);
     print_indent(1);
@@ -2436,11 +2454,6 @@ typedef struct {
     TypeKind *local_types;
     size_t local_count;
 } IrProgram;
-
-typedef struct {
-    TypeKind type;
-    uint64_t bits;
-} Value;
 
 static bool is_signed_integer(TypeKind type) {
     return type >= TYPE_I8 && type <= TYPE_I64;
@@ -3242,7 +3255,7 @@ static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
             instruction.opcode = IR_UNAVAILABLE;
             return emit_result(lowering->program, instruction, result);
         }
-        if (binding->keyword.kind == TOKEN_LET) {
+        if (binding->keyword.kind != TOKEN_VAR) {
             *result = location;
             return true;
         }
@@ -3331,7 +3344,11 @@ static bool emit_store(IrProgram *program, size_t slot, size_t value, Token toke
 
 static bool lower_declaration(Lowering *lowering, const Statement *statement) {
     Token keyword = statement->keyword;
-    if (keyword.kind == TOKEN_CONST) return true; // Already evaluated.
+    size_t binding = statement->binding_index;
+    const Binding *declaration = &lowering->function->bindings.items[binding];
+    // Only outer constants have already been evaluated. A nested const
+    // captures the current value each time execution reaches it.
+    if (keyword.kind == TOKEN_CONST && !declaration->inside_constant) return true;
 
     size_t value;
     if (!lower_expression(lowering, statement->value_index, &value)) {
@@ -3339,8 +3356,7 @@ static bool lower_declaration(Lowering *lowering, const Statement *statement) {
     }
     if (lowering->terminated) return true;
 
-    size_t binding = statement->binding_index;
-    if (keyword.kind == TOKEN_LET) {
+    if (keyword.kind != TOKEN_VAR) {
         lowering->locations[binding] = value;
         return true;
     }
@@ -3355,7 +3371,7 @@ static bool lower_declaration(Lowering *lowering, const Statement *statement) {
     }
     size_t slot = program->local_count;
     program->local_count++;
-    program->local_types[slot] = lowering->function->bindings.items[binding].type;
+    program->local_types[slot] = declaration->type;
     lowering->locations[binding] = slot;
     return emit_store(program, slot, value, keyword);
 }
@@ -3670,7 +3686,8 @@ static bool evaluate_constants(const Source *source, const Function *function, V
     // The checker records a binding after checking its initialiser.
     for (size_t i = 0; i < count; i++) {
         const Binding *binding = &bindings[i];
-        if (binding->keyword.kind == TOKEN_VAR) continue;
+        // The enclosing calculation handles its own declarations in execution order.
+        if (binding->inside_constant || binding->keyword.kind == TOKEN_VAR) continue;
         if (binding->keyword.kind == TOKEN_LET && binding->type == TYPE_UNKNOWN) continue;
 
         IrProgram calculation = {.initialiser = binding};
@@ -3700,7 +3717,9 @@ static bool process_ir(const Source *source, const Function *function, ParsedAct
     }
     bool ok = evaluate_constants(source, function, constants);
     IrProgram program = {0};
-    if (ok && action == CHECK_PROGRAM) {
+    if (ok && action == SHOW_TYPED) {
+        print_function(source, function, true, constants);
+    } else if (ok && action == CHECK_PROGRAM) {
         puts("check ok");
     } else if (ok) {
         ok = lower_program(source, function, constants, &program) && verify_ir(&program);
@@ -3741,7 +3760,7 @@ static int process_function(const Source *source, ParsedAction action) {
             puts("syntax ok");
             break;
         case SHOW_AST:
-            print_function(source, &function, false);
+            print_function(source, &function, false, NULL);
             break;
         case SHOW_TYPED:
         case CHECK_PROGRAM:
@@ -3751,9 +3770,7 @@ static int process_function(const Source *source, ParsedAction action) {
             if (ok) {
                 ok = resolve_names(source, &function);
             }
-            if (ok && action == SHOW_TYPED) {
-                print_function(source, &function, true);
-            } else if (ok) {
+            if (ok) {
                 ok = process_ir(source, &function, action);
             }
             break;
