@@ -649,6 +649,7 @@ typedef struct {
     Token name;
     Token keyword;
     TypeKind type;
+    size_t initialiser;
 } Binding;
 
 typedef struct {
@@ -1270,6 +1271,7 @@ static void record_binding(Bindings *bindings, ActiveBindings *active,
     bindings->items[index] = (Binding){
         .name = statement->name,
         .keyword = statement->keyword,
+        .initialiser = statement->value_index,
         .type = type,
     };
     bindings->count++;
@@ -2347,6 +2349,7 @@ typedef enum {
 
 typedef enum {
     IR_UNSUPPORTED,
+    IR_UNAVAILABLE,
     IR_CONST,
     IR_LOAD,
     IR_STORE,
@@ -2391,6 +2394,7 @@ typedef struct {
 } IrInstruction;
 
 typedef struct {
+    const Binding *constant; // NULL when this program represents main.
     IrInstruction *instructions;
     size_t count;
     size_t capacity;
@@ -2693,12 +2697,19 @@ static bool verify_instructions(const IrProgram *program, const ControlFlow *flo
             }
         }
         if (type == TYPE_BOOL && op != IR_LOAD &&
-            op != IR_CONST && op != IR_NOT && op != IR_EQ && op != IR_NE) {
+            op != IR_CONST && op != IR_RETURN && op != IR_UNAVAILABLE &&
+            op != IR_NOT && op != IR_EQ && op != IR_NE) {
             fprintf(stderr, "IR error at instruction %zu: expected an integer type\n", pc);
             return false;
         }
 
         switch (instruction.opcode) {
+        case IR_UNAVAILABLE:
+            if (!program->constant) {
+                fputs("IR error: unavailable value in runtime program\n", stderr);
+                return false;
+            }
+            break;
         case IR_LOAD:
             break;
         case IR_CONST:
@@ -2750,8 +2761,8 @@ static bool verify_instructions(const IrProgram *program, const ControlFlow *flo
             break;
         }
         case IR_RETURN:
-            if (type != TYPE_I32) {
-                fputs("IR error: main must return i32\n", stderr);
+            if (type != (program->constant ? program->constant->type : TYPE_I32)) {
+                fputs("IR error: incorrect return type\n", stderr);
                 return false;
             }
             if (!verify_operand(flow, pc, instruction.operand, type)) return false;
@@ -2802,13 +2813,13 @@ static bool verify_ir(const IrProgram *program) {
 }
 
 static bool divide_values(const Source *source, IrInstruction instruction,
-                          Value left, Value right, Value *result) {
+                          const char *phase, Value left, Value right, Value *result) {
     Token op = instruction.token;
     TypeKind type = instruction.type;
     bool quotient = instruction.opcode == IR_DIV;
     if (right.bits == 0) {
-        fprintf(stderr, "%s:%zu:%zu: runtime error: zero divisor\n",
-                source->path, op.line, op.column);
+        fprintf(stderr, "%s:%zu:%zu: %s error: zero divisor\n",
+                source->path, op.line, op.column, phase);
         return false;
     }
 
@@ -2816,8 +2827,8 @@ static bool divide_values(const Source *source, IrInstruction instruction,
     if (is_signed_integer(type)) {
         // The minimum signed value divided by -1 cannot fit in its type.
         if (left.bits == sign_bit(type) && right.bits == value_mask(type)) {
-            fprintf(stderr, "%s:%zu:%zu: runtime error: %s quotient overflow\n",
-                    source->path, op.line, op.column, type_names[type]);
+            fprintf(stderr, "%s:%zu:%zu: %s error: %s quotient overflow\n",
+                    source->path, op.line, op.column, phase, type_names[type]);
             return false;
         }
         int64_t a = signed_value(left);
@@ -2831,13 +2842,13 @@ static bool divide_values(const Source *source, IrInstruction instruction,
 }
 
 static bool shift_value(const Source *source, IrInstruction instruction,
-                        Value value, uint64_t count, uint64_t *bits) {
+                        const char *phase, Value value, uint64_t count, uint64_t *bits) {
     unsigned width = value_width(value.type);
     if (count >= width) {
         Token op = instruction.token;
-        fprintf(stderr, "%s:%zu:%zu: runtime error: shift count %" PRIu64
+        fprintf(stderr, "%s:%zu:%zu: %s error: shift count %" PRIu64
                 " must be less than %u for %s\n",
-                source->path, op.line, op.column, count, width, type_names[value.type]);
+                source->path, op.line, op.column, phase, count, width, type_names[value.type]);
         return false;
     }
 
@@ -2878,8 +2889,16 @@ static bool compare_values(IrOpcode op, Value left, Value right) {
 
 static bool interpret_ir(const Source *source, const IrProgram *program,
                          Value values[], Value locals[], Value *result) {
+    const char *phase = program->constant ? "compile-time" : "runtime";
+    enum { CONST_INSTRUCTION_LIMIT = 1000000 };
+    size_t remaining = CONST_INSTRUCTION_LIMIT;
     size_t pc = 0;
     while (pc < program->count) {
+        if (program->constant && remaining == 0) {
+            fputs("compile-time error: instruction limit exceeded\n", stderr);
+            return false;
+        }
+        if (program->constant) remaining--;
         IrInstruction instruction = program->instructions[pc++];
         TypeKind type = instruction.type;
         uint64_t bits;
@@ -2925,7 +2944,7 @@ static bool interpret_ir(const Source *source, const IrProgram *program,
             break;
         case IR_SHL:
         case IR_SHR:
-            if (!shift_value(source, instruction, values[instruction.left],
+            if (!shift_value(source, instruction, phase, values[instruction.left],
                              values[instruction.right].bits, &bits)) {
                 return false;
             }
@@ -2954,11 +2973,15 @@ static bool interpret_ir(const Source *source, const IrProgram *program,
             break;
         case IR_DIV:
         case IR_REM:
-            if (!divide_values(source, instruction, values[instruction.left],
+            if (!divide_values(source, instruction, phase, values[instruction.left],
                                values[instruction.right], &values[instruction.result])) {
                 return false;
             }
             continue;
+        case IR_UNAVAILABLE:
+            fprintf(stderr, "%s:%zu:%zu: compile-time error: value unavailable during compilation\n",
+                    source->path, instruction.token.line, instruction.token.column);
+            return false;
         case IR_RETURN:
             *result = values[instruction.operand];
             return true;
@@ -3003,6 +3026,7 @@ typedef struct {
     const Function *function;
     IrProgram *program;
     Loop *loop;
+    const Value *constants;
     // Indexed by binding ID. A let names a result, a var names a slot.
     size_t *locations;
     bool terminated; // No path falls through the expression being lowered.
@@ -3152,6 +3176,16 @@ static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
     if (node->kind == EXPR_LEAF && node->token.kind == TOKEN_IDENTIFIER) {
         const Binding *binding = &lowering->function->bindings.items[node->binding_index];
         size_t location = lowering->locations[node->binding_index];
+        if (location == SIZE_MAX && lowering->constants[node->binding_index].type != TYPE_UNKNOWN) {
+            instruction.opcode = IR_CONST;
+            instruction.literal = lowering->constants[node->binding_index].bits;
+            return emit_result(lowering->program, instruction, result);
+        }
+        if (location == SIZE_MAX) {
+            // Only an executed read requires the value.
+            instruction.opcode = IR_UNAVAILABLE;
+            return emit_result(lowering->program, instruction, result);
+        }
         if (binding->keyword.kind == TOKEN_LET) {
             *result = location;
             return true;
@@ -3241,11 +3275,7 @@ static bool emit_store(IrProgram *program, size_t slot, size_t value, Token toke
 
 static bool lower_declaration(Lowering *lowering, const Statement *statement) {
     Token keyword = statement->keyword;
-    if (keyword.kind == TOKEN_CONST) {
-        fprintf(stderr, "%s:%zu:%zu: compile-time evaluation of 'const' is not implemented yet\n",
-                lowering->source->path, keyword.line, keyword.column);
-        return false;
-    }
+    if (keyword.kind == TOKEN_CONST) return true; // Already evaluated.
 
     size_t value;
     if (!lower_expression(lowering, statement->value_index, &value)) {
@@ -3271,6 +3301,12 @@ static bool lower_assignment(Lowering *lowering, const Statement *statement) {
     const Expression *target = &lowering->function->expressions.nodes[statement->target_index];
     size_t slot = lowering->locations[target->binding_index];
     Token op = statement->assignment_operator;
+    if (slot == SIZE_MAX) {
+        // A skipped assignment never touches external storage.
+        IrInstruction unavailable = {.opcode = IR_UNAVAILABLE, .type = target->type, .token = op};
+        size_t unused;
+        return emit_result(lowering->program, unavailable, &unused);
+    }
     size_t value;
 
     if (op.kind == TOKEN_ASSIGN) {
@@ -3302,7 +3338,8 @@ static bool lower_assignment(Lowering *lowering, const Statement *statement) {
 static bool emit_return(Lowering *lowering, size_t value) {
     IrInstruction ret = {
         .opcode = IR_RETURN,
-        .type = lowering->function->result_kind,
+        .type = lowering->program->constant ? lowering->program->constant->type
+                                           : lowering->function->result_kind,
         .operand = value
     };
     if (!emit_ir(lowering->program, ret)) {
@@ -3368,6 +3405,10 @@ static bool lower_block(Lowering *lowering, const Block *block, size_t *result) 
             if (!lower_while(lowering, statement)) return false;
             break;
         case STMT_BREAK: {
+            if (!lowering->loop) {
+                fputs("compile-time error: break cannot leave an initialiser\n", stderr);
+                return false;
+            }
             size_t jump = lowering->program->count;
             if (!emit_jump(lowering->program, lowering->loop->last_break)) return false;
             lowering->loop->last_break = jump;
@@ -3375,6 +3416,10 @@ static bool lower_block(Lowering *lowering, const Block *block, size_t *result) 
             return true;
         }
         case STMT_CONTINUE:
+            if (!lowering->loop) {
+                fputs("compile-time error: continue cannot leave an initialiser\n", stderr);
+                return false;
+            }
             lowering->terminated = true;
             return emit_jump(lowering->program, lowering->loop->condition);
         case STMT_CONDITIONAL:
@@ -3385,6 +3430,10 @@ static bool lower_block(Lowering *lowering, const Block *block, size_t *result) 
             // A final expression supplies a value to the enclosing expression.
             return lower_expression(lowering, statement->value_index, result);
         case STMT_RETURN:
+            if (lowering->program->constant) {
+                fputs("compile-time error: return cannot leave an initialiser\n", stderr);
+                return false;
+            }
             if (!lower_expression(lowering, statement->value_index, &value)) return false;
             if (lowering->terminated) return true;
             return emit_return(lowering, value);
@@ -3400,9 +3449,11 @@ static bool lower_block(Lowering *lowering, const Block *block, size_t *result) 
     return true;
 }
 
-static bool lower_function(const Source *source, const Function *function,
-                           IrProgram *program) {
-    Lowering lowering = {.source = source, .function = function, .program = program};
+static bool lower_program(const Source *source, const Function *function,
+                          const Value *constants, IrProgram *program) {
+    Lowering lowering = {
+        .source = source, .function = function, .program = program, .constants = constants
+    };
     size_t count = function->bindings.count;
     if (count > 0) {
         lowering.locations = calloc(count, sizeof *lowering.locations);
@@ -3414,8 +3465,16 @@ static bool lower_function(const Source *source, const Function *function,
             return false;
         }
     }
+    // A binding outside this unit has no local slot or SSA value here.
+    for (size_t i = 0; i < count; i++) lowering.locations[i] = SIZE_MAX;
+
     size_t result;
-    bool ok = lower_block(&lowering, &function->body, &result);
+    bool ok;
+    if (program->constant) {
+        ok = lower_expression(&lowering, program->constant->initialiser, &result);
+    } else {
+        ok = lower_block(&lowering, &function->body, &result);
+    }
     if (ok && !lowering.terminated) {
         // The checker guarantees a final value when main falls through.
         ok = emit_return(&lowering, result);
@@ -3463,6 +3522,7 @@ static void print_ir(const IrProgram *program) {
             if (instruction.type != TYPE_UNKNOWN) printf("(%%%zu)", instruction.operand);
             putchar('\n');
             break;
+        case IR_UNAVAILABLE:
         case IR_UNSUPPORTED:
             abort();
         case IR_LOAD:
@@ -3515,36 +3575,86 @@ static void print_ir(const IrProgram *program) {
     puts("}");
 }
 
-static bool process_ir(const Source *source, const Function *function, ParsedAction action) {
-    IrProgram program = {0};
-    bool ok = lower_function(source, function, &program);
-    if (ok) {
-        ok = verify_ir(&program);
-    }
+static bool execute_program(const Source *source, const IrProgram *program, Value *result) {
+    Value *values = calloc(program->value_count, sizeof *values);
+    Value *locals = NULL;
+    if (program->local_count > 0) locals = calloc(program->local_count, sizeof *locals);
 
-    if (ok && action == SHOW_IR) {
-        print_ir(&program);
-    } else if (ok) {
-        Value *values = calloc(program.value_count, sizeof *values);
-        Value *locals = NULL;
-        if (program.local_count > 0) {
-            locals = calloc(program.local_count, sizeof *locals);
+    bool ok = false;
+    if (!values || (program->local_count && !locals)) {
+        perror("calloc");
+    } else {
+        ok = interpret_ir(source, program, values, locals, result);
+    }
+    free(locals);
+    free(values);
+    return ok;
+}
+
+static bool evaluate_constants(const Source *source, const Function *function, Value *constants) {
+    // The checker records a binding after checking its initialiser.
+    for (size_t i = 0; i < function->bindings.count; i++) {
+        const Binding *binding = &function->bindings.items[i];
+        if (binding->keyword.kind == TOKEN_LET) {
+            // A literal already has a checked type and value. Keep it available
+            // to later initialisers without changing the code generated for let.
+            const Expression *value = &function->expressions.nodes[binding->initialiser];
+            if (value->kind == EXPR_LEAF && value->token.kind == TOKEN_INTEGER) {
+                constants[i] = make_value(binding->type, value->magnitude);
+            } else if (value->kind == EXPR_LEAF && value->type == TYPE_BOOL &&
+                       (value->token.kind == TOKEN_TRUE || value->token.kind == TOKEN_FALSE)) {
+                constants[i] = make_value(TYPE_BOOL, value->token.kind == TOKEN_TRUE);
+            }
+            continue;
         }
-        if (values == NULL || (program.local_count > 0 && locals == NULL)) {
+        if (binding->keyword.kind != TOKEN_CONST) continue;
+
+        IrProgram calculation = {.constant = binding};
+        bool ok = lower_program(source, function, constants, &calculation)
+               && verify_ir(&calculation)
+               && execute_program(source, &calculation, &constants[i]);
+        free(calculation.local_types);
+        free(calculation.instructions);
+        if (!ok) {
+            Token name = binding->name;
+            fprintf(stderr, "%s:%zu:%zu: note: while evaluating const '",
+                    source->path, name.line, name.column);
+            fwrite(&source->bytes[name.start], 1, name.length, stderr);
+            fputs("'\n", stderr);
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool process_ir(const Source *source, const Function *function, ParsedAction action) {
+    size_t count = function->bindings.count;
+    Value *constants = NULL;
+    if (count > 0) {
+        constants = calloc(count, sizeof *constants);
+        if (!constants) {
             perror("calloc");
-            ok = false;
-        } else {
+            return false;
+        }
+    }
+    bool ok = evaluate_constants(source, function, constants);
+    IrProgram program = {0};
+    if (ok && action == CHECK_PROGRAM) {
+        puts("check ok");
+    } else if (ok) {
+        ok = lower_program(source, function, constants, &program) && verify_ir(&program);
+        if (ok && action == SHOW_IR) {
+            print_ir(&program);
+        } else if (ok) {
             Value result;
-            ok = interpret_ir(source, &program, values, locals, &result);
+            ok = execute_program(source, &program, &result);
             if (ok) {
                 print_value(result);
                 putchar('\n');
             }
         }
-        free(locals);
-        free(values);
     }
-
+    free(constants);
     free(program.local_types);
     free(program.instructions);
     return ok;
@@ -3582,8 +3692,6 @@ static int process_function(const Source *source, ParsedAction action) {
             }
             if (ok && action == SHOW_TYPED) {
                 print_function(source, &function, true);
-            } else if (ok && action == CHECK_PROGRAM) {
-                puts("check ok");
             } else if (ok) {
                 ok = process_ir(source, &function, action);
             }
