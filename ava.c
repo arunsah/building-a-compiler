@@ -2346,7 +2346,10 @@ typedef enum {
 } ParsedAction;
 
 typedef enum {
+    IR_UNSUPPORTED,
     IR_CONST,
+    IR_LOAD,
+    IR_STORE,
     IR_NEG,
     IR_NOT,
     IR_CAST,
@@ -2375,6 +2378,7 @@ typedef struct {
     TypeKind type;
     size_t result;
     uint64_t literal;
+    size_t slot;
     size_t operand;
     size_t left;
     size_t right;
@@ -2386,6 +2390,8 @@ typedef struct {
     size_t count;
     size_t capacity;
     size_t value_count;
+    TypeKind *local_types;
+    size_t local_count;
 } IrProgram;
 
 typedef struct {
@@ -2471,7 +2477,7 @@ static bool verify_operand(size_t pc, size_t operand, size_t next_value,
     return true;
 }
 
-static bool verify_instructions(const IrProgram *program, TypeKind types[]) {
+static bool verify_instructions(const IrProgram *program, TypeKind types[], bool initialised[]) {
     // In this single block, results are numbered in definition order.
     size_t next_value = 0;
 
@@ -2483,12 +2489,32 @@ static bool verify_instructions(const IrProgram *program, TypeKind types[]) {
             return false;
         }
         IrOpcode op = instruction.opcode;
-        if (type == TYPE_BOOL && op != IR_CONST && op != IR_NOT && op != IR_EQ && op != IR_NE) {
+        if (op == IR_LOAD || op == IR_STORE) {
+            size_t slot = instruction.slot;
+            if (slot >= program->local_count || program->local_types[slot] != type) {
+                fprintf(stderr, "IR error at instruction %zu: invalid local.%zu or type\n", pc, slot);
+                return false;
+            }
+            if (op == IR_STORE) {
+                if (!verify_operand(pc, instruction.operand, next_value, types, type)) {
+                    return false;
+                }
+                initialised[slot] = true;
+                continue;
+            }
+            if (!initialised[slot]) {
+                fprintf(stderr, "IR error at instruction %zu: uninitialised local.%zu\n", pc, slot);
+                return false;
+            }
+        }
+        if (type == TYPE_BOOL && op != IR_LOAD && op != IR_CONST && op != IR_NOT && op != IR_EQ && op != IR_NE) {
             fprintf(stderr, "IR error at instruction %zu: expected an integer type\n", pc);
             return false;
         }
 
         switch (instruction.opcode) {
+        case IR_LOAD:
+            break;
         case IR_CONST:
             if (instruction.literal > value_mask(type)) {
                 fprintf(stderr, "IR error at instruction %zu: literal exceeds its width\n", pc);
@@ -2579,7 +2605,17 @@ static bool verify_ir(const IrProgram *program) {
         perror("calloc");
         return false;
     }
-    bool ok = verify_instructions(program, types);
+    bool *initialised = NULL;
+    if (program->local_count > 0) {
+        initialised = calloc(program->local_count, sizeof *initialised);
+        if (initialised == NULL) {
+            perror("calloc");
+            free(types);
+            return false;
+        }
+    }
+    bool ok = verify_instructions(program, types, initialised);
+    free(initialised);
     free(types);
     return ok;
 }
@@ -2660,12 +2696,18 @@ static bool compare_values(IrOpcode op, Value left, Value right) {
 }
 
 static bool interpret_ir(const Source *source, const IrProgram *program,
-                         Value values[], Value *result) {
+                         Value values[], Value locals[], Value *result) {
     for (size_t pc = 0; pc < program->count; pc++) {
         IrInstruction instruction = program->instructions[pc];
         TypeKind type = instruction.type;
         uint64_t bits;
         switch (instruction.opcode) {
+        case IR_LOAD:
+            values[instruction.result] = locals[instruction.slot];
+            continue;
+        case IR_STORE:
+            locals[instruction.slot] = values[instruction.operand];
+            continue;
         case IR_CONST:
             bits = instruction.literal;
             break;
@@ -2757,10 +2799,63 @@ static bool emit_ir(IrProgram *program, IrInstruction instruction) {
     return true;
 }
 
-static bool lower_expression(const Source *source, const Expressions *expressions,
-                             size_t index, IrProgram *program, size_t *result) {
+typedef struct {
+    const Source *source;
+    const Function *function;
+    IrProgram *program;
+    // Indexed by binding ID. A let names a result, a var names a slot.
+    size_t *locations;
+} Lowering;
+
+static IrOpcode binary_opcode(TokenKind kind) {
+    switch (kind) {
+    case TOKEN_PLUS: case TOKEN_PLUS_ASSIGN:               return IR_ADD;
+    case TOKEN_MINUS: case TOKEN_MINUS_ASSIGN:             return IR_SUB;
+    case TOKEN_STAR: case TOKEN_STAR_ASSIGN:               return IR_MUL;
+    case TOKEN_SLASH: case TOKEN_SLASH_ASSIGN:             return IR_DIV;
+    case TOKEN_PERCENT: case TOKEN_PERCENT_ASSIGN:         return IR_REM;
+    case TOKEN_BIT_AND: case TOKEN_BIT_AND_ASSIGN:         return IR_BIT_AND;
+    case TOKEN_BIT_OR: case TOKEN_BIT_OR_ASSIGN:           return IR_BIT_OR;
+    case TOKEN_BIT_XOR: case TOKEN_BIT_XOR_ASSIGN:         return IR_BIT_XOR;
+    case TOKEN_SHIFT_LEFT: case TOKEN_SHIFT_LEFT_ASSIGN:   return IR_SHL;
+    case TOKEN_SHIFT_RIGHT: case TOKEN_SHIFT_RIGHT_ASSIGN: return IR_SHR;
+    case TOKEN_EQUAL:                                      return IR_EQ;
+    case TOKEN_NOT_EQUAL:                                  return IR_NE;
+    case TOKEN_LESS:                                       return IR_LT;
+    case TOKEN_LESS_EQUAL:                                 return IR_LE;
+    case TOKEN_GREATER:                                    return IR_GT;
+    case TOKEN_GREATER_EQUAL:                              return IR_GE;
+    default: return IR_UNSUPPORTED;
+    }
+}
+
+static bool emit_result(IrProgram *program, IrInstruction instruction, size_t *result) {
+    instruction.result = program->value_count;
+    if (!emit_ir(program, instruction)) {
+        return false;
+    }
+    *result = instruction.result;
+    program->value_count++;
+    return true;
+}
+
+static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
+    const Source *source = lowering->source;
+    const Expressions *expressions = &lowering->function->expressions;
     const Expression *node = &expressions->nodes[index];
     IrInstruction instruction = {.type = node->type, .token = node->token};
+
+    if (node->kind == EXPR_LEAF && node->token.kind == TOKEN_IDENTIFIER) {
+        const Binding *binding = &lowering->function->bindings.items[node->binding_index];
+        size_t location = lowering->locations[node->binding_index];
+        if (binding->keyword.kind == TOKEN_LET) {
+            *result = location;
+            return true;
+        }
+        instruction.opcode = IR_LOAD;
+        instruction.slot = location;
+        return emit_result(lowering->program, instruction, result);
+    }
 
     if (node->kind == EXPR_LEAF && node->token.kind == TOKEN_INTEGER) {
         instruction.opcode = IR_CONST;
@@ -2777,11 +2872,11 @@ static bool lower_expression(const Source *source, const Expressions *expression
         } else {
             instruction.opcode = node->token.kind == TOKEN_NOT ? IR_NOT : IR_BIT_NOT;
         }
-        if (!lower_expression(source, expressions, node->operand, program, &instruction.operand)) {
+        if (!lower_expression(lowering, node->operand, &instruction.operand)) {
             return false;
         }
     } else if (node->kind == EXPR_UNARY && node->token.kind == TOKEN_PLUS) {
-        return lower_expression(source, expressions, node->operand, program, result);
+        return lower_expression(lowering, node->operand, result);
     } else if (node->kind == EXPR_UNARY && node->token.kind == TOKEN_MINUS) {
         const Expression *operand = &expressions->nodes[node->operand];
         // A signed minimum cannot stand alone as a positive literal.
@@ -2791,29 +2886,13 @@ static bool lower_expression(const Source *source, const Expressions *expression
             instruction.literal = operand->magnitude;
         } else {
             instruction.opcode = IR_NEG;
-            if (!lower_expression(source, expressions, node->operand, program, &instruction.operand)) {
+            if (!lower_expression(lowering, node->operand, &instruction.operand)) {
                 return false;
             }
         }
     } else if (node->kind == EXPR_BINARY) {
-        switch (node->token.kind) {
-        case TOKEN_PLUS:          instruction.opcode = IR_ADD;     break;
-        case TOKEN_MINUS:         instruction.opcode = IR_SUB;     break;
-        case TOKEN_STAR:          instruction.opcode = IR_MUL;     break;
-        case TOKEN_SLASH:         instruction.opcode = IR_DIV;     break;
-        case TOKEN_PERCENT:       instruction.opcode = IR_REM;     break;
-        case TOKEN_BIT_AND:       instruction.opcode = IR_BIT_AND; break;
-        case TOKEN_BIT_OR:        instruction.opcode = IR_BIT_OR;  break;
-        case TOKEN_BIT_XOR:       instruction.opcode = IR_BIT_XOR; break;
-        case TOKEN_SHIFT_LEFT:    instruction.opcode = IR_SHL;     break;
-        case TOKEN_SHIFT_RIGHT:   instruction.opcode = IR_SHR;     break;
-        case TOKEN_EQUAL:         instruction.opcode = IR_EQ;      break;
-        case TOKEN_NOT_EQUAL:     instruction.opcode = IR_NE;      break;
-        case TOKEN_LESS:          instruction.opcode = IR_LT;      break;
-        case TOKEN_LESS_EQUAL:    instruction.opcode = IR_LE;      break;
-        case TOKEN_GREATER:       instruction.opcode = IR_GT;      break;
-        case TOKEN_GREATER_EQUAL: instruction.opcode = IR_GE;      break;
-        default:
+        instruction.opcode = binary_opcode(node->token.kind);
+        if (instruction.opcode == IR_UNSUPPORTED) {
             fprintf(stderr, "%s:%zu:%zu: operator not supported by IR generation yet\n",
                     source->path, node->token.line, node->token.column);
             return false;
@@ -2823,10 +2902,10 @@ static bool lower_expression(const Source *source, const Expressions *expression
         if (is_comparison(instruction.opcode)) {
             instruction.type = expressions->nodes[node->left].type;
         }
-        if (!lower_expression(source, expressions, node->left, program, &instruction.left)) {
+        if (!lower_expression(lowering, node->left, &instruction.left)) {
             return false;
         }
-        if (!lower_expression(source, expressions, node->right, program, &instruction.right)) {
+        if (!lower_expression(lowering, node->right, &instruction.right)) {
             return false;
         }
     } else {
@@ -2835,48 +2914,127 @@ static bool lower_expression(const Source *source, const Expressions *expression
         return false;
     }
 
-    instruction.result = program->value_count;
-    if (!emit_ir(program, instruction)) {
+    return emit_result(lowering->program, instruction, result);
+}
+
+static bool emit_store(IrProgram *program, size_t slot, size_t value, Token token) {
+    IrInstruction store = {
+        .opcode = IR_STORE,
+        .type = program->local_types[slot],
+        .slot = slot,
+        .operand = value,
+        .token = token
+    };
+    return emit_ir(program, store);
+}
+
+static bool lower_declaration(Lowering *lowering, const Statement *statement) {
+    Token keyword = statement->keyword;
+    if (keyword.kind == TOKEN_CONST) {
+        fprintf(stderr, "%s:%zu:%zu: compile-time evaluation of 'const' is not implemented yet\n",
+                lowering->source->path, keyword.line, keyword.column);
         return false;
     }
-    *result = instruction.result;
-    program->value_count++;
-    return true;
+
+    size_t value;
+    if (!lower_expression(lowering, statement->value_index, &value)) {
+        return false;
+    }
+
+    size_t binding = statement->binding_index;
+    if (keyword.kind == TOKEN_LET) {
+        lowering->locations[binding] = value;
+        return true;
+    }
+
+    IrProgram *program = lowering->program;
+    size_t slot = program->local_count;
+    program->local_count++;
+    program->local_types[slot] = lowering->function->bindings.items[binding].type;
+    lowering->locations[binding] = slot;
+    return emit_store(program, slot, value, keyword);
+}
+
+static bool lower_assignment(Lowering *lowering, const Statement *statement) {
+    const Expression *target = &lowering->function->expressions.nodes[statement->target_index];
+    size_t slot = lowering->locations[target->binding_index];
+    Token op = statement->assignment_operator;
+    size_t value;
+
+    if (op.kind == TOKEN_ASSIGN) {
+        if (!lower_expression(lowering, statement->value_index, &value)) {
+            return false;
+        }
+    } else {
+        // Read the old value before evaluating the right operand.
+        IrInstruction operation = {
+            .opcode = binary_opcode(op.kind),
+            .type = target->type,
+            .token = op
+        };
+        if (!lower_expression(lowering, statement->target_index, &operation.left)) {
+            return false;
+        }
+        if (!lower_expression(lowering, statement->value_index, &operation.right)) {
+            return false;
+        }
+        if (!emit_result(lowering->program, operation, &value)) {
+            return false;
+        }
+    }
+    return emit_store(lowering->program, slot, value, op);
+}
+
+static bool lower_body(Lowering *lowering, const Block *body) {
+    for (size_t i = 0; i < body->count; i++) {
+        const Statement *statement = &body->statements[i];
+        size_t result;
+        switch (statement->kind) {
+        case STMT_DECLARATION:
+            if (!lower_declaration(lowering, statement)) return false;
+            break;
+        case STMT_ASSIGNMENT:
+            if (!lower_assignment(lowering, statement)) return false;
+            break;
+        case STMT_DISCARD:
+            if (!lower_expression(lowering, statement->value_index, &result)) return false;
+            break;
+        case STMT_RETURN:
+        case STMT_RESULT: {
+            if (!lower_expression(lowering, statement->value_index, &result)) return false;
+            IrInstruction ret = {
+                .opcode = IR_RETURN,
+                .type = lowering->function->result_kind,
+                .operand = result
+            };
+            return emit_ir(lowering->program, ret);
+        }
+        default:
+            fprintf(stderr, "%s:%zu:%zu: statement not supported by IR generation yet\n",
+                    lowering->source->path, statement->keyword.line, statement->keyword.column);
+            return false;
+        }
+    }
+    return false;
 }
 
 static bool lower_function(const Source *source, const Function *function,
                            IrProgram *program) {
-    const Block *body = &function->body;
-    size_t index = 0;
-    while (index < body->count && body->statements[index].kind == STMT_DISCARD) {
-        size_t unused;
-        if (!lower_expression(source, &function->expressions,
-                              body->statements[index].value_index, program, &unused)) {
+    Lowering lowering = {.source = source, .function = function, .program = program};
+    size_t count = function->bindings.count;
+    if (count > 0) {
+        lowering.locations = calloc(count, sizeof *lowering.locations);
+        // At most one slot per binding.
+        program->local_types = calloc(count, sizeof *program->local_types);
+        if (lowering.locations == NULL || program->local_types == NULL) {
+            perror("calloc");
+            free(lowering.locations);
             return false;
         }
-        index++;
     }
-
-    if (index == body->count || index + 1 != body->count ||
-        (body->statements[index].kind != STMT_RETURN && body->statements[index].kind != STMT_RESULT)) {
-        fprintf(stderr, "%s: IR generation currently requires a final return or result expression\n",
-                source->path);
-        return false;
-    }
-
-    const Statement *statement = &body->statements[index];
-    size_t result;
-    if (!lower_expression(source, &function->expressions, statement->value_index,
-                          program, &result)) {
-        return false;
-    }
-
-    IrInstruction ret = {
-        .opcode = IR_RETURN,
-        .type = function->result_kind,
-        .operand = result
-    };
-    return emit_ir(program, ret);
+    bool ok = lower_body(&lowering, &function->body);
+    free(lowering.locations);
+    return ok;
 }
 
 static void print_ir(const IrProgram *program) {
@@ -2896,11 +3054,22 @@ static void print_ir(const IrProgram *program) {
         [IR_GE] = "ge",
     };
     puts("fn main() -> i32 {");
+    for (size_t i = 0; i < program->local_count; i++) {
+        printf("    local.%zu: %s\n", i, type_names[program->local_types[i]]);
+    }
     puts("entry:");
     for (size_t i = 0; i < program->count; i++) {
         IrInstruction instruction = program->instructions[i];
         const char *type = type_names[instruction.type];
         switch (instruction.opcode) {
+        case IR_UNSUPPORTED:
+            abort();
+        case IR_LOAD:
+            printf("    %%%zu = load.%s local.%zu\n", instruction.result, type, instruction.slot);
+            break;
+        case IR_STORE:
+            printf("    store.%s local.%zu, %%%zu\n", type, instruction.slot, instruction.operand);
+            break;
         case IR_CONST:
             printf("    %%%zu = const.%s ", instruction.result, type);
             print_value(make_value(instruction.type, instruction.literal));
@@ -2956,20 +3125,26 @@ static bool process_ir(const Source *source, const Function *function, ParsedAct
         print_ir(&program);
     } else if (ok) {
         Value *values = calloc(program.value_count, sizeof *values);
-        if (values == NULL) {
+        Value *locals = NULL;
+        if (program.local_count > 0) {
+            locals = calloc(program.local_count, sizeof *locals);
+        }
+        if (values == NULL || (program.local_count > 0 && locals == NULL)) {
             perror("calloc");
             ok = false;
         } else {
             Value result;
-            ok = interpret_ir(source, &program, values, &result);
+            ok = interpret_ir(source, &program, values, locals, &result);
             if (ok) {
                 print_value(result);
                 putchar('\n');
             }
-            free(values);
         }
+        free(locals);
+        free(values);
     }
 
+    free(program.local_types);
     free(program.instructions);
     return ok;
 }
