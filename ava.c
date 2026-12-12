@@ -1316,7 +1316,13 @@ static bool resolve_name(const Source *source, const Bindings *bindings,
     Token name = node->token;
     if (find_binding(source, bindings, active, name, &node->binding_index)) {
         node->type = bindings->items[node->binding_index].type;
-        return true;
+        if (node->type != TYPE_UNKNOWN) return true;
+
+        fprintf(stderr, "%s:%zu:%zu: error: cannot infer the type of '",
+                source->path, name.line, name.column);
+        fwrite(&source->bytes[name.start], 1, name.length, stderr);
+        fputs("' because its initialiser always exits\n", stderr);
+        return false;
     }
 
     fprintf(stderr, "%s:%zu:%zu: error: unknown name '",
@@ -3380,20 +3386,23 @@ static bool lower_assignment(Lowering *lowering, const Statement *statement) {
     const Expression *target = &lowering->function->expressions.nodes[statement->target_index];
     size_t slot = lowering->locations[target->binding_index];
     Token op = statement->assignment_operator;
+    size_t value;
+
+    // Plain assignment evaluates the right side before touching the slot.
+    // It may even leave the block without performing a store.
+    if (op.kind == TOKEN_ASSIGN) {
+        if (!lower_expression(lowering, statement->value_index, &value)) return false;
+        if (lowering->terminated) return true;
+    }
+
     if (slot == SIZE_MAX) {
         // A skipped assignment never touches external storage.
         IrInstruction unavailable = {.opcode = IR_UNAVAILABLE, .type = target->type, .token = op};
         size_t unused;
         return emit_result(lowering->program, unavailable, &unused);
     }
-    size_t value;
 
-    if (op.kind == TOKEN_ASSIGN) {
-        if (!lower_expression(lowering, statement->value_index, &value)) {
-            return false;
-        }
-        if (lowering->terminated) return true;
-    } else {
+    if (op.kind != TOKEN_ASSIGN) {
         // Read the old value before evaluating the right operand.
         IrInstruction operation = {
             .opcode = binary_opcode(op.kind),
