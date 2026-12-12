@@ -649,7 +649,7 @@ typedef struct {
     Token name;
     Token keyword;
     TypeKind type;
-    size_t initialiser;
+    size_t initialiser_index;
 } Binding;
 
 typedef struct {
@@ -661,6 +661,7 @@ typedef struct {
     size_t *indices;
     size_t count;
     size_t loop_depth;
+    const Statement *constant;
 } ActiveBindings;
 
 typedef struct {
@@ -1271,7 +1272,7 @@ static void record_binding(Bindings *bindings, ActiveBindings *active,
     bindings->items[index] = (Binding){
         .name = statement->name,
         .keyword = statement->keyword,
-        .initialiser = statement->value_index,
+        .initialiser_index = statement->value_index,
         .type = type,
     };
     bindings->count++;
@@ -1991,6 +1992,29 @@ static bool visit_expected_expression(const Source *source, Function *function,
     return true;
 }
 
+static void note_constant(const Source *source, Token name) {
+    fprintf(stderr, "%s:%zu:%zu: note: while evaluating const '",
+            source->path, name.line, name.column);
+    fwrite(&source->bytes[name.start], 1, name.length, stderr);
+    fputs("'\n", stderr);
+}
+
+static bool check_initialiser(const Source *source, Function *function, ActiveBindings *active,
+                              const Statement *statement, TypeKind expected) {
+    // Names remain visible, but a required calculation starts with no enclosing loops.
+    const Statement *outer = active->constant;
+    size_t depth = active->loop_depth;
+    if (statement->keyword.kind == TOKEN_CONST) {
+        active->constant = statement;
+        active->loop_depth = 0;
+    }
+    bool ok = visit_expected_expression(source, function, active, statement->value_index,
+                                        expected, "the initialiser");
+    active->constant = outer;
+    active->loop_depth = depth;
+    return ok;
+}
+
 static bool visit_block(const Source *source, Function *function,
                         ActiveBindings *active, Block *block) {
     size_t saved_count = active->count;
@@ -1998,6 +2022,17 @@ static bool visit_block(const Source *source, Function *function,
 
     for (size_t i = 0; i < block->count && ok; i++) {
         Statement *statement = &block->statements[i];
+        bool loop_exit = statement->kind == STMT_BREAK || statement->kind == STMT_CONTINUE;
+        if (active->constant && (statement->kind == STMT_RETURN ||
+                                 (loop_exit && active->loop_depth == 0))) {
+            Token at = statement->keyword;
+            fprintf(stderr, "%s:%zu:%zu: compile-time error: ", source->path, at.line, at.column);
+            fwrite(&source->bytes[at.start], 1, at.length, stderr);
+            fputs(" cannot leave an initialiser\n", stderr);
+            note_constant(source, active->constant->name);
+            ok = false;
+            break;
+        }
         switch (statement->kind) {
         case STMT_DECLARATION: {
             ok = check_declaration_name(source, &function->bindings, active,
@@ -2020,8 +2055,7 @@ static bool visit_block(const Source *source, Function *function,
                 }
             }
 
-            ok = visit_expected_expression(source, function, active, statement->value_index,
-                                           expected, "the initialiser");
+            ok = check_initialiser(source, function, active, statement, expected);
             if (ok) {
                 TypeKind binding_type = expected;
                 if (binding_type == TYPE_UNKNOWN) {
@@ -2906,7 +2940,9 @@ static bool interpret_ir(const Source *source, const IrProgram *program,
     while (pc < program->count) {
         if (program->initialiser && remaining == 0) {
             if (!phase) return false;
-            fputs("compile-time error: instruction limit exceeded\n", stderr);
+            Token at = program->initialiser->keyword;
+            fprintf(stderr, "%s:%zu:%zu: compile-time error: instruction limit exceeded (%d)\n",
+                    source->path, at.line, at.column, CONST_INSTRUCTION_LIMIT);
             return false;
         }
         if (program->initialiser) remaining--;
@@ -2989,11 +3025,19 @@ static bool interpret_ir(const Source *source, const IrProgram *program,
                 return false;
             }
             continue;
-        case IR_UNAVAILABLE:
+        case IR_UNAVAILABLE: {
             if (!phase) return false;
-            fprintf(stderr, "%s:%zu:%zu: compile-time error: value unavailable during compilation\n",
-                    source->path, instruction.token.line, instruction.token.column);
+            Token at = instruction.token;
+            fprintf(stderr, "%s:%zu:%zu: compile-time error: ", source->path, at.line, at.column);
+            if (is_assignment_operator(at.kind)) {
+                fputs("external storage is unavailable for assignment\n", stderr);
+            } else {
+                fputs("value of '", stderr);
+                fwrite(&source->bytes[at.start], 1, at.length, stderr);
+                fputs("' is unavailable during compilation\n", stderr);
+            }
             return false;
+        }
         case IR_RETURN:
             *result = values[instruction.operand];
             return true;
@@ -3436,11 +3480,7 @@ static bool lower_block(Lowering *lowering, const Block *block, size_t *result) 
             if (!lower_while(lowering, statement)) return false;
             break;
         case STMT_BREAK: {
-            if (!lowering->loop) {
-                if (probing_let(lowering->program)) return probe_exit(lowering, statement->keyword);
-                fputs("compile-time error: break cannot leave an initialiser\n", stderr);
-                return false;
-            }
+            if (!lowering->loop) return probe_exit(lowering, statement->keyword);
             size_t jump = lowering->program->count;
             if (!emit_jump(lowering->program, lowering->loop->last_break)) return false;
             lowering->loop->last_break = jump;
@@ -3448,11 +3488,7 @@ static bool lower_block(Lowering *lowering, const Block *block, size_t *result) 
             return true;
         }
         case STMT_CONTINUE:
-            if (!lowering->loop) {
-                if (probing_let(lowering->program)) return probe_exit(lowering, statement->keyword);
-                fputs("compile-time error: continue cannot leave an initialiser\n", stderr);
-                return false;
-            }
+            if (!lowering->loop) return probe_exit(lowering, statement->keyword);
             lowering->terminated = true;
             return emit_jump(lowering->program, lowering->loop->condition);
         case STMT_CONDITIONAL:
@@ -3463,11 +3499,7 @@ static bool lower_block(Lowering *lowering, const Block *block, size_t *result) 
             // A final expression supplies a value to the enclosing expression.
             return lower_expression(lowering, statement->value_index, result);
         case STMT_RETURN:
-            if (lowering->program->initialiser) {
-                if (probing_let(lowering->program)) return probe_exit(lowering, statement->keyword);
-                fputs("compile-time error: return cannot leave an initialiser\n", stderr);
-                return false;
-            }
+            if (lowering->program->initialiser) return probe_exit(lowering, statement->keyword);
             if (!lower_expression(lowering, statement->value_index, &value)) return false;
             if (lowering->terminated) return true;
             return emit_return(lowering, value);
@@ -3505,7 +3537,7 @@ static bool lower_program(const Source *source, const Function *function,
     size_t result;
     bool ok;
     if (program->initialiser) {
-        ok = lower_expression(&lowering, program->initialiser->initialiser, &result);
+        ok = lower_expression(&lowering, program->initialiser->initialiser_index, &result);
     } else {
         ok = lower_block(&lowering, &function->body, &result);
     }
@@ -3649,11 +3681,7 @@ static bool evaluate_constants(const Source *source, const Function *function, V
         free(calculation.instructions);
         if (!ok) {
             if (probing_let(&calculation)) return false;
-            Token name = binding->name;
-            fprintf(stderr, "%s:%zu:%zu: note: while evaluating const '",
-                    source->path, name.line, name.column);
-            fwrite(&source->bytes[name.start], 1, name.length, stderr);
-            fputs("'\n", stderr);
+            note_constant(source, binding->name);
             return false;
         }
     }
