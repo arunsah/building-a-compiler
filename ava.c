@@ -2407,6 +2407,7 @@ typedef enum {
     SHOW_BYTES,
     EMIT_BIN,
     EMIT_OBJ,
+    BUILD_PROGRAM,
     RUN_PROGRAM
 } ParsedAction;
 
@@ -5339,6 +5340,7 @@ static bool build_section_names(ElfTables *tables) {
 enum {
     STB_LOCAL = 0,
     STB_GLOBAL = 1,
+    STT_NOTYPE = 0,
     STT_FUNC = 2,
     STT_SECTION = 3
 };
@@ -5434,6 +5436,8 @@ enum {
     SHT_SYMTAB = 2,
     SHT_STRTAB = 3,
     SHT_RELA = 4,
+    SHT_NOBITS = 8,
+    SHT_REL = 9,
 
     SHF_ALLOC = 0x2,
     SHF_EXECINSTR = 0x4,
@@ -5500,6 +5504,18 @@ static bool append_section(ByteBuffer *out, ElfSectionHeader *section,
     return true;
 }
 
+static bool install_elf_header(ByteBuffer *out, const ElfHeader *header) {
+    ByteBuffer bytes = {0};
+    bool ok = write_elf_header(&bytes, header);
+    if (ok && bytes.count == ELF_HEADER_SIZE) {
+        memcpy(out->bytes, bytes.bytes, ELF_HEADER_SIZE);
+    } else {
+        ok = false;
+    }
+    free(bytes.bytes);
+    return ok;
+}
+
 static bool finish_elf_header(ByteBuffer *out, size_t section_offset) {
     ElfHeader header = {
         .ident = {0x7f, 'E', 'L', 'F', ELFCLASS64, ELFDATA2LSB, EV_CURRENT},
@@ -5513,15 +5529,7 @@ static bool finish_elf_header(ByteBuffer *out, size_t section_offset) {
         .section_names = SECTION_SHSTRTAB,
     };
 
-    ByteBuffer bytes = {0};
-    bool ok = write_elf_header(&bytes, &header);
-    if (ok && bytes.count == ELF_HEADER_SIZE) {
-        memcpy(out->bytes, bytes.bytes, ELF_HEADER_SIZE);
-    } else {
-        ok = false;
-    }
-    free(bytes.bytes);
-    return ok;
+    return install_elf_header(out, &header);
 }
 
 static bool layout_object(const EncodedProgram *encoded, ElfTables *tables,
@@ -5568,6 +5576,588 @@ static bool make_elf_object(const MachineProgram *program,
     return ok;
 }
 
+static uint16_t read_u16_le(const unsigned char *p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static uint32_t read_u32_le(const unsigned char *p) {
+    uint32_t low = read_u16_le(p);
+    uint32_t high = read_u16_le(p + 2);
+    return low | (high << 16);
+}
+
+static uint64_t read_u64_le(const unsigned char *p) {
+    uint64_t low = read_u32_le(p);
+    uint64_t high = read_u32_le(p + 4);
+    return low | (high << 32);
+}
+
+static bool file_contains(const Source *file, uint64_t offset, uint64_t size) {
+    if (offset > file->length) return false;
+    return size <= file->length - offset;
+}
+
+static bool object_error(const Source *file, const char *message) {
+    fprintf(stderr, "%s: %s\n", file->path, message);
+    return false;
+}
+
+static bool read_object_header(const Source *file, ElfHeader *header) {
+    const unsigned char magic[] = {0x7f, 'E', 'L', 'F'};
+    const unsigned char *p = file->bytes;
+
+    if (file->length < sizeof magic || memcmp(p, magic, sizeof magic) != 0) {
+        return object_error(file, "expected an ELF file");
+    }
+    if (file->length < ELF_HEADER_SIZE) {
+        return object_error(file, "truncated ELF header");
+    }
+
+    memcpy(header->ident, p, ELF_IDENT_SIZE);
+    if (p[4] != ELFCLASS64 || p[5] != ELFDATA2LSB || p[6] != EV_CURRENT) {
+        return object_error(file, "expected a little-endian ELF64 file of version 1");
+    }
+
+    header->type               = read_u16_le(p + 16);
+    header->machine            = read_u16_le(p + 18);
+    header->version            = read_u32_le(p + 20);
+    header->entry              = read_u64_le(p + 24);
+    header->program_offset     = read_u64_le(p + 32);
+    header->section_offset     = read_u64_le(p + 40);
+    header->flags              = read_u32_le(p + 48);
+    header->header_size        = read_u16_le(p + 52);
+    header->program_entry_size = read_u16_le(p + 54);
+    header->program_count      = read_u16_le(p + 56);
+    header->section_entry_size = read_u16_le(p + 58);
+    header->section_count      = read_u16_le(p + 60);
+    header->section_names      = read_u16_le(p + 62);
+
+    if (header->type != ET_REL || header->machine != EM_X86_64) {
+        return object_error(file, "expected a relocatable x86-64 object");
+    }
+    if (header->version != EV_CURRENT || header->header_size != ELF_HEADER_SIZE) {
+        return object_error(file, "unsupported ELF header");
+    }
+    if (header->section_entry_size != ELF_SECTION_HEADER_SIZE ||
+        header->section_count == 0 || header->section_offset < ELF_HEADER_SIZE) {
+        return object_error(file, "missing or unsupported section table");
+    }
+    if (header->section_names == 0 || header->section_names >= header->section_count) {
+        return object_error(file, "invalid or unsupported section name table index");
+    }
+
+    uint64_t table_size = (uint64_t)header->section_count * ELF_SECTION_HEADER_SIZE;
+    if (!file_contains(file, header->section_offset, table_size)) {
+        return object_error(file, "section table extends beyond the file");
+    }
+    return true;
+}
+
+static bool read_section(const Source *file, const ElfHeader *header,
+                         uint32_t index, ElfSectionHeader *section) {
+    if (index == 0 || index >= header->section_count) {
+        return object_error(file, "invalid section index");
+    }
+
+    uint64_t offset = header->section_offset + index * ELF_SECTION_HEADER_SIZE;
+    const unsigned char *p = file->bytes + offset;
+
+    section->name       = read_u32_le(p);
+    section->type       = read_u32_le(p + 4);
+    section->flags      = read_u64_le(p + 8);
+    section->address    = read_u64_le(p + 16);
+    section->offset     = read_u64_le(p + 24);
+    section->size       = read_u64_le(p + 32);
+    section->link       = read_u32_le(p + 40);
+    section->info       = read_u32_le(p + 44);
+    section->alignment  = read_u64_le(p + 48);
+    section->entry_size = read_u64_le(p + 56);
+
+    if (section->type != SHT_NOBITS &&
+        !file_contains(file, section->offset, section->size)) {
+        return object_error(file, "section extends beyond the file");
+    }
+    return true;
+}
+
+static const char *table_string(const Source *file, const ElfSectionHeader *table,
+                                uint32_t offset) {
+    if (table->type != SHT_STRTAB || offset >= table->size) return NULL;
+
+    const char *name = (const char *)&file->bytes[table->offset + offset];
+    size_t remaining = table->size - offset;
+    if (!memchr(name, '\0', remaining)) return NULL;
+    return name;
+}
+
+typedef struct {
+    const Source *file;
+    ElfSectionHeader text;
+    ElfSectionHeader rodata;
+    ElfSectionHeader symbols;
+    ElfSectionHeader strings;
+    ElfSectionHeader relocations;
+    uint32_t text_index;
+    uint32_t rodata_index;
+    uint64_t entry_offset;
+} LinkObject;
+
+static bool read_sections(const Source *file, const ElfHeader *header,
+                          LinkObject *object) {
+    ElfSectionHeader names;
+    if (!read_section(file, header, header->section_names, &names)) return false;
+    if (names.type != SHT_STRTAB) return object_error(file, "expected section names");
+
+    uint32_t symbol_index = 0;
+    for (uint32_t i = 1; i < header->section_count; i++) {
+        ElfSectionHeader section;
+        if (!read_section(file, header, i, &section)) return false;
+        const char *name = table_string(file, &names, section.name);
+        if (!name) return object_error(file, "invalid section name");
+
+        if (string_equals(name, ".text")) {
+            if (object->text_index || section.type != SHT_PROGBITS ||
+                section.flags != (SHF_ALLOC | SHF_EXECINSTR)) {
+                return object_error(file, "duplicate or unsupported .text");
+            }
+            object->text = section;
+            object->text_index = i;
+        } else if (string_equals(name, ".rodata")) {
+            if (object->rodata_index || section.type != SHT_PROGBITS ||
+                section.flags != SHF_ALLOC) {
+                return object_error(file, "duplicate or unsupported .rodata");
+            }
+            object->rodata = section;
+            object->rodata_index = i;
+        } else if (string_equals(name, ".symtab")) {
+            if (symbol_index || section.type != SHT_SYMTAB || section.flags ||
+                section.entry_size != ELF_SYMBOL_SIZE || section.size < ELF_SYMBOL_SIZE ||
+                section.size % ELF_SYMBOL_SIZE != 0) {
+                return object_error(file, "duplicate or unsupported .symtab");
+            }
+            object->symbols = section;
+            symbol_index = i;
+        } else if (string_equals(name, ".rela.text")) {
+            if (object->relocations.type || section.type != SHT_RELA ||
+                (section.flags != 0 && section.flags != SHF_INFO_LINK) ||
+                section.entry_size != ELF_RELA_SIZE || section.size % ELF_RELA_SIZE != 0) {
+                return object_error(file, "duplicate or unsupported .rela.text");
+            }
+            object->relocations = section;
+        } else if (section.type == SHT_RELA || section.type == SHT_REL ||
+                   section.type == SHT_SYMTAB) {
+            return object_error(file, "unsupported additional table");
+        } else if (string_equals(name, ".note.GNU-stack") &&
+                   (section.flags & SHF_EXECINSTR)) {
+            return object_error(file, "executable stack requested");
+        } else if ((section.flags & SHF_ALLOC) && section.size != 0) {
+            return object_error(file, "unsupported allocated section");
+        }
+    }
+
+    if (!object->text_index || !symbol_index) {
+        return object_error(file, "expected .text and .symtab");
+    }
+    ElfSectionHeader rel = object->relocations;
+    if (rel.type && (rel.link != symbol_index || rel.info != object->text_index)) {
+        return object_error(file, "invalid .rela.text links");
+    }
+
+    if (!read_section(file, header, object->symbols.link, &object->strings)) return false;
+    if (object->strings.type != SHT_STRTAB) {
+        return object_error(file, "expected symbol names");
+    }
+    return true;
+}
+
+static ElfSymbol read_symbol(const LinkObject *object, uint64_t index) {
+    uint64_t offset = object->symbols.offset + index * ELF_SYMBOL_SIZE;
+    const unsigned char *p = object->file->bytes + offset;
+    return (ElfSymbol){
+        .name = read_u32_le(p),
+        .info = p[4],
+        .other = p[5],
+        .section = read_u16_le(p + 6),
+        .value = read_u64_le(p + 8),
+        .size = read_u64_le(p + 16)
+    };
+}
+
+static bool find_entry(LinkObject *object) {
+    const Source *file = object->file;
+    uint64_t count = object->symbols.size / ELF_SYMBOL_SIZE;
+    bool found = false;
+
+    for (uint64_t i = 1; i < count; i++) {
+        ElfSymbol symbol = read_symbol(object, i);
+        const char *name = table_string(file, &object->strings, symbol.name);
+        if (!name) return object_error(file, "invalid symbol name");
+        if (symbol.section == 0) return object_error(file, "undefined symbol");
+        if (!string_equals(name, "_start")) continue;
+
+        bool function = symbol.info == symbol_info(STB_GLOBAL, STT_FUNC);
+        bool label = symbol.info == symbol_info(STB_GLOBAL, STT_NOTYPE);
+        if (found || (!function && !label) || symbol.section != object->text_index ||
+            symbol.value >= object->text.size) {
+            return object_error(file, "duplicate or invalid _start");
+        }
+        object->entry_offset = symbol.value;
+        found = true;
+    }
+
+    if (!found) return object_error(file, "missing _start");
+    return true;
+}
+
+static bool read_link_object(const Source *file, LinkObject *object) {
+    *object = (LinkObject){.file = file};
+    ElfHeader header;
+    return read_object_header(file, &header)
+        && read_sections(file, &header, object)
+        && find_entry(object);
+}
+
+enum {
+    ELF_PROGRAM_HEADER_SIZE = 56,
+    PROGRAM_HEADER_COUNT = 3,
+    X64_PAGE_SIZE = 4096,
+    IMAGE_BASE = 0x400000
+};
+
+typedef struct {
+    uint64_t rodata_offset;
+    uint64_t rodata_address;
+    uint64_t read_only_size;
+    uint64_t text_offset;
+    uint64_t text_address;
+    uint64_t entry_address;
+    uint64_t code_end;
+} ExecutableLayout;
+
+static bool align_offset(uint64_t offset, uint64_t alignment, uint64_t *result) {
+    if (alignment == 0) alignment = 1;
+    if (X64_PAGE_SIZE % alignment != 0) return false;
+
+    uint64_t remainder = offset % alignment;
+    uint64_t padding = 0;
+    if (remainder != 0) padding = alignment - remainder;
+
+    if (padding > UINT64_MAX - offset) return false;
+    *result = offset + padding;
+    return true;
+}
+
+static bool plan_executable(const LinkObject *object, ExecutableLayout *layout) {
+    const Source *file = object->file;
+    uint64_t headers = ELF_HEADER_SIZE + PROGRAM_HEADER_COUNT * ELF_PROGRAM_HEADER_SIZE;
+
+    if (!align_offset(headers, object->rodata.alignment, &layout->rodata_offset)) {
+        return object_error(file, "unsupported .rodata alignment");
+    }
+    if (object->rodata.size > UINT64_MAX - layout->rodata_offset) {
+        return object_error(file, "read-only segment too large");
+    }
+    layout->read_only_size = layout->rodata_offset + object->rodata.size;
+
+    uint64_t alignment = object->text.alignment;
+    if (alignment != 0 && X64_PAGE_SIZE % alignment != 0) {
+        return object_error(file, "unsupported .text alignment");
+    }
+    if (!align_offset(layout->read_only_size, X64_PAGE_SIZE, &layout->text_offset)) {
+        return object_error(file, "cannot align code segment");
+    }
+    if (object->text.size > UINT64_MAX - layout->text_offset) {
+        return object_error(file, "code segment too large");
+    }
+    layout->code_end = layout->text_offset + object->text.size;
+
+    if (layout->code_end > SIZE_MAX || layout->code_end > UINT64_MAX - IMAGE_BASE) {
+        return object_error(file, "executable too large");
+    }
+    layout->rodata_address = IMAGE_BASE + layout->rodata_offset;
+    layout->text_address = IMAGE_BASE + layout->text_offset;
+    layout->entry_address = layout->text_address + object->entry_offset;
+    return true;
+}
+
+enum {
+    ET_EXEC = 2,
+    PT_LOAD = 1,
+    PT_GNU_STACK = 0x6474e551,
+    PF_X = 1,
+    PF_W = 2,
+    PF_R = 4
+};
+
+typedef struct {
+    uint32_t type;
+    uint32_t flags;
+    uint64_t offset;
+    uint64_t virtual_address;
+    uint64_t physical_address;
+    uint64_t file_size;
+    uint64_t memory_size;
+    uint64_t alignment;
+} ElfProgramHeader;
+
+static bool write_program_header(ByteBuffer *out, const ElfProgramHeader *p) {
+    return emit_u32_le(out, p->type)
+        && emit_u32_le(out, p->flags)
+        && emit_u64_le(out, p->offset)
+        && emit_u64_le(out, p->virtual_address)
+        && emit_u64_le(out, p->physical_address)
+        && emit_u64_le(out, p->file_size)
+        && emit_u64_le(out, p->memory_size)
+        && emit_u64_le(out, p->alignment);
+}
+
+static bool write_executable_headers(ByteBuffer *out, const LinkObject *object,
+                                     const ExecutableLayout *layout) {
+    for (size_t i = 0; i < ELF_HEADER_SIZE; i++) {
+        if (!emit_byte(out, 0)) return false;
+    }
+
+    ElfProgramHeader data = {
+        .type = PT_LOAD,
+        .flags = PF_R,
+        .offset = 0,
+        .virtual_address = IMAGE_BASE,
+        .file_size = layout->read_only_size,
+        .memory_size = layout->read_only_size,
+        .alignment = X64_PAGE_SIZE
+    };
+
+    ElfProgramHeader code = {
+        .type = PT_LOAD,
+        .flags = PF_R | PF_X,
+        .offset = layout->text_offset,
+        .virtual_address = layout->text_address,
+        .file_size = object->text.size,
+        .memory_size = object->text.size,
+        .alignment = X64_PAGE_SIZE
+    };
+
+    ElfProgramHeader stack = {
+        .type = PT_GNU_STACK,
+        .flags = PF_R | PF_W
+    };
+
+    return write_program_header(out, &data)
+        && write_program_header(out, &code)
+        && write_program_header(out, &stack);
+}
+
+static bool copy_section_at(ByteBuffer *out, uint64_t offset,
+                            const Source *file, const ElfSectionHeader *section) {
+    if (out->count > offset) return false;
+    while (out->count < offset) {
+        if (!emit_byte(out, 0)) return false;
+    }
+    for (uint64_t i = 0; i < section->size; i++) {
+        if (!emit_byte(out, file->bytes[section->offset + i])) return false;
+    }
+    return true;
+}
+
+static ElfRela read_relocation(const LinkObject *object, uint64_t index) {
+    uint64_t offset = object->relocations.offset + index * ELF_RELA_SIZE;
+    const unsigned char *p = &object->file->bytes[offset];
+
+    uint64_t bits = read_u64_le(p + 16);
+    int64_t addend;
+    if (bits <= INT64_MAX) {
+        addend = (int64_t)bits;
+    } else {
+        addend = -1 - (int64_t)(~bits);
+    }
+
+    return (ElfRela){
+        .offset = read_u64_le(p),
+        .info = read_u64_le(p + 8),
+        .addend = addend
+    };
+}
+
+static bool apply_relocations(const LinkObject *object,
+                              const ExecutableLayout *layout, ByteBuffer *out) {
+    const Source *file = object->file;
+    uint64_t count = object->relocations.size / ELF_RELA_SIZE;
+    uint64_t symbols = object->symbols.size / ELF_SYMBOL_SIZE;
+    const uint64_t width = LEA_DISPLACEMENT_BYTES;
+
+    for (uint64_t i = 0; i < count; i++) {
+        ElfRela ref = read_relocation(object, i);
+        uint32_t type = (uint32_t)ref.info;
+        uint32_t index = (uint32_t)(ref.info >> 32);
+
+        if (type != R_X86_64_PC32) {
+            return object_error(file, "unsupported relocation type");
+        }
+        if (index == 0 || index >= symbols) {
+            return object_error(file, "invalid relocation symbol index");
+        }
+
+        ElfSymbol symbol = read_symbol(object, index);
+        if (!object->rodata_index || symbol.section != object->rodata_index ||
+            symbol.info != symbol_info(STB_LOCAL, STT_SECTION) || symbol.value != 0) {
+            return object_error(file, "expected a .rodata section symbol");
+        }
+
+        if (ref.offset > object->text.size || width > object->text.size - ref.offset) {
+            return object_error(file, "relocation field outside .text");
+        }
+
+        if (ref.addend < -LEA_DISPLACEMENT_BYTES || ref.addend > INT64_MAX - LEA_DISPLACEMENT_BYTES) {
+            return object_error(file, "invalid message addend");
+        }
+        uint64_t message_offset = (uint64_t)(ref.addend + LEA_DISPLACEMENT_BYTES);
+        if (message_offset >= object->rodata.size) {
+            return object_error(file, "message begins outside .rodata");
+        }
+
+        size_t next = layout->text_offset + ref.offset + width;
+        size_t target = layout->rodata_offset + message_offset;
+        if (!patch_rel32(out, next, target)) return false;
+    }
+    return true;
+}
+
+enum {
+    EXE_NULL,
+    EXE_TEXT,
+    EXE_RODATA,
+    EXE_SYMTAB,
+    EXE_STRTAB,
+    EXE_SHSTRTAB,
+    EXE_COUNT
+};
+
+static bool executable_symbols(const LinkObject *object, ElfTables *tables) {
+    const Source *file = object->file;
+    ElfSectionHeader *sections = tables->sections;
+    ElfSymbol empty = {0};
+    if (!write_symbol(&tables->symbols, &empty)) return false;
+    if (!emit_byte(&tables->symbol_names, 0)) return false;
+
+    uint64_t count = object->symbols.size / ELF_SYMBOL_SIZE;
+    if (count > UINT32_MAX) return object_error(file, "too many symbols");
+
+    uint32_t first_global = 1;
+    for (uint32_t i = 1; i < count; i++) {
+        ElfSymbol symbol = read_symbol(object, i);
+        const char *name = table_string(file, &object->strings, symbol.name);
+        if (!name) return object_error(file, "invalid symbol name");
+
+        unsigned binding = symbol.info >> 4;
+        if (binding == STB_LOCAL) {
+            if (i != first_global) return object_error(file, "local after global symbol");
+            first_global++;
+        } else if (binding != STB_GLOBAL) {
+            return object_error(file, "unsupported symbol binding");
+        }
+
+        if (symbol.section == object->text_index) {
+            symbol.section = EXE_TEXT;
+        } else if (object->rodata_index && symbol.section == object->rodata_index) {
+            symbol.section = EXE_RODATA;
+        } else {
+            return object_error(file, "unsupported symbol section");
+        }
+
+        const ElfSectionHeader *section = &sections[symbol.section];
+        if (symbol.value > section->size || symbol.size > section->size - symbol.value) {
+            return object_error(file, "symbol outside its section");
+        }
+        symbol.value += section->address;
+
+        if (name[0] != '\0') {
+            if (tables->symbol_names.count > UINT32_MAX) return false;
+            if (!append_name(&tables->symbol_names, name, &symbol.name)) return false;
+        } else {
+            symbol.name = 0;
+        }
+        if (!write_symbol(&tables->symbols, &symbol)) return false;
+    }
+    sections[EXE_SYMTAB].info = first_global;
+    return true;
+}
+
+static bool executable_sections(ByteBuffer *out, const LinkObject *object,
+                                const ExecutableLayout *layout, ElfTables *tables) {
+    ElfSectionHeader *sections = tables->sections;
+    sections[EXE_TEXT] = (ElfSectionHeader){
+        .type = SHT_PROGBITS, .flags = SHF_ALLOC | SHF_EXECINSTR,
+        .offset = layout->text_offset, .address = layout->text_address,
+        .size = object->text.size, .alignment = object->text.alignment
+    };
+
+    sections[EXE_RODATA] = (ElfSectionHeader){
+        .type = SHT_PROGBITS, .flags = SHF_ALLOC,
+        .offset = layout->rodata_offset, .address = layout->rodata_address,
+        .size = object->rodata.size, .alignment = object->rodata.alignment
+    };
+    sections[EXE_SYMTAB] = (ElfSectionHeader){
+        .type = SHT_SYMTAB, .link = EXE_STRTAB,
+        .alignment = ELF_TABLE_ALIGNMENT, .entry_size = ELF_SYMBOL_SIZE
+    };
+    sections[EXE_STRTAB] = (ElfSectionHeader){.type = SHT_STRTAB, .alignment = 1};
+    sections[EXE_SHSTRTAB] = sections[EXE_STRTAB];
+
+    const char *names[EXE_COUNT] = {
+        "", ".text", ".rodata", ".symtab", ".strtab", ".shstrtab"
+    };
+    for (size_t i = 0; i < EXE_COUNT; i++) {
+        if (!append_name(&tables->section_names, names[i], &sections[i].name)) {
+            return false;
+        }
+    }
+
+    if (!executable_symbols(object, tables)) return false;
+    return append_section(out, &sections[EXE_SYMTAB], &tables->symbols)
+        && append_section(out, &sections[EXE_STRTAB], &tables->symbol_names)
+        && append_section(out, &sections[EXE_SHSTRTAB], &tables->section_names);
+}
+
+static bool finish_executable(ByteBuffer *out, const LinkObject *object,
+                              const ExecutableLayout *layout) {
+    ElfTables tables = {0};
+    bool ok = executable_sections(out, object, layout, &tables);
+    free_elf_tables(&tables);
+    if (!ok || !align_buffer(out, ELF_TABLE_ALIGNMENT)) return false;
+
+    ElfHeader header = {
+        .ident = {0x7f, 'E', 'L', 'F', ELFCLASS64, ELFDATA2LSB, EV_CURRENT},
+        .type = ET_EXEC,
+        .machine = EM_X86_64,
+        .version = EV_CURRENT,
+        .entry = layout->entry_address,
+        .program_offset = ELF_HEADER_SIZE,
+        .section_offset = out->count,
+        .header_size = ELF_HEADER_SIZE,
+        .program_entry_size = ELF_PROGRAM_HEADER_SIZE,
+        .program_count = PROGRAM_HEADER_COUNT,
+        .section_entry_size = ELF_SECTION_HEADER_SIZE,
+        .section_count = EXE_COUNT,
+        .section_names = EXE_SHSTRTAB
+    };
+    for (size_t i = 0; i < EXE_COUNT; i++) {
+        if (!write_section_header(out, &tables.sections[i])) return false;
+    }
+    return install_elf_header(out, &header);
+}
+
+static bool make_executable(const LinkObject *object, ByteBuffer *out) {
+    ExecutableLayout layout;
+    if (!plan_executable(object, &layout)) return false;
+
+    return write_executable_headers(out, object, &layout)
+        && copy_section_at(out, layout.rodata_offset, object->file, &object->rodata)
+        && copy_section_at(out, layout.text_offset, object->file, &object->text)
+        && out->count == layout.code_end
+        && apply_relocations(object, &layout, out)
+        && finish_executable(out, object, &layout);
+}
+
 static bool write_binary(const char *path, const ByteBuffer *image) {
     FILE *file = fopen(path, "wbx");
     if (!file) {
@@ -5584,6 +6174,18 @@ static bool write_binary(const char *path, const ByteBuffer *image) {
     return true;
 }
 
+static bool link_object(const Source *file, const char *output_path) {
+    LinkObject object;
+    ByteBuffer image = {0};
+
+    bool ok = read_link_object(file, &object)
+           && make_executable(&object, &image)
+           && write_binary(output_path, &image);
+
+    free(image.bytes);
+    return ok;
+}
+
 static bool output_bytes(const MachineProgram *program, ParsedAction action,
                          const char *output_path) {
     EncodedProgram result = {0};
@@ -5591,7 +6193,7 @@ static bool output_bytes(const MachineProgram *program, ParsedAction action,
     bool ok = encode_program(program, &result);
 
     if (ok) {
-        if (action == EMIT_OBJ) {
+        if (action == EMIT_OBJ || action == BUILD_PROGRAM) {
             ok = make_elf_object(program, &result, &image);
         } else {
             ok = make_flat_image(&result, &image);
@@ -5604,6 +6206,13 @@ static bool output_bytes(const MachineProgram *program, ParsedAction action,
             fputs("could not finish writing listing\n", stderr);
             ok = false;
         }
+    } else if (ok && action == BUILD_PROGRAM) {
+        Source object = {
+            .path = program->path,
+            .bytes = image.bytes,
+            .length = image.count
+        };
+        ok = link_object(&object, output_path);
     } else if (ok) {
         ok = write_binary(output_path, &image);
     }
@@ -5631,7 +6240,10 @@ static bool process_ir(const Source *source, const Function *function,
     } else if (ok && action == CHECK_PROGRAM) {
         puts("check ok");
     } else if (ok) {
-        bool needs_bytes = action == SHOW_BYTES || action == EMIT_BIN || action == EMIT_OBJ;
+        bool needs_bytes = action == SHOW_BYTES
+                        || action == EMIT_BIN
+                        || action == EMIT_OBJ
+                        || action == BUILD_PROGRAM;
         ok = lower_program(source, function, constants, &program) && verify_ir(&program);
         if (ok && action == SHOW_IR) {
             print_ir(&program);
@@ -5691,6 +6303,7 @@ static int process_function(const Source *source, ParsedAction action,
         case SHOW_BYTES:
         case EMIT_BIN:
         case EMIT_OBJ:
+        case BUILD_PROGRAM:
         case RUN_PROGRAM:
             ok = check_entry_signature(source, &function);
             if (ok) {
@@ -5744,84 +6357,102 @@ static int show_tokens(const Source *source) {
     return 1;
 }
 
-int main(int argc, char *argv[]) {
-    const char *usage = "Usage: ava check SOURCE_FILE\n"
-                        "       ava run SOURCE_FILE\n"
-                        "       ava emit {bin|obj} SOURCE_FILE OUTPUT_FILE\n"
-                        "       ava show {source|tokens|syntax|ast|typed|ir|mir|asm|bytes} SOURCE_FILE\n";
-    if (argc == 5 && string_equals(argv[1], "emit")) {
-        ParsedAction action;
-        if (string_equals(argv[2], "bin")) {
-            action = EMIT_BIN;
-        } else if (string_equals(argv[2], "obj")) {
-            action = EMIT_OBJ;
-        } else {
-            fputs(usage, stderr);
-            return 1;
-        }
+static int show_source(const Source *file) {
+    if (file->length == 0) return 0;
 
-        Source source = {.path = argv[3]};
-        if (read_source(&source) != 0) return 1;
-        int status = process_function(&source, action, argv[4]);
-        free(source.bytes);
-        return status;
-    }
-
-    if (argc == 3 && (string_equals(argv[1], "check") || string_equals(argv[1], "run"))) {
-        ParsedAction action = string_equals(argv[1], "run") ? RUN_PROGRAM : CHECK_PROGRAM;
-        Source source = {.path = argv[2]};
-        if (read_source(&source) != 0) {
-            return 1;
-        }
-        int status = process_function(&source, action, NULL);
-        free(source.bytes);
-        return status;
-    }
-    if (argc != 4 || !string_equals(argv[1], "show")) {
-        fputs(usage, stderr);
-        return 1;
-    }
-
-    const char *view = argv[2];
-    bool want_source = string_equals(view, "source");
-    bool want_tokens = string_equals(view, "tokens");
-    ParsedAction action = SHOW_SYNTAX;
-    if (string_equals(view, "ast")) {
-        action = SHOW_AST;
-    } else if (string_equals(view, "typed")) {
-        action = SHOW_TYPED;
-    } else if (string_equals(view, "ir")) {
-        action = SHOW_IR;
-    } else if (string_equals(view, "mir")) {
-        action = SHOW_MIR;
-    } else if (string_equals(view, "asm")) {
-        action = SHOW_ASM;
-    } else if (string_equals(view, "bytes")) {
-        action = SHOW_BYTES;
-    } else if (!want_source && !want_tokens && !string_equals(view, "syntax")) {
-        fputs(usage, stderr);
-        return 1;
-    }
-
-    Source source = {.path = argv[3]};
-    if (read_source(&source) != 0) {
-        return 1;
-    }
-    if (!want_source) {
-        int status = want_tokens ? show_tokens(&source) : process_function(&source, action, NULL);
-        free(source.bytes);
-        return status;
-    }
-
-    if (source.length == 0) {
-        return 0;
-    }
-
-    size_t bytes_written = fwrite(source.bytes, 1, source.length, stdout);
-    free(source.bytes);
-    if (bytes_written != source.length || fflush(stdout) == EOF) {
+    size_t written = fwrite(file->bytes, 1, file->length, stdout);
+    if (written != file->length || fflush(stdout) == EOF) {
         perror("stdout");
         return 1;
     }
     return 0;
+}
+
+static int usage(void) {
+    fputs("Usage: ava check SOURCE_FILE\n"
+          "       ava run SOURCE_FILE\n"
+          "       ava emit {bin|obj} SOURCE_FILE OUTPUT_FILE\n"
+          "       ava build SOURCE_FILE OUTPUT_FILE\n"
+          "       ava link OBJECT_FILE OUTPUT_FILE\n"
+          "       ava show {source|tokens|syntax|ast|typed|ir|mir|asm|bytes} SOURCE_FILE\n",
+          stderr);
+    return 1;
+}
+
+typedef struct {
+    const char *name;
+    ParsedAction action;
+} ParsedView;
+
+static int process_source_file(const char *path, ParsedAction action,
+                               const char *output_path) {
+    Source file = {.path = path};
+    if (read_source(&file) != 0) return 1;
+    int status = process_function(&file, action, output_path);
+    free(file.bytes);
+    return status;
+}
+
+static int show_file(const char *view, const char *path) {
+    bool source = string_equals(view, "source");
+    if (source || string_equals(view, "tokens")) {
+        Source file = {.path = path};
+        if (read_source(&file) != 0) return 1;
+        int status = source ? show_source(&file) : show_tokens(&file);
+        free(file.bytes);
+        return status;
+    }
+
+    static const ParsedView views[] = {
+        {"syntax", SHOW_SYNTAX},
+        {"ast",    SHOW_AST},
+        {"typed",  SHOW_TYPED},
+        {"ir",     SHOW_IR},
+        {"mir",    SHOW_MIR},
+        {"asm",    SHOW_ASM},
+        {"bytes",  SHOW_BYTES}
+    };
+
+    size_t count = sizeof views / sizeof views[0];
+    for (size_t i = 0; i < count; i++) {
+        if (string_equals(view, views[i].name)) {
+            return process_source_file(path, views[i].action, NULL);
+        }
+    }
+    return usage();
+}
+
+int main(int argc, char *argv[]) {
+    if (argc < 2) return usage();
+    const char *command = argv[1];
+
+    if (argc == 3 && string_equals(command, "check")) {
+        return process_source_file(argv[2], CHECK_PROGRAM, NULL);
+    }
+    if (argc == 3 && string_equals(command, "run")) {
+        return process_source_file(argv[2], RUN_PROGRAM, NULL);
+    }
+    if (argc == 4 && string_equals(command, "show")) {
+        return show_file(argv[2], argv[3]);
+    }
+    if (argc == 5 && string_equals(command, "emit")) {
+        if (string_equals(argv[2], "bin")) {
+            return process_source_file(argv[3], EMIT_BIN, argv[4]);
+        }
+        if (string_equals(argv[2], "obj")) {
+            return process_source_file(argv[3], EMIT_OBJ, argv[4]);
+        }
+        return usage();
+    }
+    if (argc == 4 && string_equals(command, "build")) {
+        return process_source_file(argv[2], BUILD_PROGRAM, argv[3]);
+    }
+    if (argc == 4 && string_equals(command, "link")) {
+        Source file = {.path = argv[2]};
+        if (read_source(&file) != 0) return 1;
+        bool ok = link_object(&file, argv[3]);
+        free(file.bytes);
+        return ok ? 0 : 1;
+    }
+    return usage();
 }
