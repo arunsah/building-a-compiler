@@ -1,0 +1,11 @@
+fn advance(var position: i32, step: i32 = 1) -> i32 {
+    // Only this invocation's copy changes.
+    position += step
+    return position
+}
+
+fn main() -> i32 {
+    let start = 20
+    let end = advance(start, step: 2)
+    return start + end
+}

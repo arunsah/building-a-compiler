@@ -1,0 +1,14 @@
+// These functions call each other. Each step gets closer to zero.
+fn is_even(n: u32) -> bool {
+    if n == 0 { return true }
+    return is_odd(n - 1)
+}
+
+fn is_odd(n: u32) -> bool {
+    if n == 0 { return false }
+    return is_even(n - 1)
+}
+
+fn main() -> i32 {
+    if is_even(42) { 1 } else { 0 }
+}

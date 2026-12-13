@@ -6,7 +6,7 @@
 // Build with cc -std=c17 -Wall -Wextra ava.c -o ava
 //
 // Read from the top to follow the data from source bytes to an executable.
-// To trace a command, start at main near the end. process_function checks
+// To trace a command, start at main near the end. process_program checks
 // the source, process_ir chooses interpretation or code generation, and
 // output_bytes selects a listing, raw bytes, an object or an executable.
 
@@ -219,6 +219,7 @@ typedef enum {
     TOKEN_PLUS_ASSIGN,
     TOKEN_SLASH,
     TOKEN_SLASH_ASSIGN,
+    TOKEN_COMMA,
     TOKEN_COLON,
     TOKEN_SEMICOLON,
     TOKEN_MINUS_ASSIGN,
@@ -551,6 +552,7 @@ static const FixedSpelling symbols[] = {
     {">", TOKEN_GREATER},      {">=", TOKEN_GREATER_EQUAL},
     {">>", TOKEN_SHIFT_RIGHT}, {">>=", TOKEN_SHIFT_RIGHT_ASSIGN},
     {"/", TOKEN_SLASH},        {"/=", TOKEN_SLASH_ASSIGN},
+    {",", TOKEN_COMMA},
     {":",  TOKEN_COLON},       {";",   TOKEN_SEMICOLON},
     {"-=", TOKEN_MINUS_ASSIGN},
     {"*",  TOKEN_STAR},        {"*=",  TOKEN_STAR_ASSIGN},
@@ -689,12 +691,20 @@ typedef struct {
 
 typedef enum {
     EXPR_LEAF,
+    EXPR_CALL,
     EXPR_UNARY,
     EXPR_BINARY,
     EXPR_CAST,
     EXPR_BLOCK,
     EXPR_IF
 } ExpressionKind;
+
+typedef struct {
+    bool named;
+    Token label;
+    size_t value_index;
+    size_t parameter_index;
+} Argument;
 
 typedef struct {
     ExpressionKind kind;
@@ -711,6 +721,9 @@ typedef struct {
     bool has_else;
     size_t else_index;
     size_t binding_index;
+    size_t function_index;
+    Argument *arguments;
+    size_t argument_count;
 } Expression;
 
 typedef struct {
@@ -723,6 +736,8 @@ typedef struct {
     Token name;
     Token keyword;
     TypeKind type;
+    bool is_parameter;
+    bool is_mutable;
     bool inside_constant;
     size_t initialiser_index;
 } Binding;
@@ -734,12 +749,78 @@ typedef struct {
 
 typedef struct {
     Token name;
+    Token type;
+    TypeKind type_kind;
+    bool is_mutable;
+    bool has_default;
+    size_t default_index;
+} Parameter;
+
+typedef struct {
+    Token name;
+    Parameter *parameters;
+    size_t parameter_count;
+    size_t parameter_capacity;
     Token return_type;
     TypeKind result_kind;
     Block body;
     Expressions expressions;
     Bindings bindings;
 } Function;
+
+typedef struct {
+    Function *functions;
+    size_t count;
+    size_t capacity;
+    size_t main_index;
+} Program;
+
+static void free_function(Function *function) {
+    for (size_t i = 0; i < function->expressions.count; i++) {
+        Expression *node = &function->expressions.nodes[i];
+        if (node->kind == EXPR_BLOCK) {
+            free(node->block.statements);
+        } else if (node->kind == EXPR_CALL) {
+            free(node->arguments);
+        }
+    }
+
+    free(function->parameters);
+    free(function->bindings.items);
+    free(function->body.statements);
+    free(function->expressions.nodes);
+}
+
+static void free_program(Program *program) {
+    for (size_t i = 0; i < program->count; i++) {
+        free_function(&program->functions[i]);
+    }
+    free(program->functions);
+}
+
+// Transfer the function's buffers to the program only on success.
+static bool append_function(Program *program, Function *function) {
+    if (program->count == program->capacity) {
+        if (program->capacity > SIZE_MAX / sizeof(Function) / 2) {
+            fputs("too many functions\n", stderr);
+            return false;
+        }
+
+        size_t capacity = program->capacity == 0 ? 8 : program->capacity * 2;
+        Function *functions = realloc(program->functions, capacity * sizeof(Function));
+        if (functions == NULL) {
+            perror("realloc");
+            return false;
+        }
+        program->functions = functions;
+        program->capacity = capacity;
+    }
+
+    program->functions[program->count] = *function;
+    program->count++;
+    *function = (Function){0};
+    return true;
+}
 
 // Parser =====================================================================
 //
@@ -946,6 +1027,71 @@ static bool parse_if (Parser *parser, size_t *index) {
     return append_expression(parser->expressions, node, index);
 }
 
+static bool parse_argument(Parser *parser, Argument *argument) {
+    if (parser->current.kind == TOKEN_IDENTIFIER) {
+        // The lexer is already positioned just after the current name.
+        Lexer lookahead = parser->lexer;
+        Token next;
+        if (!next_token(&lookahead, &next)) return false;
+
+        if (next.kind == TOKEN_COLON) {
+            argument->named = true;
+            argument->label = parser->current;
+            if (!advance_token(parser) ||
+                !expect_token(parser, TOKEN_COLON, "expected ':' after argument name")) {
+                return false;
+            }
+        }
+    }
+
+    return parse_expression(parser, PREC_LOWEST, &argument->value_index,
+                            "expected an argument expression");
+}
+
+static bool parse_arguments(Parser *parser, Expression *call) {
+    // Consume the opening parenthesis left by parse_prefix.
+    if (!advance_token(parser)) return false;
+
+    size_t capacity = 0;
+    while (parser->current.kind != TOKEN_RIGHT_PAREN) {
+        Argument argument = {0};
+        if (!parse_argument(parser, &argument)) return false;
+
+        if (call->argument_count == capacity) {
+            if (capacity > SIZE_MAX / sizeof(Argument) / 2) {
+                fputs("too many arguments\n", stderr);
+                return false;
+            }
+            capacity = capacity == 0 ? 8 : capacity * 2;
+            Argument *items = realloc(call->arguments, capacity * sizeof(Argument));
+            if (!items) {
+                perror("realloc");
+                return false;
+            }
+            call->arguments = items;
+        }
+        call->arguments[call->argument_count] = argument;
+        call->argument_count++;
+
+        if (parser->current.kind != TOKEN_COMMA) break;
+        if (!advance_token(parser)) return false;
+    }
+
+    return expect_token(parser, TOKEN_RIGHT_PAREN, "expected ',' or ')' after argument");
+}
+
+static bool parse_call(Parser *parser, Token name, size_t *index) {
+    Expression call = {.kind = EXPR_CALL, .token = name};
+    bool saved = parser->ignore_line_breaks;
+    parser->ignore_line_breaks = true;
+    bool ok = parse_arguments(parser, &call);
+    parser->ignore_line_breaks = saved;
+
+    if (ok) ok = append_expression(parser->expressions, call, index);
+    if (!ok) free(call.arguments);
+    return ok;
+}
+
 static bool parse_prefix(Parser *parser, size_t *index, const char *expected) {
     Token token = parser->current;
     switch (token.kind) {
@@ -955,9 +1101,15 @@ static bool parse_prefix(Parser *parser, size_t *index, const char *expected) {
     case TOKEN_TRUE:
     case TOKEN_FALSE:
     case TOKEN_IDENTIFIER: {
+        if (!advance_token(parser)) return false;
+        if (token.kind == TOKEN_IDENTIFIER &&
+            parser->current.kind == TOKEN_LEFT_PAREN &&
+            !at_expression_boundary(parser)) {
+            return parse_call(parser, token, index);
+        }
+
         Expression leaf = {.kind = EXPR_LEAF, .token = token};
-        return advance_token(parser)
-            && append_expression(parser->expressions, leaf, index);
+        return append_expression(parser->expressions, leaf, index);
     }
 
     case TOKEN_PLUS:
@@ -1343,15 +1495,101 @@ static bool parse_block(Parser *parser, Block *block) {
                         "expected '}' after block");
 }
 
-// Parse one definition. The caller decides what may follow its closing brace.
+static bool append_parameter(Function *function, Parameter parameter) {
+    if (function->parameter_count == function->parameter_capacity) {
+        size_t capacity = function->parameter_capacity;
+        if (capacity > SIZE_MAX / sizeof(Parameter) / 2) {
+            fputs("too many parameters\n", stderr);
+            return false;
+        }
+
+        capacity = capacity == 0 ? 8 : capacity * 2;
+        Parameter *parameters = realloc(function->parameters, capacity * sizeof(Parameter));
+        if (parameters == NULL) {
+            perror("realloc");
+            return false;
+        }
+        function->parameters = parameters;
+        function->parameter_capacity = capacity;
+    }
+
+    function->parameters[function->parameter_count] = parameter;
+    function->parameter_count++;
+    return true;
+}
+
+static bool parse_parameter(Parser *parser, Function *function) {
+    Parameter parameter = {0};
+    if (parser->current.kind == TOKEN_VAR) {
+        parameter.is_mutable = true;
+        if (!advance_token(parser)) return false;
+    }
+
+    if (!take_token(parser, TOKEN_IDENTIFIER, "expected a parameter name", &parameter.name) ||
+        !expect_token(parser, TOKEN_COLON, "expected ':' after parameter name") ||
+        !take_token(parser, TOKEN_IDENTIFIER, "expected a parameter type", &parameter.type)) {
+        return false;
+    }
+
+    if (parser->current.kind == TOKEN_ASSIGN) {
+        parameter.has_default = true;
+        if (!advance_token(parser) ||
+            !parse_expression(parser, PREC_LOWEST, &parameter.default_index,
+                              "expected a default expression")) {
+            return false;
+        }
+    }
+
+    return append_parameter(function, parameter);
+}
+
+static bool parse_parameters(Parser *parser, Function *function) {
+    if (!expect_token(parser, TOKEN_LEFT_PAREN, "expected '(' after function name")) {
+        return false;
+    }
+
+    bool saved = parser->ignore_line_breaks;
+    parser->ignore_line_breaks = true;
+
+    while (parser->current.kind != TOKEN_RIGHT_PAREN) {
+        if (!parse_parameter(parser, function)) return false;
+        if (parser->current.kind != TOKEN_COMMA) break;
+        if (!advance_token(parser)) return false;
+    }
+
+    parser->ignore_line_breaks = saved;
+    return expect_token(parser, TOKEN_RIGHT_PAREN, "expected ',' or ')' after parameter");
+}
+
 static bool parse_function(Parser *parser, Function *function) {
     return expect_token(parser, TOKEN_FN, "expected 'fn'")
         && take_token(parser, TOKEN_IDENTIFIER, "expected a function name", &function->name)
-        && expect_token(parser, TOKEN_LEFT_PAREN, "expected '(' after function name")
-        && expect_token(parser, TOKEN_RIGHT_PAREN, "expected ')'")
+        && parse_parameters(parser, function)
         && expect_token(parser, TOKEN_ARROW, "expected '->' before return type")
         && take_token(parser, TOKEN_IDENTIFIER, "expected a return type", &function->return_type)
         && parse_block(parser, &function->body);
+}
+
+// Read at least one definition. Each closing brace leaves the next
+// token ready for the following definition or the end of the file.
+static bool parse_program(const Source *source, Program *program) {
+    Parser parser = {
+        .lexer = {.source = source, .line = 1, .column = 1},
+    };
+    if (!advance_token(&parser)) return false;
+
+    do {
+        Function function = {0};
+        parser.expressions = &function.expressions;
+
+        if (!parse_function(&parser, &function) ||
+            !append_function(program, &function)) {
+            free_function(&function);
+            return false;
+        }
+    } while (parser.current.kind != TOKEN_EOF);
+
+    return true;
 }
 
 // Name resolution and type checking ==========================================
@@ -1364,7 +1602,13 @@ typedef struct {
     size_t count;
     size_t loop_depth;
     const Statement *constant;
+    const Function *default_owner;
+    const Program *program;
 } ActiveBindings;
+
+static bool in_required_initialiser(const ActiveBindings *active) {
+    return active->constant != NULL || active->default_owner != NULL;
+}
 
 static size_t count_declarations(const Block *block) {
     size_t count = 0;
@@ -1379,7 +1623,7 @@ static size_t count_declarations(const Block *block) {
 }
 
 static size_t count_bindings(const Function *function) {
-    size_t count = count_declarations(&function->body);
+    size_t count = function->parameter_count + count_declarations(&function->body);
     const Expressions *expressions = &function->expressions;
 
     for (size_t i = 0; i < expressions->count; i++) {
@@ -1395,21 +1639,41 @@ static size_t count_bindings(const Function *function) {
 
 // Give each declaration a permanent index. Only the stack of visible indices
 // shrinks when a block ends, so resolved uses still identify the same binding.
-static void record_binding(Bindings *bindings, ActiveBindings *active,
-                           Statement *statement, TypeKind type) {
+static size_t add_binding(Bindings *bindings, ActiveBindings *active, Binding binding) {
     size_t index = bindings->count;
-    bindings->items[index] = (Binding){
-        .name = statement->name,
-        .keyword = statement->keyword,
-        .inside_constant = active->constant != NULL,
-        .initialiser_index = statement->value_index,
-        .type = type,
-    };
+    bindings->items[index] = binding;
     bindings->count++;
 
     active->indices[active->count] = index;
     active->count++;
-    statement->binding_index = index;
+    return index;
+}
+
+static void record_binding(Bindings *bindings, ActiveBindings *active,
+                           Statement *statement, TypeKind type) {
+    Binding binding = {
+        .name = statement->name,
+        .keyword = statement->keyword,
+        .type = type,
+        .is_mutable = statement->keyword.kind == TOKEN_VAR,
+        .inside_constant = in_required_initialiser(active),
+        .initialiser_index = statement->value_index,
+    };
+    statement->binding_index = add_binding(bindings, active, binding);
+}
+
+static void bind_parameters(Function *function, ActiveBindings *active) {
+    // Parameters come first, so parameter i also has binding index i.
+    for (size_t i = 0; i < function->parameter_count; i++) {
+        const Parameter *parameter = &function->parameters[i];
+        Binding binding = {
+            .name = parameter->name,
+            .type = parameter->type_kind,
+            .is_parameter = true,
+            .is_mutable = parameter->is_mutable,
+        };
+        add_binding(&function->bindings, active, binding);
+    }
 }
 
 static bool same_name(const Source *source, Token left, Token right) {
@@ -1454,6 +1718,20 @@ static bool resolve_name(const Source *source, const Bindings *bindings,
         return false;
     }
 
+    // A local with the same spelling would already have resolved above.
+    const Function *owner = active->default_owner;
+    if (owner) {
+        for (size_t i = 0; i < owner->parameter_count; i++) {
+            if (same_name(source, name, owner->parameters[i].name)) {
+                fprintf(stderr, "%s:%zu:%zu: error: a default cannot read parameter '",
+                        source->path, name.line, name.column);
+                fwrite(&source->bytes[name.start], 1, name.length, stderr);
+                fputs("'\n", stderr);
+                return false;
+            }
+        }
+    }
+
     fprintf(stderr, "%s:%zu:%zu: error: unknown name '",
             source->path, name.line, name.column);
     fwrite(&source->bytes[name.start], 1, name.length, stderr);
@@ -1489,12 +1767,21 @@ static bool check_assignment_target(const Source *source, Function *function,
     }
 
     const Binding *binding = &function->bindings.items[target->binding_index];
-    Token keyword = binding->keyword;
-    if (keyword.kind == TOKEN_VAR) {
-        return true;
-    }
+    if (binding->is_mutable) return true;
 
     Token name = target->token;
+    if (binding->is_parameter) {
+        fprintf(stderr, "%s:%zu:%zu: error: cannot assign to parameter '",
+                source->path, name.line, name.column);
+        fwrite(&source->bytes[name.start], 1, name.length, stderr);
+        fputs("'\n", stderr);
+        fprintf(stderr, "%s:%zu:%zu: note: parameter declared here\n",
+                source->path, binding->name.line, binding->name.column);
+        fputs("help: add 'var' before the parameter name or use a local variable\n", stderr);
+        return false;
+    }
+
+    Token keyword = binding->keyword;
     fprintf(stderr, "%s:%zu:%zu: error: cannot assign to immutable binding '",
             source->path, name.line, name.column);
     fwrite(&source->bytes[name.start], 1, name.length, stderr);
@@ -1708,6 +1995,13 @@ static ValueFlow expression_flow(const Function *function, size_t index) {
     const Expression *node = &function->expressions.nodes[index];
 
     switch (node->kind) {
+    case EXPR_CALL:
+        for (size_t i = 0; i < node->argument_count; i++) {
+            ValueFlow flow = expression_flow(function, node->arguments[i].value_index);
+            if (flow != FLOW_VALUE) return flow;
+        }
+        return FLOW_VALUE;
+
     case EXPR_LEAF:
         return FLOW_VALUE;
 
@@ -1895,11 +2189,98 @@ static bool check_comparison(const Source *source, Function *function,
     return true;
 }
 
+static bool call_error(const Source *source, Token at, const char *message, Token name) {
+    fprintf(stderr, "%s:%zu:%zu: error: %s '", source->path, at.line, at.column, message);
+    fwrite(&source->bytes[name.start], 1, name.length, stderr);
+    fputs("'\n", stderr);
+    return false;
+}
+
+static bool resolve_function(const Source *source, const Function *caller,
+                             const ActiveBindings *active, Expression *call) {
+    Token name = call->token;
+    size_t binding;
+    if (find_binding(source, &caller->bindings, active, name, &binding)) {
+        return call_error(source, name, "cannot call local binding", name);
+    }
+
+    const Program *program = active->program;
+    for (size_t i = 0; i < program->count; i++) {
+        const Function *function = &program->functions[i];
+        if (same_name(source, name, function->name)) {
+            call->function_index = i;
+            call->type = function->result_kind;
+            return true;
+        }
+    }
+    return call_error(source, name, "unknown function", name);
+}
+
+// Only the first count arguments have been matched so far.
+static bool supplied(const Expression *call, size_t count, size_t parameter_index) {
+    for (size_t i = 0; i < count; i++) {
+        if (call->arguments[i].parameter_index == parameter_index) return true;
+    }
+    return false;
+}
+
+static bool check_call(const Source *source, Function *caller,
+                       ActiveBindings *active, Expression *call) {
+    if (!resolve_function(source, caller, active, call)) return false;
+    const Function *callee = &active->program->functions[call->function_index];
+    bool saw_named = false;
+
+    // Keep arguments in source order. Record where each result will go.
+    for (size_t i = 0; i < call->argument_count; i++) {
+        Argument *argument = &call->arguments[i];
+        Token at = caller->expressions.nodes[argument->value_index].token;
+        size_t slot = i;
+        if (argument->named) {
+            saw_named = true;
+            at = argument->label;
+            slot = 0;
+            while (slot < callee->parameter_count &&
+                   !same_name(source, at, callee->parameters[slot].name)) {
+                slot++;
+            }
+            if (slot == callee->parameter_count) {
+                return call_error(source, at, "unknown parameter", at);
+            }
+        } else if (saw_named) {
+            return call_error(source, at, "positional argument after named argument in call to",
+                              call->token);
+        } else if (slot >= callee->parameter_count) {
+            return call_error(source, at, "too many arguments for", call->token);
+        }
+
+        const Parameter *parameter = &callee->parameters[slot];
+        if (supplied(call, i, slot)) {
+            return call_error(source, at, "duplicate argument for", parameter->name);
+        }
+        argument->parameter_index = slot;
+        if (!visit_expected_expression(source, caller, active, argument->value_index,
+                                       parameter->type_kind, "the argument")) {
+            return false;
+        }
+    }
+
+    for (size_t i = 0; i < callee->parameter_count; i++) {
+        const Parameter *parameter = &callee->parameters[i];
+        if (!parameter->has_default && !supplied(call, call->argument_count, i)) {
+            return call_error(source, call->token, "missing argument for", parameter->name);
+        }
+    }
+    return true;
+}
+
 static bool visit_expression(const Source *source, Function *function,
                              ActiveBindings *active, size_t index) {
     Expression *node = &function->expressions.nodes[index];
 
     switch (node->kind) {
+    case EXPR_CALL:
+        return check_call(source, function, active, node);
+
     case EXPR_LEAF:
         if (node->token.kind == TOKEN_IDENTIFIER) {
             return resolve_name(source, &function->bindings, active, node);
@@ -2163,25 +2544,28 @@ static bool check_initialiser(const Source *source, Function *function, ActiveBi
 static bool visit_block(const Source *source, Function *function,
                         ActiveBindings *active, Block *block) {
     size_t saved_count = active->count;
+    // Parameters share the outer block's scope. Nested blocks may shadow them.
+    size_t scope_start = block == &function->body ? 0 : saved_count;
     bool ok = true;
 
     for (size_t i = 0; i < block->count && ok; i++) {
         Statement *statement = &block->statements[i];
         bool loop_exit = statement->kind == STMT_BREAK || statement->kind == STMT_CONTINUE;
-        if (active->constant && (statement->kind == STMT_RETURN ||
-                                 (loop_exit && active->loop_depth == 0))) {
+        bool leaves_initialiser = statement->kind == STMT_RETURN
+                                || (loop_exit && active->loop_depth == 0);
+        if (in_required_initialiser(active) && leaves_initialiser) {
             Token at = statement->keyword;
             fprintf(stderr, "%s:%zu:%zu: compile-time error: ", source->path, at.line, at.column);
             fwrite(&source->bytes[at.start], 1, at.length, stderr);
             fputs(" cannot leave an initialiser\n", stderr);
-            note_constant(source, active->constant->name);
+            if (active->constant) note_constant(source, active->constant->name);
             ok = false;
             break;
         }
         switch (statement->kind) {
         case STMT_DECLARATION: {
             ok = check_declaration_name(source, &function->bindings, active,
-                                        saved_count, statement->name);
+                                        scope_start, statement->name);
             if (!ok) {
                 break;
             }
@@ -2276,25 +2660,93 @@ static bool visit_block(const Source *source, Function *function,
     return ok;
 }
 
-static bool check_entry_signature(const Source *source, Function *function) {
-    Token name = function->name;
-    if (!spelling_equals(source, &name, "main")) {
-        fprintf(stderr, "%s:%zu:%zu: error: expected the entry function to be named 'main'\n",
+static bool resolve_type(const Source *source, Token token, TypeKind *kind) {
+    *kind = lookup_type(source, token);
+    if (*kind != TYPE_UNKNOWN) return true;
+
+    fprintf(stderr, "%s:%zu:%zu: error: unknown type '",
+            source->path, token.line, token.column);
+    fwrite(&source->bytes[token.start], 1, token.length, stderr);
+    fputs("'\n", stderr);
+    return false;
+}
+
+static bool duplicate_name(const Source *source, const char *kind,
+                           Token name, Token previous) {
+    fprintf(stderr, "%s:%zu:%zu: error: duplicate %s '",
+            source->path, name.line, name.column, kind);
+    fwrite(&source->bytes[name.start], 1, name.length, stderr);
+    fputs("'\n", stderr);
+    fprintf(stderr, "%s:%zu:%zu: note: previous declaration is here\n",
+            source->path, previous.line, previous.column);
+    return false;
+}
+
+static bool check_signature(const Source *source, Function *function) {
+    bool saw_default = false;
+    for (size_t i = 0; i < function->parameter_count; i++) {
+        Parameter *parameter = &function->parameters[i];
+        Token name = parameter->name;
+
+        for (size_t j = 0; j < i; j++) {
+            Token previous = function->parameters[j].name;
+            if (same_name(source, name, previous)) {
+                return duplicate_name(source, "parameter", name, previous);
+            }
+        }
+
+        if (!resolve_type(source, parameter->type, &parameter->type_kind)) {
+            return false;
+        }
+
+        if (parameter->has_default) {
+            saw_default = true;
+        } else if (saw_default) {
+            fprintf(stderr, "%s:%zu:%zu: error: required parameter after a default\n",
+                    source->path, name.line, name.column);
+            return false;
+        }
+    }
+
+    return resolve_type(source, function->return_type, &function->result_kind);
+}
+
+static bool collect_signatures(const Source *source, Program *program) {
+    bool found_main = false;
+    for (size_t i = 0; i < program->count; i++) {
+        Function *function = &program->functions[i];
+        Token name = function->name;
+
+        for (size_t j = 0; j < i; j++) {
+            Token previous = program->functions[j].name;
+            if (same_name(source, name, previous)) {
+                return duplicate_name(source, "function", name, previous);
+            }
+        }
+
+        if (!check_signature(source, function)) return false;
+
+        if (spelling_equals(source, &name, "main")) {
+            program->main_index = i;
+            found_main = true;
+        }
+    }
+
+    if (!found_main) {
+        fprintf(stderr, "%s: error: missing entry function 'main'\n", source->path);
+        return false;
+    }
+
+    const Function *entry = &program->functions[program->main_index];
+    if (entry->parameter_count != 0) {
+        Token name = entry->name;
+        fprintf(stderr, "%s:%zu:%zu: error: main takes no parameters\n",
                 source->path, name.line, name.column);
         return false;
     }
 
-    Token result = function->return_type;
-    function->result_kind = lookup_type(source, result);
-    if (function->result_kind == TYPE_UNKNOWN) {
-        fprintf(stderr, "%s:%zu:%zu: error: unknown type '",
-                source->path, result.line, result.column);
-        fwrite(&source->bytes[result.start], 1, result.length, stderr);
-        fputs("'\n", stderr);
-        return false;
-    }
-
-    if (function->result_kind != TYPE_I32) {
+    if (entry->result_kind != TYPE_I32) {
+        Token result = entry->return_type;
         fprintf(stderr, "%s:%zu:%zu: error: main must declare 'i32' as its return type\n",
                 source->path, result.line, result.column);
         return false;
@@ -2302,12 +2754,39 @@ static bool check_entry_signature(const Source *source, Function *function) {
     return true;
 }
 
+static bool check_defaults(const Source *source, Function *function,
+                           const ActiveBindings *body) {
+    for (size_t i = 0; i < function->parameter_count; i++) {
+        const Parameter *parameter = &function->parameters[i];
+        if (!parameter->has_default) continue;
+
+        // Leave the body's active parameter indices untouched. Each default
+        // starts with an empty list in the unused part of the same array.
+        ActiveBindings local = {
+            .indices = &body->indices[body->count],
+            .program = body->program,
+            .default_owner = function,
+        };
+        if (!visit_expected_expression(source, function, &local, parameter->default_index,
+                                       parameter->type_kind, "the parameter default")) {
+            Token name = parameter->name;
+            fprintf(stderr, "%s:%zu:%zu: note: while checking the default for '",
+                    source->path, name.line, name.column);
+            fwrite(&source->bytes[name.start], 1, name.length, stderr);
+            fputs("'\n", stderr);
+            return false;
+        }
+    }
+    return true;
+}
+
 // Resolve uses and check types in one walk, then check that every path
 // reaching the end of the function supplies a result.
-static bool check_function_body(const Source *source, Function *function) {
+static bool check_function_body(const Source *source, const Program *program,
+                                Function *function) {
     size_t capacity = count_bindings(function);
     Bindings *bindings = &function->bindings;
-    ActiveBindings active = {0};
+    ActiveBindings active = {.program = program};
 
     if (capacity > 0) {
         bindings->items = calloc(capacity, sizeof *bindings->items);
@@ -2319,7 +2798,9 @@ static bool check_function_body(const Source *source, Function *function) {
         }
     }
 
-    bool ok = visit_block(source, function, &active, &function->body);
+    bind_parameters(function, &active);
+    bool ok = check_defaults(source, function, &active);
+    if (ok) ok = visit_block(source, function, &active, &function->body);
     free(active.indices);
 
     if (ok && block_flow(function, &function->body) == FLOW_MISSING_VALUE) {
@@ -2346,6 +2827,24 @@ static void print_spelling(const Source *source, Token token) {
     fwrite(&source->bytes[token.start], 1, token.length, stdout);
 }
 
+static void print_signatures(const Source *source, const Program *program) {
+    for (size_t i = 0; i < program->count; i++) {
+        const Function *function = &program->functions[i];
+        printf("[%zu] fn ", i);
+        print_spelling(source, function->name);
+        putchar('(');
+        for (size_t j = 0; j < function->parameter_count; j++) {
+            const Parameter *parameter = &function->parameters[j];
+            if (j != 0) fputs(", ", stdout);
+            if (parameter->is_mutable) fputs("var ", stdout);
+            print_spelling(source, parameter->name);
+            printf(": %s", type_names[parameter->type_kind]);
+            if (parameter->has_default) fputs(" = ...", stdout);
+        }
+        printf(") -> %s\n", type_names[function->result_kind]);
+    }
+}
+
 static void print_named_token(const Source *source, int depth, const char *label,
                               Token token) {
     print_indent(depth);
@@ -2369,6 +2868,9 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
     const Token *spelling = &node->token;
 
     switch (node->kind) {
+    case EXPR_CALL:
+        label = "call";
+        break;
     case EXPR_IF:
         label = "if";
         spelling = NULL;
@@ -2409,6 +2911,8 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
     if (printer->typed) {
         if (node->kind == EXPR_LEAF && node->token.kind == TOKEN_IDENTIFIER) {
             printf(" [binding %zu]", node->binding_index);
+        } else if (node->kind == EXPR_CALL) {
+            printf(" [function %zu]", node->function_index);
         }
         ValueFlow flow = expression_flow(printer->function, index);
         if (flow == FLOW_EXITS) {
@@ -2424,6 +2928,20 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
     putchar('\n');
 
     switch (node->kind) {
+    case EXPR_CALL:
+        for (size_t i = 0; i < node->argument_count; i++) {
+            const Argument *argument = &node->arguments[i];
+            print_indent(depth + 1);
+            fputs("argument", stdout);
+            if (argument->named) {
+                putchar(' ');
+                print_spelling(printer->source, argument->label);
+            }
+            if (printer->typed) printf(" [parameter %zu]", argument->parameter_index);
+            putchar('\n');
+            print_expression(printer, argument->value_index, depth + 2);
+        }
+        break;
     case EXPR_IF:
         print_expression(printer, node->condition_index, depth + 1);
         print_expression(printer, node->then_index, depth + 1);
@@ -2500,7 +3018,9 @@ static void print_statement(const TreePrinter *printer, const Statement *stateme
             }
             if (statement->keyword.kind == TOKEN_CONST) {
                 if (printer->function->bindings.items[index].inside_constant) {
-                    fputs(" [evaluated with enclosing const]", stdout);
+                    fputs(" [evaluated with enclosing initialiser]", stdout);
+                } else if (!printer->constants) {
+                    fputs(" [evaluated per visit]", stdout);
                 } else {
                     fputs(" = ", stdout);
                     print_value(printer->constants[index]);
@@ -2522,18 +3042,6 @@ static void print_statements(const TreePrinter *printer, const Block *block, int
     }
 }
 
-static void print_function(const Source *source, const Function *function,
-                           bool typed, const Value *constants) {
-    TreePrinter printer = {
-        .source = source, .function = function, .typed = typed, .constants = constants
-    };
-    print_named_token(source, 0, "function", function->name);
-    print_named_token(source, 1, "return type", function->return_type);
-    print_indent(1);
-    puts("block");
-    print_statements(&printer, &function->body, 2);
-}
-
 // Typed Ava IR ===============================================================
 //
 // Instructions refer to computed values by number. Loads and stores refer
@@ -2542,6 +3050,9 @@ static void print_function(const Source *source, const Function *function,
 typedef enum {
     IR_UNSUPPORTED,
     IR_UNAVAILABLE,
+    IR_PARAM,
+    IR_CALL,
+    IR_DEFAULT,
     IR_CONST,
     IR_LOAD,
     IR_STORE,
@@ -2573,6 +3084,10 @@ typedef enum {
 
 typedef struct {
     IrOpcode opcode;
+    size_t function_index;
+    size_t *arguments; // Owned by IR_CALL, in parameter order.
+    size_t argument_count;
+    size_t parameter_index;
     TypeKind type;
     size_t result;
     uint64_t literal;
@@ -2586,20 +3101,99 @@ typedef struct {
 } IrInstruction;
 
 typedef struct {
-    const Binding *initialiser; // NULL when this program represents main.
+    const struct IrProgram *owner;
+    struct IrDefault *defaults; // Owned only by evaluation bodies.
+    const Parameter *default_parameter; // Set only on a default calculation.
+    Value *constants; // Resolved bindings for the runtime body, if needed.
+    // Borrow the signature while the checked syntax tree is alive.
+    Token name;
+    const Parameter *parameters;
+    size_t parameter_count;
+    TypeKind result_kind;
+    const Binding *initialiser; // Non-null only for a compile-time calculation.
     IrInstruction *instructions;
     size_t count;
     size_t capacity;
     size_t value_count;
     TypeKind *local_types;
     size_t local_count;
+} IrFunction;
+
+typedef struct IrProgram {
+    IrFunction *functions;
+    size_t function_count;
+    size_t main_index;
 } IrProgram;
+
+typedef enum {
+    DEFAULT_UNEVALUATED,
+    DEFAULT_EVALUATING,
+    DEFAULT_EVALUATED
+} DefaultState;
+
+typedef struct IrDefault {
+    DefaultState state;
+    IrFunction calculation;
+    Value value;
+} IrDefault;
+
+static void print_function(const Source *source, const Function *function,
+                           bool typed, const Value *constants, const IrDefault *defaults) {
+    TreePrinter printer = {
+        .source = source, .function = function, .typed = typed, .constants = constants
+    };
+    print_named_token(source, 0, "function", function->name);
+    for (size_t i = 0; i < function->parameter_count; i++) {
+        const Parameter *parameter = &function->parameters[i];
+        const char *label = parameter->is_mutable ? "var parameter" : "parameter";
+        print_named_token(source, 1, label, parameter->name);
+        print_named_token(source, 2, "type", parameter->type);
+        if (parameter->has_default) {
+            print_indent(2);
+            if (typed) {
+                fputs("default = ", stdout);
+                print_value(defaults[i].value);
+                putchar('\n');
+            } else {
+                puts("default");
+            }
+            print_expression(&printer, parameter->default_index, 3);
+        }
+    }
+    print_named_token(source, 1, "return type", function->return_type);
+    print_indent(1);
+    puts("block");
+    print_statements(&printer, &function->body, 2);
+}
+
+static void free_ir_function(IrFunction *function) {
+    for (size_t i = 0; i < function->count; i++) {
+        IrInstruction *instruction = &function->instructions[i];
+        if (instruction->opcode == IR_CALL) free(instruction->arguments);
+    }
+    if (function->defaults) {
+        for (size_t i = 0; i < function->parameter_count; i++) {
+            free_ir_function(&function->defaults[i].calculation);
+        }
+        free(function->defaults);
+    }
+    free(function->constants);
+    free(function->local_types);
+    free(function->instructions);
+}
+
+static void free_ir_program(IrProgram *program) {
+    for (size_t i = 0; i < program->function_count; i++) {
+        free_ir_function(&program->functions[i]);
+    }
+    free(program->functions);
+}
 
 static bool is_comparison(IrOpcode opcode) {
     return opcode >= IR_EQ && opcode <= IR_GE;
 }
 
-static void print_ir(const IrProgram *program) {
+static void print_ir(const Source *source, const IrFunction *program) {
     static const char *names[] = {
         [IR_ADD] = "add", [IR_SUB] = "sub", [IR_MUL] = "mul",
         [IR_DIV] = "div", [IR_REM] = "rem",
@@ -2615,7 +3209,18 @@ static void print_ir(const IrProgram *program) {
         [IR_GT] = "gt",
         [IR_GE] = "ge",
     };
-    puts("fn main() -> i32 {");
+    fputs(program->default_parameter ? "default @" : "fn ", stdout);
+    print_spelling(source, program->name);
+    if (program->default_parameter) {
+        putchar('.');
+        print_spelling(source, program->default_parameter->name);
+    }
+    putchar('(');
+    for (size_t i = 0; i < program->parameter_count; i++) {
+        if (i != 0) fputs(", ", stdout);
+        fputs(type_names[program->parameters[i].type_kind], stdout);
+    }
+    printf(") -> %s {\n", type_names[program->result_kind]);
     for (size_t i = 0; i < program->local_count; i++) {
         printf("    local.%zu: %s\n", i, type_names[program->local_types[i]]);
     }
@@ -2646,6 +3251,27 @@ static void print_ir(const IrProgram *program) {
             break;
         case IR_STORE:
             printf("    store.%s local.%zu, %%%zu\n", type, instruction.slot, instruction.operand);
+            break;
+        case IR_CALL:
+        case IR_DEFAULT: {
+            const IrFunction *callee = &program->owner->functions[instruction.function_index];
+            const char *op = instruction.opcode == IR_CALL ? "call" : "default";
+            printf("    %%%zu = %s.%s @", instruction.result, op, type);
+            print_spelling(source, callee->name);
+            if (instruction.opcode == IR_DEFAULT) {
+                printf(", %zu\n", instruction.parameter_index);
+                break;
+            }
+            putchar('(');
+            for (size_t j = 0; j < instruction.argument_count; j++) {
+                if (j != 0) fputs(", ", stdout);
+                printf("%%%zu", instruction.arguments[j]);
+            }
+            puts(")");
+            break;
+        }
+        case IR_PARAM:
+            printf("    %%%zu = param.%s %zu\n", instruction.result, type, instruction.parameter_index);
             break;
         case IR_CONST:
             printf("    %%%zu = const.%s ", instruction.result, type);
@@ -2719,7 +3345,7 @@ typedef struct {
     size_t value_count;
 } ControlFlow;
 
-static bool add_edge(const IrProgram *program, ControlFlow *flow, size_t pc,
+static bool add_edge(const IrFunction *program, ControlFlow *flow, size_t pc,
                      size_t target, TypeKind argument) {
     if (target >= program->count || program->instructions[target].opcode != IR_BLOCK ||
         program->instructions[target].type != argument) {
@@ -2731,13 +3357,27 @@ static bool add_edge(const IrProgram *program, ControlFlow *flow, size_t pc,
     return true;
 }
 
-static bool build_flow(const IrProgram *program, ControlFlow *flow) {
+static bool build_flow(const IrFunction *program, ControlFlow *flow) {
+    if (program->count < program->parameter_count) {
+        fputs("IR error: missing parameter instructions\n", stderr);
+        return false;
+    }
     // Entry begins at instruction zero. Each later block starts at a label.
     size_t block = 0;
     bool terminated = false;
     for (size_t pc = 0; pc < program->count; pc++) {
         IrInstruction instruction = program->instructions[pc];
         IrOpcode op = instruction.opcode;
+        if (pc < program->parameter_count) {
+            if (op != IR_PARAM || instruction.parameter_index != pc ||
+                instruction.type != program->parameters[pc].type_kind) {
+                fprintf(stderr, "IR error: expected parameter %zu with its declared type\n", pc);
+                return false;
+            }
+        } else if (op == IR_PARAM) {
+            fprintf(stderr, "IR error at instruction %zu: unexpected parameter\n", pc);
+            return false;
+        }
         if ((op == IR_BLOCK) != terminated) {
             fprintf(stderr, "IR error at instruction %zu: misplaced label or terminator\n", pc);
             return false;
@@ -2794,7 +3434,7 @@ static bool build_flow(const IrProgram *program, ControlFlow *flow) {
 
 // At a join, keep only facts true on every incoming path. A loop can add
 // a predecessor after the first visit, so repeat until no facts change.
-static bool analyse_paths(const IrProgram *program, ControlFlow *flow, bool stored[]) {
+static bool analyse_paths(const IrFunction *program, ControlFlow *flow, bool stored[]) {
     for (size_t i = 0; i < flow->count; i++) {
         BasicBlock *block = &flow->blocks[i];
         block->dominators = calloc(flow->count, sizeof *block->dominators);
@@ -2892,7 +3532,48 @@ static bool verify_operand(const ControlFlow *flow, size_t pc, size_t operand, T
     return true;
 }
 
-static bool verify_instructions(const IrProgram *program, const ControlFlow *flow, bool initialised[]) {
+typedef enum {
+    IR_BEFORE_DEFAULTS,
+    IR_RESOLVED
+} IrStage;
+
+static bool verify_call_site(const IrFunction *caller, const ControlFlow *flow,
+                             size_t pc, IrStage stage) {
+    const IrInstruction *op = &caller->instructions[pc];
+    const IrProgram *owner = caller->owner;
+    if (!owner || op->function_index >= owner->function_count) {
+        fprintf(stderr, "IR error at instruction %zu: unknown function\n", pc);
+        return false;
+    }
+    const IrFunction *callee = &owner->functions[op->function_index];
+    if (op->opcode == IR_DEFAULT) {
+        if (stage == IR_RESOLVED) {
+            fprintf(stderr, "IR error at instruction %zu: unresolved default\n", pc);
+            return false;
+        }
+        size_t index = op->parameter_index;
+        if (index >= callee->parameter_count || !callee->parameters[index].has_default ||
+            op->type != callee->parameters[index].type_kind) {
+            fprintf(stderr, "IR error at instruction %zu: invalid default request\n", pc);
+            return false;
+        }
+        return true;
+    }
+
+    if (op->type != callee->result_kind || op->argument_count != callee->parameter_count ||
+        (op->argument_count && !op->arguments)) {
+        fprintf(stderr, "IR error at instruction %zu: call does not match signature\n", pc);
+        return false;
+    }
+    for (size_t i = 0; i < op->argument_count; i++) {
+        TypeKind expected = callee->parameters[i].type_kind;
+        if (!verify_operand(flow, pc, op->arguments[i], expected)) return false;
+    }
+    return true;
+}
+
+static bool verify_instructions(const IrFunction *program, const ControlFlow *flow,
+                                bool initialised[], IrStage stage) {
     for (size_t pc = 0; pc < program->count; pc++) {
         IrInstruction instruction = program->instructions[pc];
         TypeKind type = instruction.type;
@@ -2901,7 +3582,11 @@ static bool verify_instructions(const IrProgram *program, const ControlFlow *flo
         if (pc == block->start && program->local_count > 0) {
             memcpy(initialised, block->initialised, program->local_count * sizeof *initialised);
         }
-        if (op == IR_BLOCK) continue;
+        if (op == IR_BLOCK || op == IR_PARAM) continue;
+        if (op == IR_CALL || op == IR_DEFAULT) {
+            if (!verify_call_site(program, flow, pc, stage)) return false;
+            continue;
+        }
         if (op == IR_BRANCH) {
             if (!verify_operand(flow, pc, instruction.operand, TYPE_BOOL)) return false;
             continue;
@@ -2958,7 +3643,7 @@ static bool verify_instructions(const IrProgram *program, const ControlFlow *flo
                 fprintf(stderr, "IR error at instruction %zu: expected bool\n", pc);
                 return false;
             }
-            // Fall through to the single-operand check.
+            // fall through
         case IR_NEG:
         case IR_BIT_NOT:
             if (!verify_operand(flow, pc, instruction.operand, type)) {
@@ -2989,7 +3674,7 @@ static bool verify_instructions(const IrProgram *program, const ControlFlow *flo
             break;
         }
         case IR_RETURN:
-            if (type != (program->initialiser ? program->initialiser->type : TYPE_I32)) {
+            if (type != program->result_kind) {
                 fputs("IR error: incorrect return type\n", stderr);
                 return false;
             }
@@ -3006,7 +3691,7 @@ static bool verify_instructions(const IrProgram *program, const ControlFlow *flo
 
 // Build the control-flow graph before checking operands. A smaller instruction
 // index alone cannot prove that a definition ran on the path to a use.
-static bool verify_ir(const IrProgram *program) {
+static bool verify_ir(const IrFunction *program, IrStage stage) {
     if (program->count == 0) {
         fputs("IR error: missing return instruction\n", stderr);
         return false;
@@ -3026,7 +3711,7 @@ static bool verify_ir(const IrProgram *program) {
         perror("calloc");
     } else {
         ok = build_flow(program, &flow) && analyse_paths(program, &flow, locals)
-          && verify_instructions(program, &flow, locals);
+          && verify_instructions(program, &flow, locals, stage);
     }
 
     if (flow.blocks) {
@@ -3048,7 +3733,7 @@ static bool verify_ir(const IrProgram *program) {
 // unavailable inputs, failures and the instruction budget depends on context.
 
 // A let may carry a known value, but it never requires one.
-static bool probing_let(const IrProgram *program) {
+static bool probing_let(const IrFunction *program) {
     return program->initialiser && program->initialiser->keyword.kind == TOKEN_LET;
 }
 
@@ -3130,39 +3815,204 @@ static bool compare_values(IrOpcode op, Value left, Value right) {
     }
 }
 
-// Run verified instructions. A result number indexes values, while a mutable
-// slot indexes locals. Branch targets are instruction indices.
-static bool interpret_ir(const Source *source, const IrProgram *program,
-                         Value values[], Value locals[], Value *result) {
-    const char *phase = program->initialiser ? "compile-time" : "runtime";
-    // An unsuccessful probe leaves the binding for runtime evaluation.
-    if (probing_let(program)) phase = NULL;
-    enum { CONST_INSTRUCTION_LIMIT = 1000000 };
-    size_t remaining = CONST_INSTRUCTION_LIMIT;
-    size_t pc = 0;
-    while (pc < program->count) {
-        if (program->initialiser && remaining == 0) {
-            if (!phase) return false;
-            Token at = program->initialiser->keyword;
-            fprintf(stderr, "%s:%zu:%zu: compile-time error: instruction limit exceeded (%d)\n",
-                    source->path, at.line, at.column, CONST_INSTRUCTION_LIMIT);
+typedef enum {
+    EXEC_RUNTIME,
+    EXEC_REQUIRED,
+    EXEC_PROBE
+} ExecutionMode;
+
+enum {
+    INITIAL_FRAME_CAPACITY = 8,
+    FRAME_LIMIT = 1024,
+    TRACE_LIMIT = 8,
+    CONST_INSTRUCTION_LIMIT = 1000000,
+    DEFAULT_INSTRUCTION_LIMIT = 1000000
+};
+
+typedef struct {
+    const IrFunction *function;
+    Value *values;
+    Value *locals;
+    size_t pc;
+    size_t return_destination;
+    Token call_site;
+    IrDefault *evaluating_default;
+} Frame;
+
+typedef struct {
+    Frame *frames;
+    size_t count;
+    size_t capacity;
+    ExecutionMode mode;
+    size_t remaining;
+} Interpreter;
+
+static Frame *current_frame(Interpreter *vm) {
+    return &vm->frames[vm->count - 1];
+}
+
+static void pop_frame(Interpreter *vm) {
+    Frame *frame = current_frame(vm);
+    free(frame->locals);
+    free(frame->values);
+    vm->count--;
+}
+
+// A default request has a return destination but no incoming arguments.
+static bool push_frame(Interpreter *vm, const IrFunction *function,
+                       const IrInstruction *call, IrDefault *pending) {
+    if (vm->count == vm->capacity) {
+        size_t capacity = vm->capacity ? vm->capacity * 2 : INITIAL_FRAME_CAPACITY;
+        if (capacity > FRAME_LIMIT) capacity = FRAME_LIMIT;
+        Frame *frames = realloc(vm->frames, capacity * sizeof *frames);
+        if (!frames) {
+            perror("realloc");
             return false;
         }
-        if (program->initialiser) remaining--;
-        IrInstruction instruction = program->instructions[pc++];
+        vm->frames = frames;
+        vm->capacity = capacity;
+    }
+
+    Frame frame = {.function = function, .evaluating_default = pending};
+    if (function->value_count > 0) {
+        frame.values = calloc(function->value_count, sizeof *frame.values);
+        if (!frame.values) {
+            perror("calloc");
+            return false;
+        }
+    }
+    if (function->local_count > 0) {
+        frame.locals = calloc(function->local_count, sizeof *frame.locals);
+        if (!frame.locals) {
+            perror("calloc");
+            free(frame.values);
+            return false;
+        }
+    }
+
+    if (call) {
+        // Obtain the caller after realloc, while it is still the top frame.
+        const Frame *caller = current_frame(vm);
+        for (size_t i = 0; i < function->parameter_count; i++) {
+            size_t operand = call->arguments[i];
+            frame.values[i] = caller->values[operand];
+        }
+        // We just performed the verified param prefix. Run the stores next.
+        frame.pc = function->parameter_count;
+        frame.return_destination = call->result;
+        frame.call_site = call->token;
+    }
+    vm->frames[vm->count++] = frame;
+    return true;
+}
+
+static void print_default_name(const Source *source, const IrDefault *entry) {
+    Token function = entry->calculation.name;
+    Token parameter = entry->calculation.default_parameter->name;
+    fwrite(&source->bytes[function.start], 1, function.length, stderr);
+    fputc('.', stderr);
+    fwrite(&source->bytes[parameter.start], 1, parameter.length, stderr);
+}
+
+static bool start_default(Interpreter *vm, IrDefault *entry, const IrInstruction *request) {
+    if (!push_frame(vm, &entry->calculation, request, entry)) return false;
+    entry->state = DEFAULT_EVALUATING;
+    return true;
+}
+
+static bool request_default(const Source *source, Interpreter *vm,
+                            const IrInstruction *request) {
+    Frame *caller = current_frame(vm);
+    const IrProgram *owner = caller->function->owner;
+    IrFunction *function = &owner->functions[request->function_index];
+    IrDefault *entry = &function->defaults[request->parameter_index];
+    if (entry->state == DEFAULT_EVALUATED) {
+        caller->values[request->result] = entry->value;
+        return true;
+    }
+    Token at = request->token;
+    if (entry->state == DEFAULT_EVALUATING) {
+        fprintf(stderr, "%s:%zu:%zu: compile-time error: cyclic parameter defaults: ",
+                source->path, at.line, at.column);
+        bool in_cycle = false;
+        for (size_t i = 0; i < vm->count; i++) {
+            const IrDefault *active = vm->frames[i].evaluating_default;
+            if (active == entry) in_cycle = true;
+            if (!active || !in_cycle) continue;
+            print_default_name(source, active);
+            fputs(" -> ", stderr);
+        }
+        print_default_name(source, entry);
+        fputc('\n', stderr);
+        return false;
+    }
+    if (vm->count >= FRAME_LIMIT) {
+        fprintf(stderr, "%s:%zu:%zu: compile-time error: call depth limit exceeded (%d frames)\n",
+                source->path, at.line, at.column, FRAME_LIMIT);
+        return false;
+    }
+    return start_default(vm, entry, request);
+}
+
+static void print_call_trace(const Source *source, const Interpreter *vm) {
+    size_t i = vm->count;
+    size_t shown = 0;
+    while (i > 1 && shown < TRACE_LIMIT) {
+        const Frame *frame = &vm->frames[--i];
+        Token at = frame->call_site;
+        if (frame->evaluating_default) {
+            fprintf(stderr, "%s:%zu:%zu: note: requested default '", source->path, at.line, at.column);
+            print_default_name(source, frame->evaluating_default);
+            fputs("' here\n", stderr);
+            shown++;
+            continue;
+        }
+        Token name = frame->function->name;
+        fprintf(stderr, "%s:%zu:%zu: note: called '", source->path, at.line, at.column);
+        fwrite(&source->bytes[name.start], 1, name.length, stderr);
+        fputs("' here\n", stderr);
+        shown++;
+    }
+    if (i > 1) fprintf(stderr, "note: %zu earlier calls omitted\n", i - 1);
+}
+
+// Each iteration fetches from the current frame. Calls can move the array.
+static bool interpret_ir(const Source *source, Interpreter *vm, Value *result) {
+    const char *phase = vm->mode == EXEC_RUNTIME ? "runtime" : "compile-time";
+    if (vm->mode == EXEC_PROBE) phase = NULL;
+    while (vm->count > 0) {
+        Frame *frame = current_frame(vm);
+        const IrFunction *program = frame->function;
+        Value *values = frame->values;
+        Value *locals = frame->locals;
+        if (vm->mode != EXEC_RUNTIME) {
+            if (vm->remaining == 0) {
+                if (!phase) return false;
+                const IrFunction *root = vm->frames[0].function;
+                Token at = root->default_parameter ? root->default_parameter->name
+                                                   : root->initialiser->keyword;
+                int limit = root->default_parameter ? DEFAULT_INSTRUCTION_LIMIT
+                                                    : CONST_INSTRUCTION_LIMIT;
+                fprintf(stderr, "%s:%zu:%zu: compile-time error: instruction limit exceeded (%d)\n",
+                        source->path, at.line, at.column, limit);
+                return false;
+            }
+            vm->remaining--;
+        }
+        IrInstruction instruction = program->instructions[frame->pc++];
         TypeKind type = instruction.type;
         uint64_t bits;
         switch (instruction.opcode) {
         case IR_BLOCK:
             continue;
         case IR_BRANCH:
-            pc = values[instruction.operand].bits ? instruction.target : instruction.otherwise;
+            frame->pc = values[instruction.operand].bits ? instruction.target : instruction.otherwise;
             continue;
         case IR_JUMP:
-            pc = instruction.target;
+            frame->pc = instruction.target;
             if (type != TYPE_UNKNOWN) {
                 // Pass the value along the edge into the destination block's parameter.
-                size_t parameter = program->instructions[pc].result;
+                size_t parameter = program->instructions[frame->pc].result;
                 values[parameter] = values[instruction.operand];
             }
             continue;
@@ -3242,9 +4092,37 @@ static bool interpret_ir(const Source *source, const IrProgram *program,
             }
             return false;
         }
-        case IR_RETURN:
-            *result = values[instruction.operand];
-            return true;
+        case IR_DEFAULT:
+            if (!request_default(source, vm, &instruction)) return false;
+            continue;
+        case IR_CALL: {
+            if (vm->count >= FRAME_LIMIT) {
+                if (!phase) return false;
+                Token at = instruction.token;
+                fprintf(stderr, "%s:%zu:%zu: %s error: call depth limit exceeded (%d frames)\n",
+                        source->path, at.line, at.column, phase, FRAME_LIMIT);
+                return false;
+            }
+            const IrFunction *callee = &program->owner->functions[instruction.function_index];
+            if (!push_frame(vm, callee, &instruction, NULL)) return false;
+            continue;
+        }
+        case IR_RETURN: {
+            Value returned = values[instruction.operand];
+            size_t destination = frame->return_destination;
+            if (frame->evaluating_default) {
+                frame->evaluating_default->value = returned;
+                frame->evaluating_default->state = DEFAULT_EVALUATED;
+            }
+            pop_frame(vm);
+            if (vm->count == 0) {
+                *result = returned;
+                return true;
+            }
+            Frame *caller = current_frame(vm);
+            caller->values[destination] = returned;
+            continue;
+        }
         default:
             abort();
         }
@@ -3253,23 +4131,23 @@ static bool interpret_ir(const Source *source, const IrProgram *program,
     abort();
 }
 
-static bool execute_program(const Source *source, const IrProgram *program, Value *result) {
-    Value *values = calloc(program->value_count, sizeof *values);
-    Value *locals = NULL;
-    if (program->local_count > 0) locals = calloc(program->local_count, sizeof *locals);
+static bool execute_program(const Source *source, const IrFunction *program, Value *result) {
+    Interpreter vm = {.mode = EXEC_RUNTIME, .remaining = CONST_INSTRUCTION_LIMIT};
+    if (program->initialiser) {
+        vm.mode = probing_let(program) ? EXEC_PROBE : EXEC_REQUIRED;
+    }
 
-    bool ok = false;
-    if (!values || (program->local_count && !locals)) {
-        perror("calloc");
-    } else {
-        ok = interpret_ir(source, program, values, locals, result);
-        if (!ok && probing_let(program)) {
+    bool ok = push_frame(&vm, program, NULL, NULL);
+    if (ok) {
+        ok = interpret_ir(source, &vm, result);
+        if (!ok && vm.mode == EXEC_PROBE) {
             *result = (Value){.type = TYPE_UNKNOWN};
             ok = true;
         }
     }
-    free(locals);
-    free(values);
+    if (!ok) print_call_trace(source, &vm);
+    while (vm.count > 0) pop_frame(&vm);
+    free(vm.frames);
     return ok;
 }
 
@@ -3278,7 +4156,7 @@ static bool execute_program(const Source *source, const IrProgram *program, Valu
 // A binding can denote a known constant, an instruction result or a mutable
 // slot. Keep track of which paths can reach the next instruction.
 
-static bool emit_ir(IrProgram *program, IrInstruction instruction) {
+static bool emit_ir(IrFunction *program, IrInstruction instruction) {
     if (program->count == program->capacity) {
         if (program->capacity > SIZE_MAX / sizeof instruction / 2) {
             fputs("IR program is too large\n", stderr);
@@ -3306,10 +4184,18 @@ typedef struct {
     size_t last_break;
 } Loop;
 
+typedef enum {
+    LOWER_EVALUATION,
+    LOWER_INITIALISER,
+    LOWER_DEFAULT,
+    LOWER_RUNTIME
+} LoweringPurpose;
+
 typedef struct {
     const Source *source;
     const Function *function;
-    IrProgram *program;
+    LoweringPurpose purpose;
+    IrFunction *program;
     Loop *loop;
     const Value *constants;
     // Indexed by binding ID. A let names a result, a var names a slot.
@@ -3339,7 +4225,7 @@ static IrOpcode binary_opcode(TokenKind kind) {
     }
 }
 
-static bool emit_result(IrProgram *program, IrInstruction instruction, size_t *result) {
+static bool emit_result(IrFunction *program, IrInstruction instruction, size_t *result) {
     instruction.result = program->value_count;
     if (!emit_ir(program, instruction)) {
         return false;
@@ -3370,7 +4256,7 @@ static bool jump_to_join(Lowering *lowering, TypeKind type, size_t value, size_t
 // if produces a value, that jump supplies the continuation's parameter.
 static bool lower_if (Lowering *lowering, size_t index, size_t *result) {
     const Expression *node = &lowering->function->expressions.nodes[index];
-    IrProgram *program = lowering->program;
+    IrFunction *program = lowering->program;
     size_t condition;
     if (!lower_expression(lowering, node->condition_index, &condition)) return false;
     if (lowering->terminated) return true;
@@ -3413,7 +4299,7 @@ static bool lower_if (Lowering *lowering, size_t index, size_t *result) {
 }
 
 static bool lower_logical(Lowering *lowering, const Expression *node, size_t *result) {
-    IrProgram *program = lowering->program;
+    IrFunction *program = lowering->program;
     size_t left;
     if (!lower_expression(lowering, node->left, &left)) return false;
     if (lowering->terminated) return true;
@@ -3446,11 +4332,72 @@ static bool lower_logical(Lowering *lowering, const Expression *node, size_t *re
     return start_block(lowering, TYPE_BOOL, result);
 }
 
+static bool lower_call(Lowering *lowering, const Expression *node, size_t *result) {
+    IrFunction *caller = lowering->program;
+    // A later const cannot force an earlier ordinary let call.
+    if (probing_let(caller)) {
+        IrInstruction unknown = {.opcode = IR_UNAVAILABLE, .type = node->type,
+                                 .token = node->token};
+        return emit_result(caller, unknown, result);
+    }
+    const IrFunction *callee = &caller->owner->functions[node->function_index];
+    IrInstruction call = {
+        .opcode = IR_CALL,
+        .function_index = node->function_index,
+        .argument_count = callee->parameter_count,
+        .type = callee->result_kind,
+        .token = node->token
+    };
+    if (call.argument_count > 0) {
+        call.arguments = calloc(call.argument_count, sizeof *call.arguments);
+        if (!call.arguments) {
+            perror("calloc");
+            return false;
+        }
+    }
+
+    // Visit expressions in source order. Only their results change places.
+    for (size_t i = 0; i < node->argument_count; i++) {
+        const Argument *argument = &node->arguments[i];
+        size_t value;
+        bool ok = lower_expression(lowering, argument->value_index, &value);
+        if (!ok || lowering->terminated) {
+            free(call.arguments);
+            return ok;
+        }
+        call.arguments[argument->parameter_index] = value;
+    }
+
+    for (size_t i = 0; i < callee->parameter_count; i++) {
+        if (supplied(node, node->argument_count, i)) continue;
+        IrInstruction request = {
+            .opcode = IR_DEFAULT,
+            .function_index = node->function_index,
+            .parameter_index = i,
+            .type = callee->parameters[i].type_kind,
+            .token = node->token
+        };
+        if (!emit_result(caller, request, &call.arguments[i])) {
+            free(call.arguments);
+            return false;
+        }
+    }
+
+    // Successful emission transfers the operand array to the caller's IR.
+    if (emit_result(caller, call, result)) return true;
+    free(call.arguments);
+    return false;
+}
+
 static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
     const Source *source = lowering->source;
     const Expressions *expressions = &lowering->function->expressions;
     const Expression *node = &expressions->nodes[index];
     IrInstruction instruction = {.type = node->type, .token = node->token};
+
+    if (node->kind == EXPR_CALL) {
+        return lower_call(lowering, node, result);
+    }
 
     if (node->kind == EXPR_IF) {
         return lower_if(lowering, index, result);
@@ -3463,7 +4410,8 @@ static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
     if (node->kind == EXPR_LEAF && node->token.kind == TOKEN_IDENTIFIER) {
         const Binding *binding = &lowering->function->bindings.items[node->binding_index];
         size_t location = lowering->locations[node->binding_index];
-        if (location == SIZE_MAX && lowering->constants[node->binding_index].type != TYPE_UNKNOWN) {
+        if (location == SIZE_MAX && lowering->constants &&
+            lowering->constants[node->binding_index].type != TYPE_UNKNOWN) {
             instruction.opcode = IR_CONST;
             instruction.literal = lowering->constants[node->binding_index].bits;
             return emit_result(lowering->program, instruction, result);
@@ -3473,7 +4421,7 @@ static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
             instruction.opcode = IR_UNAVAILABLE;
             return emit_result(lowering->program, instruction, result);
         }
-        if (binding->keyword.kind != TOKEN_VAR) {
+        if (!binding->is_mutable) {
             *result = location;
             return true;
         }
@@ -3549,7 +4497,7 @@ static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
     return emit_result(lowering->program, instruction, result);
 }
 
-static bool emit_store(IrProgram *program, size_t slot, size_t value, Token token) {
+static bool emit_store(IrFunction *program, size_t slot, size_t value, Token token) {
     IrInstruction store = {
         .opcode = IR_STORE,
         .type = program->local_types[slot],
@@ -3564,9 +4512,9 @@ static bool lower_declaration(Lowering *lowering, const Statement *statement) {
     Token keyword = statement->keyword;
     size_t binding = statement->binding_index;
     const Binding *declaration = &lowering->function->bindings.items[binding];
-    // Only outer constants have already been evaluated. A nested const
-    // captures the current value each time execution reaches it.
-    if (keyword.kind == TOKEN_CONST && !declaration->inside_constant) return true;
+    // In an evaluation body even a top-level local const runs on each visit.
+    if (lowering->purpose != LOWER_EVALUATION &&
+        keyword.kind == TOKEN_CONST && !declaration->inside_constant) return true;
 
     size_t value;
     if (!lower_expression(lowering, statement->value_index, &value)) {
@@ -3579,7 +4527,7 @@ static bool lower_declaration(Lowering *lowering, const Statement *statement) {
         return true;
     }
 
-    IrProgram *program = lowering->program;
+    IrFunction *program = lowering->program;
     // A runtime block does not become a compile-time block just because
     // we are trying to learn the value of its enclosing let.
     if (probing_let(program)) {
@@ -3638,8 +4586,7 @@ static bool lower_assignment(Lowering *lowering, const Statement *statement) {
 static bool emit_return(Lowering *lowering, size_t value) {
     IrInstruction ret = {
         .opcode = IR_RETURN,
-        .type = lowering->program->initialiser ? lowering->program->initialiser->type
-                                           : lowering->function->result_kind,
+        .type = lowering->program->result_kind,
         .operand = value
     };
     if (!emit_ir(lowering->program, ret)) {
@@ -3661,7 +4608,7 @@ static bool probe_exit(Lowering *lowering, Token keyword) {
     return emit_result(lowering->program, exit, &value) && emit_return(lowering, value);
 }
 
-static bool emit_jump(IrProgram *program, size_t target) {
+static bool emit_jump(IrFunction *program, size_t target) {
     IrInstruction jump = {.opcode = IR_JUMP, .target = target};
     return emit_ir(program, jump);
 }
@@ -3669,7 +4616,7 @@ static bool emit_jump(IrProgram *program, size_t target) {
 // The condition is the target of continue. Patch breaks once we know the
 // first instruction after the loop.
 static bool lower_while(Lowering *lowering, const Statement *statement) {
-    IrProgram *program = lowering->program;
+    IrFunction *program = lowering->program;
     if (!emit_jump(program, program->count + 1)) return false;
     size_t condition_block = program->count;
     if (!start_block(lowering, TYPE_UNKNOWN, NULL)) return false;
@@ -3754,12 +4701,40 @@ static bool lower_block(Lowering *lowering, const Block *block, size_t *result) 
     return true;
 }
 
+static bool lower_parameters(Lowering *lowering) {
+    IrFunction *ir = lowering->program;
+    // Define every incoming value before emitting any stores.
+    for (size_t i = 0; i < ir->parameter_count; i++) {
+        const Parameter *parameter = &ir->parameters[i];
+        IrInstruction input = {
+            .opcode = IR_PARAM,
+            .parameter_index = i,
+            .type = parameter->type_kind,
+            .token = parameter->name
+        };
+        if (!emit_result(ir, input, &lowering->locations[i])) return false;
+    }
+
+    for (size_t i = 0; i < ir->parameter_count; i++) {
+        const Parameter *parameter = &ir->parameters[i];
+        if (!parameter->is_mutable) continue;
+
+        size_t incoming = lowering->locations[i];
+        size_t slot = ir->local_count++;
+        ir->local_types[slot] = parameter->type_kind;
+        if (!emit_store(ir, slot, incoming, parameter->name)) return false;
+        lowering->locations[i] = slot;
+    }
+    return true;
+}
+
 // Lower either a single initialiser or the entire function. The caller owns
 // the instruction and local-type arrays even if lowering stops with an error.
-static bool lower_program(const Source *source, const Function *function,
-                          const Value *constants, IrProgram *program) {
+static bool lower_function(const Source *source, const Function *function,
+                           LoweringPurpose purpose, const Value *constants, IrFunction *program) {
     Lowering lowering = {
-        .source = source, .function = function, .program = program, .constants = constants
+        .source = source, .function = function, .program = program,
+        .purpose = purpose, .constants = constants
     };
     size_t count = function->bindings.count;
     if (count > 0) {
@@ -3777,13 +4752,15 @@ static bool lower_program(const Source *source, const Function *function,
 
     size_t result;
     bool ok;
-    if (program->initialiser) {
+    if (purpose == LOWER_INITIALISER) {
         ok = lower_expression(&lowering, program->initialiser->initialiser_index, &result);
+    } else if (purpose == LOWER_DEFAULT) {
+        ok = lower_expression(&lowering, program->default_parameter->default_index, &result);
     } else {
-        ok = lower_block(&lowering, &function->body, &result);
+        ok = lower_parameters(&lowering) && lower_block(&lowering, &function->body, &result);
     }
     if (ok && !lowering.terminated) {
-        // The checker guarantees a final value when main falls through.
+        // The checker guarantees a final value when the function falls through.
         ok = emit_return(&lowering, result);
     }
     free(lowering.locations);
@@ -3795,9 +4772,66 @@ static bool lower_program(const Source *source, const Function *function,
 // Each outer const gets its own IR and temporary storage. Nested constants
 // share that calculation, so they can read its current local values.
 
+// A request occupies exactly one instruction, as does its resolved literal.
+static bool materialise_defaults(IrFunction *body, const IrProgram *evaluation) {
+    for (size_t pc = 0; pc < body->count; pc++) {
+        IrInstruction *op = &body->instructions[pc];
+        if (op->opcode != IR_DEFAULT) continue;
+        const IrFunction *function = &evaluation->functions[op->function_index];
+        const IrDefault *entry = &function->defaults[op->parameter_index];
+        if (entry->state != DEFAULT_EVALUATED || entry->value.type != op->type) {
+            fputs("IR error: missing or mistyped default value\n", stderr);
+            return false;
+        }
+        op->opcode = IR_CONST;
+        op->literal = entry->value.bits;
+    }
+    return verify_ir(body, IR_RESOLVED);
+}
+
+static bool resolve_defaults(const Source *source, IrProgram *evaluation) {
+    // Reuse the same allowance even when the stack becomes empty between roots.
+    Interpreter vm = {.mode = EXEC_REQUIRED, .remaining = DEFAULT_INSTRUCTION_LIMIT};
+    bool ok = true;
+    for (size_t i = 0; ok && i < evaluation->function_count; i++) {
+        IrFunction *function = &evaluation->functions[i];
+        for (size_t j = 0; j < function->parameter_count; j++) {
+            if (!function->parameters[j].has_default) continue;
+            IrDefault *entry = &function->defaults[j];
+            if (entry->state == DEFAULT_EVALUATED) continue;
+            Value result;
+            ok = start_default(&vm, entry, NULL) && interpret_ir(source, &vm, &result);
+            if (!ok) {
+                print_call_trace(source, &vm);
+                Token at = function->parameters[j].name;
+                fprintf(stderr, "%s:%zu:%zu: note: while evaluating default '",
+                        source->path, at.line, at.column);
+                print_default_name(source, entry);
+                fputs("'\n", stderr);
+                break;
+            }
+        }
+    }
+    while (vm.count > 0) pop_frame(&vm);
+    free(vm.frames);
+    if (!ok) return false;
+
+    for (size_t i = 0; i < evaluation->function_count; i++) {
+        IrFunction *function = &evaluation->functions[i];
+        if (!materialise_defaults(function, evaluation)) return false;
+        for (size_t j = 0; j < function->parameter_count; j++) {
+            if (!function->parameters[j].has_default) continue;
+            IrDefault *entry = &function->defaults[j];
+            if (!materialise_defaults(&entry->calculation, evaluation)) return false;
+        }
+    }
+    return true;
+}
+
 // Resolve required constants in binding order. Probe earlier immutable bindings
 // for usable inputs. A failed probe leaves a let for runtime evaluation.
-static bool evaluate_constants(const Source *source, const Function *function, Value *constants) {
+static bool evaluate_constants(const Source *source, const Function *function,
+                               const IrProgram *evaluation, Value *constants) {
     // Stop after the last const. Later bindings cannot supply any of its inputs.
     size_t count = function->bindings.count;
     const Binding *bindings = function->bindings.items;
@@ -3806,16 +4840,22 @@ static bool evaluate_constants(const Source *source, const Function *function, V
     // The checker records a binding after checking its initialiser.
     for (size_t i = 0; i < count; i++) {
         const Binding *binding = &bindings[i];
+        // Arguments come from a call. There is no local initialiser to probe.
+        if (binding->is_parameter) continue;
         // The enclosing calculation handles its own declarations in execution order.
         if (binding->inside_constant || binding->keyword.kind == TOKEN_VAR) continue;
         if (binding->keyword.kind == TOKEN_LET && binding->type == TYPE_UNKNOWN) continue;
 
-        IrProgram calculation = {.initialiser = binding};
-        bool ok = lower_program(source, function, constants, &calculation)
-               && verify_ir(&calculation)
+        IrFunction calculation = {
+            .owner = evaluation,
+            .initialiser = binding,
+            .result_kind = binding->type
+        };
+        bool ok = lower_function(source, function, LOWER_INITIALISER, constants, &calculation)
+               && verify_ir(&calculation, IR_BEFORE_DEFAULTS)
+               && materialise_defaults(&calculation, evaluation)
                && execute_program(source, &calculation, &constants[i]);
-        free(calculation.local_types);
-        free(calculation.instructions);
+        free_ir_function(&calculation);
         if (!ok) {
             if (probing_let(&calculation)) return false;
             note_constant(source, binding->name);
@@ -3831,7 +4871,8 @@ static bool evaluate_constants(const Source *source, const Function *function, V
 // The assembly printer and byte encoder read the same instruction list.
 
 typedef enum {
-    X64_RAX, X64_RCX, X64_RDI, X64_RSI, X64_RDX, X64_RBP, X64_RSP
+    X64_RAX, X64_RCX, X64_RDI, X64_RSI, X64_RDX, X64_RBP, X64_RSP,
+    X64_R8, X64_R9
 } MachineRegister;
 
 typedef enum {
@@ -3846,7 +4887,9 @@ typedef enum {
     OPERAND_REGISTER,
     OPERAND_IMMEDIATE,
     OPERAND_LABEL,
-    OPERAND_STACK,
+    OPERAND_STACK,     // Private slot below rbp.
+    OPERAND_INCOMING,  // Stack argument above rbp.
+    OPERAND_OUTGOING,  // Stack argument at or above rsp.
     OPERAND_DIVISION_LABEL,
     OPERAND_BLOCK_LABEL
 } OperandKind;
@@ -3859,6 +4902,7 @@ typedef struct {
     const char *label;
     size_t offset;
     size_t id;
+    size_t function_index; // Scope of a block or division label.
 } MachineOperand;
 
 typedef enum {
@@ -3905,7 +4949,19 @@ typedef struct Diagnostic {
     struct Diagnostic *next;
 } Diagnostic;
 
+// Indexed by the original IR function number. Unused entries have no symbol.
 typedef struct {
+    char *symbol;
+    size_t begin; // First instruction, including the entry label.
+    size_t end;   // First instruction after the body.
+    size_t frame_size;
+} MachineFunction;
+
+typedef struct {
+    MachineFunction *functions;
+    size_t function_count;
+    size_t current_function;
+    size_t startup_end;
     MachineInstruction *instructions;
     size_t count;
     size_t capacity;
@@ -3920,6 +4976,10 @@ static void free_machine(MachineProgram *machine) {
         free(message->text);
         free(message);
     }
+    for (size_t i = 0; i < machine->function_count; i++) {
+        free(machine->functions[i].symbol);
+    }
+    free(machine->functions);
     free(machine->instructions);
 }
 
@@ -3984,41 +5044,64 @@ static bool emit2(MachineProgram *program, MachineOpcode opcode,
 
 // Selecting x86-64 instructions ==============================================
 //
-// Emit startup code once, then translate main. Arithmetic uses scratch
+// Emit startup once, then each runtime body. Arithmetic uses scratch
 // registers and saves intermediate results in the stack frame.
 
 enum { LINUX_X64_WRITE = 1, LINUX_X64_EXIT = 60 };
 
 // Save main's result in edi before loading the Linux exit number into eax.
-static bool emit_start(MachineProgram *program) {
+static bool emit_start(MachineProgram *program, const char *entry) {
     MachineOperand eax = reg(X64_RAX, WIDTH_32);
     MachineOperand edi = reg(X64_RDI, WIDTH_32);
 
     return emit1(program, MACHINE_LABEL, label("_start"))
-        && emit1(program, X64_CALL, label("main"))
+        && emit1(program, X64_CALL, label(entry))
         && emit2(program, X64_MOV, edi, eax)
         && emit2(program, X64_MOV, eax, imm(LINUX_X64_EXIT))
         && emit0(program, X64_SYSCALL);
 }
 
-enum {
-    SLOT_BYTES = 8,
-    STACK_ALIGNMENT = 16
+// Both sides of a private Ava call transfer the complete, normalised slot.
+static const MachineRegister argument_registers[] = {
+    X64_RDI, X64_RSI, X64_RDX, X64_RCX, X64_R8, X64_R9
 };
 
-// Each value and mutable local gets one slot. Round the reservation up to
-// keep the stack aligned and ensure every frame displacement is encodable.
-static bool frame_size(const IrProgram *ir, size_t *bytes) {
+enum {
+    REGISTER_ARGUMENTS = sizeof argument_registers / sizeof argument_registers[0]
+};
+
+enum {
+    SLOT_BYTES = 8,
+    STACK_ALIGNMENT = 16,
+    FIRST_STACK_ARGUMENT = 2 * SLOT_BYTES // Saved rbp and return address.
+};
+
+// Calls in one invocation take turns using the same outgoing area.
+static size_t outgoing_slots(const IrFunction *ir) {
+    size_t largest = 0;
+    for (size_t i = 0; i < ir->count; i++) {
+        const IrInstruction *op = &ir->instructions[i];
+        if (op->opcode == IR_CALL && op->argument_count > largest) {
+            largest = op->argument_count;
+        }
+    }
+    if (largest <= REGISTER_ARGUMENTS) return 0;
+    return largest - REGISTER_ARGUMENTS;
+}
+
+static bool frame_size(const IrFunction *ir, size_t *bytes) {
     size_t max_bytes = INT32_MAX - INT32_MAX % STACK_ALIGNMENT;
     size_t max_slots = max_bytes / SLOT_BYTES;
+    size_t outgoing = outgoing_slots(ir);
 
     if (ir->value_count > max_slots ||
-        ir->local_count > max_slots - ir->value_count) {
+        ir->local_count > max_slots - ir->value_count ||
+        outgoing > max_slots - ir->value_count - ir->local_count) {
         fputs("backend: stack frame is too large to encode\n", stderr);
         return false;
     }
 
-    size_t slots = ir->value_count + ir->local_count;
+    size_t slots = ir->value_count + ir->local_count + outgoing;
     size_t size = slots * SLOT_BYTES;
     size_t remainder = size % STACK_ALIGNMENT;
     if (remainder != 0) {
@@ -4033,16 +5116,16 @@ static MachineOperand stack_slot(size_t index) {
     return (MachineOperand){.kind = OPERAND_STACK, .offset = offset};
 }
 
-// The entry stub calls main. Save the caller's frame pointer before reserving
+// Save the caller's frame pointer before reserving
 // space for the values and locals of this invocation.
-static bool emit_prologue(MachineProgram *machine, size_t bytes) {
+static bool emit_prologue(MachineProgram *machine, const MachineFunction *function) {
     MachineOperand rbp = reg(X64_RBP, WIDTH_64);
     MachineOperand rsp = reg(X64_RSP, WIDTH_64);
 
-    return emit1(machine, MACHINE_LABEL, label("main"))
+    return emit1(machine, MACHINE_LABEL, label(function->symbol))
         && emit1(machine, X64_PUSH, rbp)
         && emit2(machine, X64_MOV, rbp, rsp)
-        && emit2(machine, X64_SUB, rsp, imm(bytes));
+        && emit2(machine, X64_SUB, rsp, imm(function->frame_size));
 }
 
 static bool emit_epilogue(MachineProgram *machine) {
@@ -4175,7 +5258,8 @@ static bool emit_division(MachineProgram *machine, IrInstruction instruction) {
 
     if (is_signed_integer(type)) {
         MachineOperand ready = {
-            .kind = OPERAND_DIVISION_LABEL, .id = instruction.result
+            .kind = OPERAND_DIVISION_LABEL, .id = instruction.result,
+            .function_index = machine->current_function
         };
         uint64_t minimum = 0 - sign_bit(type);
         if (!emit2(machine, X64_MOV, rdx, imm(minimum)) ||
@@ -4243,8 +5327,11 @@ static bool emit_boolean(MachineProgram *machine, MachineOpcode condition) {
         && emit2(machine, X64_MOVZX, eax, al);
 }
 
-static MachineOperand block_label(size_t index) {
-    return (MachineOperand){.kind = OPERAND_BLOCK_LABEL, .id = index};
+static MachineOperand block_label(const MachineProgram *machine, size_t index) {
+    return (MachineOperand){
+        .kind = OPERAND_BLOCK_LABEL, .id = index,
+        .function_index = machine->current_function
+    };
 }
 
 static bool emit_branch(MachineProgram *machine, IrInstruction branch) {
@@ -4253,11 +5340,11 @@ static bool emit_branch(MachineProgram *machine, IrInstruction branch) {
 
     return emit2(machine, X64_MOV, rax, condition)
         && emit2(machine, X64_CMP, rax, imm(0))
-        && emit1(machine, X64_JNE, block_label(branch.target))
-        && emit1(machine, X64_JMP, block_label(branch.otherwise));
+        && emit1(machine, X64_JNE, block_label(machine, branch.target))
+        && emit1(machine, X64_JMP, block_label(machine, branch.otherwise));
 }
 
-static bool emit_block_jump(const IrProgram *ir, MachineProgram *machine,
+static bool emit_block_jump(const IrFunction *ir, MachineProgram *machine,
                             IrInstruction jump) {
     if (jump.type != TYPE_UNKNOWN) {
         IrInstruction block = ir->instructions[jump.target];
@@ -4270,13 +5357,44 @@ static bool emit_block_jump(const IrProgram *ir, MachineProgram *machine,
             return false;
         }
     }
-    return emit1(machine, X64_JMP, block_label(jump.target));
+    return emit1(machine, X64_JMP, block_label(machine, jump.target));
 }
 
-static bool select_machine(const IrProgram *ir, MachineProgram *machine) {
-    size_t bytes;
-    if (!frame_size(ir, &bytes) || !emit_start(machine) ||
-        !emit_prologue(machine, bytes)) {
+// A memory-to-memory transfer needs a scratch register.
+// rax is never one of our six input registers.
+static bool transfer_argument(MachineProgram *machine, MachineOperand destination,
+                              MachineOperand source) {
+    if (source.kind == OPERAND_REGISTER || destination.kind == OPERAND_REGISTER) {
+        return emit2(machine, X64_MOV, destination, source);
+    }
+    MachineOperand scratch = reg(X64_RAX, WIDTH_64);
+    return emit2(machine, X64_MOV, scratch, source)
+        && emit2(machine, X64_MOV, destination, scratch);
+}
+
+static MachineOperand argument_location(size_t index, OperandKind stack_kind) {
+    if (index < REGISTER_ARGUMENTS) return reg(argument_registers[index], WIDTH_64);
+
+    size_t offset = (index - REGISTER_ARGUMENTS) * SLOT_BYTES;
+    if (stack_kind == OPERAND_INCOMING) offset += FIRST_STACK_ARGUMENT;
+    return (MachineOperand){.kind = stack_kind, .offset = offset};
+}
+
+static bool emit_call(MachineProgram *machine, const IrInstruction *call) {
+    for (size_t i = 0; i < call->argument_count; i++) {
+        MachineOperand destination = argument_location(i, OPERAND_OUTGOING);
+        MachineOperand value = stack_slot(call->arguments[i]);
+        if (!transfer_argument(machine, destination, value)) return false;
+    }
+
+    const MachineFunction *callee = &machine->functions[call->function_index];
+    return emit1(machine, X64_CALL, label(callee->symbol));
+}
+
+static bool select_function(const IrFunction *ir, MachineProgram *machine) {
+    MachineFunction *function = &machine->functions[machine->current_function];
+    function->begin = machine->count;
+    if (!frame_size(ir, &function->frame_size) || !emit_prologue(machine, function)) {
         return false;
     }
 
@@ -4287,6 +5405,19 @@ static bool select_machine(const IrProgram *ir, MachineProgram *machine) {
         IrInstruction instruction = ir->instructions[i];
         TypeKind result_type = instruction.type;
         switch (instruction.opcode) {
+        case IR_PARAM: {
+            MachineOperand input = argument_location(instruction.parameter_index,
+                                                    OPERAND_INCOMING);
+            MachineOperand slot = stack_slot(instruction.result);
+            if (!transfer_argument(machine, slot, input)) return false;
+            continue;
+        }
+
+        case IR_CALL:
+            if (!emit_call(machine, &instruction)) return false;
+            // The common result path below saves rax before the next call.
+            break;
+
         case IR_CONST:
             if (!emit2(machine, X64_MOV, rax, imm(instruction.literal))) {
                 return false;
@@ -4381,7 +5512,7 @@ static bool select_machine(const IrProgram *ir, MachineProgram *machine) {
             break;
 
         case IR_BLOCK:
-            if (!emit1(machine, MACHINE_LABEL, block_label(i))) return false;
+            if (!emit1(machine, MACHINE_LABEL, block_label(machine, i))) return false;
             continue;
 
         case IR_BRANCH:
@@ -4411,6 +5542,52 @@ static bool select_machine(const IrProgram *ir, MachineProgram *machine) {
         }
     }
 
+    function->end = machine->count;
+    return true;
+}
+
+// A token is a slice of the source. Copy exactly its bytes after the prefix.
+static char *private_symbol(const Source *source, Token name, size_t index) {
+    char prefix[LABEL_CAPACITY]; // "__ava_0_" fits wherever ".Lfault_0" fits.
+    size_t length = snprintf(prefix, sizeof prefix, "__ava_%zu_", index);
+    if (length >= sizeof prefix || name.length > SIZE_MAX - length - 1) {
+        fputs("backend: function name too long\n", stderr);
+        return NULL;
+    }
+    char *symbol = malloc(length + name.length + 1);
+    if (!symbol) {
+        perror("malloc");
+        return NULL;
+    }
+    memcpy(symbol, prefix, length);
+    memcpy(symbol + length, &source->bytes[name.start], name.length);
+    symbol[length + name.length] = '\0';
+    return symbol;
+}
+
+static bool select_machine(const Source *source, const IrProgram *ir, MachineProgram *machine) {
+    machine->functions = calloc(ir->function_count, sizeof *machine->functions);
+    if (!machine->functions) {
+        perror("calloc");
+        return false;
+    }
+    machine->function_count = ir->function_count;
+
+    // A caller may precede its callee. Give every runtime body a name first.
+    for (size_t i = 0; i < ir->function_count; i++) {
+        const IrFunction *body = &ir->functions[i];
+        if (body->count == 0) continue;
+        machine->functions[i].symbol = private_symbol(source, body->name, i);
+        if (!machine->functions[i].symbol) return false;
+    }
+
+    if (!emit_start(machine, machine->functions[ir->main_index].symbol)) return false;
+    machine->startup_end = machine->count;
+    for (size_t i = 0; i < ir->function_count; i++) {
+        if (!machine->functions[i].symbol) continue;
+        machine->current_function = i;
+        if (!select_function(&ir->functions[i], machine)) return false;
+    }
     return emit_diagnostics(machine);
 }
 
@@ -4439,19 +5616,34 @@ static const char *register_name(MachineOperand operand) {
     case X64_RDX: return wide ? "rdx" : "edx";
     case X64_RSI: return wide ? "rsi" : "esi";
     case X64_RDI: return wide ? "rdi" : "edi";
+    case X64_R8:  return wide ? "r8" : "r8d";
+    case X64_R9:  return wide ? "r9" : "r9d";
     }
     return NULL;
 }
 
 static bool valid_slot(MachineOperand operand) {
-    return operand.kind == OPERAND_STACK && operand.offset > 0
-        && operand.offset <= INT32_MAX && operand.offset % SLOT_BYTES == 0;
+    if (operand.offset > INT32_MAX || operand.offset % SLOT_BYTES != 0) return false;
+    switch (operand.kind) {
+    case OPERAND_STACK:    return operand.offset > 0;
+    case OPERAND_INCOMING: return operand.offset >= FIRST_STACK_ARGUMENT;
+    case OPERAND_OUTGOING: return true;
+    default: return false;
+    }
 }
 
 // Check the operand forms supported by this encoder, a subset of x86-64.
 static bool valid_instruction(MachineInstruction instruction) {
     MachineOperand first = instruction.first;
     MachineOperand second = instruction.second;
+
+    // Only frame loads and stores encode extended registers so far.
+    if (first.kind == OPERAND_REGISTER && (first.reg == X64_R8 || first.reg == X64_R9)) {
+        return instruction.opcode == X64_MOV && first.width == WIDTH_64 && valid_slot(second);
+    }
+    if (second.kind == OPERAND_REGISTER && (second.reg == X64_R8 || second.reg == X64_R9)) {
+        return instruction.opcode == X64_MOV && second.width == WIDTH_64 && valid_slot(first);
+    }
 
     switch (instruction.opcode) {
     case MACHINE_LABEL:
@@ -4548,10 +5740,129 @@ static bool valid_instruction(MachineInstruction instruction) {
     return false;
 }
 
-static bool verify_machine(const MachineProgram *program) {
+// valid_instruction has already checked the width and alignment of each move.
+static bool slot_in_frame(MachineOperand operand, const IrFunction *body,
+                          size_t outgoing) {
+    size_t slot = operand.offset / SLOT_BYTES;
+    switch (operand.kind) {
+    case OPERAND_STACK:
+        return slot <= body->value_count + body->local_count;
+    case OPERAND_INCOMING: {
+        size_t index = (operand.offset - FIRST_STACK_ARGUMENT) / SLOT_BYTES;
+        return REGISTER_ARGUMENTS + index < body->parameter_count;
+    }
+    case OPERAND_OUTGOING:
+        return slot < outgoing;
+    default:
+        return true;
+    }
+}
+
+// Our selector emits exactly one direct call per IR_CALL, in the same order.
+static bool verify_body(const MachineProgram *program, size_t index,
+                        const IrFunction *body) {
+    const MachineFunction *function = &program->functions[index];
+    size_t begin = function->begin;
+    size_t end = function->end;
+    size_t outgoing = outgoing_slots(body);
+    size_t slots = body->value_count + body->local_count + outgoing;
+
+    // The entry label, push rbp and mov rbp, rsp precede the reservation.
+    if (end - begin < 4) {
+        fprintf(stderr, "backend: incomplete prologue in %s\n", function->symbol);
+        return false;
+    }
+    MachineInstruction reserve = program->instructions[begin + 3];
+    if (reserve.opcode != X64_SUB || reserve.first.kind != OPERAND_REGISTER ||
+        reserve.first.reg != X64_RSP || reserve.first.width != WIDTH_64 ||
+        reserve.second.kind != OPERAND_IMMEDIATE ||
+        reserve.second.immediate != function->frame_size ||
+        function->frame_size % STACK_ALIGNMENT != 0 ||
+        function->frame_size / SLOT_BYTES < slots) {
+        fprintf(stderr, "backend: invalid stack reservation in %s\n", function->symbol);
+        return false;
+    }
+
+    size_t pc = 0;
+    for (size_t i = begin; i < end; i++) {
+        MachineInstruction item = program->instructions[i];
+        if (item.first.kind == OPERAND_INCOMING || item.second.kind == OPERAND_OUTGOING ||
+            !slot_in_frame(item.first, body, outgoing) ||
+            !slot_in_frame(item.second, body, outgoing)) {
+            fprintf(stderr, "backend: invalid stack slot in %s at instruction %zu\n",
+                    function->symbol, i);
+            return false;
+        }
+        if (item.opcode != X64_CALL) continue;
+
+        while (pc < body->count && body->instructions[pc].opcode != IR_CALL) pc++;
+        if (pc == body->count) {
+            fprintf(stderr, "backend: unexpected call in %s\n", function->symbol);
+            return false;
+        }
+        size_t target = body->instructions[pc].function_index;
+        const char *expected = program->functions[target].symbol;
+        if (!expected || !string_equals(item.first.label, expected)) {
+            fprintf(stderr, "backend: wrong call target in %s at instruction %zu\n",
+                    function->symbol, i);
+            return false;
+        }
+        pc++;
+    }
+    for (; pc < body->count; pc++) {
+        if (body->instructions[pc].opcode == IR_CALL) {
+            fprintf(stderr, "backend: missing call in %s\n", function->symbol);
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool verify_machine(const MachineProgram *program, const IrProgram *ir) {
     for (size_t i = 0; i < program->count; i++) {
         if (!valid_instruction(program->instructions[i])) {
             fprintf(stderr, "invalid machine instruction at index %zu\n", i);
+            return false;
+        }
+    }
+
+    size_t next = program->startup_end;
+    if (next < 2 || next > program->count || program->function_count != ir->function_count ||
+        ir->main_index >= program->function_count) {
+        fputs("backend: invalid machine program layout\n", stderr);
+        return false;
+    }
+    for (size_t i = 0; i < program->function_count; i++) {
+        const MachineFunction *function = &program->functions[i];
+        const IrFunction *body = &ir->functions[i];
+        if (!body->count && !function->symbol) continue;
+        if (!body->count || !function->symbol || function->begin != next ||
+            function->end <= next || function->end > program->count) {
+            fputs("invalid machine function range\n", stderr);
+            return false;
+        }
+        MachineInstruction entry = program->instructions[next];
+        if (entry.opcode != MACHINE_LABEL || entry.first.kind != OPERAND_LABEL ||
+            !string_equals(entry.first.label, function->symbol)) {
+            fputs("invalid machine function entry\n", stderr);
+            return false;
+        }
+        if (!verify_body(program, i, body)) return false;
+        next = function->end;
+    }
+
+    // Only the startup stub calls main outside the generated bodies.
+    const char *main_symbol = program->functions[ir->main_index].symbol;
+    MachineInstruction start = program->instructions[1];
+    if (!main_symbol || start.opcode != X64_CALL ||
+        !string_equals(start.first.label, main_symbol)) {
+        fputs("backend: startup must call main\n", stderr);
+        return false;
+    }
+    for (size_t i = 0; i < program->count; i++) {
+        if (i >= program->startup_end && i < next) continue;
+        if (i != 1 && program->instructions[i].opcode == X64_CALL) {
+            fputs("backend: unexpected call outside a function\n", stderr);
             return false;
         }
     }
@@ -4643,6 +5954,8 @@ static uint8_t register_code(MachineRegister id) {
     case X64_RBP: return 5;
     case X64_RSI: return 6;
     case X64_RDI: return 7;
+    case X64_R8:  return 8;
+    case X64_R9:  return 9;
     }
     abort();
 }
@@ -4651,7 +5964,7 @@ static uint8_t modrm(uint8_t mode, uint8_t reg_field, uint8_t rm_field) {
     return (mode << 6) | (reg_field << 3) | rm_field;
 }
 
-enum { REX_W = 0x48, REGISTER_MODE = 3 };
+enum { REX_W = 0x48, REX_R_BIT = 0x04, REGISTER_MODE = 3 };
 
 // A 32-bit immediate works here only if sign extension restores all 64 bits.
 static bool fits_signed_32(uint64_t bits) {
@@ -4697,28 +6010,33 @@ static bool fits_signed_8(int32_t value) {
     return value >= INT8_MIN && value <= INT8_MAX;
 }
 
-static bool emit_frame_operand(ByteBuffer *buffer, uint8_t opcode,
-                               uint8_t operands, int32_t value) {
-    if (!emit_byte(buffer, REX_W) ||
-        !emit_byte(buffer, opcode) ||
-        !emit_byte(buffer, operands)) {
-        return false;
-    }
-
-    if (fits_signed_8(value)) {
-        return emit_byte(buffer, (uint8_t)value);
-    }
+static bool emit_displacement(ByteBuffer *buffer, int32_t value) {
+    if (fits_signed_8(value)) return emit_byte(buffer, (uint8_t)value);
     return emit_u32_le(buffer, (uint32_t)value);
 }
 
 static bool encode_stack_move(ByteBuffer *buffer, uint8_t opcode,
-                              MachineRegister id, size_t offset) {
-    int32_t displacement = -(int32_t)offset;
-    bool short_form = fits_signed_8(displacement);
-    uint8_t mode = short_form ? 1 : 2;
-    uint8_t operands = modrm(mode, register_code(id), register_code(X64_RBP));
+                              MachineRegister id, MachineOperand slot) {
+    int32_t displacement = (int32_t)slot.offset;
+    if (slot.kind == OPERAND_STACK) displacement = -displacement;
 
-    return emit_frame_operand(buffer, opcode, operands, displacement);
+    bool outgoing = slot.kind == OPERAND_OUTGOING;
+    MachineRegister base = outgoing ? X64_RSP : X64_RBP;
+    uint8_t mode = fits_signed_8(displacement) ? 1 : 2;
+    if (outgoing && displacement == 0) mode = 0;
+
+    uint8_t code = register_code(id);
+    uint8_t prefix = REX_W;
+    if (code >= 8) prefix |= REX_R_BIT;
+    uint8_t operands = modrm(mode, code & 7, register_code(base));
+    if (!emit_byte(buffer, prefix) || !emit_byte(buffer, opcode) ||
+        !emit_byte(buffer, operands)) return false;
+
+    // rsp addressing requires a SIB byte even when there is no index.
+    const uint8_t no_index_rsp = 0x24;
+    if (outgoing && !emit_byte(buffer, no_index_rsp)) return false;
+    if (mode == 0) return true;
+    return emit_displacement(buffer, displacement);
 }
 
 static bool encode_frame_reservation(ByteBuffer *buffer, uint64_t bytes) {
@@ -4727,7 +6045,8 @@ static bool encode_frame_reservation(ByteBuffer *buffer, uint64_t bytes) {
     const uint8_t sub_extension = 5;
     uint8_t operands = modrm(REGISTER_MODE, sub_extension, register_code(X64_RSP));
 
-    return emit_frame_operand(buffer, opcode, operands, (int32_t)bytes);
+    return emit_byte(buffer, REX_W) && emit_byte(buffer, opcode)
+        && emit_byte(buffer, operands) && emit_displacement(buffer, (int32_t)bytes);
 }
 
 static bool encode_arithmetic(ByteBuffer *buffer, MachineInstruction instruction) {
@@ -4963,11 +6282,11 @@ static bool encode_instruction(ByteBuffer *buffer, MachineInstruction instructio
     case X64_XOR:
         return encode_arithmetic(buffer, instruction);
     case X64_MOV:
-        if (first.kind == OPERAND_STACK) {
-            return encode_stack_move(buffer, 0x89, second.reg, first.offset);
+        if (valid_slot(first)) {
+            return encode_stack_move(buffer, 0x89, second.reg, first);
         }
-        if (second.kind == OPERAND_STACK) {
-            return encode_stack_move(buffer, 0x8b, first.reg, second.offset);
+        if (valid_slot(second)) {
+            return encode_stack_move(buffer, 0x8b, first.reg, second);
         }
         return encode_mov(buffer, first, second);
     case X64_RET:
@@ -4985,7 +6304,7 @@ static bool encode_instruction(ByteBuffer *buffer, MachineInstruction instructio
 static bool same_label(MachineOperand a, MachineOperand b) {
     if (a.kind != b.kind) return false;
     if (a.kind == OPERAND_LABEL) return string_equals(a.label, b.label);
-    return a.id == b.id;
+    return a.function_index == b.function_index && a.id == b.id;
 }
 
 static bool find_label(const MachineProgram *program, const size_t *offsets,
@@ -5163,13 +6482,20 @@ static void print_operand(MachineOperand operand) {
         fputs(operand.label, stdout);
         break;
     case OPERAND_BLOCK_LABEL:
-        printf(".Lblock_%zu", operand.id);
+        printf(".Lfn%zu_block%zu", operand.function_index, operand.id);
         break;
     case OPERAND_DIVISION_LABEL:
-        printf(".Ldivide_%zu", operand.id);
+        printf(".Lfn%zu_divide%zu", operand.function_index, operand.id);
         break;
     case OPERAND_STACK:
         printf("QWORD PTR [rbp - %zu]", operand.offset);
+        break;
+    case OPERAND_INCOMING:
+        printf("QWORD PTR [rbp + %zu]", operand.offset);
+        break;
+    case OPERAND_OUTGOING:
+        if (operand.offset == 0) fputs("QWORD PTR [rsp]", stdout);
+        else printf("QWORD PTR [rsp + %zu]", operand.offset);
         break;
     case OPERAND_NONE:
         break;
@@ -5533,11 +6859,7 @@ static bool build_symbols(const MachineProgram *program,
                           const EncodedProgram *encoded,
                           ElfTables *tables) {
     size_t start_offset;
-    size_t main_offset;
-    if (!find_label(program, encoded->offsets, label("_start"), &start_offset) ||
-        !find_label(program, encoded->offsets, label("main"), &main_offset)) {
-        return false;
-    }
+    if (!find_label(program, encoded->offsets, label("_start"), &start_offset)) return false;
 
     ByteBuffer *names = &tables->symbol_names;
     ByteBuffer *symbols = &tables->symbols;
@@ -5554,15 +6876,20 @@ static bool build_symbols(const MachineProgram *program,
         if (!write_symbol(symbols, &data)) return false;
     }
 
-    // Our only function follows _start and occupies the rest of the code.
-    ElfSymbol main_symbol = {
-        .info = symbol_info(STB_LOCAL, STT_FUNC),
-        .section = SECTION_TEXT,
-        .value = main_offset,
-        .size = encoded->code.count - main_offset,
-    };
-    if (!append_name(names, "main", &main_symbol.name)) return false;
-    if (!write_symbol(symbols, &main_symbol)) return false;
+    for (size_t i = 0; i < program->function_count; i++) {
+        const MachineFunction *function = &program->functions[i];
+        if (!function->symbol) continue;
+        size_t begin = encoded->offsets[function->begin];
+        size_t end = encoded->offsets[function->end];
+        ElfSymbol symbol = {
+            .info = symbol_info(STB_LOCAL, STT_FUNC),
+            .section = SECTION_TEXT,
+            .value = begin,
+            .size = end - begin,
+        };
+        if (!append_name(names, function->symbol, &symbol.name)) return false;
+        if (!write_symbol(symbols, &symbol)) return false;
+    }
 
     // The symbol table's sh_info is the index of the first non-local symbol.
     tables->sections[SECTION_SYMTAB].info = symbol_count(tables);
@@ -5571,7 +6898,7 @@ static bool build_symbols(const MachineProgram *program,
         .info = symbol_info(STB_GLOBAL, STT_FUNC),
         .section = SECTION_TEXT,
         .value = start_offset,
-        .size = main_offset - start_offset,
+        .size = encoded->offsets[program->startup_end] - start_offset,
     };
     if (!append_name(names, "_start", &start_symbol.name)) return false;
     return write_symbol(symbols, &start_symbol);
@@ -6379,8 +7706,10 @@ static bool link_object(const Source *file, const char *output_path) {
 typedef enum {
     SHOW_SYNTAX,
     SHOW_AST,
+    SHOW_SIGNATURES,
     SHOW_TYPED,
     CHECK_PROGRAM,
+    SHOW_EVAL_IR,
     SHOW_IR,
     SHOW_MIR,
     SHOW_ASM,
@@ -6430,114 +7759,229 @@ static bool output_bytes(const MachineProgram *program, ParsedAction action,
     return ok;
 }
 
-// Checking includes required constant evaluation. Only later commands need
-// a runtime IR program, and only the native path needs machine instructions.
-static bool process_ir(const Source *source, const Function *function,
-                       ParsedAction action, const char *output_path) {
+static bool prepare_signatures(const Program *program, IrProgram *ir) {
+    ir->functions = calloc(program->count, sizeof *ir->functions);
+    if (!ir->functions) {
+        perror("calloc");
+        return false;
+    }
+    ir->function_count = program->count;
+    ir->main_index = program->main_index;
+
+    // Preserve the function indices established by the checker.
+    for (size_t i = 0; i < ir->function_count; i++) {
+        const Function *function = &program->functions[i];
+        IrFunction *target = &ir->functions[i];
+        target->owner = ir;
+        target->name = function->name;
+        target->parameters = function->parameters;
+        target->parameter_count = function->parameter_count;
+        target->result_kind = function->result_kind;
+    }
+
+    return true;
+}
+
+static bool prepare_defaults(const Source *source, const Function *function, IrFunction *body) {
+    size_t count = body->parameter_count;
+    if (count == 0 || !body->parameters[count - 1].has_default) return true;
+    body->defaults = calloc(count, sizeof *body->defaults);
+    if (!body->defaults) {
+        perror("calloc");
+        return false;
+    }
+    for (size_t i = 0; i < count; i++) {
+        const Parameter *parameter = &body->parameters[i];
+        if (!parameter->has_default) continue;
+        IrFunction *calculation = &body->defaults[i].calculation;
+        calculation->owner = body->owner;
+        calculation->name = body->name;
+        calculation->default_parameter = parameter;
+        calculation->result_kind = parameter->type_kind;
+        if (!lower_function(source, function, LOWER_DEFAULT, NULL, calculation) ||
+            !verify_ir(calculation, IR_BEFORE_DEFAULTS)) return false;
+    }
+    return true;
+}
+
+// Every checked body is callable during a required calculation. No arguments
+// are available until the interpreter actually enters one of these bodies.
+static bool prepare_evaluation(const Source *source, const Program *program, IrProgram *ir) {
+    if (!prepare_signatures(program, ir)) return false;
+    for (size_t i = 0; i < ir->function_count; i++) {
+        IrFunction *body = &ir->functions[i];
+        if (!lower_function(source, &program->functions[i], LOWER_EVALUATION, NULL, body) ||
+            !verify_ir(body, IR_BEFORE_DEFAULTS) ||
+            !prepare_defaults(source, &program->functions[i], body)) return false;
+    }
+    return true;
+}
+
+static bool prepare_runtime_body(const Source *source, const Function *function,
+                                 const IrProgram *evaluation, IrFunction *body) {
     size_t count = function->bindings.count;
-    Value *constants = NULL;
     if (count > 0) {
-        constants = calloc(count, sizeof *constants);
-        if (!constants) {
+        body->constants = calloc(count, sizeof *body->constants);
+        if (!body->constants) {
             perror("calloc");
             return false;
         }
     }
-    bool ok = evaluate_constants(source, function, constants);
-    IrProgram program = {0};
-    if (ok && action == SHOW_TYPED) {
-        print_function(source, function, true, constants);
-    } else if (ok && action == CHECK_PROGRAM) {
-        puts("check ok");
-    } else if (ok) {
-        bool needs_bytes = action == SHOW_BYTES
-                        || action == EMIT_BIN
-                        || action == EMIT_OBJ
-                        || action == BUILD_PROGRAM;
-        ok = lower_program(source, function, constants, &program) && verify_ir(&program);
-        if (ok && action == SHOW_IR) {
-            print_ir(&program);
-        } else if (ok && (action == SHOW_MIR || action == SHOW_ASM || needs_bytes)) {
-            MachineProgram machine = {.path = source->path};
-            ok = select_machine(&program, &machine) && verify_machine(&machine);
-            if (ok && needs_bytes) {
-                ok = output_bytes(&machine, action, output_path);
-            } else if (ok) {
-                MachineView view = action == SHOW_MIR ? MACHINE_IR : MACHINE_ASSEMBLY;
-                print_machine(&machine, view);
+    return evaluate_constants(source, function, evaluation, body->constants)
+        && lower_function(source, function, LOWER_RUNTIME, body->constants, body)
+        && verify_ir(body, IR_BEFORE_DEFAULTS)
+        && materialise_defaults(body, evaluation);
+}
+
+typedef struct {
+    size_t index;
+    Token site;
+} RuntimeRequest;
+
+static bool prepare_runtime(const Source *source, const Program *program,
+                            const IrProgram *evaluation, IrProgram *ir) {
+    if (!prepare_signatures(program, ir)) return false;
+    RuntimeRequest *queue = calloc(ir->function_count, sizeof *queue);
+    bool *queued = calloc(ir->function_count, sizeof *queued);
+    if (!queue || !queued) {
+        perror("calloc");
+        free(queue);
+        free(queued);
+        return false;
+    }
+
+    queue[0].index = ir->main_index;
+    queued[ir->main_index] = true;
+    size_t count = 1;
+    bool ok = true;
+    for (size_t next = 0; next < count; next++) {
+        size_t index = queue[next].index;
+        const Function *function = &program->functions[index];
+        IrFunction *body = &ir->functions[index];
+        if (!prepare_runtime_body(source, function, evaluation, body)) {
+            if (index != ir->main_index) {
+                Token at = queue[next].site;
+                Token name = function->name;
+                fprintf(stderr, "%s:%zu:%zu: note: runtime call to '",
+                        source->path, at.line, at.column);
+                fwrite(&source->bytes[name.start], 1, name.length, stderr);
+                fputs("' requires this body\n", stderr);
             }
-            free_machine(&machine);
-        } else if (ok) {
-            Value result;
-            ok = execute_program(source, &program, &result);
-            if (ok) {
-                print_value(result);
-                putchar('\n');
-            }
+            ok = false;
+            break;
+        }
+
+        // Calls already executed in a const are absent from the runtime instructions.
+        for (size_t pc = 0; pc < body->count; pc++) {
+            const IrInstruction *op = &body->instructions[pc];
+            if (op->opcode != IR_CALL || queued[op->function_index]) continue;
+            queued[op->function_index] = true;
+            queue[count++] = (RuntimeRequest){op->function_index, op->token};
         }
     }
-    free(constants);
-    free(program.local_types);
-    free(program.instructions);
+    free(queue);
+    free(queued);
     return ok;
 }
 
-static int process_function(const Source *source, ParsedAction action,
-                            const char *output_path) {
-    Function function = {0};
-    Parser parser = {
-        .lexer = {.source = source, .line = 1, .column = 1},
-        .expressions = &function.expressions,
-    };
-
-    // The grammar currently accepts one function. Reject any trailing tokens.
-    bool ok = advance_token(&parser) && parse_function(&parser, &function);
-    if (ok && parser.current.kind != TOKEN_EOF) {
-        fprintf(stderr, "%s:%zu:%zu: expected end of file after function\n",
-                source->path, parser.current.line, parser.current.column);
-        ok = false;
+static bool process_ir(const Source *source, const IrProgram *ir,
+                       ParsedAction action, const char *output_path) {
+    if (action == SHOW_IR || action == SHOW_EVAL_IR) {
+        bool first = true;
+        for (size_t i = 0; i < ir->function_count; i++) {
+            if (ir->functions[i].count == 0) continue;
+            if (!first) putchar('\n');
+            const IrFunction *body = &ir->functions[i];
+            print_ir(source, body);
+            if (!body->defaults) continue;
+            for (size_t j = 0; j < body->parameter_count; j++) {
+                if (!body->parameters[j].has_default) continue;
+                putchar('\n');
+                print_ir(source, &body->defaults[j].calculation);
+            }
+            first = false;
+        }
+        return true;
     }
 
-    if (ok) {
-        switch (action) {
-        case SHOW_SYNTAX:
-            puts("syntax ok");
-            break;
-        case SHOW_AST:
-            print_function(source, &function, false, NULL);
-            break;
-        case SHOW_TYPED:
-        case CHECK_PROGRAM:
-        case SHOW_IR:
-        case SHOW_MIR:
-        case SHOW_ASM:
-        case SHOW_BYTES:
-        case EMIT_BIN:
-        case EMIT_OBJ:
-        case BUILD_PROGRAM:
-        case RUN_PROGRAM:
-            ok = check_entry_signature(source, &function);
-            if (ok) {
-                ok = check_function_body(source, &function);
+    const IrFunction *entry = &ir->functions[ir->main_index];
+    if (action == RUN_PROGRAM) {
+        Value result;
+        if (!execute_program(source, entry, &result)) return false;
+        print_value(result);
+        putchar('\n');
+        return true;
+    }
+
+    bool needs_bytes = action == SHOW_BYTES || action == EMIT_BIN
+                    || action == EMIT_OBJ || action == BUILD_PROGRAM;
+    if (action == SHOW_MIR || action == SHOW_ASM || needs_bytes) {
+        MachineProgram machine = {.path = source->path};
+        bool ok = select_machine(source, ir, &machine) && verify_machine(&machine, ir);
+        if (ok && needs_bytes) {
+            ok = output_bytes(&machine, action, output_path);
+        } else if (ok) {
+            MachineView view = action == SHOW_MIR ? MACHINE_IR : MACHINE_ASSEMBLY;
+            print_machine(&machine, view);
+        }
+        free_machine(&machine);
+        return ok;
+    }
+    return false;
+}
+
+static bool process_bodies(const Source *source, Program *program,
+                           ParsedAction action, const char *output_path) {
+    for (size_t i = 0; i < program->count; i++) {
+        Function *function = &program->functions[i];
+        if (!check_function_body(source, program, function)) return false;
+    }
+
+    IrProgram evaluation = {0};
+    IrProgram runtime = {0};
+    bool ok = prepare_evaluation(source, program, &evaluation);
+    if (ok && action == SHOW_EVAL_IR) {
+        ok = process_ir(source, &evaluation, action, output_path);
+    } else if (ok) {
+        ok = resolve_defaults(source, &evaluation)
+          && prepare_runtime(source, program, &evaluation, &runtime);
+        if (ok && action == CHECK_PROGRAM) {
+            puts("check ok");
+        } else if (ok && action == SHOW_TYPED) {
+            for (size_t i = 0; i < program->count; i++) {
+                print_function(source, &program->functions[i], true, runtime.functions[i].constants,
+                               evaluation.functions[i].defaults);
             }
-            if (ok) {
-                ok = process_ir(source, &function, action, output_path);
-            }
-            break;
+        } else if (ok) {
+            ok = process_ir(source, &runtime, action, output_path);
+        }
+    }
+    free_ir_program(&runtime);
+    free_ir_program(&evaluation);
+    return ok;
+}
+
+static int process_program(const Source *source, ParsedAction action,
+                           const char *output_path) {
+    Program program = {0};
+    bool ok = parse_program(source, &program);
+
+    if (ok && action == SHOW_SYNTAX) {
+        puts("syntax ok");
+    } else if (ok && action == SHOW_AST) {
+        for (size_t i = 0; i < program.count; i++) {
+            print_function(source, &program.functions[i], false, NULL, NULL);
+        }
+    } else if (ok) {
+        ok = collect_signatures(source, &program);
+        if (ok && action == SHOW_SIGNATURES) {
+            print_signatures(source, &program);
+        } else if (ok) {
+            ok = process_bodies(source, &program, action, output_path);
         }
     }
 
-    for (size_t i = 0; i < function.expressions.count; i++) {
-        Expression *node = &function.expressions.nodes[i];
-
-        if (node->kind == EXPR_BLOCK) {
-            free(node->block.statements);
-        }
-    }
-
-    free(function.bindings.items);
-    free(function.body.statements);
-    free(function.expressions.nodes);
+    free_program(&program);
     return ok ? 0 : 1;
 }
 
@@ -6585,7 +8029,7 @@ static int usage(void) {
           "       ava emit {bin|obj} SOURCE_FILE OUTPUT_FILE\n"
           "       ava build SOURCE_FILE OUTPUT_FILE\n"
           "       ava link OBJECT_FILE OUTPUT_FILE\n"
-          "       ava show {source|tokens|syntax|ast|typed|ir|mir|asm|bytes} SOURCE_FILE\n",
+          "       ava show {source|tokens|syntax|ast|signatures|typed|eval-ir|ir|mir|asm|bytes} SOURCE_FILE\n",
           stderr);
     return 1;
 }
@@ -6599,7 +8043,7 @@ static int process_source_file(const char *path, ParsedAction action,
                                const char *output_path) {
     Source file = {.path = path};
     if (read_source(&file) != 0) return 1;
-    int status = process_function(&file, action, output_path);
+    int status = process_program(&file, action, output_path);
     free(file.bytes);
     return status;
 }
@@ -6617,7 +8061,9 @@ static int show_file(const char *view, const char *path) {
     static const ParsedView views[] = {
         {"syntax", SHOW_SYNTAX},
         {"ast",    SHOW_AST},
+        {"signatures", SHOW_SIGNATURES},
         {"typed",  SHOW_TYPED},
+        {"eval-ir", SHOW_EVAL_IR},
         {"ir",     SHOW_IR},
         {"mir",    SHOW_MIR},
         {"asm",    SHOW_ASM},

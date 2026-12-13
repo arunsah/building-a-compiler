@@ -1,0 +1,12 @@
+// To find x, the compiler needs y, then z.
+fn first(x: i32 = second()) -> i32 { x }
+fn second(y: i32 = third()) -> i32 { y }
+
+// Passing 10 avoids requesting the unfinished default for x again.
+fn third(z: i32 = first(10) + 2) -> i32 { z }
+
+fn main() -> i32 {
+    const a = first()
+    // Only third uses a default in this runtime expression.
+    return a + second(5) + third()
+}

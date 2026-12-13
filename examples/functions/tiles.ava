@@ -1,0 +1,22 @@
+fn main() -> i32 {
+    // Try let here and compare the functions in show ir.
+    const side = tile_side()
+    return tiles(extra_rows: 1, side: side)
+}
+
+fn tile_side(scale: i32 = 2 + 3) -> i32 {
+    return scale + 1
+}
+
+fn tiles(side: i32, extra_rows: i32 = 0) -> i32 {
+    // The two triangles share a diagonal. Count it only once.
+    let square = triangle(side) + triangle(side - 1)
+    return square + extra_rows * side
+}
+
+fn triangle(n: i32) -> i32 {
+    if n <= 0 {
+        return 0
+    }
+    return n + triangle(n - 1)
+}

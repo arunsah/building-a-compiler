@@ -1,0 +1,10 @@
+// A function can call another function declared later in the file.
+fn main() -> i32 {
+    let side = 6
+    return square(side) + side
+}
+
+fn square(side: i32) -> i32 {
+    // The final expression supplies the result.
+    side * side
+}

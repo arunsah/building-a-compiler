@@ -1,0 +1,9 @@
+fn main() -> i32 {
+    var divisor = 0
+    // The right operand runs only when the divisor is nonzero.
+    if divisor != 0 and 84 / divisor == 42 {
+        return 1
+    }
+    // Try changing the initial divisor to 2.
+    return 0
+}

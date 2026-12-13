@@ -1,0 +1,12 @@
+fn square(n: i32) -> i32 {
+    // Each call needs n during compilation, so use an explicit const context.
+    const result = n * n
+    return result
+}
+
+fn main() -> i32 {
+    const first = square(6)
+    const second = square(7)
+    // Compare show eval-ir and show ir. Only main survives at runtime.
+    return first + second
+}

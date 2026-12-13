@@ -1,0 +1,56 @@
+# Ava by example
+
+Each file is a complete programme. The result column gives the value of `main`. Run these commands from the repository root with the compiler for the lesson you are reading.
+
+```sh
+cc -std=c17 -Wall -Wextra ava.c -o ava
+./ava check examples/arithmetic.ava
+./ava run examples/arithmetic.ava
+```
+
+The last command prints `42`. The interpreter displays the whole result. A Linux executable exposes only the low eight bits through `echo $?`, which matters for [power.ava](functions/power.ava).
+
+## Values and control flow
+
+The six original Part I examples keep their lesson paths. The files in `values/` explore the same language rules in isolation.
+
+| Try this file | Look for | Result |
+|---|---|---:|
+| [return-42.ava](return-42.ava) | Entry point and explicit return | 42 |
+| [expression.ava](expression.ava) | Binary literal and multiplication before addition | 42 |
+| [arithmetic.ava](arithmetic.ava) | `const`, `let`, `var`, type annotation and compound assignment | 42 |
+| [const-input.ava](const-input.ava) | A compile-time calculation using a known immutable value | 42 |
+| [sum-even.ava](sum-even.ava) | Loop, remainder and conditional accumulation | 42 |
+| [nested-loops.ava](nested-loops.ava) | Which loop handles `break` and `continue` | 8 |
+| [bits.ava](values/bits.ava) | Masking, shifting and converting a byte to an integer | 3 |
+| [block-result.ava](values/block-result.ava) | Shadowing and the final expression of a block | 43 |
+| [short-circuit.ava](values/short-circuit.ava) | How `and` can skip a division | 0 |
+
+## Functions · Lesson 11
+
+Use the completed Lesson 11 compiler for these examples. Start with [square.ava](functions/square.ava) for a first call or [tiles.ava](functions/tiles.ava) for the complete lesson example.
+
+| Try this file | Look for | Result |
+|---|---|---:|
+| [square.ava](functions/square.ava) | Calling a later declaration and returning a final expression | 42 |
+| [named-arguments.ava](functions/named-arguments.ava) | Supplying arguments out of order and omitting a default | 42 |
+| [evaluation-order.ava](functions/evaluation-order.ava) | Source order of evaluation and parameter order at the call | 4 |
+| [mutable-parameter.ava](functions/mutable-parameter.ava) | A `var` parameter changes its private copy | 42 |
+| [compile-time.ava](functions/compile-time.ava) | Two compile-time calls with different arguments | 85 |
+| [dependent-defaults.ava](functions/dependent-defaults.ava) | How an explicit argument ends a chain of default requests | 29 |
+| [parity.ava](functions/parity.ava) | Mutual recursion and Boolean results | 1 |
+| [power.ava](functions/power.ava) | Recursive exponentiation by squaring | 8192 |
+| [narrow-integers.ava](functions/narrow-integers.ava) | Wrapping, widening and nested calls | 42 |
+| [stack-arguments.ava](functions/stack-arguments.ava) | The seventh and eighth arguments on Linux x86-64 | 28 |
+| [tiles.ava](functions/tiles.ava) | Named arguments, defaults, recursion and compile-time execution | 42 |
+
+## Follow a call through the compiler
+
+```sh
+./ava show signatures examples/functions/tiles.ava
+./ava show eval-ir examples/functions/tiles.ava
+./ava show ir examples/functions/tiles.ava
+./ava show asm examples/functions/tiles.ava
+```
+
+Find `tile_side` in the signatures and evaluation IR. It disappears from runtime IR because the compiler already computed `side`. Change `const side` to `let side` and compare the last two listings again.

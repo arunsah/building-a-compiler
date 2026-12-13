@@ -1,0 +1,19 @@
+fn power(base: i32, exponent: u32) -> i32 {
+    if exponent == 0 {
+        return 1
+    }
+
+    // Save the recursive result so we compute it only once.
+    let half = power(base, exponent / 2)
+    let square = half * half
+
+    if exponent % 2 == 0 {
+        return square
+    }
+    return square * base
+}
+
+fn main() -> i32 {
+    // ava run prints 8192. The Linux exit status keeps only its low byte.
+    return power(2, 13)
+}

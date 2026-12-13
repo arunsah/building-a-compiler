@@ -1,0 +1,13 @@
+fn next(n: u8) -> u8 {
+    // The addition wraps at eight bits, before the caller widens the result.
+    return n + 1u8
+}
+
+fn difference(left: u8, right: i8) -> i32 {
+    // Widen each operand according to its own signedness.
+    return (left as i32) - (right as i32)
+}
+
+fn main() -> i32 {
+    return difference(next(255u8), -42i8)
+}

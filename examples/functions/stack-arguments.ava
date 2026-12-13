@@ -1,0 +1,11 @@
+fn combine(
+    a: i32, b: i32, c: i32, d: i32,
+    e: i32, f: i32, g: i32, h: i32,
+) -> i32 {
+    // On Linux x86-64, g and h arrive on the stack. Their order matters.
+    return a + b + c + d + e + f + h - g
+}
+
+fn main() -> i32 {
+    return combine(1, 2, 3, 4, 5, 6, 7, 14)
+}

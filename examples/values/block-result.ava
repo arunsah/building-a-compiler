@@ -1,0 +1,10 @@
+fn main() -> i32 {
+    let side = 6
+    let area = {
+        // This side is local to the block. Its initialiser reads the outer side.
+        let side = side + 1
+        side * side
+    }
+    // The outer side still holds 6.
+    return area - side
+}

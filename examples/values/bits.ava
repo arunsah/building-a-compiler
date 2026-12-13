@@ -1,0 +1,10 @@
+fn main() -> i32 {
+    // Inspect the low bit, then bring the next bit into its place.
+    var bits = 0b0010_1010u8
+    var count = 0
+    while bits != 0 {
+        count += (bits & 1) as i32
+        bits >>= 1
+    }
+    return count
+}
