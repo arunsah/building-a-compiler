@@ -2406,6 +2406,7 @@ typedef enum {
     SHOW_ASM,
     SHOW_BYTES,
     EMIT_BIN,
+    EMIT_OBJ,
     RUN_PROGRAM
 } ParsedAction;
 
@@ -4455,6 +4456,12 @@ static bool emit_byte(ByteBuffer *buffer, uint8_t byte) {
     return true;
 }
 
+static bool emit_u16_le(ByteBuffer *buffer, uint16_t value) {
+    uint8_t low = (uint8_t)value;
+    uint8_t high = (uint8_t)(value >> 8);
+    return emit_byte(buffer, low) && emit_byte(buffer, high);
+}
+
 static bool emit_u32_le(ByteBuffer *buffer, uint32_t value) {
     for (size_t i = 0; i < 4; i++) {
         uint8_t byte = value & 0xff;
@@ -5171,6 +5178,396 @@ static void print_listing(const MachineProgram *program,
     }
 }
 
+enum {
+    ELF_IDENT_SIZE = 16,
+    ELF_HEADER_SIZE = 64,
+    ELF_SECTION_HEADER_SIZE = 64,
+    ELF_SYMBOL_SIZE = 24,
+    ELF_RELA_SIZE = 24
+};
+
+typedef struct {
+    uint8_t ident[ELF_IDENT_SIZE];
+    uint16_t type;
+    uint16_t machine;
+    uint32_t version;
+    uint64_t entry;
+    uint64_t program_offset;
+    uint64_t section_offset;
+    uint32_t flags;
+    uint16_t header_size;
+    uint16_t program_entry_size;
+    uint16_t program_count;
+    uint16_t section_entry_size;
+    uint16_t section_count;
+    uint16_t section_names;
+} ElfHeader;
+
+static bool write_elf_header(ByteBuffer *out, const ElfHeader *header) {
+    for (size_t i = 0; i < ELF_IDENT_SIZE; i++) {
+        if (!emit_byte(out, header->ident[i])) return false;
+    }
+
+    return emit_u16_le(out, header->type)
+        && emit_u16_le(out, header->machine)
+        && emit_u32_le(out, header->version)
+        && emit_u64_le(out, header->entry)
+        && emit_u64_le(out, header->program_offset)
+        && emit_u64_le(out, header->section_offset)
+        && emit_u32_le(out, header->flags)
+        && emit_u16_le(out, header->header_size)
+        && emit_u16_le(out, header->program_entry_size)
+        && emit_u16_le(out, header->program_count)
+        && emit_u16_le(out, header->section_entry_size)
+        && emit_u16_le(out, header->section_count)
+        && emit_u16_le(out, header->section_names);
+}
+
+typedef struct {
+    uint32_t name;
+    uint32_t type;
+    uint64_t flags;
+    uint64_t address;
+    uint64_t offset;
+    uint64_t size;
+    uint32_t link;
+    uint32_t info;
+    uint64_t alignment;
+    uint64_t entry_size;
+} ElfSectionHeader;
+
+static bool write_section_header(ByteBuffer *out, const ElfSectionHeader *section) {
+    return emit_u32_le(out, section->name)
+        && emit_u32_le(out, section->type)
+        && emit_u64_le(out, section->flags)
+        && emit_u64_le(out, section->address)
+        && emit_u64_le(out, section->offset)
+        && emit_u64_le(out, section->size)
+        && emit_u32_le(out, section->link)
+        && emit_u32_le(out, section->info)
+        && emit_u64_le(out, section->alignment)
+        && emit_u64_le(out, section->entry_size);
+}
+
+typedef struct {
+    uint32_t name;
+    uint8_t info;
+    uint8_t other;
+    uint16_t section;
+    uint64_t value;
+    uint64_t size;
+} ElfSymbol;
+
+static bool write_symbol(ByteBuffer *out, const ElfSymbol *symbol) {
+    return emit_u32_le(out, symbol->name)
+        && emit_byte(out, symbol->info)
+        && emit_byte(out, symbol->other)
+        && emit_u16_le(out, symbol->section)
+        && emit_u64_le(out, symbol->value)
+        && emit_u64_le(out, symbol->size);
+}
+
+typedef struct {
+    uint64_t offset;
+    uint64_t info;
+    int64_t addend;
+} ElfRela;
+
+static bool write_relocation(ByteBuffer *out, const ElfRela *relocation) {
+    return emit_u64_le(out, relocation->offset)
+        && emit_u64_le(out, relocation->info)
+        && emit_u64_le(out, (uint64_t)relocation->addend);
+}
+
+typedef enum {
+    SECTION_NULL,
+    SECTION_TEXT,
+    SECTION_RODATA,
+    SECTION_RELA_TEXT,
+    SECTION_SYMTAB,
+    SECTION_STRTAB,
+    SECTION_SHSTRTAB,
+    SECTION_GNU_STACK,
+    SECTION_COUNT
+} ElfSectionIndex;
+
+typedef struct {
+    ElfSectionHeader sections[SECTION_COUNT];
+    ByteBuffer section_names;
+    ByteBuffer symbol_names;
+    ByteBuffer symbols;
+    ByteBuffer relocations;
+    uint32_t rodata_symbol;
+} ElfTables;
+
+static void free_elf_tables(ElfTables *tables) {
+    free(tables->section_names.bytes);
+    free(tables->symbol_names.bytes);
+    free(tables->symbols.bytes);
+    free(tables->relocations.bytes);
+}
+
+static bool append_name(ByteBuffer *strings, const char *name, uint32_t *offset) {
+    *offset = (uint32_t)strings->count;
+    for (size_t i = 0; name[i] != '\0'; i++) {
+        if (!emit_byte(strings, name[i])) return false;
+    }
+    return emit_byte(strings, 0);
+}
+
+static bool build_section_names(ElfTables *tables) {
+    const char *names[SECTION_COUNT] = {
+        [SECTION_NULL] = "",
+        [SECTION_TEXT] = ".text",
+        [SECTION_RODATA] = ".rodata",
+        [SECTION_RELA_TEXT] = ".rela.text",
+        [SECTION_SYMTAB] = ".symtab",
+        [SECTION_STRTAB] = ".strtab",
+        [SECTION_SHSTRTAB] = ".shstrtab",
+        [SECTION_GNU_STACK] = ".note.GNU-stack",
+    };
+
+    for (size_t i = 0; i < SECTION_COUNT; i++) {
+        ElfSectionHeader *section = &tables->sections[i];
+        if (!append_name(&tables->section_names, names[i], &section->name)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+enum {
+    STB_LOCAL = 0,
+    STB_GLOBAL = 1,
+    STT_FUNC = 2,
+    STT_SECTION = 3
+};
+
+static uint8_t symbol_info(uint8_t binding, uint8_t type) {
+    return (binding << 4) | type;
+}
+
+static uint32_t symbol_count(const ElfTables *tables) {
+    return (uint32_t)(tables->symbols.count / ELF_SYMBOL_SIZE);
+}
+
+static bool build_symbols(const MachineProgram *program,
+                          const EncodedProgram *encoded,
+                          ElfTables *tables) {
+    size_t start_offset;
+    size_t main_offset;
+    if (!find_label(program, encoded->offsets, label("_start"), &start_offset) ||
+        !find_label(program, encoded->offsets, label("main"), &main_offset)) {
+        return false;
+    }
+
+    ByteBuffer *names = &tables->symbol_names;
+    ByteBuffer *symbols = &tables->symbols;
+    ElfSymbol empty = {0};
+    if (!emit_byte(names, 0) || !write_symbol(symbols, &empty)) return false;
+
+    if (encoded->reference_count > 0) {
+        tables->rodata_symbol = symbol_count(tables);
+        ElfSymbol data = {
+            .info = symbol_info(STB_LOCAL, STT_SECTION),
+            .section = SECTION_RODATA,
+        };
+        if (!write_symbol(symbols, &data)) return false;
+    }
+
+    ElfSymbol main_symbol = {
+        .info = symbol_info(STB_LOCAL, STT_FUNC),
+        .section = SECTION_TEXT,
+        .value = main_offset,
+        .size = encoded->code.count - main_offset,
+    };
+    if (!append_name(names, "main", &main_symbol.name)) return false;
+    if (!write_symbol(symbols, &main_symbol)) return false;
+
+    tables->sections[SECTION_SYMTAB].info = symbol_count(tables);
+
+    ElfSymbol start_symbol = {
+        .info = symbol_info(STB_GLOBAL, STT_FUNC),
+        .section = SECTION_TEXT,
+        .value = start_offset,
+        .size = main_offset - start_offset,
+    };
+    if (!append_name(names, "_start", &start_symbol.name)) return false;
+    return write_symbol(symbols, &start_symbol);
+}
+
+enum {
+    R_X86_64_PC32 = 2,
+    LEA_DISPLACEMENT_BYTES = 4
+};
+
+static uint64_t relocation_info(uint32_t symbol_index, uint32_t type) {
+    return ((uint64_t)symbol_index << 32) | type;
+}
+
+static bool build_relocations(const EncodedProgram *encoded, ElfTables *tables) {
+    uint64_t info = relocation_info(tables->rodata_symbol, R_X86_64_PC32);
+
+    for (size_t i = 0; i < encoded->reference_count; i++) {
+        DataReference ref = encoded->references[i];
+        size_t field_offset = ref.next - LEA_DISPLACEMENT_BYTES;
+        int64_t addend = (int64_t)ref.data_offset - LEA_DISPLACEMENT_BYTES;
+
+        ElfRela relocation = {
+            .offset = field_offset,
+            .info = info,
+            .addend = addend,
+        };
+        if (!write_relocation(&tables->relocations, &relocation)) return false;
+    }
+    return true;
+}
+
+enum {
+    ELFCLASS64 = 2,
+    ELFDATA2LSB = 1,
+    EV_CURRENT = 1,
+    ET_REL = 1,
+    EM_X86_64 = 62,
+
+    SHT_PROGBITS = 1,
+    SHT_SYMTAB = 2,
+    SHT_STRTAB = 3,
+    SHT_RELA = 4,
+
+    SHF_ALLOC = 0x2,
+    SHF_EXECINSTR = 0x4,
+    SHF_INFO_LINK = 0x40,
+
+    CODE_ALIGNMENT = 16,
+    ELF_TABLE_ALIGNMENT = 8
+};
+
+static void describe_sections(ElfTables *tables) {
+    ElfSectionHeader *text = &tables->sections[SECTION_TEXT];
+    text->type = SHT_PROGBITS;
+    text->flags = SHF_ALLOC | SHF_EXECINSTR;
+    text->alignment = CODE_ALIGNMENT;
+
+    ElfSectionHeader *data = &tables->sections[SECTION_RODATA];
+    data->type = SHT_PROGBITS;
+    data->flags = SHF_ALLOC;
+    data->alignment = 1;
+
+    ElfSectionHeader *rel = &tables->sections[SECTION_RELA_TEXT];
+    rel->type = SHT_RELA;
+    rel->flags = SHF_INFO_LINK;
+    rel->link = SECTION_SYMTAB;
+    rel->info = SECTION_TEXT;
+    rel->alignment = ELF_TABLE_ALIGNMENT;
+    rel->entry_size = ELF_RELA_SIZE;
+
+    ElfSectionHeader *symbols = &tables->sections[SECTION_SYMTAB];
+    symbols->type = SHT_SYMTAB;
+    symbols->link = SECTION_STRTAB;
+    symbols->alignment = ELF_TABLE_ALIGNMENT;
+    symbols->entry_size = ELF_SYMBOL_SIZE;
+
+    ElfSectionHeader *names = &tables->sections[SECTION_STRTAB];
+    names->type = SHT_STRTAB;
+    names->alignment = 1;
+
+    ElfSectionHeader *section_names = &tables->sections[SECTION_SHSTRTAB];
+    section_names->type = SHT_STRTAB;
+    section_names->alignment = 1;
+
+    ElfSectionHeader *stack = &tables->sections[SECTION_GNU_STACK];
+    stack->type = SHT_PROGBITS;
+    stack->alignment = 1;
+}
+
+static bool align_buffer(ByteBuffer *out, size_t alignment) {
+    while (out->count % alignment != 0) {
+        if (!emit_byte(out, 0)) return false;
+    }
+    return true;
+}
+
+static bool append_section(ByteBuffer *out, ElfSectionHeader *section,
+                           const ByteBuffer *contents) {
+    if (!align_buffer(out, section->alignment)) return false;
+
+    section->offset = out->count;
+    section->size = contents->count;
+    for (size_t i = 0; i < contents->count; i++) {
+        if (!emit_byte(out, contents->bytes[i])) return false;
+    }
+    return true;
+}
+
+static bool finish_elf_header(ByteBuffer *out, size_t section_offset) {
+    ElfHeader header = {
+        .ident = {0x7f, 'E', 'L', 'F', ELFCLASS64, ELFDATA2LSB, EV_CURRENT},
+        .type = ET_REL,
+        .machine = EM_X86_64,
+        .version = EV_CURRENT,
+        .section_offset = section_offset,
+        .header_size = ELF_HEADER_SIZE,
+        .section_entry_size = ELF_SECTION_HEADER_SIZE,
+        .section_count = SECTION_COUNT,
+        .section_names = SECTION_SHSTRTAB,
+    };
+
+    ByteBuffer bytes = {0};
+    bool ok = write_elf_header(&bytes, &header);
+    if (ok && bytes.count == ELF_HEADER_SIZE) {
+        memcpy(out->bytes, bytes.bytes, ELF_HEADER_SIZE);
+    } else {
+        ok = false;
+    }
+    free(bytes.bytes);
+    return ok;
+}
+
+static bool layout_object(const EncodedProgram *encoded, ElfTables *tables,
+                          ByteBuffer *out) {
+    for (size_t i = 0; i < ELF_HEADER_SIZE; i++) {
+        if (!emit_byte(out, 0)) return false;
+    }
+
+    ByteBuffer empty = {0};
+    const ByteBuffer *contents[SECTION_COUNT] = {
+        [SECTION_TEXT] = &encoded->code,
+        [SECTION_RODATA] = &encoded->data,
+        [SECTION_RELA_TEXT] = &tables->relocations,
+        [SECTION_SYMTAB] = &tables->symbols,
+        [SECTION_STRTAB] = &tables->symbol_names,
+        [SECTION_SHSTRTAB] = &tables->section_names,
+        [SECTION_GNU_STACK] = &empty,
+    };
+
+    for (size_t i = 1; i < SECTION_COUNT; i++) {
+        if (!append_section(out, &tables->sections[i], contents[i])) return false;
+    }
+
+    if (!align_buffer(out, ELF_TABLE_ALIGNMENT)) return false;
+    size_t section_offset = out->count;
+    for (size_t i = 0; i < SECTION_COUNT; i++) {
+        if (!write_section_header(out, &tables->sections[i])) return false;
+    }
+
+    return finish_elf_header(out, section_offset);
+}
+
+static bool make_elf_object(const MachineProgram *program,
+                            const EncodedProgram *encoded, ByteBuffer *out) {
+    ElfTables tables = {0};
+    describe_sections(&tables);
+
+    bool ok = build_section_names(&tables)
+           && build_symbols(program, encoded, &tables)
+           && build_relocations(encoded, &tables)
+           && layout_object(encoded, &tables, out);
+
+    free_elf_tables(&tables);
+    return ok;
+}
+
 static bool write_binary(const char *path, const ByteBuffer *image) {
     FILE *file = fopen(path, "wbx");
     if (!file) {
@@ -5187,20 +5584,28 @@ static bool write_binary(const char *path, const ByteBuffer *image) {
     return true;
 }
 
-static bool output_bytes(const MachineProgram *program, const char *output_path) {
+static bool output_bytes(const MachineProgram *program, ParsedAction action,
+                         const char *output_path) {
     EncodedProgram result = {0};
     ByteBuffer image = {0};
-    bool ok = encode_program(program, &result)
-           && make_flat_image(&result, &image);
+    bool ok = encode_program(program, &result);
 
-    if (ok && output_path) {
-        ok = write_binary(output_path, &image);
-    } else if (ok) {
+    if (ok) {
+        if (action == EMIT_OBJ) {
+            ok = make_elf_object(program, &result, &image);
+        } else {
+            ok = make_flat_image(&result, &image);
+        }
+    }
+
+    if (ok && action == SHOW_BYTES) {
         print_listing(program, &result, &image);
         if (fflush(stdout) == EOF || ferror(stdout)) {
             fputs("could not finish writing listing\n", stderr);
             ok = false;
         }
+    } else if (ok) {
+        ok = write_binary(output_path, &image);
     }
 
     free(image.bytes);
@@ -5226,15 +5631,15 @@ static bool process_ir(const Source *source, const Function *function,
     } else if (ok && action == CHECK_PROGRAM) {
         puts("check ok");
     } else if (ok) {
+        bool needs_bytes = action == SHOW_BYTES || action == EMIT_BIN || action == EMIT_OBJ;
         ok = lower_program(source, function, constants, &program) && verify_ir(&program);
         if (ok && action == SHOW_IR) {
             print_ir(&program);
-        } else if (ok && (action == SHOW_MIR || action == SHOW_ASM ||
-                          action == SHOW_BYTES || action == EMIT_BIN)) {
+        } else if (ok && (action == SHOW_MIR || action == SHOW_ASM || needs_bytes)) {
             MachineProgram machine = {.path = source->path};
             ok = select_machine(&program, &machine) && verify_machine(&machine);
-            if (ok && (action == SHOW_BYTES || action == EMIT_BIN)) {
-                ok = output_bytes(&machine, output_path);
+            if (ok && needs_bytes) {
+                ok = output_bytes(&machine, action, output_path);
             } else if (ok) {
                 MachineView view = action == SHOW_MIR ? MACHINE_IR : MACHINE_ASSEMBLY;
                 print_machine(&machine, view);
@@ -5285,6 +5690,7 @@ static int process_function(const Source *source, ParsedAction action,
         case SHOW_ASM:
         case SHOW_BYTES:
         case EMIT_BIN:
+        case EMIT_OBJ:
         case RUN_PROGRAM:
             ok = check_entry_signature(source, &function);
             if (ok) {
@@ -5341,13 +5747,22 @@ static int show_tokens(const Source *source) {
 int main(int argc, char *argv[]) {
     const char *usage = "Usage: ava check SOURCE_FILE\n"
                         "       ava run SOURCE_FILE\n"
-                        "       ava emit bin SOURCE_FILE OUTPUT_FILE\n"
+                        "       ava emit {bin|obj} SOURCE_FILE OUTPUT_FILE\n"
                         "       ava show {source|tokens|syntax|ast|typed|ir|mir|asm|bytes} SOURCE_FILE\n";
-    if (argc == 5 && string_equals(argv[1], "emit") &&
-        string_equals(argv[2], "bin")) {
+    if (argc == 5 && string_equals(argv[1], "emit")) {
+        ParsedAction action;
+        if (string_equals(argv[2], "bin")) {
+            action = EMIT_BIN;
+        } else if (string_equals(argv[2], "obj")) {
+            action = EMIT_OBJ;
+        } else {
+            fputs(usage, stderr);
+            return 1;
+        }
+
         Source source = {.path = argv[3]};
         if (read_source(&source) != 0) return 1;
-        int status = process_function(&source, EMIT_BIN, argv[4]);
+        int status = process_function(&source, action, argv[4]);
         free(source.bytes);
         return status;
     }
