@@ -2,19 +2,183 @@
 // SPDX-License-Identifier: MIT
 // Author: https://arunsah.com/
 
-#include <stdint.h>
+// Ava bootstrap compiler for x86-64 Linux.
+// Build with cc -std=c17 -Wall -Wextra ava.c -o ava
+//
+// Read from the top to follow the data from source bytes to an executable.
+// To trace a command, start at main near the end. process_function checks
+// the source, process_ir chooses interpretation or code generation, and
+// output_bytes selects a listing, raw bytes, an object or an executable.
+
 #include <inttypes.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <stdbool.h>
 
-typedef struct
-{
+// Source files ===============================================================
+//
+// Source also describes binary input to the linker. Always use the recorded
+// length, since zero is a valid byte in a file.
+
+typedef struct {
     const char *path;
     unsigned char *bytes;
     size_t length;
 } Source;
+
+// Start with a zeroed Source and set only its borrowed path. On success the
+// caller owns the bytes. An empty file leaves the buffer NULL and length zero.
+static int read_source(Source *source) {
+    const char *path = source->path;
+    FILE *file = fopen(path, "rb");
+    if (file == NULL) {
+        perror(path);
+        return 1;
+    }
+
+    if (fseek(file, 0, SEEK_END) != 0) {
+        perror(path);
+        fclose(file);
+        return 1;
+    }
+
+    long length = ftell(file);
+    if (length < 0 || fseek(file, 0, SEEK_SET) != 0) {
+        perror(path);
+        fclose(file);
+        return 1;
+    }
+
+    size_t byte_count = (size_t)length;
+    if (byte_count == 0) {
+        fclose(file);
+        return 0;
+    }
+
+    unsigned char *bytes = malloc(byte_count);
+    if (bytes == NULL) {
+        perror("malloc");
+        fclose(file);
+        return 1;
+    }
+
+    size_t bytes_read = fread(bytes, 1, byte_count, file);
+    if (bytes_read != byte_count) {
+        if (ferror(file)) {
+            perror(path);
+        } else {
+            fprintf(stderr, "%s: file ended before measured length\n", path);
+        }
+        fclose(file);
+        free(bytes);
+        return 1;
+    }
+    fclose(file);
+
+    source->bytes = bytes;
+    source->length = byte_count;
+    return 0;
+}
+
+// Use this for terminated C strings. Source tokens use spelling_equals.
+static bool string_equals(const char *left, const char *right) {
+    return strcmp(left, right) == 0;
+}
+
+// Scalar types and values ====================================================
+//
+// The checker assigns types. The interpreter keeps the low bits of each
+// value and interprets the sign only when an operation needs it.
+
+typedef enum {
+    TYPE_UNKNOWN,
+    TYPE_BOOL,
+    TYPE_I8, TYPE_I16, TYPE_I32, TYPE_I64,
+    TYPE_U8, TYPE_U16, TYPE_U32, TYPE_U64,
+    TYPE_USIZE
+} TypeKind;
+
+static const char *const type_names[] = {
+    [TYPE_BOOL] = "bool",
+    [TYPE_I8] = "i8",   [TYPE_I16] = "i16",
+    [TYPE_I32] = "i32", [TYPE_I64] = "i64",
+    [TYPE_U8] = "u8",   [TYPE_U16] = "u16",
+    [TYPE_U32] = "u32", [TYPE_U64] = "u64",
+    [TYPE_USIZE] = "usize"
+};
+
+typedef struct {
+    TypeKind type;
+    uint64_t bits;
+} Value;
+
+static bool is_signed_integer(TypeKind type) {
+    return type >= TYPE_I8 && type <= TYPE_I64;
+}
+
+static unsigned value_width(TypeKind type) {
+    switch (type) {
+    case TYPE_BOOL: return 1;
+    case TYPE_I8:  case TYPE_U8:  return 8;
+    case TYPE_I16: case TYPE_U16: return 16;
+    case TYPE_I32: case TYPE_U32: return 32;
+    case TYPE_USIZE: // Our first target is x86-64 Linux.
+    case TYPE_I64: case TYPE_U64: return 64;
+    default: abort();
+    }
+}
+
+static uint64_t value_mask(TypeKind type) {
+    unsigned width = value_width(type);
+    if (width == 64) {
+        // Shifting a 64-bit one by 64 places would be undefined in C.
+        return UINT64_MAX;
+    }
+    return (UINT64_C(1) << width) - 1;
+}
+
+static Value make_value(TypeKind type, uint64_t bits) {
+    return (Value){.type = type, .bits = bits & value_mask(type)};
+}
+
+static uint64_t sign_bit(TypeKind type) {
+    return (value_mask(type) >> 1) + 1;
+}
+
+static int64_t signed_value(Value value) {
+    if ((value.bits & sign_bit(value.type)) == 0) {
+        return (int64_t)value.bits;
+    }
+
+    // Invert only the bits of this type. The result fits even for INT64_MIN.
+    uint64_t inverted = value.bits ^ value_mask(value.type);
+    return -1 - (int64_t)inverted;
+}
+
+static Value cast_integer(Value value, TypeKind target) {
+    uint64_t bits = value.bits;
+    if (is_signed_integer(value.type)) {
+        bits = (uint64_t)signed_value(value);
+    }
+    return make_value(target, bits);
+}
+
+static void print_value(Value value) {
+    if (value.type == TYPE_BOOL) {
+        fputs(value.bits ? "true" : "false", stdout);
+    } else if (is_signed_integer(value.type)) {
+        printf("%" PRId64, signed_value(value));
+    } else {
+        printf("%" PRIu64, value.bits);
+    }
+}
+
+// Lexical analysis ===========================================================
+//
+// The lexer advances through the source on demand. The token listing and
+// the parser both consume the stream through next_token.
 
 typedef enum {
     TOKEN_EOF,
@@ -76,14 +240,8 @@ typedef enum {
     TOKEN_NOT_EQUAL
 } TokenKind;
 
-typedef enum {
-    TYPE_UNKNOWN,
-    TYPE_BOOL,
-    TYPE_I8, TYPE_I16, TYPE_I32, TYPE_I64,
-    TYPE_U8, TYPE_U16, TYPE_U32, TYPE_U64,
-    TYPE_USIZE
-} TypeKind;
-
+// Spelling is a byte range in the source. Offsets start at zero, lines and
+// columns at one. Keep the source alive as long as any token refers to it.
 typedef struct {
     TokenKind kind;
     TypeKind suffix_type;
@@ -93,6 +251,29 @@ typedef struct {
     size_t column;
 } Token;
 
+// The source buffer has no terminating zero. Compare only the bytes
+// belonging to this token.
+static bool spelling_equals(const Source *source, const Token *token,
+                            const char *expected) {
+    if (token->length != strlen(expected)) {
+        return false;
+    }
+
+    const unsigned char *spelling = &source->bytes[token->start];
+    return memcmp(spelling, expected, token->length) == 0;
+}
+
+static TypeKind lookup_type(const Source *source, Token token) {
+    size_t count = sizeof type_names / sizeof type_names[0];
+    for (size_t i = 0; i < count; i++) {
+        const char *name = type_names[i];
+        if (name != NULL && spelling_equals(source, &token, name)) {
+            return (TypeKind)i;
+        }
+    }
+    return TYPE_UNKNOWN;
+}
+
 typedef struct {
     const Source *source;
     size_t position;
@@ -100,7 +281,8 @@ typedef struct {
     size_t column;
 } Lexer;
 
-static void advance(Lexer *lexer) {
+// A CRLF pair occupies two bytes but advances the line number only once.
+static void advance_lexer(Lexer *lexer) {
     const Source *source = lexer->source;
 
     if (lexer->position >= source->length) {
@@ -140,16 +322,6 @@ static bool is_word_continue(unsigned char byte) {
     return is_word_start(byte) || is_ascii_digit(byte);
 }
 
-static bool spelling_equals(const Source *source, const Token *token,
-                            const char *expected) {
-    if (token->length != strlen(expected)) {
-        return false;
-    }
-
-    const unsigned char *spelling = &source->bytes[token->start];
-    return memcmp(spelling, expected, token->length) == 0;
-}
-
 typedef struct {
     const char *spelling;
     TokenKind kind;
@@ -186,6 +358,7 @@ static TokenKind word_kind(const Source *source, const Token *token) {
     return TOKEN_IDENTIFIER;
 }
 
+// Read the entire word before testing for keywords, so return_value stays one name.
 static Token scan_word(Lexer *lexer) {
     Token token = {
         .start = lexer->position,
@@ -194,11 +367,11 @@ static Token scan_word(Lexer *lexer) {
     };
 
     const Source *source = lexer->source;
-    advance(lexer);
+    advance_lexer(lexer);
 
     while (lexer->position < source->length &&
            is_word_continue(source->bytes[lexer->position])) {
-        advance(lexer);
+        advance_lexer(lexer);
     }
 
     token.length = lexer->position - token.start;
@@ -222,8 +395,8 @@ static int read_integer_base(Lexer *lexer) {
     default: return 10;
     }
 
-    advance(lexer);
-    advance(lexer);
+    advance_lexer(lexer);
+    advance_lexer(lexer);
     return base;
 }
 
@@ -236,26 +409,6 @@ static bool is_digit_in_base(unsigned char byte, int base) {
                           (byte >= 'A' && byte <= 'F'));
 }
 
-static const char *const type_names[] = {
-    [TYPE_BOOL] = "bool",
-    [TYPE_I8] = "i8",   [TYPE_I16] = "i16",
-    [TYPE_I32] = "i32", [TYPE_I64] = "i64",
-    [TYPE_U8] = "u8",   [TYPE_U16] = "u16",
-    [TYPE_U32] = "u32", [TYPE_U64] = "u64",
-    [TYPE_USIZE] = "usize"
-};
-
-static TypeKind lookup_type(const Source *source, Token token) {
-    size_t count = sizeof type_names / sizeof type_names[0];
-    for (size_t i = 0; i < count; i++) {
-        const char *name = type_names[i];
-        if (name != NULL && spelling_equals(source, &token, name)) {
-            return (TypeKind)i;
-        }
-    }
-    return TYPE_UNKNOWN;
-}
-
 static bool read_integer_suffix(Lexer *lexer, Token *integer) {
     const Source *source = lexer->source;
     Token suffix = {
@@ -266,7 +419,7 @@ static bool read_integer_suffix(Lexer *lexer, Token *integer) {
 
     while (lexer->position < source->length &&
            is_word_continue(source->bytes[lexer->position])) {
-        advance(lexer);
+        advance_lexer(lexer);
     }
     suffix.length = lexer->position - suffix.start;
 
@@ -283,6 +436,8 @@ static bool read_integer_suffix(Lexer *lexer, Token *integer) {
     return false;
 }
 
+// Check the spelling now. The checker needs the surrounding expression to
+// decide whether the magnitude fits the chosen integer type.
 static bool scan_integer(Lexer *lexer, Token *token) {
     const Source *source = lexer->source;
     *token = (Token){
@@ -297,7 +452,7 @@ static bool scan_integer(Lexer *lexer, Token *token) {
 
     while (lexer->position < source->length &&
            is_digit_in_base(source->bytes[lexer->position], base)) {
-        advance(lexer);
+        advance_lexer(lexer);
 
         if (lexer->position < source->length &&
             source->bytes[lexer->position] == '_') {
@@ -307,7 +462,7 @@ static bool scan_integer(Lexer *lexer, Token *token) {
                         source->path, lexer->line, lexer->column, base);
                 return false;
             }
-            advance(lexer);
+            advance_lexer(lexer);
         }
     }
 
@@ -352,8 +507,8 @@ static bool skip_comment(Lexer *lexer) {
     size_t opening_column = lexer->column;
     bool is_block = source->bytes[lexer->position + 1] == '*';
 
-    advance(lexer);
-    advance(lexer);
+    advance_lexer(lexer);
+    advance_lexer(lexer);
 
     while (lexer->position < source->length) {
         unsigned char byte = source->bytes[lexer->position];
@@ -370,13 +525,13 @@ static bool skip_comment(Lexer *lexer) {
         if (is_block && byte == '*') {
             size_t next = lexer->position + 1;
             if (next < source->length && source->bytes[next] == '/') {
-                advance(lexer);
-                advance(lexer);
+                advance_lexer(lexer);
+                advance_lexer(lexer);
                 return true;
             }
         }
 
-        advance(lexer);
+        advance_lexer(lexer);
     }
 
     if (is_block) {
@@ -409,6 +564,8 @@ static const FixedSpelling symbols[] = {
     {"!=", TOKEN_NOT_EQUAL},
 };
 
+// Treat adjacent operator characters as one spelling. For example, +=- is
+// unsupported even though += and - are valid separately. A comment ends the run.
 static bool scan_symbol(Lexer *lexer, Token *token) {
     const Source *source = lexer->source;
     size_t start = lexer->position;
@@ -436,7 +593,7 @@ static bool scan_symbol(Lexer *lexer, Token *token) {
         if (spelling_equals(source, token, symbols[i].spelling)) {
             token->kind = symbols[i].kind;
             for (size_t j = 0; j < length; j++) {
-                advance(lexer);
+                advance_lexer(lexer);
             }
             return true;
         }
@@ -453,62 +610,6 @@ static bool scan_symbol(Lexer *lexer, Token *token) {
     return false;
 }
 
-static int read_source(Source *source){
-    const char *path = source->path;
-    FILE *file = fopen(path, "rb");
-    if(file == NULL){
-        perror(path);
-        return 1;
-    }
-
-    if(fseek(file, 0, SEEK_END) != 0){
-        perror(path);
-        fclose(file);
-        return 1;
-    }
-
-    long length = ftell(file);
-    if(length < 0 || fseek(file, 0, SEEK_SET) != 0){
-        perror(path);
-        fclose(file);
-        return 1;
-    }
-
-    size_t byte_count = (size_t)length;
-    if(byte_count == 0){
-        fclose(file);
-        return 0;
-    }
-
-    unsigned char *bytes = malloc(byte_count);
-    if(bytes == NULL){
-        perror("malloc");
-        fclose(file);
-        return 1;
-    }
-
-    size_t bytes_read = fread(bytes, 1, byte_count, file);
-    if(bytes_read != byte_count) {
-        if(ferror(file)) {
-            perror(path);
-        } else {
-            fprintf(stderr, "%s: file ended before measured length\n", path);
-        }
-        fclose(file);
-        free(bytes);
-        return 1;
-    }
-    fclose(file);
-
-    source->bytes = bytes;
-    source->length = byte_count;
-    return 0;
-}
-
-static bool string_equals(const char *left, const char *right) {
-    return strcmp(left, right) == 0;
-}
-
 static bool next_token(Lexer *lexer, Token *token) {
     const Source *source = lexer->source;
 
@@ -516,7 +617,7 @@ static bool next_token(Lexer *lexer, Token *token) {
         unsigned char byte = source->bytes[lexer->position];
 
         if (byte == ' ' || byte == '\t' || byte == '\r' || byte == '\n') {
-            advance(lexer);
+            advance_lexer(lexer);
             continue;
         }
 
@@ -548,6 +649,11 @@ static bool next_token(Lexer *lexer, Token *token) {
     };
     return true;
 }
+
+// Syntax tree ================================================================
+//
+// The parser builds the body and expression array. Checking later attaches
+// types and binding indices to the same tree.
 
 typedef enum {
     STMT_DECLARATION,
@@ -614,6 +720,33 @@ typedef struct {
 } Expressions;
 
 typedef struct {
+    Token name;
+    Token keyword;
+    TypeKind type;
+    bool inside_constant;
+    size_t initialiser_index;
+} Binding;
+
+typedef struct {
+    Binding *items;
+    size_t count;
+} Bindings;
+
+typedef struct {
+    Token name;
+    Token return_type;
+    TypeKind result_kind;
+    Block body;
+    Expressions expressions;
+    Bindings bindings;
+} Function;
+
+// Parser =====================================================================
+//
+// Keep one current token. Statements and expressions can contain blocks,
+// so the expression and block parsers call each other.
+
+typedef struct {
     Lexer lexer;
     Token current;
     bool line_break_before;
@@ -621,6 +754,8 @@ typedef struct {
     Expressions *expressions;
 } Parser;
 
+// Skipping whitespace and comments may cross a line. Preserve that fact
+// so the parser can decide whether a complete expression ends here.
 static bool advance_token(Parser *parser) {
     size_t previous_end_line = parser->lexer.line;
 
@@ -645,35 +780,6 @@ static bool expect_token(Parser *parser, TokenKind kind, const char *message) {
     return advance_token(parser);
 }
 
-typedef struct {
-    Token name;
-    Token keyword;
-    TypeKind type;
-    bool inside_constant;
-    size_t initialiser_index;
-} Binding;
-
-typedef struct {
-    Binding *items;
-    size_t count;
-} Bindings;
-
-typedef struct {
-    size_t *indices;
-    size_t count;
-    size_t loop_depth;
-    const Statement *constant;
-} ActiveBindings;
-
-typedef struct {
-    Token name;
-    Token return_type;
-    TypeKind result_kind;
-    Block body;
-    Expressions expressions;
-    Bindings bindings;
-} Function;
-
 static bool take_token(Parser *parser, TokenKind kind, const char *message,
                        Token *result) {
     Token token = parser->current;
@@ -684,6 +790,7 @@ static bool take_token(Parser *parser, TokenKind kind, const char *message,
     return true;
 }
 
+// Child links are indices because growing the array can move all its nodes.
 static bool append_expression(Expressions *list, Expression node, size_t *index) {
     if (list->count == list->capacity) {
         if (list->capacity > SIZE_MAX / sizeof node / 2) {
@@ -764,6 +871,7 @@ static bool parse_expression(Parser *parser, int minimum, size_t *index,
 
 static bool parse_block(Parser *parser, Block *block);
 
+// A block inside parentheses restores statement boundaries until its closing brace.
 static bool parse_block_expression(Parser *parser, size_t *index) {
     Expression node = {
         .kind = EXPR_BLOCK,
@@ -786,7 +894,7 @@ static bool parse_block_expression(Parser *parser, size_t *index) {
     return ok;
 }
 
-static bool parse_if(Parser *parser, size_t *index) {
+static bool parse_if (Parser *parser, size_t *index) {
     Expression node = {
         .kind = EXPR_IF,
         .token = parser->current,
@@ -821,7 +929,7 @@ static bool parse_if(Parser *parser, size_t *index) {
 
         Token branch = parser->current;
         if (branch.kind == TOKEN_IF) {
-            if (!parse_if(parser, &node.else_index)) {
+            if (!parse_if (parser, &node.else_index)) {
                 return false;
             }
         } else if (branch.kind == TOKEN_LEFT_BRACE) {
@@ -928,6 +1036,9 @@ static bool parse_cast(Parser *parser, size_t *index, const char *expected) {
     return true;
 }
 
+// Consume operators at or above the requested precedence. Raising the
+// minimum on the right leaves the next equal-precedence operator for this
+// loop, so a - b - c groups as (a - b) - c.
 static bool parse_expression(Parser *parser, int minimum, size_t *index,
                              const char *expected) {
     size_t left;
@@ -1055,6 +1166,8 @@ static bool is_assignment_operator(TokenKind kind) {
     }
 }
 
+// Parse the common prefix once. The following token tells us whether the
+// expression names an assignment target, supplies a block result or is discarded.
 static bool parse_expression_entry(Parser *parser, Statement *statement) {
     Token start = parser->current;
     size_t expression_index;
@@ -1230,6 +1343,7 @@ static bool parse_block(Parser *parser, Block *block) {
                         "expected '}' after block");
 }
 
+// Parse one definition. The caller decides what may follow its closing brace.
 static bool parse_function(Parser *parser, Function *function) {
     return expect_token(parser, TOKEN_FN, "expected 'fn'")
         && take_token(parser, TOKEN_IDENTIFIER, "expected a function name", &function->name)
@@ -1239,6 +1353,18 @@ static bool parse_function(Parser *parser, Function *function) {
         && take_token(parser, TOKEN_IDENTIFIER, "expected a return type", &function->return_type)
         && parse_block(parser, &function->body);
 }
+
+// Name resolution and type checking ==========================================
+//
+// The function keeps all declarations. ActiveBindings tracks only the names
+// visible here, the enclosing loops and any required constant calculation.
+
+typedef struct {
+    size_t *indices;
+    size_t count;
+    size_t loop_depth;
+    const Statement *constant;
+} ActiveBindings;
 
 static size_t count_declarations(const Block *block) {
     size_t count = 0;
@@ -1267,6 +1393,8 @@ static size_t count_bindings(const Function *function) {
     return count;
 }
 
+// Give each declaration a permanent index. Only the stack of visible indices
+// shrinks when a block ends, so resolved uses still identify the same binding.
 static void record_binding(Bindings *bindings, ActiveBindings *active,
                            Statement *statement, TypeKind type) {
     size_t index = bindings->count;
@@ -1294,6 +1422,7 @@ static bool same_name(const Source *source, Token left, Token right) {
     return memcmp(left_bytes, right_bytes, left.length) == 0;
 }
 
+// Search from the innermost declaration outwards to implement shadowing.
 static bool find_binding(const Source *source, const Bindings *bindings,
                          const ActiveBindings *active, Token name,
                          size_t *binding_index) {
@@ -1379,9 +1508,6 @@ static bool check_assignment_target(const Source *source, Function *function,
     return false;
 }
 
-static bool visit_block(const Source *source, Function *function,
-                        ActiveBindings *active, Block *block);
-
 static unsigned digit_value(unsigned char byte) {
     if (is_ascii_digit(byte)) {
         return byte - '0';
@@ -1412,6 +1538,7 @@ static bool read_integer_magnitude(const Source *source, Expression *node) {
         }
 
         unsigned digit = digit_value(byte);
+        // Check before multiplying. Once the accumulator wraps we lose the evidence.
         if (value > (UINT64_MAX - digit) / base) {
             fprintf(stderr, "%s:%zu:%zu: error: integer magnitude exceeds 64 bits\n",
                     source->path, token.line, token.column);
@@ -1421,7 +1548,7 @@ static bool read_integer_magnitude(const Source *source, Expression *node) {
     }
 
     uint64_t limit = UINT64_MAX;
-    switch (node->type){
+    switch (node->type) {
     case TYPE_U8:  limit = UINT8_MAX;  break;
     case TYPE_U16: limit = UINT16_MAX; break;
     case TYPE_U32: limit = UINT32_MAX; break;
@@ -1458,6 +1585,7 @@ static bool check_integer_literal(const Source *source, Expression *literal,
     }
 
     if (directly_negated) {
+        // For -128i8 the unsigned magnitude can be one larger than INT8_MAX.
         limit++;
     }
     if (literal->magnitude > limit) {
@@ -1530,6 +1658,8 @@ static const Statement *block_result(const Block *block) {
     return NULL;
 }
 
+// A path can reach the end with or without a value, or leave via return,
+// break or continue. Only paths that reach a join can supply its result.
 typedef enum {
     FLOW_VALUE,
     FLOW_MISSING_VALUE,
@@ -1538,6 +1668,101 @@ typedef enum {
 
 static ValueFlow expression_flow(const Function *function, size_t index);
 
+// Follow statements until control leaves the block or a final expression
+// determines its result. The checker still checks unreachable statements.
+static ValueFlow block_flow(const Function *function, const Block *block) {
+    for (size_t i = 0; i < block->count; i++) {
+        const Statement *statement = &block->statements[i];
+
+        switch (statement->kind) {
+        case STMT_RETURN:
+        case STMT_BREAK:
+        case STMT_CONTINUE:
+            return FLOW_EXITS;
+
+        case STMT_RESULT:
+            return expression_flow(function, statement->value_index);
+
+        case STMT_WHILE:
+            // The condition runs even when the body runs zero times.
+            if (expression_flow(function, statement->condition_index) == FLOW_EXITS) {
+                return FLOW_EXITS;
+            }
+            break;
+
+        case STMT_DECLARATION:
+        case STMT_ASSIGNMENT:
+        case STMT_DISCARD:
+        case STMT_CONDITIONAL:
+            if (expression_flow(function, statement->value_index) == FLOW_EXITS) {
+                return FLOW_EXITS;
+            }
+            break;
+        }
+    }
+
+    return FLOW_MISSING_VALUE;
+}
+
+static ValueFlow expression_flow(const Function *function, size_t index) {
+    const Expression *node = &function->expressions.nodes[index];
+
+    switch (node->kind) {
+    case EXPR_LEAF:
+        return FLOW_VALUE;
+
+    case EXPR_UNARY:
+    case EXPR_CAST:
+        return expression_flow(function, node->operand);
+
+    case EXPR_BINARY: {
+        ValueFlow left = expression_flow(function, node->left);
+        if (left != FLOW_VALUE) {
+            return left;
+        }
+
+        ValueFlow right = expression_flow(function, node->right);
+        bool short_circuits = node->token.kind == TOKEN_AND || node->token.kind == TOKEN_OR;
+        if (short_circuits && right == FLOW_EXITS) {
+            // Skipping the right operand also gives a Boolean result.
+            return FLOW_VALUE;
+        }
+        return right;
+    }
+
+    case EXPR_BLOCK:
+        return block_flow(function, &node->block);
+
+    case EXPR_IF: {
+        ValueFlow condition = expression_flow(function, node->condition_index);
+        if (condition != FLOW_VALUE) {
+            return condition;
+        }
+
+        ValueFlow then_flow = expression_flow(function, node->then_index);
+        ValueFlow else_flow = FLOW_MISSING_VALUE;
+        if (node->has_else) {
+            else_flow = expression_flow(function, node->else_index);
+        }
+
+        if (then_flow == FLOW_EXITS) {
+            return else_flow;
+        }
+        if (else_flow == FLOW_EXITS) {
+            return then_flow;
+        }
+        if (then_flow == FLOW_MISSING_VALUE || else_flow == FLOW_MISSING_VALUE) {
+            return FLOW_MISSING_VALUE;
+        }
+        return FLOW_VALUE;
+    }
+    }
+
+    return FLOW_MISSING_VALUE;
+}
+
+// Can this expression still take its integer type from context? In 1 + x
+// we may have to check x first, even though execution evaluates 1 first.
 static bool needs_integer_type(Function *function, size_t index) {
     Expression *literal = unsuffixed_integer(function, index);
     if (literal != NULL) {
@@ -1611,6 +1836,9 @@ static void supply_integer_type(Function *function, size_t index, TypeKind type)
         supply_integer_type(function, node->right, type);
     }
 }
+
+static bool visit_block(const Source *source, Function *function,
+                        ActiveBindings *active, Block *block);
 
 static bool visit_expected_expression(const Source *source, Function *function,
                                       ActiveBindings *active, size_t index,
@@ -1871,97 +2099,6 @@ static bool visit_expression(const Source *source, Function *function,
     return false;
 }
 
-static ValueFlow block_flow(const Function *function, const Block *block) {
-    for (size_t i = 0; i < block->count; i++) {
-        const Statement *statement = &block->statements[i];
-
-        switch (statement->kind) {
-        case STMT_RETURN:
-        case STMT_BREAK:
-        case STMT_CONTINUE:
-            return FLOW_EXITS;
-
-        case STMT_RESULT:
-            return expression_flow(function, statement->value_index);
-
-        case STMT_WHILE:
-            // The condition runs even when the body runs zero times.
-            if (expression_flow(function, statement->condition_index) == FLOW_EXITS) {
-                return FLOW_EXITS;
-            }
-            break;
-
-        case STMT_DECLARATION:
-        case STMT_ASSIGNMENT:
-        case STMT_DISCARD:
-        case STMT_CONDITIONAL:
-            if (expression_flow(function, statement->value_index) == FLOW_EXITS) {
-                return FLOW_EXITS;
-            }
-            break;
-        }
-    }
-
-    return FLOW_MISSING_VALUE;
-}
-
-static ValueFlow expression_flow(const Function *function, size_t index) {
-    const Expression *node = &function->expressions.nodes[index];
-
-    switch (node->kind) {
-    case EXPR_LEAF:
-        return FLOW_VALUE;
-
-    case EXPR_UNARY:
-    case EXPR_CAST:
-        return expression_flow(function, node->operand);
-
-    case EXPR_BINARY: {
-        ValueFlow left = expression_flow(function, node->left);
-        if (left != FLOW_VALUE) {
-            return left;
-        }
-
-        ValueFlow right = expression_flow(function, node->right);
-        bool short_circuits = node->token.kind == TOKEN_AND || node->token.kind == TOKEN_OR;
-        if (short_circuits && right == FLOW_EXITS) {
-            // Skipping the right operand also gives a Boolean result.
-            return FLOW_VALUE;
-        }
-        return right;
-    }
-
-    case EXPR_BLOCK:
-        return block_flow(function, &node->block);
-
-    case EXPR_IF: {
-        ValueFlow condition = expression_flow(function, node->condition_index);
-        if (condition != FLOW_VALUE) {
-            return condition;
-        }
-
-        ValueFlow then_flow = expression_flow(function, node->then_index);
-        ValueFlow else_flow = FLOW_MISSING_VALUE;
-        if (node->has_else) {
-            else_flow = expression_flow(function, node->else_index);
-        }
-
-        if (then_flow == FLOW_EXITS) {
-            return else_flow;
-        }
-        if (else_flow == FLOW_EXITS) {
-            return then_flow;
-        }
-        if (then_flow == FLOW_MISSING_VALUE || else_flow == FLOW_MISSING_VALUE) {
-            return FLOW_MISSING_VALUE;
-        }
-        return FLOW_VALUE;
-    }
-    }
-
-    return FLOW_MISSING_VALUE;
-}
-
 static bool visit_expected_expression(const Source *source, Function *function,
                                       ActiveBindings *active, size_t index,
                                       TypeKind expected, const char *role) {
@@ -2071,6 +2208,7 @@ static bool visit_block(const Source *source, Function *function,
                         &function->expressions.nodes[statement->value_index];
                     binding_type = initialiser->type;
                 }
+                // In let x = x + 1, the initialiser must still see the outer x.
                 record_binding(&function->bindings, active, statement, binding_type);
             }
             break;
@@ -2164,7 +2302,9 @@ static bool check_entry_signature(const Source *source, Function *function) {
     return true;
 }
 
-static bool resolve_names(const Source *source, Function *function) {
+// Resolve uses and check types in one walk, then check that every path
+// reaching the end of the function supplies a result.
+static bool check_function_body(const Source *source, Function *function) {
     size_t capacity = count_bindings(function);
     Bindings *bindings = &function->bindings;
     ActiveBindings active = {0};
@@ -2191,6 +2331,11 @@ static bool resolve_names(const Source *source, Function *function) {
     return ok;
 }
 
+// Syntax tree printer ========================================================
+//
+// The same traversal serves show ast and show typed. Only the latter has
+// resolved bindings and the results of required calculations.
+
 static void print_indent(int depth) {
     for (int i = 0; i < depth; i++) {
         fputs("  ", stdout);
@@ -2208,13 +2353,6 @@ static void print_named_token(const Source *source, int depth, const char *label
     print_spelling(source, token);
     putchar('\n');
 }
-
-typedef struct {
-    TypeKind type;
-    uint64_t bits;
-} Value;
-
-static void print_value(Value value);
 
 typedef struct {
     const Source *source;
@@ -2396,20 +2534,10 @@ static void print_function(const Source *source, const Function *function,
     print_statements(&printer, &function->body, 2);
 }
 
-typedef enum {
-    SHOW_SYNTAX,
-    SHOW_AST,
-    SHOW_TYPED,
-    CHECK_PROGRAM,
-    SHOW_IR,
-    SHOW_MIR,
-    SHOW_ASM,
-    SHOW_BYTES,
-    EMIT_BIN,
-    EMIT_OBJ,
-    BUILD_PROGRAM,
-    RUN_PROGRAM
-} ParsedAction;
+// Typed Ava IR ===============================================================
+//
+// Instructions refer to computed values by number. Loads and stores refer
+// to separate slots for mutable bindings. Tokens locate errors in the source.
 
 typedef enum {
     IR_UNSUPPORTED,
@@ -2467,69 +2595,106 @@ typedef struct {
     size_t local_count;
 } IrProgram;
 
-static bool is_signed_integer(TypeKind type) {
-    return type >= TYPE_I8 && type <= TYPE_I64;
-}
-
-static unsigned value_width(TypeKind type) {
-    switch (type) {
-    case TYPE_BOOL: return 1;
-    case TYPE_I8:  case TYPE_U8:  return 8;
-    case TYPE_I16: case TYPE_U16: return 16;
-    case TYPE_I32: case TYPE_U32: return 32;
-    case TYPE_USIZE: // Our first target is x86-64 Linux.
-    case TYPE_I64: case TYPE_U64: return 64;
-    default: abort();
-    }
-}
-
-static uint64_t value_mask(TypeKind type) {
-    unsigned width = value_width(type);
-    if (width == 64) {
-        return UINT64_MAX;
-    }
-    return (UINT64_C(1) << width) - 1;
-}
-
 static bool is_comparison(IrOpcode opcode) {
     return opcode >= IR_EQ && opcode <= IR_GE;
 }
 
-static Value make_value(TypeKind type, uint64_t bits) {
-    return (Value){.type = type, .bits = bits & value_mask(type)};
-}
-
-static uint64_t sign_bit(TypeKind type) {
-    return (value_mask(type) >> 1) + 1;
-}
-
-static int64_t signed_value(Value value) {
-    if ((value.bits & sign_bit(value.type)) == 0) {
-        return (int64_t)value.bits;
+static void print_ir(const IrProgram *program) {
+    static const char *names[] = {
+        [IR_ADD] = "add", [IR_SUB] = "sub", [IR_MUL] = "mul",
+        [IR_DIV] = "div", [IR_REM] = "rem",
+        [IR_BIT_AND] = "bit_and",
+        [IR_BIT_OR] = "bit_or",
+        [IR_BIT_XOR] = "bit_xor",
+        [IR_SHL] = "shl",
+        [IR_SHR] = "shr",
+        [IR_EQ] = "eq",
+        [IR_NE] = "ne",
+        [IR_LT] = "lt",
+        [IR_LE] = "le",
+        [IR_GT] = "gt",
+        [IR_GE] = "ge",
+    };
+    puts("fn main() -> i32 {");
+    for (size_t i = 0; i < program->local_count; i++) {
+        printf("    local.%zu: %s\n", i, type_names[program->local_types[i]]);
     }
-
-    // Invert only the bits of this type. The result fits even for INT64_MIN.
-    uint64_t inverted = value.bits ^ value_mask(value.type);
-    return -1 - (int64_t)inverted;
-}
-
-static Value cast_integer(Value value, TypeKind target) {
-    uint64_t bits = value.bits;
-    if (is_signed_integer(value.type)) {
-        bits = (uint64_t)signed_value(value);
+    puts("entry:");
+    for (size_t i = 0; i < program->count; i++) {
+        IrInstruction instruction = program->instructions[i];
+        const char *type = type_names[instruction.type];
+        switch (instruction.opcode) {
+        case IR_BLOCK:
+            printf("\nblock%zu", i);
+            if (instruction.type != TYPE_UNKNOWN) printf("(%%%zu: %s)", instruction.result, type);
+            puts(":");
+            break;
+        case IR_BRANCH:
+            printf("    branch %%%zu, block%zu, block%zu\n", instruction.operand,
+                   instruction.target, instruction.otherwise);
+            break;
+        case IR_JUMP:
+            printf("    jump block%zu", instruction.target);
+            if (instruction.type != TYPE_UNKNOWN) printf("(%%%zu)", instruction.operand);
+            putchar('\n');
+            break;
+        case IR_UNAVAILABLE:
+        case IR_UNSUPPORTED:
+            abort();
+        case IR_LOAD:
+            printf("    %%%zu = load.%s local.%zu\n", instruction.result, type, instruction.slot);
+            break;
+        case IR_STORE:
+            printf("    store.%s local.%zu, %%%zu\n", type, instruction.slot, instruction.operand);
+            break;
+        case IR_CONST:
+            printf("    %%%zu = const.%s ", instruction.result, type);
+            print_value(make_value(instruction.type, instruction.literal));
+            putchar('\n');
+            break;
+        case IR_CAST:
+            printf("    %%%zu = cast %%%zu to %s\n", instruction.result, instruction.operand, type);
+            break;
+        case IR_NOT:
+            printf("    %%%zu = not.bool %%%zu\n", instruction.result, instruction.operand);
+            break;
+        case IR_BIT_NOT:
+            printf("    %%%zu = bit_not.%s %%%zu\n", instruction.result, type, instruction.operand);
+            break;
+        case IR_NEG:
+            printf("    %%%zu = neg.%s %%%zu\n", instruction.result, type, instruction.operand);
+            break;
+        case IR_ADD:
+        case IR_SUB:
+        case IR_MUL:
+        case IR_DIV:
+        case IR_REM:
+        case IR_BIT_AND:
+        case IR_BIT_OR:
+        case IR_BIT_XOR:
+        case IR_SHL:
+        case IR_SHR:
+        case IR_EQ:
+        case IR_NE:
+        case IR_LT:
+        case IR_LE:
+        case IR_GT:
+        case IR_GE:
+            printf("    %%%zu = %s.%s %%%zu, %%%zu\n", instruction.result,
+                   names[instruction.opcode], type, instruction.left, instruction.right);
+            break;
+        case IR_RETURN:
+            printf("    return.%s %%%zu\n", type, instruction.operand);
+            break;
+        }
     }
-    return make_value(target, bits);
+    puts("}");
 }
 
-static void print_value(Value value) {
-    if (value.type == TYPE_BOOL) {
-        fputs(value.bits ? "true" : "false", stdout);
-    } else if (is_signed_integer(value.type)) {
-        printf("%" PRId64, signed_value(value));
-    } else {
-        printf("%" PRIu64, value.bits);
-    }
-}
+// IR verification ============================================================
+//
+// Check the same invariants before executing a constant calculation, running
+// the program or translating it to machine instructions.
 
 typedef struct {
     size_t pc;
@@ -2627,6 +2792,8 @@ static bool build_flow(const IrProgram *program, ControlFlow *flow) {
     return true;
 }
 
+// At a join, keep only facts true on every incoming path. A loop can add
+// a predecessor after the first visit, so repeat until no facts change.
 static bool analyse_paths(const IrProgram *program, ControlFlow *flow, bool stored[]) {
     for (size_t i = 0; i < flow->count; i++) {
         BasicBlock *block = &flow->blocks[i];
@@ -2696,7 +2863,9 @@ static bool analyse_paths(const IrProgram *program, ControlFlow *flow, bool stor
     return true;
 }
 
-static bool available(const ControlFlow *flow, size_t pc, size_t operand) {
+// A definition must precede a use in the same block. Across blocks, every
+// path from entry to the use must pass through the defining block.
+static bool value_available(const ControlFlow *flow, size_t pc, size_t operand) {
     if (operand >= flow->value_count) {
         fprintf(stderr, "IR error at instruction %zu: undefined value %%%zu\n", pc, operand);
         return false;
@@ -2713,7 +2882,7 @@ static bool available(const ControlFlow *flow, size_t pc, size_t operand) {
 }
 
 static bool verify_operand(const ControlFlow *flow, size_t pc, size_t operand, TypeKind expected) {
-    if (!available(flow, pc, operand)) return false;
+    if (!value_available(flow, pc, operand)) return false;
     TypeKind actual = flow->definitions[operand].type;
     if (actual != expected) {
         fprintf(stderr, "IR error at instruction %zu: expected %s, got %s for %%%zu\n",
@@ -2778,7 +2947,7 @@ static bool verify_instructions(const IrProgram *program, const ControlFlow *flo
             }
             break;
         case IR_CAST:
-            if (!available(flow, pc, instruction.operand)) return false;
+            if (!value_available(flow, pc, instruction.operand)) return false;
             if (flow->definitions[instruction.operand].type == TYPE_BOOL) {
                 fprintf(stderr, "IR error at instruction %zu: expected an integer operand\n", pc);
                 return false;
@@ -2835,6 +3004,8 @@ static bool verify_instructions(const IrProgram *program, const ControlFlow *flo
     return true;
 }
 
+// Build the control-flow graph before checking operands. A smaller instruction
+// index alone cannot prove that a definition ran on the path to a use.
 static bool verify_ir(const IrProgram *program) {
     if (program->count == 0) {
         fputs("IR error: missing return instruction\n", stderr);
@@ -2870,6 +3041,11 @@ static bool verify_ir(const IrProgram *program) {
     free(locals);
     return ok;
 }
+
+// IR interpreter =============================================================
+//
+// Use the same arithmetic at compile time and runtime. Only the handling of
+// unavailable inputs, failures and the instruction budget depends on context.
 
 // A let may carry a known value, but it never requires one.
 static bool probing_let(const IrProgram *program) {
@@ -2954,6 +3130,8 @@ static bool compare_values(IrOpcode op, Value left, Value right) {
     }
 }
 
+// Run verified instructions. A result number indexes values, while a mutable
+// slot indexes locals. Branch targets are instruction indices.
 static bool interpret_ir(const Source *source, const IrProgram *program,
                          Value values[], Value locals[], Value *result) {
     const char *phase = program->initialiser ? "compile-time" : "runtime";
@@ -2983,6 +3161,7 @@ static bool interpret_ir(const Source *source, const IrProgram *program,
         case IR_JUMP:
             pc = instruction.target;
             if (type != TYPE_UNKNOWN) {
+                // Pass the value along the edge into the destination block's parameter.
                 size_t parameter = program->instructions[pc].result;
                 values[parameter] = values[instruction.operand];
             }
@@ -3074,6 +3253,31 @@ static bool interpret_ir(const Source *source, const IrProgram *program,
     abort();
 }
 
+static bool execute_program(const Source *source, const IrProgram *program, Value *result) {
+    Value *values = calloc(program->value_count, sizeof *values);
+    Value *locals = NULL;
+    if (program->local_count > 0) locals = calloc(program->local_count, sizeof *locals);
+
+    bool ok = false;
+    if (!values || (program->local_count && !locals)) {
+        perror("calloc");
+    } else {
+        ok = interpret_ir(source, program, values, locals, result);
+        if (!ok && probing_let(program)) {
+            *result = (Value){.type = TYPE_UNKNOWN};
+            ok = true;
+        }
+    }
+    free(locals);
+    free(values);
+    return ok;
+}
+
+// Lowering the checked tree to IR ============================================
+//
+// A binding can denote a known constant, an instruction result or a mutable
+// slot. Keep track of which paths can reach the next instruction.
+
 static bool emit_ir(IrProgram *program, IrInstruction instruction) {
     if (program->count == program->capacity) {
         if (program->capacity > SIZE_MAX / sizeof instruction / 2) {
@@ -3162,7 +3366,9 @@ static bool jump_to_join(Lowering *lowering, TypeKind type, size_t value, size_t
     return emit_ir(lowering->program, instruction);
 }
 
-static bool lower_if(Lowering *lowering, size_t index, size_t *result) {
+// Each branch that falls through jumps to the same continuation. When the
+// if produces a value, that jump supplies the continuation's parameter.
+static bool lower_if (Lowering *lowering, size_t index, size_t *result) {
     const Expression *node = &lowering->function->expressions.nodes[index];
     IrProgram *program = lowering->program;
     size_t condition;
@@ -3460,6 +3666,8 @@ static bool emit_jump(IrProgram *program, size_t target) {
     return emit_ir(program, jump);
 }
 
+// The condition is the target of continue. Patch breaks once we know the
+// first instruction after the loop.
 static bool lower_while(Lowering *lowering, const Statement *statement) {
     IrProgram *program = lowering->program;
     if (!emit_jump(program, program->count + 1)) return false;
@@ -3546,6 +3754,8 @@ static bool lower_block(Lowering *lowering, const Block *block, size_t *result) 
     return true;
 }
 
+// Lower either a single initialiser or the entire function. The caller owns
+// the instruction and local-type arrays even if lowering stops with an error.
 static bool lower_program(const Source *source, const Function *function,
                           const Value *constants, IrProgram *program) {
     Lowering lowering = {
@@ -3580,120 +3790,15 @@ static bool lower_program(const Source *source, const Function *function,
     return ok;
 }
 
-static void print_ir(const IrProgram *program) {
-    static const char *names[] = {
-        [IR_ADD] = "add", [IR_SUB] = "sub", [IR_MUL] = "mul",
-        [IR_DIV] = "div", [IR_REM] = "rem",
-        [IR_BIT_AND] = "bit_and",
-        [IR_BIT_OR] = "bit_or",
-        [IR_BIT_XOR] = "bit_xor",
-        [IR_SHL] = "shl",
-        [IR_SHR] = "shr",
-        [IR_EQ] = "eq",
-        [IR_NE] = "ne",
-        [IR_LT] = "lt",
-        [IR_LE] = "le",
-        [IR_GT] = "gt",
-        [IR_GE] = "ge",
-    };
-    puts("fn main() -> i32 {");
-    for (size_t i = 0; i < program->local_count; i++) {
-        printf("    local.%zu: %s\n", i, type_names[program->local_types[i]]);
-    }
-    puts("entry:");
-    for (size_t i = 0; i < program->count; i++) {
-        IrInstruction instruction = program->instructions[i];
-        const char *type = type_names[instruction.type];
-        switch (instruction.opcode) {
-        case IR_BLOCK:
-            printf("\nblock%zu", i);
-            if (instruction.type != TYPE_UNKNOWN) printf("(%%%zu: %s)", instruction.result, type);
-            puts(":");
-            break;
-        case IR_BRANCH:
-            printf("    branch %%%zu, block%zu, block%zu\n", instruction.operand,
-                   instruction.target, instruction.otherwise);
-            break;
-        case IR_JUMP:
-            printf("    jump block%zu", instruction.target);
-            if (instruction.type != TYPE_UNKNOWN) printf("(%%%zu)", instruction.operand);
-            putchar('\n');
-            break;
-        case IR_UNAVAILABLE:
-        case IR_UNSUPPORTED:
-            abort();
-        case IR_LOAD:
-            printf("    %%%zu = load.%s local.%zu\n", instruction.result, type, instruction.slot);
-            break;
-        case IR_STORE:
-            printf("    store.%s local.%zu, %%%zu\n", type, instruction.slot, instruction.operand);
-            break;
-        case IR_CONST:
-            printf("    %%%zu = const.%s ", instruction.result, type);
-            print_value(make_value(instruction.type, instruction.literal));
-            putchar('\n');
-            break;
-        case IR_CAST:
-            printf("    %%%zu = cast %%%zu to %s\n", instruction.result, instruction.operand, type);
-            break;
-        case IR_NOT:
-            printf("    %%%zu = not.bool %%%zu\n", instruction.result, instruction.operand);
-            break;
-        case IR_BIT_NOT:
-            printf("    %%%zu = bit_not.%s %%%zu\n", instruction.result, type, instruction.operand);
-            break;
-        case IR_NEG:
-            printf("    %%%zu = neg.%s %%%zu\n", instruction.result, type, instruction.operand);
-            break;
-        case IR_ADD:
-        case IR_SUB:
-        case IR_MUL:
-        case IR_DIV:
-        case IR_REM:
-        case IR_BIT_AND:
-        case IR_BIT_OR:
-        case IR_BIT_XOR:
-        case IR_SHL:
-        case IR_SHR:
-        case IR_EQ:
-        case IR_NE:
-        case IR_LT:
-        case IR_LE:
-        case IR_GT:
-        case IR_GE:
-            printf("    %%%zu = %s.%s %%%zu, %%%zu\n", instruction.result,
-                   names[instruction.opcode], type, instruction.left, instruction.right);
-            break;
-        case IR_RETURN:
-            printf("    return.%s %%%zu\n", type, instruction.operand);
-            break;
-        }
-    }
-    puts("}");
-}
+// Compile-time evaluation ====================================================
+//
+// Each outer const gets its own IR and temporary storage. Nested constants
+// share that calculation, so they can read its current local values.
 
-static bool execute_program(const Source *source, const IrProgram *program, Value *result) {
-    Value *values = calloc(program->value_count, sizeof *values);
-    Value *locals = NULL;
-    if (program->local_count > 0) locals = calloc(program->local_count, sizeof *locals);
-
-    bool ok = false;
-    if (!values || (program->local_count && !locals)) {
-        perror("calloc");
-    } else {
-        ok = interpret_ir(source, program, values, locals, result);
-        if (!ok && probing_let(program)) {
-            *result = (Value){.type = TYPE_UNKNOWN};
-            ok = true;
-        }
-    }
-    free(locals);
-    free(values);
-    return ok;
-}
-
+// Resolve required constants in binding order. Probe earlier immutable bindings
+// for usable inputs. A failed probe leaves a let for runtime evaluation.
 static bool evaluate_constants(const Source *source, const Function *function, Value *constants) {
-    // Only bindings before a required calculation can be its inputs.
+    // Stop after the last const. Later bindings cannot supply any of its inputs.
     size_t count = function->bindings.count;
     const Binding *bindings = function->bindings.items;
     while (count > 0 && bindings[count - 1].keyword.kind != TOKEN_CONST) count--;
@@ -3719,6 +3824,11 @@ static bool evaluate_constants(const Source *source, const Function *function, V
     }
     return true;
 }
+
+// Machine instructions and operands ==========================================
+//
+// Keep the operation, register and operand width explicit until encoding.
+// The assembly printer and byte encoder read the same instruction list.
 
 typedef enum {
     X64_RAX, X64_RCX, X64_RDI, X64_RSI, X64_RDX, X64_RBP, X64_RSP
@@ -3872,8 +3982,14 @@ static bool emit2(MachineProgram *program, MachineOpcode opcode,
     });
 }
 
+// Selecting x86-64 instructions ==============================================
+//
+// Emit startup code once, then translate main. Arithmetic uses scratch
+// registers and saves intermediate results in the stack frame.
+
 enum { LINUX_X64_WRITE = 1, LINUX_X64_EXIT = 60 };
 
+// Save main's result in edi before loading the Linux exit number into eax.
 static bool emit_start(MachineProgram *program) {
     MachineOperand eax = reg(X64_RAX, WIDTH_32);
     MachineOperand edi = reg(X64_RDI, WIDTH_32);
@@ -3890,6 +4006,8 @@ enum {
     STACK_ALIGNMENT = 16
 };
 
+// Each value and mutable local gets one slot. Round the reservation up to
+// keep the stack aligned and ensure every frame displacement is encodable.
 static bool frame_size(const IrProgram *ir, size_t *bytes) {
     size_t max_bytes = INT32_MAX - INT32_MAX % STACK_ALIGNMENT;
     size_t max_slots = max_bytes / SLOT_BYTES;
@@ -3915,6 +4033,8 @@ static MachineOperand stack_slot(size_t index) {
     return (MachineOperand){.kind = OPERAND_STACK, .offset = offset};
 }
 
+// The entry stub calls main. Save the caller's frame pointer before reserving
+// space for the values and locals of this invocation.
 static bool emit_prologue(MachineProgram *machine, size_t bytes) {
     MachineOperand rbp = reg(X64_RBP, WIDTH_64);
     MachineOperand rsp = reg(X64_RSP, WIDTH_64);
@@ -3934,6 +4054,8 @@ static bool emit_epilogue(MachineProgram *machine) {
         && emit0(machine, X64_RET);
 }
 
+// Narrow the result after each operation, then extend it to fill a stack slot.
+// For example, 255u8 + 1 must become zero before a later cast to i32.
 static bool normalise_result(MachineProgram *machine, TypeKind type) {
     MachineOperand rax = reg(X64_RAX, WIDTH_64);
     MachineOperand eax = reg(X64_RAX, WIDTH_32);
@@ -4093,6 +4215,7 @@ static bool emit_shift(MachineProgram *machine, IrInstruction instruction) {
         op = is_signed_integer(type) ? X64_SAR : X64_SHR;
     }
 
+    // Check the full count before x86 masks it down to a few low bits.
     return emit2(machine, X64_CMP, count, imm(value_width(type)))
         && emit_fault_branch(machine, X64_JAE, BAD_SHIFT, instruction.token)
         && emit2(machine, op, value, cl);
@@ -4291,6 +4414,11 @@ static bool select_machine(const IrProgram *ir, MachineProgram *machine) {
     return emit_diagnostics(machine);
 }
 
+// Machine instruction verification ===========================================
+//
+// Validate the register widths, addressing modes and operand combinations
+// before printing or encoding the program.
+
 static const char *register_name(MachineOperand operand) {
     if (operand.kind != OPERAND_REGISTER) {
         return NULL;
@@ -4320,6 +4448,7 @@ static bool valid_slot(MachineOperand operand) {
         && operand.offset <= INT32_MAX && operand.offset % SLOT_BYTES == 0;
 }
 
+// Check the operand forms supported by this encoder, a subset of x86-64.
 static bool valid_instruction(MachineInstruction instruction) {
     MachineOperand first = instruction.first;
     MachineOperand second = instruction.second;
@@ -4429,6 +4558,11 @@ static bool verify_machine(const MachineProgram *program) {
     return true;
 }
 
+// Binary output ==============================================================
+//
+// Instructions and ELF records share a growing byte buffer. Write integers
+// in target byte order regardless of the machine running the compiler.
+
 typedef struct {
     uint8_t *bytes;
     size_t count;
@@ -4472,6 +4606,34 @@ static bool emit_u32_le(ByteBuffer *buffer, uint32_t value) {
     return true;
 }
 
+static bool emit_u64_le(ByteBuffer *buffer, uint64_t value) {
+    uint32_t low = (uint32_t)value;
+    uint32_t high = (uint32_t)(value >> 32);
+    return emit_u32_le(buffer, low) && emit_u32_le(buffer, high);
+}
+
+// Exclusive creation protects an existing file, including the input itself.
+static bool write_binary(const char *path, const ByteBuffer *image) {
+    FILE *file = fopen(path, "wbx");
+    if (!file) {
+        perror(path);
+        return false;
+    }
+
+    size_t written = fwrite(image->bytes, 1, image->count, file);
+    int closed = fclose(file);
+    if (written != image->count || closed != 0) {
+        fprintf(stderr, "could not finish writing '%s'\n", path);
+        return false;
+    }
+    return true;
+}
+
+// Encoding x86-64 instructions ===============================================
+//
+// Instruction sizes determine code offsets. References to messages must
+// wait until we know where the data will go relative to the code.
+
 static uint8_t register_code(MachineRegister id) {
     switch (id) {
     case X64_RAX: return 0;
@@ -4491,12 +4653,7 @@ static uint8_t modrm(uint8_t mode, uint8_t reg_field, uint8_t rm_field) {
 
 enum { REX_W = 0x48, REGISTER_MODE = 3 };
 
-static bool emit_u64_le(ByteBuffer *buffer, uint64_t value) {
-    uint32_t low = (uint32_t)value;
-    uint32_t high = (uint32_t)(value >> 32);
-    return emit_u32_le(buffer, low) && emit_u32_le(buffer, high);
-}
-
+// A 32-bit immediate works here only if sign extension restores all 64 bits.
 static bool fits_signed_32(uint64_t bits) {
     return bits <= INT32_MAX || bits >= UINT64_MAX - INT32_MAX;
 }
@@ -4850,6 +5007,8 @@ static bool find_label(const MachineProgram *program, const size_t *offsets,
     return found;
 }
 
+// The four-byte field ends at next. Compute distance in the appropriate
+// direction so a backward jump cannot wrap an unsigned subtraction.
 static bool patch_rel32(ByteBuffer *buffer, size_t next, size_t target) {
     bool forward = target >= next;
     size_t distance = forward ? target - next : next - target;
@@ -4869,12 +5028,15 @@ static bool patch_rel32(ByteBuffer *buffer, size_t next, size_t target) {
     return true;
 }
 
+// Record byte boundaries while encoding. In the second pass even a forward
+// label has a known offset, so we can fill in each relative displacement.
 static bool encode_code(const MachineProgram *program, ByteBuffer *buffer,
-                           size_t *offsets) {
+                        size_t *offsets) {
     for (size_t i = 0; i < program->count; i++) {
         offsets[i] = buffer->count;
         if (!encode_instruction(buffer, program->instructions[i])) return false;
     }
+    // The last instruction also needs an end offset.
     offsets[program->count] = buffer->count;
 
     for (size_t i = 0; i < program->count; i++) {
@@ -4888,6 +5050,8 @@ static bool encode_code(const MachineProgram *program, ByteBuffer *buffer,
     return true;
 }
 
+// next is relative to the start of code. data_offset is relative to the
+// start of the message bytes. Their final separation depends on layout.
 typedef struct {
     size_t next;
     size_t data_offset;
@@ -4976,6 +5140,11 @@ static bool make_flat_image(const EncodedProgram *result, ByteBuffer *image) {
     }
     return true;
 }
+
+// Machine listings ===========================================================
+//
+// Use the selected instructions for machine IR and assembly. The byte
+// listing also needs the offsets recorded by the encoder.
 
 typedef enum {
     MACHINE_IR,
@@ -5179,6 +5348,11 @@ static void print_listing(const MachineProgram *program,
     }
 }
 
+// ELF object writer ==========================================================
+//
+// Build the tables first, then lay out the sections and install the header.
+// The linker reuses the record writers for the final executable.
+
 enum {
     ELF_IDENT_SIZE = 16,
     ELF_HEADER_SIZE = 64,
@@ -5353,6 +5527,8 @@ static uint32_t symbol_count(const ElfTables *tables) {
     return (uint32_t)(tables->symbols.count / ELF_SYMBOL_SIZE);
 }
 
+// Write local symbols before globals. Relocations use symbol indices, so
+// establish the .rodata index here before building the relocation table.
 static bool build_symbols(const MachineProgram *program,
                           const EncodedProgram *encoded,
                           ElfTables *tables) {
@@ -5366,6 +5542,7 @@ static bool build_symbols(const MachineProgram *program,
     ByteBuffer *names = &tables->symbol_names;
     ByteBuffer *symbols = &tables->symbols;
     ElfSymbol empty = {0};
+    // ELF reserves string offset zero for the empty name and symbol zero for undefined.
     if (!emit_byte(names, 0) || !write_symbol(symbols, &empty)) return false;
 
     if (encoded->reference_count > 0) {
@@ -5377,6 +5554,7 @@ static bool build_symbols(const MachineProgram *program,
         if (!write_symbol(symbols, &data)) return false;
     }
 
+    // Our only function follows _start and occupies the rest of the code.
     ElfSymbol main_symbol = {
         .info = symbol_info(STB_LOCAL, STT_FUNC),
         .section = SECTION_TEXT,
@@ -5386,6 +5564,7 @@ static bool build_symbols(const MachineProgram *program,
     if (!append_name(names, "main", &main_symbol.name)) return false;
     if (!write_symbol(symbols, &main_symbol)) return false;
 
+    // The symbol table's sh_info is the index of the first non-local symbol.
     tables->sections[SECTION_SYMTAB].info = symbol_count(tables);
 
     ElfSymbol start_symbol = {
@@ -5412,6 +5591,8 @@ static bool build_relocations(const EncodedProgram *encoded, ElfTables *tables) 
 
     for (size_t i = 0; i < encoded->reference_count; i++) {
         DataReference ref = encoded->references[i];
+        // ELF measures from the field, x86 from the following instruction.
+        // Subtract the field width from the addend to account for that difference.
         size_t field_offset = ref.next - LEA_DISPLACEMENT_BYTES;
         int64_t addend = (int64_t)ref.data_offset - LEA_DISPLACEMENT_BYTES;
 
@@ -5496,6 +5677,7 @@ static bool append_section(ByteBuffer *out, ElfSectionHeader *section,
                            const ByteBuffer *contents) {
     if (!align_buffer(out, section->alignment)) return false;
 
+    // Padding precedes the section and contributes nothing to its size.
     section->offset = out->count;
     section->size = contents->count;
     for (size_t i = 0; i < contents->count; i++) {
@@ -5576,6 +5758,11 @@ static bool make_elf_object(const MachineProgram *program,
     return ok;
 }
 
+// ELF object reader ==========================================================
+//
+// Accept the subset our linker understands. Check ranges before using file
+// offsets to read section names, symbols and relocations.
+
 static uint16_t read_u16_le(const unsigned char *p) {
     return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
 }
@@ -5592,6 +5779,7 @@ static uint64_t read_u64_le(const unsigned char *p) {
     return low | (high << 32);
 }
 
+// Test the start before subtracting so an invalid offset cannot wrap the bound.
 static bool file_contains(const Source *file, uint64_t offset, uint64_t size) {
     if (offset > file->length) return false;
     return size <= file->length - offset;
@@ -5809,6 +5997,8 @@ static bool find_entry(LinkObject *object) {
     return true;
 }
 
+// The object borrows the file buffer. Its section offsets remain relative
+// to the input file even after we choose a layout for the executable.
 static bool read_link_object(const Source *file, LinkObject *object) {
     *object = (LinkObject){.file = file};
     ElfHeader header;
@@ -5816,6 +6006,11 @@ static bool read_link_object(const Source *file, LinkObject *object) {
         && read_sections(file, &header, object)
         && find_entry(object);
 }
+
+// Linking a Linux executable =================================================
+//
+// Choose segment addresses, copy sections, patch references and keep a
+// symbol table for tools that inspect the finished file.
 
 enum {
     ELF_PROGRAM_HEADER_SIZE = 56,
@@ -5847,6 +6042,8 @@ static bool align_offset(uint64_t offset, uint64_t alignment, uint64_t *result) 
     return true;
 }
 
+// File offsets tell us where to write. Virtual addresses tell the loader
+// where those bytes belong in memory. Keep both in the layout.
 static bool plan_executable(const LinkObject *object, ExecutableLayout *layout) {
     const Source *file = object->file;
     uint64_t headers = ELF_HEADER_SIZE + PROGRAM_HEADER_COUNT * ELF_PROGRAM_HEADER_SIZE;
@@ -5863,6 +6060,8 @@ static bool plan_executable(const LinkObject *object, ExecutableLayout *layout) 
     if (alignment != 0 && X64_PAGE_SIZE % alignment != 0) {
         return object_error(file, "unsupported .text alignment");
     }
+    // Start code on a fresh page so the loader can give it execute permission
+    // without also making the messages executable.
     if (!align_offset(layout->read_only_size, X64_PAGE_SIZE, &layout->text_offset)) {
         return object_error(file, "cannot align code segment");
     }
@@ -6015,6 +6214,8 @@ static bool apply_relocations(const LinkObject *object,
             return object_error(file, "message begins outside .rodata");
         }
 
+        // Both segments use the same address bias. Subtracting their file offsets
+        // therefore gives the same distance as subtracting their virtual addresses.
         size_t next = layout->text_offset + ref.offset + width;
         size_t target = layout->rodata_offset + message_offset;
         if (!patch_rel32(out, next, target)) return false;
@@ -6158,22 +6359,6 @@ static bool make_executable(const LinkObject *object, ByteBuffer *out) {
         && finish_executable(out, object, &layout);
 }
 
-static bool write_binary(const char *path, const ByteBuffer *image) {
-    FILE *file = fopen(path, "wbx");
-    if (!file) {
-        perror(path);
-        return false;
-    }
-
-    size_t written = fwrite(image->bytes, 1, image->count, file);
-    int closed = fclose(file);
-    if (written != image->count || closed != 0) {
-        fprintf(stderr, "could not finish writing '%s'\n", path);
-        return false;
-    }
-    return true;
-}
-
 static bool link_object(const Source *file, const char *output_path) {
     LinkObject object;
     ByteBuffer image = {0};
@@ -6186,6 +6371,26 @@ static bool link_object(const Source *file, const char *output_path) {
     return ok;
 }
 
+// Compiler driver ============================================================
+//
+// The command selects how far to follow the pipeline. Linking a saved
+// object bypasses the source language entirely.
+
+typedef enum {
+    SHOW_SYNTAX,
+    SHOW_AST,
+    SHOW_TYPED,
+    CHECK_PROGRAM,
+    SHOW_IR,
+    SHOW_MIR,
+    SHOW_ASM,
+    SHOW_BYTES,
+    EMIT_BIN,
+    EMIT_OBJ,
+    BUILD_PROGRAM,
+    RUN_PROGRAM
+} ParsedAction;
+
 static bool output_bytes(const MachineProgram *program, ParsedAction action,
                          const char *output_path) {
     EncodedProgram result = {0};
@@ -6196,6 +6401,8 @@ static bool output_bytes(const MachineProgram *program, ParsedAction action,
         if (action == EMIT_OBJ || action == BUILD_PROGRAM) {
             ok = make_elf_object(program, &result, &image);
         } else {
+            // In a flat image the messages follow the code, so we can patch
+            // their references now. An ELF object leaves this to the linker.
             ok = make_flat_image(&result, &image);
         }
     }
@@ -6207,6 +6414,7 @@ static bool output_bytes(const MachineProgram *program, ParsedAction action,
             ok = false;
         }
     } else if (ok && action == BUILD_PROGRAM) {
+        // Borrow the object bytes for the link. Free the image after linking.
         Source object = {
             .path = program->path,
             .bytes = image.bytes,
@@ -6222,6 +6430,8 @@ static bool output_bytes(const MachineProgram *program, ParsedAction action,
     return ok;
 }
 
+// Checking includes required constant evaluation. Only later commands need
+// a runtime IR program, and only the native path needs machine instructions.
 static bool process_ir(const Source *source, const Function *function,
                        ParsedAction action, const char *output_path) {
     size_t count = function->bindings.count;
@@ -6280,6 +6490,7 @@ static int process_function(const Source *source, ParsedAction action,
         .expressions = &function.expressions,
     };
 
+    // The grammar currently accepts one function. Reject any trailing tokens.
     bool ok = advance_token(&parser) && parse_function(&parser, &function);
     if (ok && parser.current.kind != TOKEN_EOF) {
         fprintf(stderr, "%s:%zu:%zu: expected end of file after function\n",
@@ -6307,7 +6518,7 @@ static int process_function(const Source *source, ParsedAction action,
         case RUN_PROGRAM:
             ok = check_entry_signature(source, &function);
             if (ok) {
-                ok = resolve_names(source, &function);
+                ok = check_function_body(source, &function);
             }
             if (ok) {
                 ok = process_ir(source, &function, action, output_path);
