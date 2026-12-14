@@ -1,0 +1,7 @@
+import "./middle.ava"
+
+// Change 1 to 0 to see both callers. Try const instead of let as well.
+fn main() -> i32 {
+    let result = middle.calculate(1)
+    return result
+}

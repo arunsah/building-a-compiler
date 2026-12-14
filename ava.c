@@ -13,6 +13,7 @@
 #define _XOPEN_SOURCE 700
 #include <errno.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -4030,7 +4031,14 @@ static bool is_comparison(IrOpcode opcode) {
     return opcode >= IR_EQ && opcode <= IR_GE;
 }
 
-static void print_ir(const Source *source, const IrFunction *program) {
+// The index identifies the function. The token identifies its spelling.
+static void print_ir_name(const Sources *sources, size_t index, Token name) {
+    if (sources->count > 1) printf("f%zu.", index);
+    print_spelling(&sources->items[name.source_id], name);
+}
+
+static void print_ir(const Sources *sources, size_t function_index,
+                     const IrFunction *program) {
     static const char *names[] = {
         [IR_ADD] = "add", [IR_SUB] = "sub", [IR_MUL] = "mul",
         [IR_DIV] = "div", [IR_REM] = "rem",
@@ -4047,10 +4055,11 @@ static void print_ir(const Source *source, const IrFunction *program) {
         [IR_GE] = "ge",
     };
     fputs(program->default_parameter ? "default @" : "fn ", stdout);
-    print_spelling(source, program->name);
+    print_ir_name(sources, function_index, program->name);
     if (program->default_parameter) {
         putchar('.');
-        print_spelling(source, program->default_parameter->name);
+        Token name = program->default_parameter->name;
+        print_spelling(&sources->items[name.source_id], name);
     }
     putchar('(');
     for (size_t i = 0; i < program->parameter_count; i++) {
@@ -4094,7 +4103,7 @@ static void print_ir(const Source *source, const IrFunction *program) {
             const IrFunction *callee = &program->owner->functions[instruction.function_index];
             const char *op = instruction.opcode == IR_CALL ? "call" : "default";
             printf("    %%%zu = %s.%s @", instruction.result, op, type);
-            print_spelling(source, callee->name);
+            print_ir_name(sources, instruction.function_index, callee->name);
             if (instruction.opcode == IR_DEFAULT) {
                 printf(", %zu\n", instruction.parameter_index);
                 break;
@@ -4743,12 +4752,15 @@ static bool push_frame(Interpreter *vm, const IrFunction *function,
     return true;
 }
 
-static void print_default_name(const Source *source, const IrDefault *entry) {
-    Token function = entry->calculation.name;
-    Token parameter = entry->calculation.default_parameter->name;
-    fwrite(&source->bytes[function.start], 1, function.length, stderr);
+static void write_diagnostic_name(const Sources *sources, Token name) {
+    const Source *file = &sources->items[name.source_id];
+    fwrite(file->bytes + name.start, 1, name.length, stderr);
+}
+
+static void print_default_name(const Sources *sources, const IrDefault *entry) {
+    write_diagnostic_name(sources, entry->calculation.name);
     fputc('.', stderr);
-    fwrite(&source->bytes[parameter.start], 1, parameter.length, stderr);
+    write_diagnostic_name(sources, entry->calculation.default_parameter->name);
 }
 
 static bool start_default(Interpreter *vm, IrDefault *entry, const IrInstruction *request) {
@@ -4757,7 +4769,7 @@ static bool start_default(Interpreter *vm, IrDefault *entry, const IrInstruction
     return true;
 }
 
-static bool request_default(const Source *source, Interpreter *vm,
+static bool request_default(const Sources *sources, Interpreter *vm,
                             const IrInstruction *request) {
     Frame *caller = current_frame(vm);
     const IrProgram *owner = caller->function->owner;
@@ -4768,6 +4780,7 @@ static bool request_default(const Source *source, Interpreter *vm,
         return true;
     }
     Token at = request->token;
+    const Source *source = &sources->items[at.source_id];
     if (entry->state == DEFAULT_EVALUATING) {
         fprintf(stderr, "%s:%zu:%zu: compile-time error: cyclic parameter defaults: ",
                 source->path, at.line, at.column);
@@ -4776,10 +4789,10 @@ static bool request_default(const Source *source, Interpreter *vm,
             const IrDefault *active = vm->frames[i].evaluating_default;
             if (active == entry) in_cycle = true;
             if (!active || !in_cycle) continue;
-            print_default_name(source, active);
+            print_default_name(sources, active);
             fputs(" -> ", stderr);
         }
-        print_default_name(source, entry);
+        print_default_name(sources, entry);
         fputc('\n', stderr);
         return false;
     }
@@ -4791,22 +4804,23 @@ static bool request_default(const Source *source, Interpreter *vm,
     return start_default(vm, entry, request);
 }
 
-static void print_call_trace(const Source *source, const Interpreter *vm) {
+static void print_call_trace(const Sources *sources, const Interpreter *vm) {
     size_t i = vm->count;
     size_t shown = 0;
     while (i > 1 && shown < TRACE_LIMIT) {
         const Frame *frame = &vm->frames[--i];
         Token at = frame->call_site;
+        const Source *source = &sources->items[at.source_id];
         if (frame->evaluating_default) {
             fprintf(stderr, "%s:%zu:%zu: note: requested default '", source->path, at.line, at.column);
-            print_default_name(source, frame->evaluating_default);
+            print_default_name(sources, frame->evaluating_default);
             fputs("' here\n", stderr);
             shown++;
             continue;
         }
         Token name = frame->function->name;
         fprintf(stderr, "%s:%zu:%zu: note: called '", source->path, at.line, at.column);
-        fwrite(&source->bytes[name.start], 1, name.length, stderr);
+        write_diagnostic_name(sources, name);
         fputs("' here\n", stderr);
         shown++;
     }
@@ -4814,7 +4828,7 @@ static void print_call_trace(const Source *source, const Interpreter *vm) {
 }
 
 // Each iteration fetches from the current frame. Calls can move the array.
-static bool interpret_ir(const Source *source, Interpreter *vm, Value *result) {
+static bool interpret_ir(const Sources *sources, Interpreter *vm, Value *result) {
     const char *phase = vm->mode == EXEC_RUNTIME ? "runtime" : "compile-time";
     if (vm->mode == EXEC_PROBE) phase = NULL;
     while (vm->count > 0) {
@@ -4831,12 +4845,13 @@ static bool interpret_ir(const Source *source, Interpreter *vm, Value *result) {
                 int limit = root->default_parameter ? DEFAULT_INSTRUCTION_LIMIT
                                                     : CONST_INSTRUCTION_LIMIT;
                 fprintf(stderr, "%s:%zu:%zu: compile-time error: instruction limit exceeded (%d)\n",
-                        source->path, at.line, at.column, limit);
+                        sources->items[at.source_id].path, at.line, at.column, limit);
                 return false;
             }
             vm->remaining--;
         }
         IrInstruction instruction = program->instructions[frame->pc++];
+        const Source *source = &sources->items[instruction.token.source_id];
         TypeKind type = instruction.type;
         uint64_t bits;
         switch (instruction.opcode) {
@@ -4930,7 +4945,7 @@ static bool interpret_ir(const Source *source, Interpreter *vm, Value *result) {
             return false;
         }
         case IR_DEFAULT:
-            if (!request_default(source, vm, &instruction)) return false;
+            if (!request_default(sources, vm, &instruction)) return false;
             continue;
         case IR_CALL: {
             if (vm->count >= FRAME_LIMIT) {
@@ -4968,7 +4983,7 @@ static bool interpret_ir(const Source *source, Interpreter *vm, Value *result) {
     abort();
 }
 
-static bool execute_program(const Source *source, const IrFunction *program, Value *result) {
+static bool execute_program(const Sources *sources, const IrFunction *program, Value *result) {
     Interpreter vm = {.mode = EXEC_RUNTIME, .remaining = CONST_INSTRUCTION_LIMIT};
     if (program->initialiser) {
         vm.mode = probing_let(program) ? EXEC_PROBE : EXEC_REQUIRED;
@@ -4976,13 +4991,13 @@ static bool execute_program(const Source *source, const IrFunction *program, Val
 
     bool ok = push_frame(&vm, program, NULL, NULL);
     if (ok) {
-        ok = interpret_ir(source, &vm, result);
+        ok = interpret_ir(sources, &vm, result);
         if (!ok && vm.mode == EXEC_PROBE) {
             *result = (Value){.type = TYPE_UNKNOWN};
             ok = true;
         }
     }
-    if (!ok) print_call_trace(source, &vm);
+    if (!ok) print_call_trace(sources, &vm);
     while (vm.count > 0) pop_frame(&vm);
     free(vm.frames);
     return ok;
@@ -5626,7 +5641,7 @@ static bool materialise_defaults(IrFunction *body, const IrProgram *evaluation) 
     return verify_ir(body, IR_RESOLVED);
 }
 
-static bool resolve_defaults(const Source *source, IrProgram *evaluation) {
+static bool resolve_defaults(const Sources *sources, IrProgram *evaluation) {
     // Reuse the same allowance even when the stack becomes empty between roots.
     Interpreter vm = {.mode = EXEC_REQUIRED, .remaining = DEFAULT_INSTRUCTION_LIMIT};
     bool ok = true;
@@ -5637,13 +5652,14 @@ static bool resolve_defaults(const Source *source, IrProgram *evaluation) {
             IrDefault *entry = &function->defaults[j];
             if (entry->state == DEFAULT_EVALUATED) continue;
             Value result;
-            ok = start_default(&vm, entry, NULL) && interpret_ir(source, &vm, &result);
+            ok = start_default(&vm, entry, NULL) && interpret_ir(sources, &vm, &result);
             if (!ok) {
-                print_call_trace(source, &vm);
+                print_call_trace(sources, &vm);
                 Token at = function->parameters[j].name;
+                const Source *source = &sources->items[at.source_id];
                 fprintf(stderr, "%s:%zu:%zu: note: while evaluating default '",
                         source->path, at.line, at.column);
-                print_default_name(source, entry);
+                print_default_name(sources, entry);
                 fputs("'\n", stderr);
                 break;
             }
@@ -5667,8 +5683,9 @@ static bool resolve_defaults(const Source *source, IrProgram *evaluation) {
 
 // Resolve required constants in binding order. Probe earlier immutable bindings
 // for usable inputs. A failed probe leaves a let for runtime evaluation.
-static bool evaluate_constants(const Source *source, const Function *function,
+static bool evaluate_constants(const Sources *sources, const Function *function,
                                const IrProgram *evaluation, Value *constants) {
+    const Source *source = &sources->items[function->name.source_id];
     // Stop after the last const. Later bindings cannot supply any of its inputs.
     size_t count = function->bindings.count;
     const Binding *bindings = function->bindings.items;
@@ -5691,7 +5708,7 @@ static bool evaluate_constants(const Source *source, const Function *function,
         bool ok = lower_function(source, function, LOWER_INITIALISER, constants, &calculation)
                && verify_ir(&calculation, IR_BEFORE_DEFAULTS)
                && materialise_defaults(&calculation, evaluation)
-               && execute_program(source, &calculation, &constants[i]);
+               && execute_program(sources, &calculation, &constants[i]);
         free_ir_function(&calculation);
         if (!ok) {
             if (probing_let(&calculation)) return false;
@@ -5709,7 +5726,7 @@ static bool evaluate_constants(const Source *source, const Function *function,
 
 typedef enum {
     X64_RAX, X64_RCX, X64_RDI, X64_RSI, X64_RDX, X64_RBP, X64_RSP,
-    X64_R8, X64_R9
+    X64_R8, X64_R9, X64_RBX
 } MachineRegister;
 
 typedef enum {
@@ -5724,6 +5741,7 @@ typedef enum {
     OPERAND_REGISTER,
     OPERAND_IMMEDIATE,
     OPERAND_LABEL,
+    OPERAND_TRACE_LOAD, // Saved frame field or call-table word.
     OPERAND_STACK,     // Private slot below rbp.
     OPERAND_INCOMING,  // Stack argument above rbp.
     OPERAND_OUTGOING,  // Stack argument at or above rsp.
@@ -5762,6 +5780,7 @@ typedef struct {
     MachineOperand first;
     MachineOperand second;
     Token token;
+    size_t function_index; // Callee of an Ava call.
 } MachineInstruction;
 
 typedef enum {
@@ -5789,6 +5808,7 @@ typedef struct Diagnostic {
 // Indexed by the original IR function number. Unused entries have no symbol.
 typedef struct {
     char *symbol;
+    Token name; // Original declaration, before name mangling.
     size_t begin; // First instruction, including the entry label.
     size_t end;   // First instruction after the body.
     size_t frame_size;
@@ -5798,11 +5818,13 @@ typedef struct {
     MachineFunction *functions;
     size_t function_count;
     size_t current_function;
+    size_t trace_count; // Zero when no fault handler can use the table.
     size_t startup_end;
     MachineInstruction *instructions;
     size_t count;
     size_t capacity;
-    const char *path;
+    const Sources *sources; // Borrowed until machine code generation finishes.
+    const char *root_path; // Identifies the in-memory object to the linker.
     Diagnostic *diagnostics;
 } MachineProgram;
 
@@ -5892,6 +5914,7 @@ static bool emit_start(MachineProgram *program, const char *entry) {
     MachineOperand edi = reg(X64_RDI, WIDTH_32);
 
     return emit1(program, MACHINE_LABEL, label("_start"))
+        && emit2(program, X64_XOR, reg(X64_RBP, WIDTH_32), reg(X64_RBP, WIDTH_32))
         && emit1(program, X64_CALL, label(entry))
         && emit2(program, X64_MOV, edi, eax)
         && emit2(program, X64_MOV, eax, imm(LINUX_X64_EXIT))
@@ -6022,7 +6045,8 @@ static bool emit_fault_branch(MachineProgram *machine, MachineOpcode jump,
                               RuntimeFault fault, Token token) {
     const char *format = "%s:%zu:%zu: runtime error: %s\n";
     const char *reason = fault_text[fault];
-    int length = snprintf(NULL, 0, format, machine->path, token.line, token.column, reason);
+    const char *path = machine->sources->items[token.source_id].path;
+    int length = snprintf(NULL, 0, format, path, token.line, token.column, reason);
     if (length < 0) {
         fputs("backend: cannot format diagnostic\n", stderr);
         return false;
@@ -6040,7 +6064,7 @@ static bool emit_fault_branch(MachineProgram *machine, MachineOpcode jump,
         free(message);
         return false;
     }
-    snprintf(message->text, size, format, machine->path, token.line, token.column, reason);
+    snprintf(message->text, size, format, path, token.line, token.column, reason);
 
     // The branch index is unique even when one operator has two failure paths.
     size_t id = machine->count;
@@ -6054,8 +6078,70 @@ static bool emit_fault_branch(MachineProgram *machine, MachineOpcode jump,
     });
 }
 
+enum { STANDARD_ERROR = 2, FAILURE_STATUS = 1 };
+enum { CALL_RECORD_SIZE = 12 };
+
+static MachineOperand trace_load(MachineRegister base, size_t offset) {
+    return (MachineOperand){
+        .kind = OPERAND_TRACE_LOAD, .reg = base, .offset = offset,
+        .width = base == X64_RBP ? WIDTH_64 : WIDTH_32
+    };
+}
+
+// Only the fatal path may consume rbp and use rbx without restoring it.
+static bool emit_trace(MachineProgram *m) {
+    if (!m->trace_count) return true;
+    MachineOperand eax = reg(X64_RAX, WIDTH_32);
+    MachineOperand rax = reg(X64_RAX, WIDTH_64);
+    MachineOperand rbp = reg(X64_RBP, WIDTH_64);
+    MachineOperand rcx = reg(X64_RCX, WIDTH_64);
+    MachineOperand rsi = reg(X64_RSI, WIDTH_64);
+    MachineOperand edi = reg(X64_RDI, WIDTH_32);
+    MachineOperand edx = reg(X64_RDX, WIDTH_32);
+    MachineOperand rdx = reg(X64_RDX, WIDTH_64);
+    MachineOperand ebx = reg(X64_RBX, WIDTH_32);
+
+    // Read this frame's return address before following its saved link.
+    return emit2(m, X64_MOV, ebx, imm(TRACE_LIMIT))
+        && emit1(m, MACHINE_LABEL, label(".Lwalk"))
+        && emit2(m, X64_MOV, rcx, trace_load(X64_RBP, 8))
+        && emit2(m, X64_MOV, rbp, trace_load(X64_RBP, 0))
+        && emit2(m, X64_CMP, rbp, imm(0))
+        && emit1(m, X64_JE, label(".Lexit"))
+        && emit2(m, X64_LEA, rax, label("_start"))
+        && emit2(m, X64_SUB, rcx, rax)
+
+        // Keep the table base in rsi while rdx advances by one record.
+        && emit2(m, X64_LEA, rsi, label(".Ltable"))
+        && emit2(m, X64_MOV, rdx, rsi)
+        && emit2(m, X64_MOV, edi, imm(m->trace_count))
+        && emit1(m, MACHINE_LABEL, label(".Lfind"))
+        && emit2(m, X64_MOV, eax, trace_load(X64_RDX, 0))
+        && emit2(m, X64_CMP, rcx, rax)
+        && emit1(m, X64_JE, label(".Lfound"))
+        && emit2(m, X64_MOV, eax, imm(CALL_RECORD_SIZE))
+        && emit2(m, X64_ADD, rdx, rax)
+        && emit2(m, X64_MOV, eax, imm(1))
+        && emit2(m, X64_SUB, edi, eax)
+        && emit1(m, X64_JNE, label(".Lfind"))
+        && emit1(m, X64_JMP, label(".Lexit"))
+
+        // Linux write clobbers rcx. The next iteration reloads it.
+        && emit1(m, MACHINE_LABEL, label(".Lfound"))
+        && emit2(m, X64_MOV, eax, trace_load(X64_RDX, 4))
+        && emit2(m, X64_MOVSXD, rax, eax)
+        && emit2(m, X64_ADD, rsi, rax)
+        && emit2(m, X64_MOV, edx, trace_load(X64_RDX, 8))
+        && emit2(m, X64_MOV, eax, imm(LINUX_X64_WRITE))
+        && emit2(m, X64_MOV, edi, imm(STANDARD_ERROR))
+        && emit0(m, X64_SYSCALL)
+        && emit2(m, X64_MOV, eax, imm(1))
+        && emit2(m, X64_SUB, ebx, eax)
+        && emit1(m, X64_JNE, label(".Lwalk"))
+        && emit1(m, MACHINE_LABEL, label(".Lexit"));
+}
+
 static bool emit_diagnostics(MachineProgram *machine) {
-    enum { STANDARD_ERROR = 2, FAILURE_STATUS = 1 };
     MachineOperand eax = reg(X64_RAX, WIDTH_32);
     MachineOperand edi = reg(X64_RDI, WIDTH_32);
     MachineOperand rsi = reg(X64_RSI, WIDTH_64);
@@ -6073,6 +6159,7 @@ static bool emit_diagnostics(MachineProgram *machine) {
         && emit2(machine, X64_MOV, eax, imm(LINUX_X64_WRITE))
         && emit2(machine, X64_MOV, edi, imm(STANDARD_ERROR))
         && emit0(machine, X64_SYSCALL)
+        && emit_trace(machine)
         && emit2(machine, X64_MOV, eax, imm(LINUX_X64_EXIT))
         && emit2(machine, X64_MOV, edi, imm(FAILURE_STATUS))
         && emit0(machine, X64_SYSCALL);
@@ -6225,7 +6312,12 @@ static bool emit_call(MachineProgram *machine, const IrInstruction *call) {
     }
 
     const MachineFunction *callee = &machine->functions[call->function_index];
-    return emit1(machine, X64_CALL, label(callee->symbol));
+    return emit_machine(machine, (MachineInstruction){
+        .opcode = X64_CALL,
+        .first = label(callee->symbol),
+        .token = call->token,
+        .function_index = call->function_index
+    });
 }
 
 static bool select_function(const IrFunction *ir, MachineProgram *machine) {
@@ -6402,7 +6494,7 @@ static char *private_symbol(const Source *source, Token name, size_t index) {
     return symbol;
 }
 
-static bool select_machine(const Source *source, const IrProgram *ir, MachineProgram *machine) {
+static bool select_machine(const IrProgram *ir, MachineProgram *machine) {
     machine->functions = calloc(ir->function_count, sizeof *machine->functions);
     if (!machine->functions) {
         perror("calloc");
@@ -6414,6 +6506,8 @@ static bool select_machine(const Source *source, const IrProgram *ir, MachinePro
     for (size_t i = 0; i < ir->function_count; i++) {
         const IrFunction *body = &ir->functions[i];
         if (body->count == 0) continue;
+        const Source *source = &machine->sources->items[body->name.source_id];
+        machine->functions[i].name = body->name;
         machine->functions[i].symbol = private_symbol(source, body->name, i);
         if (!machine->functions[i].symbol) return false;
     }
@@ -6424,6 +6518,15 @@ static bool select_machine(const Source *source, const IrProgram *ir, MachinePro
         if (!machine->functions[i].symbol) continue;
         machine->current_function = i;
         if (!select_function(&ir->functions[i], machine)) return false;
+    }
+    if (machine->diagnostics) {
+        for (size_t i = machine->startup_end; i < machine->count; i++) {
+            if (machine->instructions[i].opcode == X64_CALL) machine->trace_count++;
+        }
+        if (machine->trace_count > INT32_MAX / CALL_RECORD_SIZE) {
+            fputs("backend: too many call sites\n", stderr);
+            return false;
+        }
     }
     return emit_diagnostics(machine);
 }
@@ -6446,6 +6549,7 @@ static const char *register_name(MachineOperand operand) {
 
     bool wide = operand.width == WIDTH_64;
     switch (operand.reg) {
+    case X64_RBX: return wide ? "rbx" : "ebx";
     case X64_RBP: return wide ? "rbp" : "ebp";
     case X64_RSP: return wide ? "rsp" : "esp";
     case X64_RAX: return wide ? "rax" : "eax";
@@ -6554,6 +6658,13 @@ static bool valid_instruction(MachineInstruction instruction) {
         return register_name(second) && first.width == second.width;
 
     case X64_MOV:
+        if (second.kind == OPERAND_TRACE_LOAD) {
+            if (!register_name(first) || first.width != second.width) return false;
+            if (second.reg == X64_RBP && second.width == WIDTH_64)
+                return second.offset == 0 || second.offset == 8;
+            return second.reg == X64_RDX && second.width == WIDTH_32
+                && (second.offset == 0 || second.offset == 4 || second.offset == 8);
+        }
         if (valid_slot(first)) {
             return register_name(second) && second.width == WIDTH_64;
         }
@@ -6639,7 +6750,15 @@ static bool verify_body(const MachineProgram *program, size_t index,
         }
         size_t target = body->instructions[pc].function_index;
         const char *expected = program->functions[target].symbol;
-        if (!expected || !string_equals(item.first.label, expected)) {
+        Token at = body->instructions[pc].token;
+        if (item.token.source_id != at.source_id || item.token.start != at.start ||
+            item.token.line != at.line || item.token.column != at.column) {
+            fprintf(stderr, "backend: wrong call location in %s at instruction %zu\n",
+                    function->symbol, i);
+            return false;
+        }
+        if (item.function_index != target || !expected ||
+            !string_equals(item.first.label, expected)) {
             fprintf(stderr, "backend: wrong call target in %s at instruction %zu\n",
                     function->symbol, i);
             return false;
@@ -6664,7 +6783,7 @@ static bool verify_machine(const MachineProgram *program, const IrProgram *ir) {
     }
 
     size_t next = program->startup_end;
-    if (next < 2 || next > program->count || program->function_count != ir->function_count ||
+    if (next < 3 || next > program->count || program->function_count != ir->function_count ||
         ir->main_index >= program->function_count) {
         fputs("backend: invalid machine program layout\n", stderr);
         return false;
@@ -6690,7 +6809,13 @@ static bool verify_machine(const MachineProgram *program, const IrProgram *ir) {
 
     // Only the startup stub calls main outside the generated bodies.
     const char *main_symbol = program->functions[ir->main_index].symbol;
-    MachineInstruction start = program->instructions[1];
+    MachineInstruction clear = program->instructions[1];
+    if (clear.opcode != X64_XOR || clear.first.reg != X64_RBP || clear.second.reg != X64_RBP ||
+        clear.first.width != WIDTH_32 || clear.second.width != WIDTH_32) {
+        fputs("backend: missing frame sentinel\n", stderr);
+        return false;
+    }
+    MachineInstruction start = program->instructions[2];
     if (!main_symbol || start.opcode != X64_CALL ||
         !string_equals(start.first.label, main_symbol)) {
         fputs("backend: startup must call main\n", stderr);
@@ -6698,7 +6823,7 @@ static bool verify_machine(const MachineProgram *program, const IrProgram *ir) {
     }
     for (size_t i = 0; i < program->count; i++) {
         if (i >= program->startup_end && i < next) continue;
-        if (i != 1 && program->instructions[i].opcode == X64_CALL) {
+        if (i != 2 && program->instructions[i].opcode == X64_CALL) {
             fputs("backend: unexpected call outside a function\n", stderr);
             return false;
         }
@@ -6786,6 +6911,7 @@ static uint8_t register_code(MachineRegister id) {
     switch (id) {
     case X64_RAX: return 0;
     case X64_RCX: return 1;
+    case X64_RBX: return 3;
     case X64_RDX: return 2;
     case X64_RSP: return 4;
     case X64_RBP: return 5;
@@ -7119,6 +7245,13 @@ static bool encode_instruction(ByteBuffer *buffer, MachineInstruction instructio
     case X64_XOR:
         return encode_arithmetic(buffer, instruction);
     case X64_MOV:
+        if (second.kind == OPERAND_TRACE_LOAD) {
+            // Both bases support a signed byte displacement without a SIB.
+            if (first.width == WIDTH_64 && !emit_byte(buffer, REX_W)) return false;
+            return emit_byte(buffer, 0x8b)
+                && emit_byte(buffer, modrm(1, register_code(first.reg), register_code(second.reg)))
+                && emit_byte(buffer, (uint8_t)second.offset);
+        }
         if (valid_slot(first)) {
             return encode_stack_move(buffer, 0x89, second.reg, first);
         }
@@ -7197,6 +7330,10 @@ static bool encode_code(const MachineProgram *program, ByteBuffer *buffer,
 
     for (size_t i = 0; i < program->count; i++) {
         MachineInstruction item = program->instructions[i];
+        if (item.opcode == X64_LEA && string_equals(item.second.label, "_start")) {
+            if (!patch_rel32(buffer, offsets[i + 1], 0)) return false;
+            continue;
+        }
         if (!has_code_target(item.opcode)) continue;
 
         size_t target;
@@ -7220,6 +7357,8 @@ typedef struct {
     size_t *offsets;
     DataReference *references;
     size_t reference_count;
+    size_t call_table_offset; // Relative to the start of data.
+    size_t call_count;
 } EncodedProgram;
 
 static void free_encoded(EncodedProgram *result) {
@@ -7244,7 +7383,14 @@ static bool collect_messages(const MachineProgram *program, EncodedProgram *resu
 
     for (size_t i = 0; i < program->count; i++) {
         MachineInstruction item = program->instructions[i];
-        if (item.opcode != X64_LEA) continue;
+        if (item.opcode != X64_LEA || string_equals(item.second.label, "_start")) continue;
+        // The walker follows all fault stubs, so every message is in place.
+        if (string_equals(item.second.label, ".Ltable")) {
+            result->references[result->reference_count++] = (DataReference){
+                .next = result->offsets[i + 1], .data_offset = result->data.count
+            };
+            continue;
+        }
 
         const Diagnostic *message = program->diagnostics;
         while (message && !string_equals(message->data, item.second.label)) {
@@ -7269,6 +7415,80 @@ static bool collect_messages(const MachineProgram *program, EncodedProgram *resu
     return true;
 }
 
+static char *format_call_note(const MachineProgram *program, MachineInstruction call) {
+    Token at = call.token;
+    Token name = program->functions[call.function_index].name;
+    const char *path = program->sources->items[at.source_id].path;
+    const Source *file = &program->sources->items[name.source_id];
+    const char *spelling = (const char *)file->bytes + name.start;
+    if (name.length > INT_MAX) {
+        fputs("encoder: function name too long\n", stderr);
+        return NULL;
+    }
+
+    const char *format = "%s:%zu:%zu: note: called '%.*s' here\n";
+    int n = snprintf(NULL, 0, format, path, at.line, at.column, (int)name.length, spelling);
+    if (n < 0) {
+        perror("snprintf");
+        return NULL;
+    }
+    char *text = malloc((size_t)n + 1);
+    if (!text) {
+        perror("malloc");
+        return NULL;
+    }
+    int written = snprintf(text, (size_t)n + 1, format, path, at.line, at.column,
+                           (int)name.length, spelling);
+    if (written != n) {
+        free(text);
+        return NULL;
+    }
+    return text;
+}
+
+static bool append_call_note(const MachineProgram *program,
+                             MachineInstruction call, ByteBuffer *notes) {
+    char *text = format_call_note(program, call);
+    if (!text) return false;
+    bool ok = true;
+    for (size_t i = 0; ok && text[i]; i++) ok = emit_byte(notes, (uint8_t)text[i]);
+    free(text);
+    return ok;
+}
+
+// Keep the records contiguous so the runtime can step through them by size.
+static bool collect_call_sites(const MachineProgram *program, EncodedProgram *result) {
+    result->call_table_offset = result->data.count;
+    result->call_count = program->trace_count;
+    if (!result->call_count) return true;
+
+    size_t table_size = result->call_count * CALL_RECORD_SIZE;
+    ByteBuffer notes = {0};
+    bool ok = true;
+    for (size_t i = program->startup_end; ok && i < program->count; i++) {
+        MachineInstruction call = program->instructions[i];
+        if (call.opcode != X64_CALL) continue;
+
+        size_t next = result->offsets[i + 1];
+        if (next > UINT32_MAX || notes.count > INT32_MAX - table_size) {
+            fputs("encoder: call site offset out of range\n", stderr);
+            ok = false;
+            break;
+        }
+        size_t start = notes.count;
+        ok = append_call_note(program, call, &notes)
+            && emit_u32_le(&result->data, (uint32_t)next)
+            && emit_u32_le(&result->data, (uint32_t)(table_size + start))
+            && emit_u32_le(&result->data, (uint32_t)(notes.count - start));
+    }
+
+    for (size_t i = 0; ok && i < notes.count; i++) {
+        ok = emit_byte(&result->data, notes.bytes[i]);
+    }
+    free(notes.bytes);
+    return ok;
+}
+
 static bool encode_program(const MachineProgram *program, EncodedProgram *result) {
     result->offsets = calloc(program->count + 1, sizeof *result->offsets);
     if (!result->offsets) {
@@ -7277,7 +7497,8 @@ static bool encode_program(const MachineProgram *program, EncodedProgram *result
     }
 
     return encode_code(program, &result->code, result->offsets)
-        && collect_messages(program, result);
+        && collect_messages(program, result)
+        && collect_call_sites(program, result);
 }
 
 static bool make_flat_image(const EncodedProgram *result, ByteBuffer *image) {
@@ -7323,6 +7544,10 @@ static void print_operand(MachineOperand operand) {
         break;
     case OPERAND_DIVISION_LABEL:
         printf(".Lfn%zu_divide%zu", operand.function_index, operand.id);
+        break;
+    case OPERAND_TRACE_LOAD:
+        printf("%s PTR [%s + %zu]", operand.width == WIDTH_64 ? "QWORD" : "DWORD",
+               operand.reg == X64_RBP ? "rbp" : "rdx", operand.offset);
         break;
     case OPERAND_STACK:
         printf("QWORD PTR [rbp - %zu]", operand.offset);
@@ -7444,7 +7669,29 @@ static void print_instruction(MachineInstruction instruction, MachineView view) 
     putchar('\n');
 }
 
-static void print_machine(const MachineProgram *program, MachineView view) {
+// Let the assembler compute offsets using its own instruction lengths.
+static bool print_trace_table(const MachineProgram *program) {
+    if (!program->trace_count) return true;
+    puts(".Ltable:");
+    for (size_t i = program->startup_end; i < program->count; i++) {
+        if (program->instructions[i].opcode != X64_CALL) continue;
+        printf("    .long .Lresume%zu - _start, .Lnote%zu - .Ltable, .Lend%zu - .Lnote%zu\n",
+               i, i, i, i);
+    }
+    for (size_t i = program->startup_end; i < program->count; i++) {
+        MachineInstruction item = program->instructions[i];
+        if (item.opcode != X64_CALL) continue;
+        char *text = format_call_note(program, item);
+        if (!text) return false;
+        printf(".Lnote%zu:\n    .ascii ", i);
+        print_quoted_bytes(text);
+        printf("\n.Lend%zu:\n", i);
+        free(text);
+    }
+    return true;
+}
+
+static bool print_machine(const MachineProgram *program, MachineView view) {
     if (view == MACHINE_ASSEMBLY) {
         puts(".intel_syntax noprefix");
         puts(".text");
@@ -7462,6 +7709,8 @@ static void print_machine(const MachineProgram *program, MachineView view) {
         }
 
         print_instruction(instruction, view);
+        if (program->trace_count && i >= program->startup_end && opcode == X64_CALL)
+            printf(".Lresume%zu:\n", i);
     }
     if (program->diagnostics) {
         puts(view == MACHINE_ASSEMBLY ? "\n.section .rodata" : "\ndata");
@@ -7471,7 +7720,10 @@ static void print_machine(const MachineProgram *program, MachineView view) {
             putchar('\n');
         }
     }
+    return print_trace_table(program);
 }
+
+static uint32_t read_u32_le(const unsigned char *p);
 
 static void print_listing(const MachineProgram *program,
                           const EncodedProgram *result,
@@ -7504,10 +7756,24 @@ static void print_listing(const MachineProgram *program,
     printf("\ndata (%zu bytes)\n", result->data.count);
     for (size_t i = 0; i < result->reference_count; i++) {
         DataReference ref = result->references[i];
+        if (!ref.message) continue; // The call table has its own listing.
         size_t start = result->code.count + ref.data_offset;
         printf("%04zx  %s: ", start, ref.message->data);
         print_quoted_bytes(ref.message->text);
         putchar('\n');
+    }
+
+    if (result->call_count == 0) return;
+    const uint8_t *table = result->data.bytes + result->call_table_offset;
+    printf("call sites (%zu) at data+0x%zx\n", result->call_count, result->call_table_offset);
+    for (size_t i = 0; i < result->call_count; i++) {
+        const uint8_t *record = table + i * CALL_RECORD_SIZE;
+        uint32_t next = read_u32_le(record);
+        uint32_t offset = read_u32_le(record + 4);
+        uint32_t length = read_u32_le(record + 8);
+        printf("  return=text+0x%" PRIx32 "  note=table+%" PRIu32 "  length=%" PRIu32 "  ",
+               next, offset, length);
+        fwrite(table + offset, 1, length, stdout);
     }
 }
 
@@ -8584,7 +8850,7 @@ static bool output_bytes(const MachineProgram *program, ParsedAction action,
     } else if (ok && action == BUILD_PROGRAM) {
         // Borrow the object bytes for the link. Free the image after linking.
         Source object = {
-            .path = program->path,
+            .path = program->root_path,
             .bytes = image.bytes,
             .length = image.count
         };
@@ -8645,19 +8911,22 @@ static bool prepare_defaults(const Source *source, const Function *function, IrF
 
 // Every checked body is callable during a required calculation. No arguments
 // are available until the interpreter actually enters one of these bodies.
-static bool prepare_evaluation(const Source *source, const Program *program, IrProgram *ir) {
+static bool prepare_evaluation(const Sources *sources, const Program *program, IrProgram *ir) {
     if (!prepare_signatures(program, ir)) return false;
     for (size_t i = 0; i < ir->function_count; i++) {
         IrFunction *body = &ir->functions[i];
-        if (!lower_function(source, &program->functions[i], LOWER_EVALUATION, NULL, body) ||
+        const Function *function = &program->functions[i];
+        const Source *source = &sources->items[function->name.source_id];
+        if (!lower_function(source, function, LOWER_EVALUATION, NULL, body) ||
             !verify_ir(body, IR_BEFORE_DEFAULTS) ||
-            !prepare_defaults(source, &program->functions[i], body)) return false;
+            !prepare_defaults(source, function, body)) return false;
     }
     return true;
 }
 
-static bool prepare_runtime_body(const Source *source, const Function *function,
+static bool prepare_runtime_body(const Sources *sources, const Function *function,
                                  const IrProgram *evaluation, IrFunction *body) {
+    const Source *source = &sources->items[function->name.source_id];
     size_t count = function->bindings.count;
     if (count > 0) {
         body->constants = calloc(count, sizeof *body->constants);
@@ -8666,7 +8935,7 @@ static bool prepare_runtime_body(const Source *source, const Function *function,
             return false;
         }
     }
-    return evaluate_constants(source, function, evaluation, body->constants)
+    return evaluate_constants(sources, function, evaluation, body->constants)
         && lower_function(source, function, LOWER_RUNTIME, body->constants, body)
         && verify_ir(body, IR_BEFORE_DEFAULTS)
         && materialise_defaults(body, evaluation);
@@ -8677,7 +8946,7 @@ typedef struct {
     Token site;
 } RuntimeRequest;
 
-static bool prepare_runtime(const Source *source, const Program *program,
+static bool prepare_runtime(const Sources *sources, const Program *program,
                             const IrProgram *evaluation, IrProgram *ir) {
     if (!prepare_signatures(program, ir)) return false;
     RuntimeRequest *queue = calloc(ir->function_count, sizeof *queue);
@@ -8697,13 +8966,14 @@ static bool prepare_runtime(const Source *source, const Program *program,
         size_t index = queue[next].index;
         const Function *function = &program->functions[index];
         IrFunction *body = &ir->functions[index];
-        if (!prepare_runtime_body(source, function, evaluation, body)) {
+        if (!prepare_runtime_body(sources, function, evaluation, body)) {
             if (index != ir->main_index) {
                 Token at = queue[next].site;
+                const Source *source = &sources->items[at.source_id];
                 Token name = function->name;
                 fprintf(stderr, "%s:%zu:%zu: note: runtime call to '",
                         source->path, at.line, at.column);
-                fwrite(&source->bytes[name.start], 1, name.length, stderr);
+                write_diagnostic_name(sources, name);
                 fputs("' requires this body\n", stderr);
             }
             ok = false;
@@ -8723,7 +8993,7 @@ static bool prepare_runtime(const Source *source, const Program *program,
     return ok;
 }
 
-static bool process_ir(const Source *source, const IrProgram *ir,
+static bool process_ir(const Sources *sources, const IrProgram *ir,
                        ParsedAction action, const char *output_path) {
     if (action == SHOW_IR || action == SHOW_EVAL_IR) {
         bool first = true;
@@ -8731,12 +9001,12 @@ static bool process_ir(const Source *source, const IrProgram *ir,
             if (ir->functions[i].count == 0) continue;
             if (!first) putchar('\n');
             const IrFunction *body = &ir->functions[i];
-            print_ir(source, body);
+            print_ir(sources, i, body);
             if (!body->defaults) continue;
             for (size_t j = 0; j < body->parameter_count; j++) {
                 if (!body->parameters[j].has_default) continue;
                 putchar('\n');
-                print_ir(source, &body->defaults[j].calculation);
+                print_ir(sources, i, &body->defaults[j].calculation);
             }
             first = false;
         }
@@ -8744,9 +9014,10 @@ static bool process_ir(const Source *source, const IrProgram *ir,
     }
 
     const IrFunction *entry = &ir->functions[ir->main_index];
+    const Source *source = &sources->items[entry->name.source_id];
     if (action == RUN_PROGRAM) {
         Value result;
-        if (!execute_program(source, entry, &result)) return false;
+        if (!execute_program(sources, entry, &result)) return false;
         print_value(result);
         putchar('\n');
         return true;
@@ -8755,13 +9026,13 @@ static bool process_ir(const Source *source, const IrProgram *ir,
     bool needs_bytes = action == SHOW_BYTES || action == EMIT_BIN
                     || action == EMIT_OBJ || action == BUILD_PROGRAM;
     if (action == SHOW_MIR || action == SHOW_ASM || needs_bytes) {
-        MachineProgram machine = {.path = source->path};
-        bool ok = select_machine(source, ir, &machine) && verify_machine(&machine, ir);
+        MachineProgram machine = {.sources = sources, .root_path = source->path};
+        bool ok = select_machine(ir, &machine) && verify_machine(&machine, ir);
         if (ok && needs_bytes) {
             ok = output_bytes(&machine, action, output_path);
         } else if (ok) {
             MachineView view = action == SHOW_MIR ? MACHINE_IR : MACHINE_ASSEMBLY;
-            print_machine(&machine, view);
+            ok = print_machine(&machine, view);
         }
         free_machine(&machine);
         return ok;
@@ -8769,25 +9040,29 @@ static bool process_ir(const Source *source, const IrProgram *ir,
     return false;
 }
 
-static bool process_bodies(const Source *source, Program *program,
-                           ParsedAction action, const char *output_path) {
+static bool process_bodies(Compilation *compilation, ParsedAction action,
+                           const char *output_path) {
+    const Sources *sources = &compilation->sources;
+    Program *program = &compilation->program;
     IrProgram evaluation = {0};
     IrProgram runtime = {0};
-    bool ok = prepare_evaluation(source, program, &evaluation);
+    bool ok = prepare_evaluation(sources, program, &evaluation);
     if (ok && action == SHOW_EVAL_IR) {
-        ok = process_ir(source, &evaluation, action, output_path);
+        ok = process_ir(sources, &evaluation, action, output_path);
     } else if (ok) {
-        ok = resolve_defaults(source, &evaluation)
-          && prepare_runtime(source, program, &evaluation, &runtime);
+        ok = resolve_defaults(sources, &evaluation)
+          && prepare_runtime(sources, program, &evaluation, &runtime);
         if (ok && action == CHECK_PROGRAM) {
             puts("check ok");
         } else if (ok && action == SHOW_TYPED) {
             for (size_t i = 0; i < program->count; i++) {
-                print_function(source, &program->functions[i], true, runtime.functions[i].constants,
+                const Function *function = &program->functions[i];
+                const Source *source = &sources->items[function->name.source_id];
+                print_function(source, function, true, runtime.functions[i].constants,
                                evaluation.functions[i].defaults);
             }
         } else if (ok) {
-            ok = process_ir(source, &runtime, action, output_path);
+            ok = process_ir(sources, &runtime, action, output_path);
         }
     }
     free_ir_program(&runtime);
@@ -8800,9 +9075,6 @@ static int process_program(Compilation *compilation, ParsedAction action,
     const Sources *sources = &compilation->sources;
     const Modules *modules = &compilation->modules;
     Program *program = &compilation->program;
-    const Module *root = &modules->items[0];
-    const Source *source = &sources->items[root->source_id];
-
     // Keep function indices in discovery order. Export binding will use
     // the separate dependency-first completion order.
     for (size_t i = 0; i < modules->count; i++) {
@@ -8834,11 +9106,8 @@ static int process_program(Compilation *compilation, ParsedAction action,
         }
         if (action == SHOW_CALLS) {
             print_calls(compilation);
-        } else if (root->count != 0) {
-            fprintf(stderr, "%s: multi-file IR is not implemented yet\n", source->path);
-            ok = false;
         } else {
-            ok = process_bodies(source, program, action, output_path);
+            ok = process_bodies(compilation, action, output_path);
         }
     }
 

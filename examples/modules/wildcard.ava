@@ -1,0 +1,8 @@
+import "./math.ava" *
+
+// The private helper in math.ava does not collide with this local declaration.
+fn scale() -> i32 { 4 }
+
+fn main() -> i32 {
+    return affine(19, offset: scale())
+}

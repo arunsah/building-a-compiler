@@ -1,6 +1,6 @@
 # Ava by example
 
-Each file is a complete programme. The result column gives the value of `main`. Run these commands from the repository root with the compiler for the lesson you are reading.
+Each listed entry point is a complete programme. Some programmes import helper files. The result column gives the value of `main`. Run these commands from the repository root with the compiler for the lesson you are reading.
 
 ```sh
 cc -std=c17 -Wall -Wextra ava.c -o ava
@@ -54,3 +54,9 @@ Use the completed Lesson 11 compiler for these examples. Start with [square.ava]
 ```
 
 Find `tile_side` in the signatures and evaluation IR. It disappears from runtime IR because the compiler already computed `side`. Change `const side` to `let side` and compare the last two listings again.
+
+## One program, several files
+
+Start with [modules/main.ava](modules/main.ava) and [modules/math.ava](modules/math.ava). Run `./ava run examples/modules/main.ava` from the repository root. The result is `42`. Which file supplies the default value of `factor`?
+
+The [module examples](modules/README.md) cover imports, aliases, visibility, shared dependencies, compile-time calls and stack traces.

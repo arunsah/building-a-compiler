@@ -1,0 +1,6 @@
+import "./left.ava"
+import "./right.ava"
+
+fn main() -> i32 {
+    return left.twice() + right.four_times()
+}

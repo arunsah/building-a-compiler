@@ -1,0 +1,3 @@
+import "./shared.ava"
+
+pub fn twice() -> i32 { shared.unit() * 2 }

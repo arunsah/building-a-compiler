@@ -1,0 +1,4 @@
+import "././shared.ava" as common
+
+// This spelling resolves to the same file that left.ava imports.
+pub fn four_times() -> i32 { common.unit() * 4 }
