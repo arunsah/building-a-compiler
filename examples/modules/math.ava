@@ -1,0 +1,7 @@
+fn scale() -> i32 {
+    return 2
+}
+
+pub fn affine(value: i32, factor: i32 = scale(), offset: i32 = 0) -> i32 {
+    return value * factor + offset
+}

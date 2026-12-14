@@ -185,8 +185,11 @@ typedef enum {
 
     TOKEN_IDENTIFIER,
     TOKEN_INTEGER,
+    TOKEN_STRING,
 
     TOKEN_FN,
+    TOKEN_IMPORT,
+    TOKEN_PUB,
     TOKEN_RETURN,
     TOKEN_CONST,
     TOKEN_LET,
@@ -204,6 +207,7 @@ typedef enum {
     TOKEN_NOT,
 
     TOKEN_LEFT_PAREN,
+    TOKEN_DOT,
     TOKEN_RIGHT_PAREN,
     TOKEN_LEFT_BRACE,
     TOKEN_RIGHT_BRACE,
@@ -330,6 +334,8 @@ typedef struct {
 
 static const FixedSpelling keywords[] = {
     {"fn",       TOKEN_FN},
+    {"import",   TOKEN_IMPORT},
+    {"pub",      TOKEN_PUB},
     {"return",   TOKEN_RETURN},
     {"const",    TOKEN_CONST},
     {"let",      TOKEN_LET},
@@ -553,6 +559,7 @@ static const FixedSpelling symbols[] = {
     {">>", TOKEN_SHIFT_RIGHT}, {">>=", TOKEN_SHIFT_RIGHT_ASSIGN},
     {"/", TOKEN_SLASH},        {"/=", TOKEN_SLASH_ASSIGN},
     {",", TOKEN_COMMA},
+    {".", TOKEN_DOT},
     {":",  TOKEN_COLON},       {";",   TOKEN_SEMICOLON},
     {"-=", TOKEN_MINUS_ASSIGN},
     {"*",  TOKEN_STAR},        {"*=",  TOKEN_STAR_ASSIGN},
@@ -612,6 +619,36 @@ static bool scan_symbol(Lexer *lexer, Token *token) {
     return false;
 }
 
+static bool scan_string(Lexer *lexer, Token *token) {
+    const Source *source = lexer->source;
+    size_t start = lexer->position;
+    size_t line = lexer->line;
+    size_t column = lexer->column;
+
+    advance_lexer(lexer);
+
+    while (lexer->position < source->length) {
+        unsigned char byte = source->bytes[lexer->position];
+        if (byte == '\n' || byte == '\r') break;
+
+        advance_lexer(lexer);
+        if (byte == '"') {
+            *token = (Token){
+                .kind = TOKEN_STRING,
+                .start = start,
+                .length = lexer->position - start,
+                .line = line,
+                .column = column,
+            };
+            return true;
+        }
+    }
+
+    fprintf(stderr, "%s:%zu:%zu: unterminated string\n",
+            source->path, line, column);
+    return false;
+}
+
 static bool next_token(Lexer *lexer, Token *token) {
     const Source *source = lexer->source;
 
@@ -637,6 +674,10 @@ static bool next_token(Lexer *lexer, Token *token) {
 
         if (is_ascii_digit(byte)) {
             return scan_integer(lexer, token);
+        }
+
+        if (byte == '"') {
+            return scan_string(lexer, token);
         }
 
         return scan_symbol(lexer, token);
@@ -691,6 +732,7 @@ typedef struct {
 
 typedef enum {
     EXPR_LEAF,
+    EXPR_MEMBER,
     EXPR_CALL,
     EXPR_UNARY,
     EXPR_BINARY,
@@ -721,7 +763,9 @@ typedef struct {
     bool has_else;
     size_t else_index;
     size_t binding_index;
-    size_t function_index;
+    size_t base_index;     // Expression to the left of a dot.
+    size_t callee_index;   // Expression to the left of the argument list.
+    size_t function_index; // Direct call target established by the checker.
     Argument *arguments;
     size_t argument_count;
 } Expression;
@@ -758,6 +802,7 @@ typedef struct {
 
 typedef struct {
     Token name;
+    bool is_public;
     Parameter *parameters;
     size_t parameter_count;
     size_t parameter_capacity;
@@ -774,6 +819,80 @@ typedef struct {
     size_t capacity;
     size_t main_index;
 } Program;
+
+typedef struct {
+    Token name;
+    Token local;
+} ImportMember;
+
+typedef enum {
+    IMPORT_NAMESPACE,
+    IMPORT_ALL,
+    IMPORT_SELECTED,
+} ImportKind;
+
+typedef struct {
+    bool is_public;
+    Token path;
+    ImportKind kind;
+    Token alias;
+    ImportMember *members;
+    size_t count;
+    size_t capacity;
+} Import;
+
+typedef struct {
+    Import *imports;
+    size_t count;
+    size_t capacity;
+} Module;
+
+static void free_module(Module *module) {
+    for (size_t i = 0; i < module->count; i++) {
+        free(module->imports[i].members);
+    }
+    free(module->imports);
+}
+
+static bool append_member(Import *item, ImportMember member) {
+    if (item->count == item->capacity) {
+        if (item->capacity > SIZE_MAX / sizeof member / 2) {
+            fputs("too many imported names\n", stderr);
+            return false;
+        }
+        size_t capacity = item->capacity == 0 ? 4 : item->capacity * 2;
+        ImportMember *members = realloc(item->members, capacity * sizeof member);
+        if (!members) {
+            perror("realloc");
+            return false;
+        }
+        item->members = members;
+        item->capacity = capacity;
+    }
+    item->members[item->count++] = member;
+    return true;
+}
+
+// Reserve a zeroed entry first so free_module also owns a partial import.
+static Import *begin_import(Module *module) {
+    if (module->count == module->capacity) {
+        if (module->capacity > SIZE_MAX / sizeof(Import) / 2) {
+            fputs("too many imports\n", stderr);
+            return NULL;
+        }
+        size_t capacity = module->capacity == 0 ? 4 : module->capacity * 2;
+        Import *imports = realloc(module->imports, capacity * sizeof(Import));
+        if (!imports) {
+            perror("realloc");
+            return NULL;
+        }
+        module->imports = imports;
+        module->capacity = capacity;
+    }
+    Import *item = &module->imports[module->count++];
+    *item = (Import){0};
+    return item;
+}
 
 static void free_function(Function *function) {
     for (size_t i = 0; i < function->expressions.count; i++) {
@@ -1049,7 +1168,7 @@ static bool parse_argument(Parser *parser, Argument *argument) {
 }
 
 static bool parse_arguments(Parser *parser, Expression *call) {
-    // Consume the opening parenthesis left by parse_prefix.
+    // Consume the opening parenthesis left by parse_postfix.
     if (!advance_token(parser)) return false;
 
     size_t capacity = 0;
@@ -1080,8 +1199,13 @@ static bool parse_arguments(Parser *parser, Expression *call) {
     return expect_token(parser, TOKEN_RIGHT_PAREN, "expected ',' or ')' after argument");
 }
 
-static bool parse_call(Parser *parser, Token name, size_t *index) {
-    Expression call = {.kind = EXPR_CALL, .token = name};
+static bool parse_call(Parser *parser, size_t callee, size_t *index) {
+    // Copy the diagnostic token before parsing arguments can move the array.
+    Expression call = {
+        .kind = EXPR_CALL,
+        .token = parser->expressions->nodes[callee].token,
+        .callee_index = callee,
+    };
     bool saved = parser->ignore_line_breaks;
     parser->ignore_line_breaks = true;
     bool ok = parse_arguments(parser, &call);
@@ -1092,7 +1216,7 @@ static bool parse_call(Parser *parser, Token name, size_t *index) {
     return ok;
 }
 
-static bool parse_prefix(Parser *parser, size_t *index, const char *expected) {
+static bool parse_primary(Parser *parser, size_t *index, const char *expected) {
     Token token = parser->current;
     switch (token.kind) {
     case TOKEN_IF:
@@ -1102,31 +1226,8 @@ static bool parse_prefix(Parser *parser, size_t *index, const char *expected) {
     case TOKEN_FALSE:
     case TOKEN_IDENTIFIER: {
         if (!advance_token(parser)) return false;
-        if (token.kind == TOKEN_IDENTIFIER &&
-            parser->current.kind == TOKEN_LEFT_PAREN &&
-            !at_expression_boundary(parser)) {
-            return parse_call(parser, token, index);
-        }
-
         Expression leaf = {.kind = EXPR_LEAF, .token = token};
         return append_expression(parser->expressions, leaf, index);
-    }
-
-    case TOKEN_PLUS:
-    case TOKEN_MINUS:
-    case TOKEN_BIT_NOT:
-    case TOKEN_NOT: {
-        if (!advance_token(parser)) {
-            return false;
-        }
-
-        size_t operand;
-        if (!parse_prefix(parser, &operand, "expected an operand after prefix operator")) {
-            return false;
-        }
-
-        Expression unary = {.kind = EXPR_UNARY, .token = token, .operand = operand};
-        return append_expression(parser->expressions, unary, index);
     }
 
     case TOKEN_LEFT_PAREN: {
@@ -1150,6 +1251,59 @@ static bool parse_prefix(Parser *parser, size_t *index, const char *expected) {
         fprintf(stderr, "%s:%zu:%zu: %s\n", parser->lexer.source->path,
                 token.line, token.column, expected);
         return false;
+    }
+}
+
+static bool parse_member(Parser *parser, size_t base, size_t *index) {
+    Expression member = {.kind = EXPR_MEMBER, .base_index = base};
+    if (!advance_token(parser) ||
+        !take_token(parser, TOKEN_IDENTIFIER, "expected a member name after '.'",
+                    &member.token)) return false;
+
+    return append_expression(parser->expressions, member, index);
+}
+
+static bool parse_postfix(Parser *parser, size_t *index, const char *expected) {
+    if (!parse_primary(parser, index, expected)) return false;
+
+    while (!at_expression_boundary(parser)) {
+        size_t left = *index;
+        switch (parser->current.kind) {
+        case TOKEN_DOT:
+            if (!parse_member(parser, left, index)) return false;
+            break;
+        case TOKEN_LEFT_PAREN:
+            if (!parse_call(parser, left, index)) return false;
+            break;
+        default:
+            return true;
+        }
+    }
+    return true;
+}
+
+static bool parse_prefix(Parser *parser, size_t *index, const char *expected) {
+    Token token = parser->current;
+    switch (token.kind) {
+    case TOKEN_PLUS:
+    case TOKEN_MINUS:
+    case TOKEN_BIT_NOT:
+    case TOKEN_NOT: {
+        if (!advance_token(parser)) {
+            return false;
+        }
+
+        size_t operand;
+        if (!parse_prefix(parser, &operand, "expected an operand after prefix operator")) {
+            return false;
+        }
+
+        Expression unary = {.kind = EXPR_UNARY, .token = token, .operand = operand};
+        return append_expression(parser->expressions, unary, index);
+    }
+
+    default:
+        return parse_postfix(parser, index, expected);
     }
 }
 
@@ -1561,7 +1715,86 @@ static bool parse_parameters(Parser *parser, Function *function) {
     return expect_token(parser, TOKEN_RIGHT_PAREN, "expected ',' or ')' after parameter");
 }
 
+static bool parse_members(Parser *parser, Import *item) {
+    if (!advance_token(parser)) return false; // Consume '{'.
+
+    for (;;) {
+        ImportMember member;
+        if (!take_token(parser, TOKEN_IDENTIFIER,
+                        "expected an imported name", &member.name)) return false;
+        member.local = member.name;
+        if (parser->current.kind == TOKEN_AS) {
+            if (!advance_token(parser) ||
+                !take_token(parser, TOKEN_IDENTIFIER,
+                            "expected a local name after 'as'", &member.local)) return false;
+        }
+        if (!append_member(item, member)) return false;
+
+        if (parser->current.kind != TOKEN_COMMA) break;
+        if (!advance_token(parser)) return false;
+        if (parser->current.kind == TOKEN_RIGHT_BRACE) break;
+    }
+    return expect_token(parser, TOKEN_RIGHT_BRACE, "expected ',' or '}' after imported name");
+}
+
+static bool parse_import(Parser *parser, Import *item) {
+    item->is_public = parser->current.kind == TOKEN_PUB;
+    if (item->is_public && !advance_token(parser)) return false;
+
+    if (!expect_token(parser, TOKEN_IMPORT, "expected 'import'") ||
+        !take_token(parser, TOKEN_STRING, "expected a quoted import path",
+                    &item->path)) return false;
+
+    if (item->path.length == 2) {
+        fprintf(stderr, "%s:%zu:%zu: empty import path\n",
+                parser->lexer.source->path, item->path.line, item->path.column);
+        return false;
+    }
+
+    item->kind = IMPORT_NAMESPACE;
+    switch (parser->current.kind) {
+    case TOKEN_AS:
+        return advance_token(parser) &&
+               take_token(parser, TOKEN_IDENTIFIER,
+                          "expected a namespace after 'as'", &item->alias);
+    case TOKEN_STAR:
+        item->kind = IMPORT_ALL;
+        return advance_token(parser);
+    case TOKEN_LEFT_BRACE:
+        item->kind = IMPORT_SELECTED;
+        return parse_members(parser, item);
+    default:
+        return true;
+    }
+}
+
+static bool parse_import_header(Parser *parser, Module *module) {
+    for (;;) {
+        if (parser->current.kind == TOKEN_PUB) {
+            Lexer lookahead = parser->lexer;
+            Token next;
+            if (!next_token(&lookahead, &next)) return false;
+            if (next.kind != TOKEN_IMPORT) return true;
+        } else if (parser->current.kind != TOKEN_IMPORT) {
+            return true;
+        }
+
+        Import *item = begin_import(module);
+        if (!item || !parse_import(parser, item)) return false;
+    }
+}
+
 static bool parse_function(Parser *parser, Function *function) {
+    function->is_public = parser->current.kind == TOKEN_PUB;
+    if (function->is_public && !advance_token(parser)) return false;
+
+    if (parser->current.kind == TOKEN_IMPORT) {
+        Token at = parser->current;
+        fprintf(stderr, "%s:%zu:%zu: imports must precede function definitions\n",
+                parser->lexer.source->path, at.line, at.column);
+        return false;
+    }
+
     return expect_token(parser, TOKEN_FN, "expected 'fn'")
         && take_token(parser, TOKEN_IDENTIFIER, "expected a function name", &function->name)
         && parse_parameters(parser, function)
@@ -1570,15 +1803,13 @@ static bool parse_function(Parser *parser, Function *function) {
         && parse_block(parser, &function->body);
 }
 
-// Read at least one definition. Each closing brace leaves the next
-// token ready for the following definition or the end of the file.
-static bool parse_program(const Source *source, Program *program) {
+static bool parse_program(const Source *source, Module *module, Program *program) {
     Parser parser = {
         .lexer = {.source = source, .line = 1, .column = 1},
     };
-    if (!advance_token(&parser)) return false;
+    if (!advance_token(&parser) || !parse_import_header(&parser, module)) return false;
 
-    do {
+    while (parser.current.kind != TOKEN_EOF) {
         Function function = {0};
         parser.expressions = &function.expressions;
 
@@ -1587,7 +1818,7 @@ static bool parse_program(const Source *source, Program *program) {
             free_function(&function);
             return false;
         }
-    } while (parser.current.kind != TOKEN_EOF);
+    }
 
     return true;
 }
@@ -1995,12 +2226,18 @@ static ValueFlow expression_flow(const Function *function, size_t index) {
     const Expression *node = &function->expressions.nodes[index];
 
     switch (node->kind) {
-    case EXPR_CALL:
+    case EXPR_MEMBER:
+        return expression_flow(function, node->base_index);
+
+    case EXPR_CALL: {
+        ValueFlow flow = expression_flow(function, node->callee_index);
+        if (flow != FLOW_VALUE) return flow;
         for (size_t i = 0; i < node->argument_count; i++) {
-            ValueFlow flow = expression_flow(function, node->arguments[i].value_index);
+            flow = expression_flow(function, node->arguments[i].value_index);
             if (flow != FLOW_VALUE) return flow;
         }
         return FLOW_VALUE;
+    }
 
     case EXPR_LEAF:
         return FLOW_VALUE;
@@ -2198,7 +2435,17 @@ static bool call_error(const Source *source, Token at, const char *message, Toke
 
 static bool resolve_function(const Source *source, const Function *caller,
                              const ActiveBindings *active, Expression *call) {
-    Token name = call->token;
+    const Expression *callee = &caller->expressions.nodes[call->callee_index];
+    Token name = callee->token;
+    if (callee->kind == EXPR_MEMBER) {
+        return call_error(source, name, "cannot yet resolve member", name);
+    }
+    if (callee->kind == EXPR_CALL) {
+        return call_error(source, name, "cannot yet call the result of", name);
+    }
+    if (callee->kind != EXPR_LEAF || name.kind != TOKEN_IDENTIFIER) {
+        return call_error(source, name, "expected a function name, found", name);
+    }
     size_t binding;
     if (find_binding(source, &caller->bindings, active, name, &binding)) {
         return call_error(source, name, "cannot call local binding", name);
@@ -2278,6 +2525,9 @@ static bool visit_expression(const Source *source, Function *function,
     Expression *node = &function->expressions.nodes[index];
 
     switch (node->kind) {
+    case EXPR_MEMBER:
+        return call_error(source, node->token, "cannot yet resolve member", node->token);
+
     case EXPR_CALL:
         return check_call(source, function, active, node);
 
@@ -2868,8 +3118,12 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
     const Token *spelling = &node->token;
 
     switch (node->kind) {
+    case EXPR_MEMBER:
+        label = "member";
+        break;
     case EXPR_CALL:
         label = "call";
+        if (!printer->typed) spelling = NULL;
         break;
     case EXPR_IF:
         label = "if";
@@ -2928,7 +3182,14 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
     putchar('\n');
 
     switch (node->kind) {
+    case EXPR_MEMBER:
+        print_expression(printer, node->base_index, depth + 1);
+        break;
     case EXPR_CALL:
+        // The typed view already prints the resolved function on the call.
+        if (!printer->typed) {
+            print_expression(printer, node->callee_index, depth + 1);
+        }
         for (size_t i = 0; i < node->argument_count; i++) {
             const Argument *argument = &node->arguments[i];
             print_indent(depth + 1);
@@ -7964,7 +8225,8 @@ static bool process_bodies(const Source *source, Program *program,
 static int process_program(const Source *source, ParsedAction action,
                            const char *output_path) {
     Program program = {0};
-    bool ok = parse_program(source, &program);
+    Module module = {0};
+    bool ok = parse_program(source, &module, &program);
 
     if (ok && action == SHOW_SYNTAX) {
         puts("syntax ok");
@@ -7972,6 +8234,9 @@ static int process_program(const Source *source, ParsedAction action,
         for (size_t i = 0; i < program.count; i++) {
             print_function(source, &program.functions[i], false, NULL, NULL);
         }
+    } else if (ok && module.count != 0) {
+        fprintf(stderr, "%s: import resolution is not implemented yet\n", source->path);
+        ok = false;
     } else if (ok) {
         ok = collect_signatures(source, &program);
         if (ok && action == SHOW_SIGNATURES) {
@@ -7982,6 +8247,7 @@ static int process_program(const Source *source, ParsedAction action,
     }
 
     free_program(&program);
+    free_module(&module);
     return ok ? 0 : 1;
 }
 
@@ -8000,6 +8266,8 @@ static int show_tokens(const Source *source) {
             label = "identifier";
         } else if (token.kind == TOKEN_INTEGER) {
             label = "integer";
+        } else if (token.kind == TOKEN_STRING) {
+            label = "string";
         } else if (token.kind >= TOKEN_FN && token.kind <= TOKEN_NOT) {
             label = "keyword";
         }

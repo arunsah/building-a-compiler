@@ -1,0 +1,12 @@
+import "./math.ava" as m
+
+fn scale() -> i32 {
+    return 100
+}
+
+fn main() -> i32 {
+    const expected = m.affine(19, offset: 4)
+    let actual = m.affine(19, offset: 4)
+
+    return if actual == expected { actual } else { 1 }
+}
