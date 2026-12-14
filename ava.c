@@ -10,12 +10,15 @@
 // the source, process_ir chooses interpretation or code generation, and
 // output_bytes selects a listing, raw bytes, an object or an executable.
 
+#define _XOPEN_SOURCE 700
+#include <errno.h>
 #include <inttypes.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 // Source files ===============================================================
 //
@@ -80,6 +83,46 @@ static int read_source(Source *source) {
     source->bytes = bytes;
     source->length = byte_count;
     return 0;
+}
+
+typedef struct {
+    Source *items;
+    size_t count;
+    size_t capacity;
+} Sources;
+
+// The table owns the bytes. The caller keeps the paths alive.
+static void free_sources(Sources *sources) {
+    for (size_t i = 0; i < sources->count; i++) {
+        free(sources->items[i].bytes);
+    }
+    free(sources->items);
+    *sources = (Sources){0};
+}
+
+static bool load_source(Sources *sources, const char *path, size_t *source_id) {
+    if (sources->count == sources->capacity) {
+        if (sources->capacity > SIZE_MAX / sizeof(Source) / 2) {
+            fputs("too many source files\n", stderr);
+            return false;
+        }
+
+        size_t capacity = sources->capacity == 0 ? 4 : sources->capacity * 2;
+        Source *items = realloc(sources->items, capacity * sizeof(Source));
+        if (!items) {
+            perror("realloc");
+            return false;
+        }
+        sources->items = items;
+        sources->capacity = capacity;
+    }
+
+    Source file = {.path = path};
+    if (read_source(&file) != 0) return false;
+
+    *source_id = sources->count;
+    sources->items[sources->count++] = file;
+    return true;
 }
 
 // Use this for terminated C strings. Source tokens use spelling_equals.
@@ -250,6 +293,7 @@ typedef enum {
 typedef struct {
     TokenKind kind;
     TypeKind suffix_type;
+    size_t source_id;
     size_t start;
     size_t length;
     size_t line;
@@ -281,6 +325,7 @@ static TypeKind lookup_type(const Source *source, Token token) {
 
 typedef struct {
     const Source *source;
+    size_t source_id;
     size_t position;
     size_t line;
     size_t column;
@@ -419,6 +464,7 @@ static bool is_digit_in_base(unsigned char byte, int base) {
 static bool read_integer_suffix(Lexer *lexer, Token *integer) {
     const Source *source = lexer->source;
     Token suffix = {
+        .source_id = lexer->source_id,
         .start = lexer->position,
         .line = lexer->line,
         .column = lexer->column,
@@ -649,7 +695,7 @@ static bool scan_string(Lexer *lexer, Token *token) {
     return false;
 }
 
-static bool next_token(Lexer *lexer, Token *token) {
+static bool scan_token(Lexer *lexer, Token *token) {
     const Source *source = lexer->source;
 
     while (lexer->position < source->length) {
@@ -690,6 +736,13 @@ static bool next_token(Lexer *lexer, Token *token) {
         .line = lexer->line,
         .column = lexer->column,
     };
+    return true;
+}
+
+// All successful scans, including lookahead and EOF, pass through here.
+static bool next_token(Lexer *lexer, Token *token) {
+    if (!scan_token(lexer, token)) return false;
+    token->source_id = lexer->source_id;
     return true;
 }
 
@@ -802,6 +855,7 @@ typedef struct {
 
 typedef struct {
     Token name;
+    size_t module_id;
     bool is_public;
     Parameter *parameters;
     size_t parameter_count;
@@ -835,6 +889,7 @@ typedef struct {
     bool is_public;
     Token path;
     ImportKind kind;
+    size_t target_module;
     Token alias;
     ImportMember *members;
     size_t count;
@@ -842,16 +897,70 @@ typedef struct {
 } Import;
 
 typedef struct {
+    size_t position;
+    size_t line;
+    size_t column;
+    Token current;
+    bool line_break_before;
+} ResumePoint;
+
+typedef enum {
+    MODULE_VISITING,
+    MODULE_COMPLETE
+} ModuleState;
+
+typedef enum {
+    NAME_FUNCTION,
+    NAME_NAMESPACE
+} ModuleNameKind;
+
+typedef struct {
+    Token name;
+    Token site;
+    ModuleNameKind kind;
+    size_t target;
+    bool is_public;
+} ModuleName;
+
+typedef struct {
     Import *imports;
     size_t count;
     size_t capacity;
+    size_t source_id;
+    char *canonical_path;
+    ResumePoint resume;
+    ModuleState state;
+    size_t next_import;
+    ModuleName *names;
+    size_t name_count;
+    size_t name_capacity;
 } Module;
+
+typedef struct {
+    size_t *items;
+    size_t count;
+    size_t capacity;
+} ModuleIds;
+
+typedef struct {
+    Module *items;
+    size_t count;
+    size_t capacity;
+    ModuleIds order;
+} Modules;
+
+typedef struct {
+    Sources sources;
+    Modules modules;
+    Program program;
+} Compilation;
 
 static void free_module(Module *module) {
     for (size_t i = 0; i < module->count; i++) {
         free(module->imports[i].members);
     }
     free(module->imports);
+    free(module->names);
 }
 
 static bool append_member(Import *item, ImportMember member) {
@@ -1803,14 +1912,230 @@ static bool parse_function(Parser *parser, Function *function) {
         && parse_block(parser, &function->body);
 }
 
-static bool parse_program(const Source *source, Module *module, Program *program) {
+// Module discovery ===========================================================
+
+static void free_compilation(Compilation *compilation) {
+    free_program(&compilation->program);
+    Modules *modules = &compilation->modules;
+    free_sources(&compilation->sources);
+    for (size_t i = 0; i < modules->count; i++) {
+        free_module(&modules->items[i]);
+        free(modules->items[i].canonical_path);
+    }
+    free(modules->items);
+    free(modules->order.items);
+}
+
+static bool push_module_id(ModuleIds *ids, size_t id) {
+    if (ids->count == ids->capacity) {
+        if (ids->capacity > SIZE_MAX / sizeof(size_t) / 2) {
+            fputs("too many module IDs\n", stderr);
+            return false;
+        }
+        size_t capacity = ids->capacity == 0 ? 8 : ids->capacity * 2;
+        size_t *items = realloc(ids->items, capacity * sizeof(size_t));
+        if (!items) {
+            perror("realloc");
+            return false;
+        }
+        ids->items = items;
+        ids->capacity = capacity;
+    }
+    ids->items[ids->count++] = id;
+    return true;
+}
+
+// Keep the current token and the cursor immediately AFTER it.
+static bool read_header(const Sources *sources, Module *module) {
     Parser parser = {
-        .lexer = {.source = source, .line = 1, .column = 1},
+        .lexer = {
+            .source = &sources->items[module->source_id],
+            .source_id = module->source_id,
+            .line = 1,
+            .column = 1,
+        },
     };
     if (!advance_token(&parser) || !parse_import_header(&parser, module)) return false;
 
+    module->resume = (ResumePoint){
+        .position = parser.lexer.position,
+        .line = parser.lexer.line,
+        .column = parser.lexer.column,
+        .current = parser.current,
+        .line_break_before = parser.line_break_before,
+    };
+    return true;
+}
+
+// Takes ownership of canonical_path even on failure. The root keeps its
+// command-line spelling for diagnostics. Imported sources borrow their path.
+static bool start_module(Compilation *compilation, ModuleIds *stack,
+                         char *canonical_path, const char *root_path) {
+    Modules *modules = &compilation->modules;
+    if (modules->count == modules->capacity) {
+        if (modules->capacity > SIZE_MAX / sizeof(Module) / 2) {
+            free(canonical_path);
+            fputs("too many modules\n", stderr);
+            return false;
+        }
+        size_t capacity = modules->capacity == 0 ? 4 : modules->capacity * 2;
+        Module *items = realloc(modules->items, capacity * sizeof(Module));
+        if (!items) {
+            perror("realloc");
+            free(canonical_path);
+            return false;
+        }
+        modules->items = items;
+        modules->capacity = capacity;
+    }
+
+    size_t id = modules->count++;
+    Module *module = &modules->items[id];
+    *module = (Module){.canonical_path = canonical_path, .state = MODULE_VISITING};
+    const char *path = root_path ? root_path : canonical_path;
+    return load_source(&compilation->sources, path, &module->source_id)
+        && read_header(&compilation->sources, module)
+        && push_module_id(stack, id);
+}
+
+// A quoted path is a slice of the source, without a C string terminator.
+static char *resolve_import(const Source *source, const char *parent, Token at) {
+    const unsigned char *name = source->bytes + at.start + 1;
+    size_t length = at.length - 2;
+    if (name[0] == '/' || memchr(name, '\0', length)) {
+        fprintf(stderr, "%s:%zu:%zu: expected a relative path without NUL bytes\n",
+                source->path, at.line, at.column);
+        return NULL;
+    }
+
+    // A canonical POSIX filename always has a directory separator.
+    size_t prefix = (size_t)(strrchr(parent, '/') - parent) + 1;
+    if (length >= SIZE_MAX - prefix) {
+        fputs("import path too long\n", stderr);
+        return NULL;
+    }
+    char *path = malloc(prefix + length + 1);
+    if (!path) {
+        perror("malloc");
+        return NULL;
+    }
+    memcpy(path, parent, prefix);
+    memcpy(path + prefix, name, length);
+    path[prefix + length] = '\0';
+
+    char *canonical = realpath(path, NULL);
+    if (!canonical) {
+        int error = errno;
+        fprintf(stderr, "%s:%zu:%zu: cannot resolve import ", source->path,
+                at.line, at.column);
+        fwrite(name, 1, length, stderr);
+        fprintf(stderr, ": %s\n", strerror(error));
+    }
+    free(path);
+    if (!canonical) return NULL;
+
+    struct stat info;
+    if (stat(canonical, &info) != 0) {
+        perror(canonical);
+        free(canonical);
+        return NULL;
+    }
+    if (!S_ISREG(info.st_mode)) {
+        fprintf(stderr, "%s:%zu:%zu: expected a regular file: %s\n",
+                source->path, at.line, at.column, canonical);
+        free(canonical);
+        return NULL;
+    }
+    return canonical;
+}
+
+static void report_cycle(const Compilation *compilation, const ModuleIds *stack,
+                         Token at, size_t target) {
+    const Sources *sources = &compilation->sources;
+    fprintf(stderr, "%s:%zu:%zu: circular import\n",
+            sources->items[at.source_id].path, at.line, at.column);
+    bool in_cycle = false;
+    for (size_t i = 0; i < stack->count; i++) {
+        size_t id = stack->items[i];
+        if (id == target) in_cycle = true;
+        if (!in_cycle) continue;
+        const Module *module = &compilation->modules.items[id];
+        fprintf(stderr, "    %s imports\n", sources->items[module->source_id].path);
+    }
+    const Module *first = &compilation->modules.items[target];
+    fprintf(stderr, "    %s\n", sources->items[first->source_id].path);
+}
+
+static bool follow_import(Compilation *compilation, ModuleIds *stack,
+                          Module *parent, Import *edge) {
+    Modules *modules = &compilation->modules;
+    const Source *source = &compilation->sources.items[parent->source_id];
+    char *path = resolve_import(source, parent->canonical_path, edge->path);
+    if (!path) return false;
+
+    for (size_t id = 0; id < modules->count; id++) {
+        Module *target = &modules->items[id];
+        if (!string_equals(path, target->canonical_path)) continue;
+
+        free(path);
+        if (target->state == MODULE_VISITING) {
+            report_cycle(compilation, stack, edge->path, id);
+            return false;
+        }
+        edge->target_module = id;
+        return true;
+    }
+
+    // Record the edge before start_module can move either table.
+    edge->target_module = modules->count;
+    return start_module(compilation, stack, path, NULL);
+}
+
+static bool discover_modules(Compilation *compilation, const char *root_path) {
+    char *path = realpath(root_path, NULL);
+    if (!path) {
+        perror(root_path);
+        return false;
+    }
+
+    ModuleIds stack = {0};
+    Modules *modules = &compilation->modules;
+    bool ok = start_module(compilation, &stack, path, root_path);
+    while (ok && stack.count != 0) {
+        size_t id = stack.items[stack.count - 1];
+        Module *module = &modules->items[id];
+        if (module->next_import < module->count) {
+            Import *edge = &module->imports[module->next_import++];
+            ok = follow_import(compilation, &stack, module, edge);
+        } else {
+            module->state = MODULE_COMPLETE;
+            stack.count--;
+            ok = push_module_id(&modules->order, id);
+        }
+    }
+    free(stack.items);
+    return ok;
+}
+
+static bool parse_functions(Compilation *compilation, size_t module_id) {
+    const Module *module = &compilation->modules.items[module_id];
+    const Sources *sources = &compilation->sources;
+    Program *program = &compilation->program;
+    const ResumePoint *resume = &module->resume;
+    Parser parser = {
+        .lexer = {
+            .source = &sources->items[module->source_id],
+            .source_id = module->source_id,
+            .position = resume->position,
+            .line = resume->line,
+            .column = resume->column,
+        },
+        .current = resume->current,
+        .line_break_before = resume->line_break_before,
+    };
+
     while (parser.current.kind != TOKEN_EOF) {
-        Function function = {0};
+        Function function = {.module_id = module_id};
         parser.expressions = &function.expressions;
 
         if (!parse_function(&parser, &function) ||
@@ -1834,7 +2159,7 @@ typedef struct {
     size_t loop_depth;
     const Statement *constant;
     const Function *default_owner;
-    const Program *program;
+    const Compilation *compilation;
 } ActiveBindings;
 
 static bool in_required_initialiser(const ActiveBindings *active) {
@@ -2039,7 +2364,7 @@ static unsigned digit_value(unsigned char byte) {
 static bool read_integer_magnitude(const Source *source, Expression *node) {
     Token token = node->token;
     Lexer cursor = {
-        .source = source, .position = token.start,
+        .source = source, .source_id = token.source_id, .position = token.start,
         .line = token.line, .column = token.column,
     };
     unsigned base = read_integer_base(&cursor);
@@ -2426,41 +2751,82 @@ static bool check_comparison(const Source *source, Function *function,
     return true;
 }
 
-static bool call_error(const Source *source, Token at, const char *message, Token name) {
-    fprintf(stderr, "%s:%zu:%zu: error: %s '", source->path, at.line, at.column, message);
-    fwrite(&source->bytes[name.start], 1, name.length, stderr);
+// Module tables are complete before checking any function body.
+static bool same_spelling(const Sources *sources, Token a, Token b);
+static const ModuleName *find_module_name(const Sources *sources,
+                                          const Module *module, Token name);
+static void name_location(const Sources *sources, Token at, const char *message);
+
+static bool call_error(const Sources *sources, Token at, const char *message, Token name) {
+    const Source *file = &sources->items[at.source_id];
+    const Source *spelling = &sources->items[name.source_id];
+    fprintf(stderr, "%s:%zu:%zu: error: %s '", file->path, at.line, at.column, message);
+    fwrite(&spelling->bytes[name.start], 1, name.length, stderr);
     fputs("'\n", stderr);
     return false;
 }
 
-static bool resolve_function(const Source *source, const Function *caller,
-                             const ActiveBindings *active, Expression *call) {
-    const Expression *callee = &caller->expressions.nodes[call->callee_index];
-    Token name = callee->token;
-    if (callee->kind == EXPR_MEMBER) {
-        return call_error(source, name, "cannot yet resolve member", name);
-    }
-    if (callee->kind == EXPR_CALL) {
-        return call_error(source, name, "cannot yet call the result of", name);
-    }
-    if (callee->kind != EXPR_LEAF || name.kind != TOKEN_IDENTIFIER) {
-        return call_error(source, name, "expected a function name, found", name);
-    }
-    size_t binding;
-    if (find_binding(source, &caller->bindings, active, name, &binding)) {
-        return call_error(source, name, "cannot call local binding", name);
+// Resolve the leftmost name in the caller. Each dot then crosses an
+// interface, so every subsequent lookup must find a public binding.
+static bool resolve_callee(const Function *caller, const ActiveBindings *active,
+                           size_t index, bool before_dot, const ModuleName **result) {
+    const Compilation *compilation = active->compilation;
+    const Sources *sources = &compilation->sources;
+    const Module *modules = compilation->modules.items;
+    const Expression *node = &caller->expressions.nodes[index];
+    Token name = node->token;
+    const ModuleName *entry;
+
+    if (node->kind == EXPR_MEMBER) {
+        const ModuleName *base;
+        if (!resolve_callee(caller, active, node->base_index, true, &base)) return false;
+        entry = find_module_name(sources, &modules[base->target], name);
+        if (!entry) return call_error(sources, name, "unknown member", name);
+        if (!entry->is_public) {
+            call_error(sources, name, "private name", name);
+            name_location(sources, entry->site, "note: bound privately here\n");
+            return false;
+        }
+    } else if (node->kind == EXPR_LEAF && name.kind == TOKEN_IDENTIFIER) {
+        const Source *source = &sources->items[name.source_id];
+        size_t binding;
+        if (find_binding(source, &caller->bindings, active, name, &binding)) {
+            const char *message = before_dot ? "cannot use local binding as a namespace"
+                                             : "cannot call local binding";
+            call_error(sources, name, message, name);
+            name_location(sources, caller->bindings.items[binding].name,
+                          "note: local binding declared here\n");
+            return false;
+        }
+        entry = find_module_name(sources, &modules[caller->module_id], name);
+        if (!entry) {
+            return call_error(sources, name, before_dot ? "unknown namespace" : "unknown function",
+                              name);
+        }
+    } else if (node->kind == EXPR_CALL) {
+        return call_error(sources, name, before_dot ? "cannot access members of the result of"
+                                                    : "cannot yet call the result of", name);
+    } else {
+        return call_error(sources, name, "expected a function or namespace name, found", name);
     }
 
-    const Program *program = active->program;
-    for (size_t i = 0; i < program->count; i++) {
-        const Function *function = &program->functions[i];
-        if (same_name(source, name, function->name)) {
-            call->function_index = i;
-            call->type = function->result_kind;
-            return true;
-        }
+    if (before_dot && entry->kind != NAME_NAMESPACE) {
+        return call_error(sources, name, "cannot use function as a namespace", name);
     }
-    return call_error(source, name, "unknown function", name);
+    if (!before_dot && entry->kind != NAME_FUNCTION) {
+        return call_error(sources, name, "cannot call namespace", name);
+    }
+    *result = entry;
+    return true;
+}
+
+static bool resolve_function(const Function *caller, const ActiveBindings *active,
+                             Expression *call) {
+    const ModuleName *entry;
+    if (!resolve_callee(caller, active, call->callee_index, false, &entry)) return false;
+    call->function_index = entry->target;
+    call->type = active->compilation->program.functions[entry->target].result_kind;
+    return true;
 }
 
 // Only the first count arguments have been matched so far.
@@ -2473,8 +2839,9 @@ static bool supplied(const Expression *call, size_t count, size_t parameter_inde
 
 static bool check_call(const Source *source, Function *caller,
                        ActiveBindings *active, Expression *call) {
-    if (!resolve_function(source, caller, active, call)) return false;
-    const Function *callee = &active->program->functions[call->function_index];
+    const Sources *sources = &active->compilation->sources;
+    if (!resolve_function(caller, active, call)) return false;
+    const Function *callee = &active->compilation->program.functions[call->function_index];
     bool saw_named = false;
 
     // Keep arguments in source order. Record where each result will go.
@@ -2487,22 +2854,22 @@ static bool check_call(const Source *source, Function *caller,
             at = argument->label;
             slot = 0;
             while (slot < callee->parameter_count &&
-                   !same_name(source, at, callee->parameters[slot].name)) {
+                   !same_spelling(sources, at, callee->parameters[slot].name)) {
                 slot++;
             }
             if (slot == callee->parameter_count) {
-                return call_error(source, at, "unknown parameter", at);
+                return call_error(sources, at, "unknown parameter", at);
             }
         } else if (saw_named) {
-            return call_error(source, at, "positional argument after named argument in call to",
+            return call_error(sources, at, "positional argument after named argument in call to",
                               call->token);
         } else if (slot >= callee->parameter_count) {
-            return call_error(source, at, "too many arguments for", call->token);
+            return call_error(sources, at, "too many arguments for", call->token);
         }
 
         const Parameter *parameter = &callee->parameters[slot];
         if (supplied(call, i, slot)) {
-            return call_error(source, at, "duplicate argument for", parameter->name);
+            return call_error(sources, at, "duplicate argument for", parameter->name);
         }
         argument->parameter_index = slot;
         if (!visit_expected_expression(source, caller, active, argument->value_index,
@@ -2514,7 +2881,7 @@ static bool check_call(const Source *source, Function *caller,
     for (size_t i = 0; i < callee->parameter_count; i++) {
         const Parameter *parameter = &callee->parameters[i];
         if (!parameter->has_default && !supplied(call, call->argument_count, i)) {
-            return call_error(source, call->token, "missing argument for", parameter->name);
+            return call_error(sources, call->token, "missing argument for", parameter->name);
         }
     }
     return true;
@@ -2526,7 +2893,7 @@ static bool visit_expression(const Source *source, Function *function,
 
     switch (node->kind) {
     case EXPR_MEMBER:
-        return call_error(source, node->token, "cannot yet resolve member", node->token);
+        return call_error(&active->compilation->sources, node->token, "cannot yet resolve member", node->token);
 
     case EXPR_CALL:
         return check_call(source, function, active, node);
@@ -2961,14 +3328,23 @@ static bool check_signature(const Source *source, Function *function) {
     return resolve_type(source, function->return_type, &function->result_kind);
 }
 
-static bool collect_signatures(const Source *source, Program *program) {
+// Module zero is the file supplied on the command line.
+static bool collect_signatures(Compilation *compilation) {
+    const Sources *sources = &compilation->sources;
+    const Module *root = &compilation->modules.items[0];
+    const Source *entry_source = &sources->items[root->source_id];
+    Program *program = &compilation->program;
     bool found_main = false;
     for (size_t i = 0; i < program->count; i++) {
         Function *function = &program->functions[i];
         Token name = function->name;
+        const Source *source = &sources->items[name.source_id];
 
         for (size_t j = 0; j < i; j++) {
-            Token previous = program->functions[j].name;
+            const Function *earlier = &program->functions[j];
+            if (earlier->module_id != function->module_id) continue;
+
+            Token previous = earlier->name;
             if (same_name(source, name, previous)) {
                 return duplicate_name(source, "function", name, previous);
             }
@@ -2976,14 +3352,14 @@ static bool collect_signatures(const Source *source, Program *program) {
 
         if (!check_signature(source, function)) return false;
 
-        if (spelling_equals(source, &name, "main")) {
+        if (function->module_id == 0 && spelling_equals(source, &name, "main")) {
             program->main_index = i;
             found_main = true;
         }
     }
 
     if (!found_main) {
-        fprintf(stderr, "%s: error: missing entry function 'main'\n", source->path);
+        fprintf(stderr, "%s: error: missing entry function 'main'\n", entry_source->path);
         return false;
     }
 
@@ -2991,15 +3367,174 @@ static bool collect_signatures(const Source *source, Program *program) {
     if (entry->parameter_count != 0) {
         Token name = entry->name;
         fprintf(stderr, "%s:%zu:%zu: error: main takes no parameters\n",
-                source->path, name.line, name.column);
+                entry_source->path, name.line, name.column);
         return false;
     }
 
     if (entry->result_kind != TYPE_I32) {
         Token result = entry->return_type;
         fprintf(stderr, "%s:%zu:%zu: error: main must declare 'i32' as its return type\n",
-                source->path, result.line, result.column);
+                entry_source->path, result.line, result.column);
         return false;
+    }
+    return true;
+}
+
+// Module names ===============================================================
+
+// Each spelling belongs to its own source, especially after a wildcard import.
+static bool same_spelling(const Sources *sources, Token a, Token b) {
+    if (a.length != b.length) return false;
+    const Source *left = &sources->items[a.source_id];
+    const Source *right = &sources->items[b.source_id];
+    return memcmp(left->bytes + a.start, right->bytes + b.start, a.length) == 0;
+}
+
+static const ModuleName *find_module_name(const Sources *sources,
+                                          const Module *module, Token name) {
+    for (size_t i = 0; i < module->name_count; i++) {
+        const ModuleName *entry = &module->names[i];
+        if (same_spelling(sources, entry->name, name)) return entry;
+    }
+    return NULL;
+}
+
+static void name_location(const Sources *sources, Token at, const char *message) {
+    fprintf(stderr, "%s:%zu:%zu: %s", sources->items[at.source_id].path,
+            at.line, at.column, message);
+}
+
+static void name_error(const Sources *sources, Token at, const char *message, Token name) {
+    name_location(sources, at, message);
+    fputs(" '", stderr);
+    fwrite(sources->items[name.source_id].bytes + name.start, 1, name.length, stderr);
+    fputs("'\n", stderr);
+}
+
+static bool add_module_name(const Sources *sources, Module *module, ModuleName entry) {
+    const ModuleName *previous = find_module_name(sources, module, entry.name);
+    if (previous) {
+        name_error(sources, entry.site, "error: conflicting name", entry.name);
+        name_location(sources, previous->site, "note: other binding is here\n");
+        return false;
+    }
+
+    if (module->name_count == module->name_capacity) {
+        if (module->name_capacity > SIZE_MAX / sizeof(ModuleName) / 2) {
+            fputs("too many module names\n", stderr);
+            return false;
+        }
+        size_t capacity = module->name_capacity == 0 ? 8 : module->name_capacity * 2;
+        ModuleName *names = realloc(module->names, capacity * sizeof(ModuleName));
+        if (!names) {
+            perror("realloc");
+            return false;
+        }
+        module->names = names;
+        module->name_capacity = capacity;
+    }
+    module->names[module->name_count++] = entry;
+    return true;
+}
+
+// Derive the namespace from the written filename, even through a symlink.
+static bool namespace_name(const Sources *sources, const Import *item, Token *name) {
+    if (item->alias.kind == TOKEN_IDENTIFIER) {
+        *name = item->alias;
+        return true;
+    }
+
+    Token path = item->path;
+    const Source *source = &sources->items[path.source_id];
+    size_t end = path.start + path.length - 1;
+    size_t start = end;
+    while (start > path.start + 1 && source->bytes[start - 1] != '/') start--;
+    if (end - start >= 4 && memcmp(source->bytes + end - 4, ".ava", 4) == 0) {
+        end -= 4;
+    }
+
+    *name = (Token){
+        .kind = TOKEN_IDENTIFIER, .source_id = path.source_id,
+        .start = start, .length = end - start,
+        .line = path.line, .column = path.column + (start - path.start),
+    };
+    bool valid = start < end && is_word_start(source->bytes[start]);
+    for (size_t i = start + 1; valid && i < end; i++) {
+        valid = is_word_continue(source->bytes[i]);
+    }
+    if (valid && word_kind(source, name) == TOKEN_IDENTIFIER) return true;
+    name_location(sources, path, "error: invalid namespace name, use 'as' with an identifier\n");
+    return false;
+}
+
+static bool bind_import(const Sources *sources, Module *module,
+                        const Module *target, const Import *item) {
+    if (item->kind == IMPORT_NAMESPACE) {
+        Token name;
+        if (!namespace_name(sources, item, &name)) return false;
+        ModuleName entry = {
+            .name = name, .site = name, .kind = NAME_NAMESPACE,
+            .target = item->target_module, .is_public = item->is_public,
+        };
+        return add_module_name(sources, module, entry);
+    }
+
+    if (item->kind == IMPORT_ALL) {
+        for (size_t i = 0; i < target->name_count; i++) {
+            ModuleName entry = target->names[i];
+            if (!entry.is_public) continue;
+            entry.site = item->path;
+            entry.is_public = item->is_public;
+            if (!add_module_name(sources, module, entry)) return false;
+        }
+        return true;
+    }
+
+    for (size_t i = 0; i < item->count; i++) {
+        ImportMember member = item->members[i];
+        const ModuleName *found = find_module_name(sources, target, member.name);
+        if (!found) {
+            name_error(sources, member.name, "error: unknown imported name", member.name);
+            return false;
+        }
+        if (!found->is_public) {
+            name_error(sources, member.name, "error: private name", member.name);
+            name_location(sources, found->site, "note: bound privately here\n");
+            return false;
+        }
+        ModuleName entry = *found;
+        entry.name = member.local;
+        entry.site = member.local;
+        entry.is_public = item->is_public;
+        if (!add_module_name(sources, module, entry)) return false;
+    }
+    return true;
+}
+
+static bool bind_module_names(Compilation *compilation) {
+    const Sources *sources = &compilation->sources;
+    Modules *modules = &compilation->modules;
+    const Program *program = &compilation->program;
+
+    // Every function already has a program-wide index.
+    for (size_t i = 0; i < program->count; i++) {
+        const Function *function = &program->functions[i];
+        Module *module = &modules->items[function->module_id];
+        ModuleName entry = {
+            .name = function->name, .site = function->name, .kind = NAME_FUNCTION,
+            .target = i, .is_public = function->is_public,
+        };
+        if (!add_module_name(sources, module, entry)) return false;
+    }
+
+    // At this point in the traversal each dependency has its re-exports too.
+    for (size_t i = 0; i < modules->order.count; i++) {
+        Module *module = &modules->items[modules->order.items[i]];
+        for (size_t j = 0; j < module->count; j++) {
+            const Import *item = &module->imports[j];
+            const Module *target = &modules->items[item->target_module];
+            if (!bind_import(sources, module, target, item)) return false;
+        }
     }
     return true;
 }
@@ -3014,7 +3549,7 @@ static bool check_defaults(const Source *source, Function *function,
         // starts with an empty list in the unused part of the same array.
         ActiveBindings local = {
             .indices = &body->indices[body->count],
-            .program = body->program,
+            .compilation = body->compilation,
             .default_owner = function,
         };
         if (!visit_expected_expression(source, function, &local, parameter->default_index,
@@ -3032,11 +3567,11 @@ static bool check_defaults(const Source *source, Function *function,
 
 // Resolve uses and check types in one walk, then check that every path
 // reaching the end of the function supplies a result.
-static bool check_function_body(const Source *source, const Program *program,
-                                Function *function) {
+static bool check_function_body(const Compilation *compilation, Function *function) {
+    const Source *source = &compilation->sources.items[function->name.source_id];
     size_t capacity = count_bindings(function);
     Bindings *bindings = &function->bindings;
-    ActiveBindings active = {.program = program};
+    ActiveBindings active = {.compilation = compilation};
 
     if (capacity > 0) {
         bindings->items = calloc(capacity, sizeof *bindings->items);
@@ -3077,10 +3612,51 @@ static void print_spelling(const Source *source, Token token) {
     fwrite(&source->bytes[token.start], 1, token.length, stdout);
 }
 
-static void print_signatures(const Source *source, const Program *program) {
+// List call sites, including defaults, before any compile-time evaluation.
+static void print_calls(const Compilation *compilation) {
+    const Program *program = &compilation->program;
+    for (size_t i = 0; i < program->count; i++) {
+        const Function *caller = &program->functions[i];
+        const Expressions *expressions = &caller->expressions;
+        for (size_t j = 0; j < expressions->count; j++) {
+            const Expression *call = &expressions->nodes[j];
+            if (call->kind != EXPR_CALL) continue;
+            Token at = call->token;
+            const Source *file = &compilation->sources.items[at.source_id];
+            printf("module %zu  %zu:%zu  ", caller->module_id, at.line, at.column);
+            print_spelling(file, at);
+            printf(" -> function %zu\n", call->function_index);
+        }
+    }
+}
+
+static void print_module_names(const Compilation *compilation) {
+    const Sources *sources = &compilation->sources;
+    const Modules *modules = &compilation->modules;
+    for (size_t i = 0; i < modules->count; i++) {
+        const Module *module = &modules->items[i];
+        printf("module %zu\n", i);
+        for (size_t j = 0; j < module->name_count; j++) {
+            const ModuleName *entry = &module->names[j];
+            fputs(entry->is_public ? "  pub " : "  ", stdout);
+            print_spelling(&sources->items[entry->name.source_id], entry->name);
+            const char *kind = entry->kind == NAME_FUNCTION ? "function" : "module";
+            printf(" -> %s %zu\n", kind, entry->target);
+        }
+    }
+}
+
+static void print_signatures(const Compilation *compilation) {
+    const Program *program = &compilation->program;
     for (size_t i = 0; i < program->count; i++) {
         const Function *function = &program->functions[i];
-        printf("[%zu] fn ", i);
+        const Source *source = &compilation->sources.items[function->name.source_id];
+        printf("[%zu] ", i);
+        if (compilation->modules.count > 1) {
+            printf("module %zu ", function->module_id);
+        }
+        if (function->is_public) fputs("pub ", stdout);
+        fputs("fn ", stdout);
         print_spelling(source, function->name);
         putchar('(');
         for (size_t j = 0; j < function->parameter_count; j++) {
@@ -7968,6 +8544,8 @@ typedef enum {
     SHOW_SYNTAX,
     SHOW_AST,
     SHOW_SIGNATURES,
+    SHOW_NAMES,
+    SHOW_CALLS,
     SHOW_TYPED,
     CHECK_PROGRAM,
     SHOW_EVAL_IR,
@@ -8193,11 +8771,6 @@ static bool process_ir(const Source *source, const IrProgram *ir,
 
 static bool process_bodies(const Source *source, Program *program,
                            ParsedAction action, const char *output_path) {
-    for (size_t i = 0; i < program->count; i++) {
-        Function *function = &program->functions[i];
-        if (!check_function_body(source, program, function)) return false;
-    }
-
     IrProgram evaluation = {0};
     IrProgram runtime = {0};
     bool ok = prepare_evaluation(source, program, &evaluation);
@@ -8222,32 +8795,53 @@ static bool process_bodies(const Source *source, Program *program,
     return ok;
 }
 
-static int process_program(const Source *source, ParsedAction action,
+static int process_program(Compilation *compilation, ParsedAction action,
                            const char *output_path) {
-    Program program = {0};
-    Module module = {0};
-    bool ok = parse_program(source, &module, &program);
+    const Sources *sources = &compilation->sources;
+    const Modules *modules = &compilation->modules;
+    Program *program = &compilation->program;
+    const Module *root = &modules->items[0];
+    const Source *source = &sources->items[root->source_id];
 
-    if (ok && action == SHOW_SYNTAX) {
+    // Keep function indices in discovery order. Export binding will use
+    // the separate dependency-first completion order.
+    for (size_t i = 0; i < modules->count; i++) {
+        if (!parse_functions(compilation, i)) return 1;
+    }
+
+    bool ok = true;
+    if (action == SHOW_SYNTAX) {
         puts("syntax ok");
-    } else if (ok && action == SHOW_AST) {
-        for (size_t i = 0; i < program.count; i++) {
-            print_function(source, &program.functions[i], false, NULL, NULL);
+    } else if (action == SHOW_AST) {
+        for (size_t i = 0; i < program->count; i++) {
+            const Function *function = &program->functions[i];
+            const Source *file = &sources->items[function->name.source_id];
+            print_function(file, function, false, NULL, NULL);
         }
-    } else if (ok && module.count != 0) {
-        fprintf(stderr, "%s: import resolution is not implemented yet\n", source->path);
-        ok = false;
-    } else if (ok) {
-        ok = collect_signatures(source, &program);
-        if (ok && action == SHOW_SIGNATURES) {
-            print_signatures(source, &program);
-        } else if (ok) {
-            ok = process_bodies(source, &program, action, output_path);
+    } else {
+        if (!collect_signatures(compilation)) return 1;
+        if (action == SHOW_SIGNATURES) {
+            print_signatures(compilation);
+            return 0;
+        }
+        if (!bind_module_names(compilation)) return 1;
+        if (action == SHOW_NAMES) {
+            print_module_names(compilation);
+            return 0;
+        }
+        for (size_t i = 0; i < program->count; i++) {
+            if (!check_function_body(compilation, &program->functions[i])) return 1;
+        }
+        if (action == SHOW_CALLS) {
+            print_calls(compilation);
+        } else if (root->count != 0) {
+            fprintf(stderr, "%s: multi-file IR is not implemented yet\n", source->path);
+            ok = false;
+        } else {
+            ok = process_bodies(source, program, action, output_path);
         }
     }
 
-    free_program(&program);
-    free_module(&module);
     return ok ? 0 : 1;
 }
 
@@ -8297,7 +8891,7 @@ static int usage(void) {
           "       ava emit {bin|obj} SOURCE_FILE OUTPUT_FILE\n"
           "       ava build SOURCE_FILE OUTPUT_FILE\n"
           "       ava link OBJECT_FILE OUTPUT_FILE\n"
-          "       ava show {source|tokens|syntax|ast|signatures|typed|eval-ir|ir|mir|asm|bytes} SOURCE_FILE\n",
+          "       ava show {source|tokens|syntax|ast|signatures|names|calls|typed|eval-ir|ir|mir|asm|bytes} SOURCE_FILE\n",
           stderr);
     return 1;
 }
@@ -8309,10 +8903,12 @@ typedef struct {
 
 static int process_source_file(const char *path, ParsedAction action,
                                const char *output_path) {
-    Source file = {.path = path};
-    if (read_source(&file) != 0) return 1;
-    int status = process_program(&file, action, output_path);
-    free(file.bytes);
+    Compilation compilation = {0};
+    int status = 1;
+    if (discover_modules(&compilation, path)) {
+        status = process_program(&compilation, action, output_path);
+    }
+    free_compilation(&compilation);
     return status;
 }
 
@@ -8330,6 +8926,8 @@ static int show_file(const char *view, const char *path) {
         {"syntax", SHOW_SYNTAX},
         {"ast",    SHOW_AST},
         {"signatures", SHOW_SIGNATURES},
+        {"names",  SHOW_NAMES},
+        {"calls",  SHOW_CALLS},
         {"typed",  SHOW_TYPED},
         {"eval-ir", SHOW_EVAL_IR},
         {"ir",     SHOW_IR},
