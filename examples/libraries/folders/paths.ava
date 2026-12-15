@@ -1,0 +1,6 @@
+import "./math" as local
+import "math" as library
+
+fn main() -> i32 {
+    return local.square(3) + library.square(4)
+}

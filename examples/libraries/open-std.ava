@@ -1,0 +1,6 @@
+import "std" *
+
+fn main() -> i32 {
+    // The wildcard brings math into scope. Its members stay qualified.
+    return math.square(6) + 6
+}

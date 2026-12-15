@@ -1,0 +1,2 @@
+// Publish the math namespace to clients of "std".
+pub import "./math" as math

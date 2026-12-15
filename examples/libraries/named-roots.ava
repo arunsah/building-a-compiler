@@ -1,0 +1,7 @@
+import "demo/math/arithmetic.ava" as arithmetic
+import "numbers" {factorial}
+
+fn main() -> i32 {
+    // One root leads to an exact file, the other to a folder.
+    return arithmetic.square(6) + factorial(3)
+}

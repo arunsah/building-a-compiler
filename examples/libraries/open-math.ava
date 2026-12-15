@@ -1,0 +1,6 @@
+import "std/math" *
+
+fn main() -> i32 {
+    // Opening math directly makes both functions available by name.
+    return square(6) + factorial(3)
+}

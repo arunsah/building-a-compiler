@@ -22,6 +22,10 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
+
 // Source files ===============================================================
 //
 // Source also describes binary input to the linker. Always use the recorded
@@ -1076,9 +1080,22 @@ typedef struct {
 } Modules;
 
 typedef struct {
+    char *name;
+    char *path;
+} LibraryRoot;
+
+typedef struct {
+    LibraryRoot *items;
+    size_t count;
+    size_t capacity;
+} LibraryRoots;
+
+typedef struct {
     Sources sources;
     Modules modules;
     Program program;
+    LibraryRoots libraries;
+    const char *lib_root; // Borrowed from argv when --lib-root is present.
 } Compilation;
 
 static void free_module(Module *module) {
@@ -2041,7 +2058,189 @@ static bool parse_function(Parser *parser, Function *function) {
 
 // Module discovery ===========================================================
 
+static void free_libraries(LibraryRoots *roots) {
+    for (size_t i = 0; i < roots->count; i++) {
+        free(roots->items[i].name);
+        free(roots->items[i].path);
+    }
+    free(roots->items);
+}
+
+static const char *find_library(const LibraryRoots *roots,
+                                const char *name, size_t length) {
+    for (size_t i = 0; i < roots->count; i++) {
+        const LibraryRoot *root = &roots->items[i];
+        if (strlen(root->name) == length &&
+            memcmp(root->name, name, length) == 0) {
+            return root->path;
+        }
+    }
+    return NULL;
+}
+
+static bool add_library(LibraryRoots *roots, const char *name,
+                        size_t length, const char *directory) {
+    if (length == 0 || !is_word_start(name[0])) {
+        fputs("invalid library name\n", stderr);
+        return false;
+    }
+    for (size_t i = 1; i < length; i++) {
+        if (!is_word_continue(name[i])) {
+            fputs("invalid library name\n", stderr);
+            return false;
+        }
+    }
+    if (find_library(roots, name, length)) {
+        fputs("duplicate library root '", stderr);
+        fwrite(name, 1, length, stderr);
+        fputs("'\n", stderr);
+        return false;
+    }
+
+    if (roots->count == roots->capacity) {
+        if (roots->capacity > SIZE_MAX / sizeof(LibraryRoot) / 2) {
+            fputs("too many libraries\n", stderr);
+            return false;
+        }
+        size_t capacity = roots->capacity ? roots->capacity * 2 : 4;
+        LibraryRoot *items = realloc(roots->items, capacity * sizeof *items);
+        if (!items) {
+            perror("realloc");
+            return false;
+        }
+        roots->items = items;
+        roots->capacity = capacity;
+    }
+
+    char *path = realpath(directory, NULL);
+    if (!path) {
+        perror(directory);
+        return false;
+    }
+    struct stat info;
+    if (stat(path, &info) != 0) {
+        perror(path);
+        free(path);
+        return false;
+    }
+    if (!S_ISDIR(info.st_mode)) {
+        fprintf(stderr, "%s: expected a library directory\n", path);
+        free(path);
+        return false;
+    }
+
+    char *copy = strndup(name, length);
+    if (!copy) {
+        perror("strndup");
+        free(path);
+        return false;
+    }
+    roots->items[roots->count++] = (LibraryRoot){copy, path};
+    return true;
+}
+
+// Locate the compiler running on the host, even when invoked through a link.
+static char *executable_path(void) {
+#if defined(__APPLE__)
+    uint32_t size = 0;
+    _NSGetExecutablePath(NULL, &size);
+    if (!size) return NULL;
+    char *path = malloc(size);
+    if (!path) {
+        perror("malloc");
+        return NULL;
+    }
+    if (_NSGetExecutablePath(path, &size) != 0) {
+        free(path);
+        return NULL;
+    }
+    char *canonical = realpath(path, NULL);
+    free(path);
+    return canonical;
+#elif defined(__linux__)
+    return realpath("/proc/self/exe", NULL);
+#else
+    return NULL;
+#endif
+}
+
+static char *join_path(const char *parent, const char *child) {
+    size_t a = strlen(parent);
+    size_t b = strlen(child);
+    if (a > SIZE_MAX - b - 2) {
+        fputs("library path too long\n", stderr);
+        return NULL;
+    }
+    char *path = malloc(a + b + 2);
+    if (!path) {
+        perror("malloc");
+        return NULL;
+    }
+    memcpy(path, parent, a);
+    path[a] = '/';
+    memcpy(path + a + 1, child, b + 1);
+    return path;
+}
+
+static char *default_library_root(void) {
+    char *path = executable_path();
+    if (!path) {
+        fputs("cannot locate ava, specify --lib-root DIR\n", stderr);
+        return NULL;
+    }
+
+    // realpath returned an absolute path. Remove the executable name.
+    *strrchr(path, '/') = '\0';
+    char *last = strrchr(path, '/');
+    if (last && string_equals(last + 1, "bin")) *last = '\0';
+    char *root = join_path(path, "lib");
+    free(path);
+    return root;
+}
+
+// Register only the bundled directories present in this installation.
+static bool register_bundled(LibraryRoots *roots, const char *root) {
+    static const char *names[] = {"core", "std", "os", "arch"};
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+        char *path = join_path(root, names[i]);
+        if (!path) return false;
+        struct stat info;
+        bool ok = true;
+        if (stat(path, &info) == 0) {
+            ok = add_library(roots, names[i], strlen(names[i]), path);
+        } else if (errno != ENOENT) {
+            perror(path);
+            ok = false;
+        }
+        free(path);
+        if (!ok) return false;
+    }
+    return true;
+}
+
+static bool configure_libraries(Compilation *compilation) {
+    if (compilation->lib_root) {
+        struct stat info;
+        if (stat(compilation->lib_root, &info) != 0) {
+            perror(compilation->lib_root);
+            return false;
+        }
+        if (!S_ISDIR(info.st_mode)) {
+            fprintf(stderr, "%s: expected a library directory\n", compilation->lib_root);
+            return false;
+        }
+        return register_bundled(&compilation->libraries, compilation->lib_root);
+    }
+
+    char *root = default_library_root();
+    if (!root) return false;
+    bool ok = register_bundled(&compilation->libraries, root);
+    free(root);
+    return ok;
+}
+
 static void free_compilation(Compilation *compilation) {
+    free_libraries(&compilation->libraries);
     free_program(&compilation->program);
     Modules *modules = &compilation->modules;
     free_sources(&compilation->sources);
@@ -2148,30 +2347,60 @@ static bool start_module(Compilation *compilation, ModuleIds *stack,
         && push_module_id(stack, id);
 }
 
-// A quoted path is a slice of the source, without a C string terminator.
-static char *resolve_import(const Source *source, const char *parent, Token at) {
-    const unsigned char *name = source->bytes + at.start + 1;
+// A quoted path is a slice of source bytes without a terminating NUL.
+static char *resolve_import(const LibraryRoots *roots, const Source *source,
+                            const char *parent, Token at) {
+    const char *name = (const char *)source->bytes + at.start + 1;
     size_t length = at.length - 2;
-    if (name[0] == '/' || memchr(name, '\0', length)) {
-        fprintf(stderr, "%s:%zu:%zu: expected a relative path without NUL bytes\n",
+    if (!length || name[0] == '/' || memchr(name, '\0', length)) {
+        fprintf(stderr, "%s:%zu:%zu: invalid import path\n",
                 source->path, at.line, at.column);
         return NULL;
     }
 
-    // A canonical POSIX filename always has a directory separator.
-    size_t prefix = (size_t)(strrchr(parent, '/') - parent) + 1;
-    if (length >= SIZE_MAX - prefix) {
+    // A leading . or .. component refers to the importing file's directory.
+    const char *slash = memchr(name, '/', length);
+    size_t first = slash ? (size_t)(slash - name) : length;
+    bool local = (first == 1 && name[0] == '.') ||
+                 (first == 2 && memcmp(name, "..", 2) == 0);
+    const char *base = parent;
+    size_t prefix, skip = 0;
+    if (local) {
+        prefix = (size_t)(strrchr(parent, '/') - parent);
+    } else {
+        base = find_library(roots, name, first);
+        if (!base) {
+            fprintf(stderr, "%s:%zu:%zu: error: unknown library '",
+                    source->path, at.line, at.column);
+            fwrite(name, 1, first, stderr);
+            fputs("'\nhelp: use ./ for a local import or configure --library NAME=PATH\n",
+                  stderr);
+            return NULL;
+        }
+        if (!slash) {
+            // The loader takes ownership of the returned path.
+            char *copy = strdup(base);
+            if (!copy) perror("strdup");
+            return copy;
+        }
+        prefix = strlen(base);
+        skip = first + 1;
+    }
+
+    size_t rest = length - skip;
+    if (prefix > SIZE_MAX - rest - 2) {
         fputs("import path too long\n", stderr);
         return NULL;
     }
-    char *path = malloc(prefix + length + 1);
+    char *path = malloc(prefix + rest + 2);
     if (!path) {
         perror("malloc");
         return NULL;
     }
-    memcpy(path, parent, prefix);
-    memcpy(path + prefix, name, length);
-    path[prefix + length] = '\0';
+    memcpy(path, base, prefix);
+    path[prefix] = '/';
+    memcpy(path + prefix + 1, name + skip, rest);
+    path[prefix + rest + 1] = '\0';
 
     char *canonical = realpath(path, NULL);
     if (!canonical) {
@@ -2231,7 +2460,8 @@ static bool follow_dependency(Compilation *compilation, ModuleIds *stack,
         Import *edge = &parent->imports[index];
         at = &edge->path;
         const Source *source = &compilation->sources.items[parent->source_id];
-        path = resolve_import(source, parent->canonical_path, *at);
+        path = resolve_import(&compilation->libraries, source,
+                              parent->canonical_path, *at);
         if (!path) return false;
         destination = &edge->target_module;
     }
@@ -9366,7 +9596,8 @@ static int usage(void) {
           "       ava emit {bin|obj} SOURCE_FILE OUTPUT_FILE\n"
           "       ava build SOURCE_FILE OUTPUT_FILE\n"
           "       ava link OBJECT_FILE OUTPUT_FILE\n"
-          "       ava show {source|tokens|modules|syntax|ast|signatures|names|calls|typed|eval-ir|ir|mir|asm|bytes} SOURCE_FILE\n",
+          "       ava show {source|tokens|modules|syntax|ast|signatures|names|calls|typed|eval-ir|ir|mir|asm|bytes} SOURCE_FILE\n"
+          "Options: --lib-root DIR, --library NAME=PATH (repeatable)\n",
           stderr);
     return 1;
 }
@@ -9376,23 +9607,23 @@ typedef struct {
     ParsedAction action;
 } ParsedView;
 
-static int process_source_file(const char *path, ParsedAction action,
+static int process_source_file(Compilation *compilation, const char *path,
+                               ParsedAction action,
                                const char *output_path) {
-    Compilation compilation = {0};
     int status = 1;
-    if (discover_modules(&compilation, path)) {
+    if (!configure_libraries(compilation)) return 1;
+    if (discover_modules(compilation, path)) {
         if (action == SHOW_MODULES) {
-            print_modules(&compilation);
+            print_modules(compilation);
             status = 0;
         } else {
-            status = process_program(&compilation, action, output_path);
+            status = process_program(compilation, action, output_path);
         }
     }
-    free_compilation(&compilation);
     return status;
 }
 
-static int show_file(const char *view, const char *path) {
+static int show_file(Compilation *compilation, const char *view, const char *path) {
     bool source = string_equals(view, "source");
     if (source || string_equals(view, "tokens")) {
         Source file = {.path = path};
@@ -9420,36 +9651,35 @@ static int show_file(const char *view, const char *path) {
     size_t count = sizeof views / sizeof views[0];
     for (size_t i = 0; i < count; i++) {
         if (string_equals(view, views[i].name)) {
-            return process_source_file(path, views[i].action, NULL);
+            return process_source_file(compilation, path, views[i].action, NULL);
         }
     }
     return usage();
 }
 
-int main(int argc, char *argv[]) {
-    if (argc < 2) return usage();
+static int dispatch(Compilation *compilation, int argc, char *argv[]) {
     const char *command = argv[1];
 
     if (argc == 3 && string_equals(command, "check")) {
-        return process_source_file(argv[2], CHECK_PROGRAM, NULL);
+        return process_source_file(compilation, argv[2], CHECK_PROGRAM, NULL);
     }
     if (argc == 3 && string_equals(command, "run")) {
-        return process_source_file(argv[2], RUN_PROGRAM, NULL);
+        return process_source_file(compilation, argv[2], RUN_PROGRAM, NULL);
     }
     if (argc == 4 && string_equals(command, "show")) {
-        return show_file(argv[2], argv[3]);
+        return show_file(compilation, argv[2], argv[3]);
     }
     if (argc == 5 && string_equals(command, "emit")) {
         if (string_equals(argv[2], "bin")) {
-            return process_source_file(argv[3], EMIT_BIN, argv[4]);
+            return process_source_file(compilation, argv[3], EMIT_BIN, argv[4]);
         }
         if (string_equals(argv[2], "obj")) {
-            return process_source_file(argv[3], EMIT_OBJ, argv[4]);
+            return process_source_file(compilation, argv[3], EMIT_OBJ, argv[4]);
         }
         return usage();
     }
     if (argc == 4 && string_equals(command, "build")) {
-        return process_source_file(argv[2], BUILD_PROGRAM, argv[3]);
+        return process_source_file(compilation, argv[2], BUILD_PROGRAM, argv[3]);
     }
     if (argc == 4 && string_equals(command, "link")) {
         Source file = {.path = argv[2]};
@@ -9459,4 +9689,58 @@ int main(int argc, char *argv[]) {
         return ok ? 0 : 1;
     }
     return usage();
+}
+
+// Read options once and keep the positional arguments in their original order.
+static bool read_options(Compilation *compilation, int *argc, char **argv) {
+    int count = 2;
+    bool options = true;
+    for (int i = 2; i < *argc; i++) {
+        if (options && string_equals(argv[i], "--")) {
+            options = false;
+        } else if (options && string_equals(argv[i], "--lib-root")) {
+            if (compilation->lib_root) {
+                fputs("duplicate --lib-root option\n", stderr);
+                return false;
+            }
+            if (++i == *argc || !argv[i][0]) {
+                fputs("expected DIR after --lib-root\n", stderr);
+                return false;
+            }
+            compilation->lib_root = argv[i];
+        } else if (options && string_equals(argv[i], "--library")) {
+            if (++i == *argc) {
+                fputs("expected NAME=PATH after --library\n", stderr);
+                return false;
+            }
+            const char *spec = argv[i];
+            const char *equal = strchr(spec, '=');
+            if (!equal || equal == spec || !equal[1]) {
+                fputs("expected NAME=PATH after --library\n", stderr);
+                return false;
+            }
+            if (!add_library(&compilation->libraries, spec,
+                             (size_t)(equal - spec), equal + 1)) return false;
+        } else if (options && strncmp(argv[i], "--", 2) == 0) {
+            fprintf(stderr, "unknown option: %s\n", argv[i]);
+            return false;
+        } else {
+            argv[count++] = argv[i];
+        }
+    }
+    argv[count] = NULL;
+    *argc = count;
+    return true;
+}
+
+int main(int argc, char *argv[]) {
+    if (argc < 2) return usage();
+
+    Compilation compilation = {0};
+    int status = 1;
+    if (read_options(&compilation, &argc, argv)) {
+        status = dispatch(&compilation, argc, argv);
+    }
+    free_compilation(&compilation);
+    return status;
 }

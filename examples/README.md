@@ -72,3 +72,7 @@ Run [folders/main.ava](libraries/folders/main.ava) for `42` and [folders/shared.
 ```
 
 Both calls to `square` reach the same function. In the last listing, look for the re-export in [math/math.ava](libraries/folders/math/math.ava). The folder publishes `square` once and keeps both private `multiply` helpers separate. Compare importing `"./math"` with importing [the explicit interface](libraries/folders/math.ava) as `"./math.ava"`. Both versions of the first program return `42`.
+
+## Finding libraries
+
+The [library examples](libraries/README.md) compare local paths with named roots, show how to override the bundled library directory and follow a re-export through `std.math.square`. Two programs require `--library` arguments shown in the guide.

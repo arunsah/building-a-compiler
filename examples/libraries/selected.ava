@@ -1,0 +1,7 @@
+import "std/math" {square, factorial as fact}
+
+fn main() -> i32 {
+    // Only square needs a runtime call.
+    const offset = fact(3)
+    return square(6) + offset
+}
