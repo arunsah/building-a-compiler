@@ -1,0 +1,4 @@
+// Use --lib-root examples/libraries/automatic/lib to try this small core.
+fn main() -> i32 {
+    return min(19, 23) + clamp(25, 10, 23)
+}

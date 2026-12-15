@@ -1,0 +1,13 @@
+import "std/math"
+import "std/bits"
+
+fn main() -> i32 {
+    const expected = bits.pop_count(0b0011_1111u8)
+    let actual = bits.pop_count(0b0011_1111u8)
+
+    if actual != expected {
+        return 1
+    }
+
+    return math.square(6) + (actual as i32)
+}

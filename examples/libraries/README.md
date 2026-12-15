@@ -49,3 +49,36 @@ The first command finds the library beside the executable. The second explicitly
 (cd examples/libraries && ../../ava run standard.ava)
 (cd examples/libraries && ../../ava run standard.ava --lib-root ../../lib)
 ```
+
+## What decides which file is loaded?
+
+[Logging](logging/main.ava) returns a marker. Compare 0 with 1 after enabling logging. [Feature selection](feature.ava) requires both the build option and the processor feature. The marker records which dependency was selected. Neither implementation emits POPCNT.
+
+```sh
+./ava run examples/libraries/logging/main.ava
+./ava run examples/libraries/logging/main.ava --enable logging
+./ava run examples/libraries/feature.ava --enable logging
+./ava run examples/libraries/feature.ava --enable logging --cpu-features +popcnt
+```
+
+The expected results are 0, 1, 0 and 1. Try replacing `run` with `show modules`.
+
+## Which names are available automatically?
+
+[Automatic lookup](automatic/main.ava) uses a small teaching library. The explicit root keeps its min, max and clamp out of other examples. The result is 42. Add `--no-prelude` to see the unknown function diagnostic.
+
+```sh
+./ava run examples/libraries/automatic/main.ava --lib-root examples/libraries/automatic/lib
+```
+
+## Which calls survive compilation?
+
+[Count bits](count-bits.ava) gives 2. Both [verify](verify.ava) and [verify-const](verify-const.ava) give 42 with either algorithm. Compare the files under internal in the module listings. Compare the calls to pop_count in the two runtime IR listings.
+
+```sh
+./ava run examples/libraries/count-bits.ava
+./ava show modules examples/libraries/verify.ava
+./ava show modules examples/libraries/verify.ava --enable sparse
+./ava show ir examples/libraries/verify.ava
+./ava show ir examples/libraries/verify-const.ava
+```

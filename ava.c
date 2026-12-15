@@ -167,13 +167,33 @@ static bool is_signed_integer(TypeKind type) {
     return type >= TYPE_I8 && type <= TYPE_I64;
 }
 
+typedef struct {
+    const char *name;
+    const char *arch;
+    const char *os;
+    const char *abi;
+    const char *format;
+    unsigned pointer_width;
+    const char *endianness;
+} Target;
+
+static const Target x86_64_linux = {
+    .name = "x86_64-linux",
+    .arch = "x86_64",
+    .os = "linux",
+    .abi = "sysv",
+    .format = "elf",
+    .pointer_width = 64,
+    .endianness = "little",
+};
+
 static unsigned value_width(TypeKind type) {
     switch (type) {
     case TYPE_BOOL: return 1;
     case TYPE_I8:  case TYPE_U8:  return 8;
     case TYPE_I16: case TYPE_U16: return 16;
     case TYPE_I32: case TYPE_U32: return 32;
-    case TYPE_USIZE: // Our first target is x86-64 Linux.
+    case TYPE_USIZE: return x86_64_linux.pointer_width;
     case TYPE_I64: case TYPE_U64: return 64;
     default: abort();
     }
@@ -811,6 +831,7 @@ typedef struct {
     ExpressionKind kind;
     TypeKind type;
     uint64_t magnitude;
+    bool has_magnitude;
     Token token;
     size_t operand;
     size_t left;
@@ -1090,11 +1111,33 @@ typedef struct {
     size_t capacity;
 } LibraryRoots;
 
+// Optional CPU features understood by our first backend.
+static const char *const feature_names[] = {"popcnt"};
+enum { FEATURE_COUNT = sizeof feature_names / sizeof feature_names[0] };
+
+typedef enum {
+    FEATURE_DEFAULT,
+    FEATURE_ENABLED,
+    FEATURE_DISABLED
+} FeatureSetting;
+
+typedef struct {
+    const char **names; // Borrow the strings from argv.
+    size_t count;
+    size_t capacity;
+} BuildOptions;
+
 typedef struct {
     Sources sources;
     Modules modules;
+    bool no_prelude;
+    bool has_core;
+    size_t core_id;
     Program program;
     LibraryRoots libraries;
+    const Target *target;
+    FeatureSetting features[FEATURE_COUNT];
+    BuildOptions build;
     const char *lib_root; // Borrowed from argv when --lib-root is present.
 } Compilation;
 
@@ -1204,6 +1247,7 @@ typedef struct {
     Token current;
     bool line_break_before;
     bool ignore_line_breaks;
+    bool in_condition;
     Expressions *expressions;
 } Parser;
 
@@ -1471,6 +1515,17 @@ static bool parse_call(Parser *parser, size_t callee, size_t *index) {
 
 static bool parse_primary(Parser *parser, size_t *index, const char *expected) {
     Token token = parser->current;
+    if (parser->in_condition && token.kind == TOKEN_DOT) {
+        Token key;
+        if (!advance_token(parser) ||
+            !take_token(parser, TOKEN_IDENTIFIER, "expected a name after '.'", &key)) {
+            return false;
+        }
+        // Keep the identifier's span and mark it as a symbolic value.
+        key.kind = TOKEN_DOT;
+        Expression leaf = {.kind = EXPR_LEAF, .token = key};
+        return append_expression(parser->expressions, leaf, index);
+    }
     switch (token.kind) {
     case TOKEN_IF:
         return parse_if(parser, index);
@@ -2021,8 +2076,43 @@ static bool parse_import(Parser *parser, Import *item) {
     }
 }
 
-static bool parse_import_header(Parser *parser, Module *module) {
+static bool evaluate_condition(const Compilation *c, Parser *parser,
+                               bool active, bool *result);
+
+static bool parse_import_header(const Compilation *c, Parser *parser,
+                                Module *module, bool active);
+
+static bool parse_import_block(const Compilation *c, Parser *parser,
+                               Module *module, bool active) {
+    return expect_token(parser, TOKEN_LEFT_BRACE, "expected '{' to open import block")
+        && parse_import_header(c, parser, module, active)
+        && expect_token(parser, TOKEN_RIGHT_BRACE, "expected an import, 'if' or '}'");
+}
+
+static bool parse_conditional_import(const Compilation *c, Parser *parser,
+                                     Module *module, bool active) {
+    bool selected;
+    if (!expect_token(parser, TOKEN_IF, "expected 'if'") ||
+        !evaluate_condition(c, parser, active, &selected)) return false;
+
+    if (!parse_import_block(c, parser, module, active && selected)) return false;
+    if (parser->current.kind != TOKEN_ELSE) return true;
+    if (!advance_token(parser)) return false;
+
+    bool remaining = active && !selected;
+    if (parser->current.kind == TOKEN_IF) {
+        return parse_conditional_import(c, parser, module, remaining);
+    }
+    return parse_import_block(c, parser, module, remaining);
+}
+
+static bool parse_import_header(const Compilation *c, Parser *parser,
+                                Module *module, bool active) {
     for (;;) {
+        if (parser->current.kind == TOKEN_IF) {
+            if (!parse_conditional_import(c, parser, module, active)) return false;
+            continue;
+        }
         if (parser->current.kind == TOKEN_PUB) {
             Lexer lookahead = parser->lexer;
             Token next;
@@ -2032,8 +2122,16 @@ static bool parse_import_header(Parser *parser, Module *module) {
             return true;
         }
 
-        Import *item = begin_import(module);
-        if (!item || !parse_import(parser, item)) return false;
+        if (active) {
+            Import *item = begin_import(module);
+            if (!item || !parse_import(parser, item)) return false;
+        } else {
+            // A selector list may allocate memory even on a syntax error.
+            Import ignored = {0};
+            bool ok = parse_import(parser, &ignored);
+            free(ignored.members);
+            if (!ok) return false;
+        }
     }
 }
 
@@ -2240,6 +2338,7 @@ static bool configure_libraries(Compilation *compilation) {
 }
 
 static void free_compilation(Compilation *compilation) {
+    free(compilation->build.names);
     free_libraries(&compilation->libraries);
     free_program(&compilation->program);
     Modules *modules = &compilation->modules;
@@ -2272,7 +2371,8 @@ static bool push_module_id(ModuleIds *ids, size_t id) {
 }
 
 // Keep the current token and the cursor immediately AFTER it.
-static bool read_header(const Sources *sources, Module *module) {
+static bool read_header(const Compilation *c, Module *module) {
+    const Sources *sources = &c->sources;
     Parser parser = {
         .lexer = {
             .source = &sources->items[module->source_id],
@@ -2281,7 +2381,7 @@ static bool read_header(const Sources *sources, Module *module) {
             .column = 1,
         },
     };
-    if (!advance_token(&parser) || !parse_import_header(&parser, module)) return false;
+    if (!advance_token(&parser) || !parse_import_header(c, &parser, module, true)) return false;
 
     module->resume = (ResumePoint){
         .position = parser.lexer.position,
@@ -2343,7 +2443,7 @@ static bool start_module(Compilation *compilation, ModuleIds *stack,
     }
     const char *path = root_path ? root_path : canonical_path;
     return load_source(&compilation->sources, path, &module->source_id)
-        && read_header(&compilation->sources, module)
+        && read_header(compilation, module)
         && push_module_id(stack, id);
 }
 
@@ -2488,7 +2588,7 @@ static size_t dependency_count(const Module *module) {
     return module->kind == MODULE_FOLDER ? module->members.count : module->count;
 }
 
-static bool discover_modules(Compilation *compilation, const char *root_path) {
+static bool discover_root(Compilation *compilation, const char *root_path, bool folder) {
     char *path = realpath(root_path, NULL);
     if (!path) {
         perror(root_path);
@@ -2497,7 +2597,7 @@ static bool discover_modules(Compilation *compilation, const char *root_path) {
 
     ModuleIds stack = {0};
     Modules *modules = &compilation->modules;
-    bool ok = start_module(compilation, &stack, path, root_path);
+    bool ok = start_module(compilation, &stack, path, folder ? NULL : root_path);
     while (ok && stack.count != 0) {
         size_t id = stack.items[stack.count - 1];
         Module *module = &modules->items[id];
@@ -2514,7 +2614,32 @@ static bool discover_modules(Compilation *compilation, const char *root_path) {
     return ok;
 }
 
+// Finish the application first. An explicit import may already have loaded core.
+static bool discover_core(Compilation *compilation) {
+    const char *path = find_library(&compilation->libraries, "core", 4);
+    if (!path) {
+        char *root = compilation->lib_root ? NULL : default_library_root();
+        if (!root && !compilation->lib_root) return false;
+        fprintf(stderr, "error: missing core library at %s/core\n"
+                        "help: use --lib-root DIR or --no-prelude\n",
+                root ? root : compilation->lib_root);
+        free(root);
+        return false;
+    }
+
+    Modules *modules = &compilation->modules;
+    size_t id = 0;
+    while (id < modules->count && !string_equals(path, modules->items[id].canonical_path)) {
+        id++;
+    }
+    if (id == modules->count && !discover_root(compilation, path, true)) return false;
+    compilation->core_id = id;
+    compilation->has_core = true;
+    return true;
+}
+
 static void print_modules(const Compilation *compilation) {
+    if (compilation->has_core) printf("automatic core: module %zu\n", compilation->core_id);
     const Modules *modules = &compilation->modules;
     for (size_t id = 0; id < modules->count; id++) {
         const Module *module = &modules->items[id];
@@ -2825,7 +2950,7 @@ static bool check_integer_literal(const Source *source, Expression *literal,
     } else if (literal->type == TYPE_UNKNOWN) {
         literal->type = TYPE_I32;
     }
-    if (!read_integer_magnitude(source, literal)) {
+    if (!literal->has_magnitude && !read_integer_magnitude(source, literal)) {
         return false;
     }
 
@@ -3210,6 +3335,11 @@ static bool resolve_callee(const Function *caller, const ActiveBindings *active,
             return false;
         }
         entry = find_module_name(sources, &modules[caller->module_id], name);
+        // Only an absent unqualified name may fall back to core.
+        if (!entry && compilation->has_core) {
+            entry = find_module_name(sources, &modules[compilation->core_id], name);
+            if (entry && !entry->is_public) entry = NULL;
+        }
         if (!entry) {
             return call_error(sources, name, before_dot ? "unknown namespace" : "unknown function",
                               name);
@@ -4066,6 +4196,7 @@ static void print_calls(const Compilation *compilation) {
 }
 
 static void print_module_names(const Compilation *compilation) {
+    if (compilation->has_core) printf("automatic core: module %zu\n", compilation->core_id);
     const Sources *sources = &compilation->sources;
     const Modules *modules = &compilation->modules;
     for (size_t i = 0; i < modules->count; i++) {
@@ -9597,7 +9728,9 @@ static int usage(void) {
           "       ava build SOURCE_FILE OUTPUT_FILE\n"
           "       ava link OBJECT_FILE OUTPUT_FILE\n"
           "       ava show {source|tokens|modules|syntax|ast|signatures|names|calls|typed|eval-ir|ir|mir|asm|bytes} SOURCE_FILE\n"
-          "Options: --lib-root DIR, --library NAME=PATH (repeatable)\n",
+          "       ava show {target|config}\n"
+          "Options: --target NAME, --arch ARCH, --os OS, --cpu-features LIST\n"
+          "         --no-prelude, --enable NAME, --lib-root DIR, --library NAME=PATH\n",
           stderr);
     return 1;
 }
@@ -9612,7 +9745,9 @@ static int process_source_file(Compilation *compilation, const char *path,
                                const char *output_path) {
     int status = 1;
     if (!configure_libraries(compilation)) return 1;
-    if (discover_modules(compilation, path)) {
+    if (discover_root(compilation, path, false)) {
+        bool needs_names = action != SHOW_SYNTAX && action != SHOW_AST && action != SHOW_SIGNATURES;
+        if (needs_names && !compilation->no_prelude && !discover_core(compilation)) return 1;
         if (action == SHOW_MODULES) {
             print_modules(compilation);
             status = 0;
@@ -9657,9 +9792,276 @@ static int show_file(Compilation *compilation, const char *view, const char *pat
     return usage();
 }
 
+// A name can be a slice of an option or, later, an Ava source token.
+static size_t find_feature(const char *name, size_t length) {
+    for (size_t i = 0; i < FEATURE_COUNT; i++) {
+        if (strlen(feature_names[i]) == length &&
+            memcmp(feature_names[i], name, length) == 0) return i;
+    }
+    return FEATURE_COUNT;
+}
+
+static bool read_features(Compilation *compilation, const char *item) {
+    for (;;) {
+        if (*item != '+' && *item != '-') {
+            fputs("expected +NAME or -NAME in --cpu-features\n", stderr);
+            return false;
+        }
+        FeatureSetting setting = *item == '+' ? FEATURE_ENABLED : FEATURE_DISABLED;
+        const char *name = item + 1;
+        size_t length = strcspn(name, ",");
+        if (!length) {
+            fputs("expected a processor feature name\n", stderr);
+            return false;
+        }
+        size_t i = find_feature(name, length);
+        if (i == FEATURE_COUNT) {
+            fputs("unknown processor feature '", stderr);
+            fwrite(name, 1, length, stderr);
+            fputs("'\n", stderr);
+            return false;
+        }
+
+        FeatureSetting previous = compilation->features[i];
+        if (previous != FEATURE_DEFAULT && previous != setting) {
+            fprintf(stderr, "conflicting settings for '%s'\n", feature_names[i]);
+            return false;
+        }
+        compilation->features[i] = setting;
+        if (name[length] == '\0') return true;
+        item = name + length + 1;
+    }
+}
+
+// No optional features are enabled by the baseline profile.
+static bool feature_enabled(const Compilation *compilation, size_t i) {
+    return compilation->features[i] == FEATURE_ENABLED;
+}
+
+static void show_target(const Compilation *compilation) {
+    const Target *target = compilation->target;
+    printf("architecture    %s\n", target->arch);
+    printf("os              %s\n", target->os);
+    printf("abi             %s\n", target->abi);
+    printf("object format   %s\n", target->format);
+    printf("pointer width   %u\n", target->pointer_width);
+    printf("endianness      %s\n", target->endianness);
+    fputs("features        ", stdout);
+    bool any = false;
+    for (size_t i = 0; i < FEATURE_COUNT; i++) {
+        if (!feature_enabled(compilation, i)) continue;
+        if (any) fputs(", ", stdout);
+        fputs(feature_names[i], stdout);
+        any = true;
+    }
+    puts(any ? "" : "(none)");
+}
+
+static bool build_has(const BuildOptions *build, const char *name, size_t length) {
+    for (size_t i = 0; i < build->count; i++) {
+        const char *option = build->names[i];
+        if (strlen(option) == length && memcmp(option, name, length) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool enable_option(BuildOptions *build, const char *name) {
+    bool valid = is_word_start(name[0]);
+    for (size_t i = 1; valid && name[i]; i++) {
+        valid = is_word_continue(name[i]);
+    }
+    size_t count = sizeof keywords / sizeof keywords[0];
+    for (size_t i = 0; valid && i < count; i++) {
+        if (string_equals(name, keywords[i].spelling)) valid = false;
+    }
+    if (!valid) {
+        fprintf(stderr, "expected an Ava identifier after --enable, got '%s'\n", name);
+        return false;
+    }
+    if (build_has(build, name, strlen(name))) return true;
+
+    if (build->count == build->capacity) {
+        if (build->capacity > SIZE_MAX / sizeof *build->names / 2) {
+            fputs("too many build options\n", stderr);
+            return false;
+        }
+        size_t capacity = build->capacity ? build->capacity * 2 : 4;
+        const char **names = realloc(build->names, capacity * sizeof *names);
+        if (!names) {
+            perror("realloc");
+            return false;
+        }
+        build->names = names;
+        build->capacity = capacity;
+    }
+    build->names[build->count++] = name;
+    return true;
+}
+
+// Import conditions are checked before application names exist.
+static bool condition_error(const Source *source, Token at, const char *message) {
+    fprintf(stderr, "%s:%zu:%zu: error: %s\n",
+            source->path, at.line, at.column, message);
+    return false;
+}
+
+static bool named_leaf(const Source *source, const Expression *node, const char *name) {
+    return node->kind == EXPR_LEAF && node->token.kind == TOKEN_IDENTIFIER &&
+           spelling_equals(source, &node->token, name);
+}
+
+static void set_boolean(Expression *node, bool value) {
+    node->kind = EXPR_LEAF;
+    node->token.kind = value ? TOKEN_TRUE : TOKEN_FALSE;
+}
+
+static bool resolve_query(const Compilation *c, const Source *source,
+                          Expression *nodes, Expression *call) {
+    Expression *callee = &nodes[call->callee_index];
+    if (callee->kind != EXPR_MEMBER ||
+        !spelling_equals(source, &callee->token, "has")) {
+        return condition_error(source, call->token,
+                               "ordinary calls are unavailable in import conditions");
+    }
+    if (call->argument_count != 1 || call->arguments[0].named) {
+        return condition_error(source, call->token, "expected one .name argument");
+    }
+    Expression *arg = &nodes[call->arguments[0].value_index];
+    if (arg->kind != EXPR_LEAF || arg->token.kind != TOKEN_DOT) {
+        return condition_error(source, arg->token, "expected a .name argument");
+    }
+    Token key = arg->token;
+    const char *name = (const char *)source->bytes + key.start;
+    Expression *base = &nodes[callee->base_index];
+    bool value;
+    if (named_leaf(source, base, "build")) {
+        value = build_has(&c->build, name, key.length);
+    } else if (base->kind == EXPR_MEMBER &&
+               spelling_equals(source, &base->token, "cpu") &&
+               named_leaf(source, &nodes[base->base_index], "target")) {
+        size_t i = find_feature(name, key.length);
+        if (i == FEATURE_COUNT) {
+            return condition_error(source, key, "unknown processor feature");
+        }
+        value = feature_enabled(c, i);
+    } else {
+        return condition_error(source, base->token, "unknown import query");
+    }
+
+    // free_function releases arguments only for nodes still marked EXPR_CALL.
+    free(call->arguments);
+    call->arguments = NULL;
+    call->argument_count = 0;
+    set_boolean(call, value);
+    return true;
+}
+
+static bool resolve_condition(const Compilation *c, const Source *source,
+                              Expression *nodes, size_t index) {
+    Expression *node = &nodes[index];
+    Token at = node->token;
+    if (node->kind == EXPR_CALL) return resolve_query(c, source, nodes, node);
+    if (node->kind == EXPR_LEAF &&
+        (at.kind == TOKEN_TRUE || at.kind == TOKEN_FALSE || at.kind == TOKEN_INTEGER)) {
+        return true;
+    }
+    if (node->kind == EXPR_MEMBER &&
+        named_leaf(source, &nodes[node->base_index], "target") &&
+        spelling_equals(source, &at, "pointer_width")) {
+        node->kind = EXPR_LEAF;
+        node->token.kind = TOKEN_INTEGER;
+        node->token.suffix_type = TYPE_I32;
+        node->magnitude = c->target->pointer_width;
+        node->has_magnitude = true;
+        return true;
+    }
+    if (node->kind == EXPR_UNARY) {
+        return resolve_condition(c, source, nodes, node->operand);
+    }
+    if (node->kind == EXPR_BINARY) {
+        Expression *left = &nodes[node->left];
+        Expression *right = &nodes[node->right];
+        if (left->kind == EXPR_MEMBER &&
+            named_leaf(source, &nodes[left->base_index], "target") &&
+            (at.kind == TOKEN_EQUAL || at.kind == TOKEN_NOT_EQUAL) &&
+            right->kind == EXPR_LEAF && right->token.kind == TOKEN_DOT) {
+            const char *property = NULL;
+            if (spelling_equals(source, &left->token, "arch")) property = c->target->arch;
+            if (spelling_equals(source, &left->token, "os")) property = c->target->os;
+            if (spelling_equals(source, &left->token, "abi")) property = c->target->abi;
+            if (!property) return condition_error(source, left->token, "unknown target property");
+            bool equal = spelling_equals(source, &right->token, property);
+            set_boolean(node, at.kind == TOKEN_EQUAL ? equal : !equal);
+            return true;
+        }
+        return resolve_condition(c, source, nodes, node->left)
+            && resolve_condition(c, source, nodes, node->right);
+    }
+    return condition_error(source, at, "unsupported expression in import condition");
+}
+
+static bool evaluate_condition(const Compilation *c, Parser *parser,
+                               bool active, bool *result) {
+    Token at = parser->current;
+    Function scope = {.name = at, .result_kind = TYPE_BOOL};
+    Parser input = *parser;
+    input.expressions = &scope.expressions;
+    input.in_condition = true;
+    size_t root;
+    const Source *source = input.lexer.source;
+    ActiveBindings bindings = {.compilation = c};
+    bool ok = parse_expression(&input, PREC_LOWEST, &root, "expected import condition")
+           && resolve_condition(c, source, scope.expressions.nodes, root)
+           && visit_expected_expression(source, &scope, &bindings, root,
+                                        TYPE_BOOL, "import condition");
+    *result = false;
+    if (ok && active) {
+        Binding binding = {.keyword = at, .initialiser_index = root, .type = TYPE_BOOL};
+        binding.keyword.kind = TOKEN_CONST;
+        IrProgram empty = {0};
+        IrFunction unit = {.owner = &empty, .initialiser = &binding, .result_kind = TYPE_BOOL};
+        Value value;
+        ok = lower_function(source, &scope, LOWER_INITIALISER, NULL, &unit)
+          && verify_ir(&unit, IR_BEFORE_DEFAULTS)
+          && execute_program(&c->sources, &unit, &value);
+        if (ok) *result = value.bits != 0;
+        free_ir_function(&unit);
+    }
+    free_function(&scope);
+    if (ok) {
+        parser->lexer = input.lexer;
+        parser->current = input.current;
+        parser->line_break_before = input.line_break_before;
+    }
+    return ok;
+}
+
+static void show_config(const Compilation *compilation) {
+    show_target(compilation);
+    const BuildOptions *build = &compilation->build;
+    fputs("build options   ", stdout);
+    for (size_t i = 0; i < build->count; i++) {
+        if (i) fputs(", ", stdout);
+        fputs(build->names[i], stdout);
+    }
+    puts(build->count ? "" : "(none)");
+}
+
 static int dispatch(Compilation *compilation, int argc, char *argv[]) {
     const char *command = argv[1];
 
+    if (argc == 3 && string_equals(command, "show") &&
+        string_equals(argv[2], "target")) {
+        show_target(compilation);
+        return 0;
+    }
+    if (argc == 3 && string_equals(command, "show") &&
+        string_equals(argv[2], "config")) {
+        show_config(compilation);
+        return 0;
+    }
     if (argc == 3 && string_equals(command, "check")) {
         return process_source_file(compilation, argv[2], CHECK_PROGRAM, NULL);
     }
@@ -9691,13 +10093,51 @@ static int dispatch(Compilation *compilation, int argc, char *argv[]) {
     return usage();
 }
 
+// Keep the original argument string. Its lifetime extends through dispatch.
+static bool take_option(int argc, char **argv, int *index, const char **value) {
+    const char *option = argv[*index];
+    if (*value) {
+        fprintf(stderr, "duplicate %s option\n", option);
+        return false;
+    }
+    int next = *index + 1;
+    if (next >= argc || !argv[next][0] || strncmp(argv[next], "--", 2) == 0) {
+        fprintf(stderr, "expected a value after %s\n", option);
+        return false;
+    }
+    *value = argv[next];
+    *index = next;
+    return true;
+}
+
 // Read options once and keep the positional arguments in their original order.
 static bool read_options(Compilation *compilation, int *argc, char **argv) {
+    const char *requested = NULL;
+    const char *arch = NULL;
+    const char *os = NULL;
     int count = 2;
     bool options = true;
     for (int i = 2; i < *argc; i++) {
         if (options && string_equals(argv[i], "--")) {
             options = false;
+        } else if (options && string_equals(argv[i], "--no-prelude")) {
+            compilation->no_prelude = true;
+        } else if (options && string_equals(argv[i], "--enable")) {
+            const char *name = NULL;
+            if (!take_option(*argc, argv, &i, &name)) return false;
+            if (!enable_option(&compilation->build, name)) return false;
+        } else if (options && string_equals(argv[i], "--cpu-features")) {
+            if (++i == *argc) {
+                fputs("expected a list after --cpu-features\n", stderr);
+                return false;
+            }
+            if (!read_features(compilation, argv[i])) return false;
+        } else if (options && string_equals(argv[i], "--target")) {
+            if (!take_option(*argc, argv, &i, &requested)) return false;
+        } else if (options && string_equals(argv[i], "--arch")) {
+            if (!take_option(*argc, argv, &i, &arch)) return false;
+        } else if (options && string_equals(argv[i], "--os")) {
+            if (!take_option(*argc, argv, &i, &os)) return false;
         } else if (options && string_equals(argv[i], "--lib-root")) {
             if (compilation->lib_root) {
                 fputs("duplicate --lib-root option\n", stderr);
@@ -9728,6 +10168,22 @@ static bool read_options(Compilation *compilation, int *argc, char **argv) {
             argv[count++] = argv[i];
         }
     }
+    if (requested && !string_equals(requested, x86_64_linux.name)) {
+        fprintf(stderr, "unsupported target '%s'\n", requested);
+        fprintf(stderr, "supported target: %s\n", x86_64_linux.name);
+        return false;
+    }
+    // Check all constraints together so argument order cannot select a winner.
+    const Target *target = &x86_64_linux;
+    if (arch && !string_equals(arch, target->arch)) {
+        fprintf(stderr, "--arch %s is incompatible with target %s\n", arch, target->name);
+        return false;
+    }
+    if (os && !string_equals(os, target->os)) {
+        fprintf(stderr, "--os %s is incompatible with target %s\n", os, target->name);
+        return false;
+    }
+    compilation->target = target;
     argv[count] = NULL;
     *argc = count;
     return true;

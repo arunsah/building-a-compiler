@@ -1,0 +1,9 @@
+if build.has(.logging) {
+    import "./verbose.ava" as log
+} else {
+    import "./silent.ava" as log
+}
+
+fn main() -> i32 {
+    return log.level()
+}

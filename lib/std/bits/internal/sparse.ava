@@ -1,0 +1,10 @@
+pub fn pop_count(var value: u8) -> u8 {
+    var count = 0u8
+
+    while value != 0 {
+        value &= value - 1
+        count += 1
+    }
+
+    return count
+}

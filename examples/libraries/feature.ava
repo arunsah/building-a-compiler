@@ -1,0 +1,14 @@
+// This tests the choice of dependency. Neither module emits POPCNT.
+if target.os == .linux and target.arch == .x86_64 {
+    if build.has(.logging) and target.cpu.has(.popcnt) {
+        import "./logging/verbose.ava" as log
+    } else {
+        import "./logging/silent.ava" as log
+    }
+} else {
+    import "./logging/silent.ava" as log
+}
+
+fn main() -> i32 {
+    return log.level()
+}

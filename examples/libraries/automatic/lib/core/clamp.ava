@@ -1,0 +1,7 @@
+// Explicit dependencies let an application import this file with --no-prelude.
+import "./min.ava" {min}
+import "./max.ava" {max}
+
+pub fn clamp(value: i32, lower: i32, upper: i32) -> i32 {
+    return min(max(value, lower), upper)
+}

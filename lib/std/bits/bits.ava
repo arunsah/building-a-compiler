@@ -1,0 +1,5 @@
+if build.has(.sparse) {
+    pub import "./internal/sparse.ava" {pop_count}
+} else {
+    pub import "./internal/shift.ava" {pop_count}
+}
