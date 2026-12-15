@@ -1,0 +1,3 @@
+// An explicit interface for callers that import "./math.ava".
+pub import "./math/arithmetic.ava" {square}
+pub import "./math/factorial.ava" {factorial}

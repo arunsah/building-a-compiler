@@ -60,3 +60,15 @@ Find `tile_side` in the signatures and evaluation IR. It disappears from runtime
 Start with [modules/main.ava](modules/main.ava) and [modules/math.ava](modules/math.ava). Run `./ava run examples/modules/main.ava` from the repository root. The result is `42`. Which file supplies the default value of `factor`?
 
 The [module examples](modules/README.md) cover imports, aliases, visibility, shared dependencies, compile-time calls and stack traces.
+
+## Importing a folder
+
+Run [folders/main.ava](libraries/folders/main.ava) for `42` and [folders/shared.ava](libraries/folders/shared.ava) for `25`.
+
+```sh
+./ava show modules examples/libraries/folders/shared.ava
+./ava show calls examples/libraries/folders/shared.ava
+./ava show names examples/libraries/folders/main.ava
+```
+
+Both calls to `square` reach the same function. In the last listing, look for the re-export in [math/math.ava](libraries/folders/math/math.ava). The folder publishes `square` once and keeps both private `multiply` helpers separate. Compare importing `"./math"` with importing [the explicit interface](libraries/folders/math.ava) as `"./math.ava"`. Both versions of the first program return `42`.

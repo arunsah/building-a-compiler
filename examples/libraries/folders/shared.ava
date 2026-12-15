@@ -1,0 +1,6 @@
+import "./math/arithmetic.ava" as arithmetic
+import "./math" as math
+
+fn main() -> i32 {
+    return arithmetic.square(3) + math.square(4)
+}

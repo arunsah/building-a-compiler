@@ -1,0 +1,14 @@
+fn multiply(a: i32, b: i32) -> i32 {
+    return a * b
+}
+
+pub fn factorial(var n: i32) -> i32 {
+    var result = 1
+
+    while n > 1 {
+        result = multiply(result, n)
+        n -= 1
+    }
+
+    return result
+}

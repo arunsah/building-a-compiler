@@ -11,6 +11,7 @@
 // output_bytes selects a listing, raw bytes, an object or an executable.
 
 #define _XOPEN_SOURCE 700
+#include <dirent.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
@@ -905,6 +906,123 @@ typedef struct {
     bool line_break_before;
 } ResumePoint;
 
+typedef struct {
+    char *path;
+    size_t module_id;
+} FolderMember;
+
+typedef struct {
+    FolderMember *items;
+    size_t count;
+    size_t capacity;
+} FolderMembers;
+
+static void free_members(FolderMembers *members) {
+    for (size_t i = 0; i < members->count; i++) {
+        free(members->items[i].path);
+    }
+    free(members->items);
+}
+
+static bool append_file(FolderMembers *members, char *path) {
+    if (members->count == members->capacity) {
+        if (members->capacity > SIZE_MAX / sizeof(FolderMember) / 2) {
+            fputs("too many folder members\n", stderr);
+            return false;
+        }
+        size_t capacity = members->capacity ? members->capacity * 2 : 4;
+        FolderMember *items = realloc(members->items, capacity * sizeof *items);
+        if (!items) {
+            perror("realloc");
+            return false;
+        }
+        members->items = items;
+        members->capacity = capacity;
+    }
+    members->items[members->count++] = (FolderMember){path, SIZE_MAX};
+    return true;
+}
+
+static bool consider_entry(FolderMembers *members, const char *folder,
+                           const char *name) {
+    size_t n = strlen(name);
+    if (n < 4 || strcmp(name + (n - 4), ".ava") != 0) return true;
+
+    size_t length = strlen(folder);
+    if (length > SIZE_MAX - n - 2) {
+        fputs("folder member path too long\n", stderr);
+        return false;
+    }
+    char *path = malloc(length + n + 2);
+    if (!path) {
+        perror("malloc");
+        return false;
+    }
+    memcpy(path, folder, length);
+    path[length] = '/';
+    memcpy(path + length + 1, name, n + 1);
+
+    struct stat info;
+    if (stat(path, &info) != 0) {
+        perror(path);
+        free(path);
+        return false;
+    }
+    if (!S_ISREG(info.st_mode)) {
+        free(path);
+        return true;
+    }
+    if (!append_file(members, path)) {
+        free(path);
+        return false;
+    }
+    return true;
+}
+
+static int compare_members(const void *a, const void *b) {
+    const FolderMember *left = a;
+    const FolderMember *right = b;
+    return strcmp(left->path, right->path);
+}
+
+static bool read_folder(const char *folder, FolderMembers *members) {
+    DIR *dir = opendir(folder);
+    if (!dir) {
+        perror(folder);
+        return false;
+    }
+
+    bool ok = true;
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) {
+            if (errno != 0) {
+                perror(folder);
+                ok = false;
+            }
+            break;
+        }
+        if (!consider_entry(members, folder, entry->d_name)) {
+            ok = false;
+            break;
+        }
+    }
+    if (closedir(dir) != 0) {
+        perror(folder);
+        ok = false;
+    }
+    if (ok && members->count > 1) {
+        qsort(members->items, members->count, sizeof(FolderMember), compare_members);
+    }
+    return ok;
+}
+
+typedef enum {
+    MODULE_FILE,
+    MODULE_FOLDER
+} ModuleKind;
+
 typedef enum {
     MODULE_VISITING,
     MODULE_COMPLETE
@@ -924,14 +1042,21 @@ typedef struct {
 } ModuleName;
 
 typedef struct {
+    ModuleKind kind;
+    char *canonical_path;
+    ModuleState state;
+
+    // File modules retain their source and parser position.
+    size_t source_id;
+    ResumePoint resume;
+
     Import *imports;
     size_t count;
     size_t capacity;
-    size_t source_id;
-    char *canonical_path;
-    ResumePoint resume;
-    ModuleState state;
-    size_t next_import;
+    size_t next_dependency;
+    FolderMembers members;
+
+    // Both file and folder modules provide a namespace.
     ModuleName *names;
     size_t name_count;
     size_t name_capacity;
@@ -960,6 +1085,7 @@ static void free_module(Module *module) {
     for (size_t i = 0; i < module->count; i++) {
         free(module->imports[i].members);
     }
+    free_members(&module->members);
     free(module->imports);
     free(module->names);
 }
@@ -1972,6 +2098,20 @@ static bool read_header(const Sources *sources, Module *module) {
 // command-line spelling for diagnostics. Imported sources borrow their path.
 static bool start_module(Compilation *compilation, ModuleIds *stack,
                          char *canonical_path, const char *root_path) {
+    struct stat info;
+    if (stat(canonical_path, &info) != 0) {
+        perror(canonical_path);
+        free(canonical_path);
+        return false;
+    }
+    bool folder = S_ISDIR(info.st_mode);
+    if (!S_ISREG(info.st_mode) && (!folder || root_path)) {
+        fprintf(stderr, "%s: expected %s\n", canonical_path,
+                root_path ? "a regular file" : "a regular file or directory");
+        free(canonical_path);
+        return false;
+    }
+
     Modules *modules = &compilation->modules;
     if (modules->count == modules->capacity) {
         if (modules->capacity > SIZE_MAX / sizeof(Module) / 2) {
@@ -1992,7 +2132,16 @@ static bool start_module(Compilation *compilation, ModuleIds *stack,
 
     size_t id = modules->count++;
     Module *module = &modules->items[id];
-    *module = (Module){.canonical_path = canonical_path, .state = MODULE_VISITING};
+    *module = (Module){
+        .kind = folder ? MODULE_FOLDER : MODULE_FILE,
+        .canonical_path = canonical_path,
+        .state = MODULE_VISITING,
+        .source_id = SIZE_MAX,
+    };
+    if (folder) {
+        return read_folder(canonical_path, &module->members)
+            && push_module_id(stack, id);
+    }
     const char *path = root_path ? root_path : canonical_path;
     return load_source(&compilation->sources, path, &module->source_id)
         && read_header(&compilation->sources, module)
@@ -2033,63 +2182,80 @@ static char *resolve_import(const Source *source, const char *parent, Token at) 
         fprintf(stderr, ": %s\n", strerror(error));
     }
     free(path);
-    if (!canonical) return NULL;
-
-    struct stat info;
-    if (stat(canonical, &info) != 0) {
-        perror(canonical);
-        free(canonical);
-        return NULL;
-    }
-    if (!S_ISREG(info.st_mode)) {
-        fprintf(stderr, "%s:%zu:%zu: expected a regular file: %s\n",
-                source->path, at.line, at.column, canonical);
-        free(canonical);
-        return NULL;
-    }
     return canonical;
 }
 
+static const char *module_path(const Compilation *compilation, size_t id) {
+    const Module *module = &compilation->modules.items[id];
+    if (module->kind == MODULE_FOLDER) return module->canonical_path;
+    return compilation->sources.items[module->source_id].path;
+}
+
 static void report_cycle(const Compilation *compilation, const ModuleIds *stack,
-                         Token at, size_t target) {
-    const Sources *sources = &compilation->sources;
-    fprintf(stderr, "%s:%zu:%zu: circular import\n",
-            sources->items[at.source_id].path, at.line, at.column);
+                         const Token *at, size_t target) {
+    if (at) {
+        fprintf(stderr, "%s:%zu:%zu: circular import\n",
+                compilation->sources.items[at->source_id].path, at->line, at->column);
+    } else {
+        fprintf(stderr, "%s: circular folder membership\n",
+                module_path(compilation, stack->items[stack->count - 1]));
+    }
     bool in_cycle = false;
     for (size_t i = 0; i < stack->count; i++) {
         size_t id = stack->items[i];
         if (id == target) in_cycle = true;
         if (!in_cycle) continue;
         const Module *module = &compilation->modules.items[id];
-        fprintf(stderr, "    %s imports\n", sources->items[module->source_id].path);
+        fprintf(stderr, "    %s %s\n", module_path(compilation, id),
+                module->kind == MODULE_FOLDER ? "contains" : "imports");
     }
-    const Module *first = &compilation->modules.items[target];
-    fprintf(stderr, "    %s\n", sources->items[first->source_id].path);
+    fprintf(stderr, "    %s\n", module_path(compilation, target));
 }
 
-static bool follow_import(Compilation *compilation, ModuleIds *stack,
-                          Module *parent, Import *edge) {
-    Modules *modules = &compilation->modules;
-    const Source *source = &compilation->sources.items[parent->source_id];
-    char *path = resolve_import(source, parent->canonical_path, edge->path);
-    if (!path) return false;
+// Both kinds of edge lead to a canonical path and a place to save the ID.
+// Only an explicit import has a source token.
+static bool follow_dependency(Compilation *compilation, ModuleIds *stack,
+                              Module *parent, size_t index) {
+    char *path;
+    size_t *destination;
+    const Token *at = NULL;
+    if (parent->kind == MODULE_FOLDER) {
+        FolderMember *member = &parent->members.items[index];
+        path = realpath(member->path, NULL);
+        if (!path) {
+            perror(member->path);
+            return false;
+        }
+        destination = &member->module_id;
+    } else {
+        Import *edge = &parent->imports[index];
+        at = &edge->path;
+        const Source *source = &compilation->sources.items[parent->source_id];
+        path = resolve_import(source, parent->canonical_path, *at);
+        if (!path) return false;
+        destination = &edge->target_module;
+    }
 
+    Modules *modules = &compilation->modules;
     for (size_t id = 0; id < modules->count; id++) {
         Module *target = &modules->items[id];
         if (!string_equals(path, target->canonical_path)) continue;
-
         free(path);
         if (target->state == MODULE_VISITING) {
-            report_cycle(compilation, stack, edge->path, id);
+            report_cycle(compilation, stack, at, id);
             return false;
         }
-        edge->target_module = id;
+        *destination = id;
         return true;
     }
 
-    // Record the edge before start_module can move either table.
-    edge->target_module = modules->count;
+    // Save the edge before start_module can move the module table.
+    *destination = modules->count;
     return start_module(compilation, stack, path, NULL);
+}
+
+static size_t dependency_count(const Module *module) {
+    return module->kind == MODULE_FOLDER ? module->members.count : module->count;
 }
 
 static bool discover_modules(Compilation *compilation, const char *root_path) {
@@ -2105,9 +2271,9 @@ static bool discover_modules(Compilation *compilation, const char *root_path) {
     while (ok && stack.count != 0) {
         size_t id = stack.items[stack.count - 1];
         Module *module = &modules->items[id];
-        if (module->next_import < module->count) {
-            Import *edge = &module->imports[module->next_import++];
-            ok = follow_import(compilation, &stack, module, edge);
+        if (module->next_dependency < dependency_count(module)) {
+            size_t index = module->next_dependency++;
+            ok = follow_dependency(compilation, &stack, module, index);
         } else {
             module->state = MODULE_COMPLETE;
             stack.count--;
@@ -2116,6 +2282,20 @@ static bool discover_modules(Compilation *compilation, const char *root_path) {
     }
     free(stack.items);
     return ok;
+}
+
+static void print_modules(const Compilation *compilation) {
+    const Modules *modules = &compilation->modules;
+    for (size_t id = 0; id < modules->count; id++) {
+        const Module *module = &modules->items[id];
+        bool folder = module->kind == MODULE_FOLDER;
+        printf("%zu  %s  %s\n", id, folder ? "folder" : "file",
+               module_path(compilation, id));
+        for (size_t j = 0; j < dependency_count(module); j++) {
+            if (folder) printf("    contains %zu\n", module->members.items[j].module_id);
+            else printf("    imports %zu\n", module->imports[j].target_module);
+        }
+    }
 }
 
 static bool parse_functions(Compilation *compilation, size_t module_id) {
@@ -3415,6 +3595,11 @@ static void name_error(const Sources *sources, Token at, const char *message, To
 static bool add_module_name(const Sources *sources, Module *module, ModuleName entry) {
     const ModuleName *previous = find_module_name(sources, module, entry.name);
     if (previous) {
+        // Several members can publish the same declaration under one name.
+        if (module->kind == MODULE_FOLDER &&
+            previous->kind == entry.kind && previous->target == entry.target) {
+            return true;
+        }
         name_error(sources, entry.site, "error: conflicting name", entry.name);
         name_location(sources, previous->site, "note: other binding is here\n");
         return false;
@@ -3512,6 +3697,21 @@ static bool bind_import(const Sources *sources, Module *module,
     return true;
 }
 
+static bool bind_folder_names(const Sources *sources, const Modules *modules,
+                              Module *folder) {
+    for (size_t i = 0; i < folder->members.count; i++) {
+        size_t id = folder->members.items[i].module_id;
+        const Module *member = &modules->items[id];
+
+        for (size_t j = 0; j < member->name_count; j++) {
+            ModuleName entry = member->names[j];
+            if (!entry.is_public) continue;
+            if (!add_module_name(sources, folder, entry)) return false;
+        }
+    }
+    return true;
+}
+
 static bool bind_module_names(Compilation *compilation) {
     const Sources *sources = &compilation->sources;
     Modules *modules = &compilation->modules;
@@ -3531,6 +3731,10 @@ static bool bind_module_names(Compilation *compilation) {
     // At this point in the traversal each dependency has its re-exports too.
     for (size_t i = 0; i < modules->order.count; i++) {
         Module *module = &modules->items[modules->order.items[i]];
+        if (module->kind == MODULE_FOLDER) {
+            if (!bind_folder_names(sources, modules, module)) return false;
+            continue;
+        }
         for (size_t j = 0; j < module->count; j++) {
             const Import *item = &module->imports[j];
             const Module *target = &modules->items[item->target_module];
@@ -8807,6 +9011,7 @@ static bool link_object(const Source *file, const char *output_path) {
 // object bypasses the source language entirely.
 
 typedef enum {
+    SHOW_MODULES,
     SHOW_SYNTAX,
     SHOW_AST,
     SHOW_SIGNATURES,
@@ -9078,6 +9283,7 @@ static int process_program(Compilation *compilation, ParsedAction action,
     // Keep function indices in discovery order. Export binding will use
     // the separate dependency-first completion order.
     for (size_t i = 0; i < modules->count; i++) {
+        if (modules->items[i].kind == MODULE_FOLDER) continue;
         if (!parse_functions(compilation, i)) return 1;
     }
 
@@ -9160,7 +9366,7 @@ static int usage(void) {
           "       ava emit {bin|obj} SOURCE_FILE OUTPUT_FILE\n"
           "       ava build SOURCE_FILE OUTPUT_FILE\n"
           "       ava link OBJECT_FILE OUTPUT_FILE\n"
-          "       ava show {source|tokens|syntax|ast|signatures|names|calls|typed|eval-ir|ir|mir|asm|bytes} SOURCE_FILE\n",
+          "       ava show {source|tokens|modules|syntax|ast|signatures|names|calls|typed|eval-ir|ir|mir|asm|bytes} SOURCE_FILE\n",
           stderr);
     return 1;
 }
@@ -9175,7 +9381,12 @@ static int process_source_file(const char *path, ParsedAction action,
     Compilation compilation = {0};
     int status = 1;
     if (discover_modules(&compilation, path)) {
-        status = process_program(&compilation, action, output_path);
+        if (action == SHOW_MODULES) {
+            print_modules(&compilation);
+            status = 0;
+        } else {
+            status = process_program(&compilation, action, output_path);
+        }
     }
     free_compilation(&compilation);
     return status;
@@ -9192,6 +9403,7 @@ static int show_file(const char *view, const char *path) {
     }
 
     static const ParsedView views[] = {
+        {"modules", SHOW_MODULES},
         {"syntax", SHOW_SYNTAX},
         {"ast",    SHOW_AST},
         {"signatures", SHOW_SIGNATURES},
