@@ -828,6 +828,11 @@ typedef struct {
 } Argument;
 
 typedef struct {
+    size_t parameter_index; // Destination in the callee.
+    size_t binding_index;   // Source in the caller.
+} ForwardedArgument;
+
+typedef struct {
     ExpressionKind kind;
     TypeKind type;
     uint64_t magnitude;
@@ -849,6 +854,8 @@ typedef struct {
     Argument *arguments;
     size_t argument_count;
     size_t ordinary_argument_count;
+    ForwardedArgument *forwarded;
+    size_t forwarded_count;
 } Expression;
 
 typedef struct {
@@ -862,6 +869,7 @@ typedef struct {
     Token keyword;
     TypeKind type;
     bool is_parameter;
+    bool is_contextual;
     bool is_mutable;
     bool inside_constant;
     size_t initialiser_index;
@@ -1199,6 +1207,7 @@ static void free_function(Function *function) {
             free(node->block.statements);
         } else if (node->kind == EXPR_CALL) {
             free(node->arguments);
+            free(node->forwarded);
         }
     }
 
@@ -2804,6 +2813,7 @@ static void bind_parameters(Function *function, ActiveBindings *active) {
             .name = parameter->name,
             .type = parameter->type_kind,
             .is_parameter = true,
+            .is_contextual = i >= function->ordinary_parameter_count,
             .is_mutable = parameter->is_mutable,
         };
         add_binding(&function->bindings, active, binding);
@@ -3420,6 +3430,28 @@ static bool supplied(const Expression *call, size_t count, size_t parameter_inde
     return false;
 }
 
+// Only providers in this function are eligible. Skip ordinary locals.
+static bool find_provider(const Function *caller, const ActiveBindings *active,
+                          Token name, size_t *index) {
+    const Sources *sources = &active->compilation->sources;
+    for (size_t i = active->count; i > 0; i--) {
+        size_t candidate = active->indices[i - 1];
+        const Binding *binding = &caller->bindings.items[candidate];
+        if (binding->is_contextual && same_spelling(sources, binding->name, name)) {
+            *index = candidate;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void note_context_parameter(const Sources *sources, const Parameter *parameter) {
+    Token name = parameter->name;
+    fprintf(stderr, "%s:%zu:%zu: note: contextual parameter requires '%s' here\n",
+            sources->items[name.source_id].path, name.line, name.column,
+            type_names[parameter->type_kind]);
+}
+
 static bool check_call(const Source *source, Function *caller,
                        ActiveBindings *active, Expression *call) {
     const Sources *sources = &active->compilation->sources;
@@ -3482,10 +3514,39 @@ static bool check_call(const Source *source, Function *caller,
 
     for (size_t i = 0; i < callee->parameter_count; i++) {
         const Parameter *parameter = &callee->parameters[i];
-        if (supplied(call, call->argument_count, i) || parameter->has_default) continue;
+        if (supplied(call, call->argument_count, i)) continue;
+        size_t index;
+        if (i >= callee->ordinary_parameter_count &&
+            find_provider(caller, active, parameter->name, &index)) {
+            const Binding *binding = &caller->bindings.items[index];
+            if (binding->type != parameter->type_kind) {
+                call_error(sources, call->token, "incompatible context for", parameter->name);
+                fprintf(stderr, "%s:%zu:%zu: note: provider has type '%s'\n",
+                        source->path, binding->name.line, binding->name.column,
+                        type_names[binding->type]);
+                note_context_parameter(sources, parameter);
+                return false;
+            }
+            // Allocate once, only for calls that actually forward a value.
+            if (!call->forwarded) {
+                size_t limit = callee->parameter_count - callee->ordinary_parameter_count;
+                call->forwarded = calloc(limit, sizeof *call->forwarded);
+                if (!call->forwarded) {
+                    perror("calloc");
+                    return false;
+                }
+            }
+            call->forwarded[call->forwarded_count++] = (ForwardedArgument){
+                .parameter_index = i, .binding_index = index
+            };
+            continue;
+        }
+        if (parameter->has_default) continue;
         const char *message = i < callee->ordinary_parameter_count
                             ? "missing argument for" : "missing contextual argument for";
-        return call_error(sources, call->token, message, parameter->name);
+        call_error(sources, call->token, message, parameter->name);
+        if (i >= callee->ordinary_parameter_count) note_context_parameter(sources, parameter);
+        return false;
     }
     return true;
 }
@@ -4419,6 +4480,14 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
             if (printer->typed) printf(" [parameter %zu]", argument->parameter_index);
             putchar('\n');
             print_expression(printer, argument->value_index, depth + 2);
+        }
+        if (printer->typed) {
+            for (size_t i = 0; i < node->forwarded_count; i++) {
+                ForwardedArgument pair = node->forwarded[i];
+                print_indent(depth + 1);
+                printf("forward [binding %zu] -> [parameter %zu]\n",
+                       pair.binding_index, pair.parameter_index);
+            }
         }
         break;
     case EXPR_IF:
@@ -5828,6 +5897,30 @@ static bool lower_logical(Lowering *lowering, const Expression *node, size_t *re
     return start_block(lowering, TYPE_BOOL, result);
 }
 
+static bool lower_binding_read(Lowering *lowering, size_t index, Token at, size_t *result) {
+    const Binding *binding = &lowering->function->bindings.items[index];
+    IrInstruction instruction = {.type = binding->type, .token = at};
+    size_t location = lowering->locations[index];
+    if (location == SIZE_MAX && lowering->constants &&
+        lowering->constants[index].type != TYPE_UNKNOWN) {
+        instruction.opcode = IR_CONST;
+        instruction.literal = lowering->constants[index].bits;
+        return emit_result(lowering->program, instruction, result);
+    }
+    if (location == SIZE_MAX) {
+        // Only an executed read requires the value.
+        instruction.opcode = IR_UNAVAILABLE;
+        return emit_result(lowering->program, instruction, result);
+    }
+    if (!binding->is_mutable) {
+        *result = location;
+        return true;
+    }
+    instruction.opcode = IR_LOAD;
+    instruction.slot = location;
+    return emit_result(lowering->program, instruction, result);
+}
+
 static bool lower_call(Lowering *lowering, const Expression *node, size_t *result) {
     IrFunction *caller = lowering->program;
     // A later const cannot force an earlier ordinary let call.
@@ -5864,8 +5957,24 @@ static bool lower_call(Lowering *lowering, const Expression *node, size_t *resul
         call.arguments[argument->parameter_index] = value;
     }
 
+    // The checker recorded pairs in parameter order. Read after all written arguments.
+    for (size_t i = 0; i < node->forwarded_count; i++) {
+        ForwardedArgument pair = node->forwarded[i];
+        if (!lower_binding_read(lowering, pair.binding_index, node->token,
+                                &call.arguments[pair.parameter_index])) {
+            free(call.arguments);
+            return false;
+        }
+    }
+
+    size_t next_forward = 0;
     for (size_t i = 0; i < callee->parameter_count; i++) {
         if (supplied(node, node->argument_count, i)) continue;
+        if (next_forward < node->forwarded_count &&
+            node->forwarded[next_forward].parameter_index == i) {
+            next_forward++;
+            continue;
+        }
         IrInstruction request = {
             .opcode = IR_DEFAULT,
             .function_index = node->function_index,
@@ -5904,26 +6013,7 @@ static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
     }
 
     if (node->kind == EXPR_LEAF && node->token.kind == TOKEN_IDENTIFIER) {
-        const Binding *binding = &lowering->function->bindings.items[node->binding_index];
-        size_t location = lowering->locations[node->binding_index];
-        if (location == SIZE_MAX && lowering->constants &&
-            lowering->constants[node->binding_index].type != TYPE_UNKNOWN) {
-            instruction.opcode = IR_CONST;
-            instruction.literal = lowering->constants[node->binding_index].bits;
-            return emit_result(lowering->program, instruction, result);
-        }
-        if (location == SIZE_MAX) {
-            // Only an executed read requires the value.
-            instruction.opcode = IR_UNAVAILABLE;
-            return emit_result(lowering->program, instruction, result);
-        }
-        if (!binding->is_mutable) {
-            *result = location;
-            return true;
-        }
-        instruction.opcode = IR_LOAD;
-        instruction.slot = location;
-        return emit_result(lowering->program, instruction, result);
+        return lower_binding_read(lowering, node->binding_index, node->token, result);
     }
 
     if (node->kind == EXPR_LEAF && node->token.kind == TOKEN_INTEGER) {

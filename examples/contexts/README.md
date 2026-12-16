@@ -19,6 +19,16 @@ From Lesson 14 onward, write `scale: i32` to declare a parameter and `scale = 8`
 | [contextual/reordered](contextual/reordered.ava) | 42 | Split the same values between two lists. |
 | [contextual/order](contextual/order.ava) | 213 | Observe the evaluation order by incrementing a counter. |
 
+## Forwarding and defaults
+
+| Client | Result | What to compare |
+|---|---:|---|
+| [contextual/forward](contextual/forward.ava) | 42 | Middle forwards scale to leaf. Leaf supplies its own default bias. |
+| [contextual/defaults](contextual/defaults.ava) | 44 | Middle forwards its default bias of 2 to leaf. |
+| [contextual/imported-default](contextual/imported-default.ava) | 44 | The default uses the private helper in [adjustment.ava](contextual/adjustment.ava). |
+
+Run `./ava show typed examples/contexts/contextual/defaults.ava` to see which bindings supply the call to leaf. Compare `show eval-ir` with `show ir` to see how the compiler replaces the request for the default of middle with a constant.
+
 ## Which order matters?
 
 Compare the two signatures and then the runtime instructions. The signatures differ. Both calls use the same five physical slots.

@@ -1,0 +1,5 @@
+fn default_bias() -> i32 { return 2 }
+
+pub fn adjust(x: i32 = 6) -> i32 with (scale: i32, bias: i32 = default_bias()) {
+    return x * scale + bias
+}

@@ -1,0 +1,9 @@
+import "./math.ava"
+
+fn middle(x: i32) -> i32 with (scale: i32) {
+    return math.leaf(x)
+}
+
+fn main() -> i32 {
+    return middle(6) with (scale = 7)
+}

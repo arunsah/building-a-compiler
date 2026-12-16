@@ -1,0 +1,8 @@
+import "./adjustment.ava"
+
+// This function cannot change a default declared in another module.
+fn default_bias() -> i32 { return 100 }
+
+fn main() -> i32 {
+    return adjustment.adjust() with (scale = 7)
+}
