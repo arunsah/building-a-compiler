@@ -791,6 +791,7 @@ typedef enum {
 
 typedef struct {
     StatementKind kind;
+    bool is_contextual;
     Token keyword;
     Token name;
     bool has_type;
@@ -806,6 +807,7 @@ typedef struct {
 typedef struct {
     Statement *statements;
     size_t count;
+    size_t provider_count;
     size_t capacity;
 } Block;
 
@@ -1549,7 +1551,23 @@ static bool parse_call(Parser *parser, size_t callee, size_t *index) {
     return ok;
 }
 
+static bool parse_provider_block(Parser *parser, size_t *index);
+
+static bool starts_provider(TokenKind kind) {
+    return kind == TOKEN_LET || kind == TOKEN_VAR || kind == TOKEN_CONST;
+}
+
 static bool parse_primary(Parser *parser, size_t *index, const char *expected) {
+    // Keep with(6) available as an ordinary function call.
+    if (!parser->in_condition && at_with(parser)) {
+        Lexer lookahead = parser->lexer;
+        Token next;
+        if (!next_token(&lookahead, &next)) return false;
+        if (next.kind == TOKEN_LEFT_PAREN) {
+            if (!next_token(&lookahead, &next)) return false;
+            if (starts_provider(next.kind)) return parse_provider_block(parser, index);
+        }
+    }
     Token token = parser->current;
     if (parser->in_condition && token.kind == TOKEN_DOT) {
         Token key;
@@ -1796,6 +1814,43 @@ static bool parse_declaration(Parser *parser, Statement *statement) {
                             "expected an initial value after '='");
 }
 
+// Store the providers and body in one block, in declaration order.
+static bool parse_providers(Parser *parser, Block *block) {
+    if (!advance_token(parser) ||
+        !expect_token(parser, TOKEN_LEFT_PAREN, "expected '(' after 'with'")) return false;
+
+    for (;;) {
+        if (!starts_provider(parser->current.kind)) {
+            Token at = parser->current;
+            fprintf(stderr, "%s:%zu:%zu: expected 'let', 'var' or 'const' for a provider\n",
+                    parser->lexer.source->path, at.line, at.column);
+            return false;
+        }
+        Statement provider = {.is_contextual = true};
+        if (!parse_declaration(parser, &provider) || !append_statement(block, provider)) {
+            return false;
+        }
+        block->provider_count++;
+        if (parser->current.kind != TOKEN_COMMA) break;
+        if (!advance_token(parser)) return false;
+        if (parser->current.kind == TOKEN_RIGHT_PAREN) break;
+    }
+    return expect_token(parser, TOKEN_RIGHT_PAREN, "expected ')' after providers");
+}
+
+static bool parse_provider_block(Parser *parser, size_t *index) {
+    Expression node = {.kind = EXPR_BLOCK, .token = parser->current};
+    bool saved = parser->ignore_line_breaks;
+    parser->ignore_line_breaks = true;
+    bool ok = parse_providers(parser, &node.block);
+    parser->ignore_line_breaks = false;
+    if (ok) ok = parse_block(parser, &node.block);
+    parser->ignore_line_breaks = saved;
+    if (ok) ok = append_expression(parser->expressions, node, index);
+    if (!ok) free(node.block.statements);
+    return ok;
+}
+
 static bool is_assignment_operator(TokenKind kind) {
     switch (kind) {
     case TOKEN_ASSIGN:
@@ -1952,7 +2007,8 @@ static bool parse_statement(Parser *parser, Statement *statement) {
 
 static bool parse_block(Parser *parser, Block *block) {
     if (!expect_token(parser, TOKEN_LEFT_BRACE,
-                      "expected '{' before function body")) {
+                      block->provider_count ? "expected '{' after providers"
+                                            : "expected '{' before function body")) {
         return false;
     }
 
@@ -2797,6 +2853,7 @@ static void record_binding(Bindings *bindings, ActiveBindings *active,
     Binding binding = {
         .name = statement->name,
         .keyword = statement->keyword,
+        .is_contextual = statement->is_contextual,
         .type = type,
         .is_mutable = statement->keyword.kind == TOKEN_VAR,
         .inside_constant = in_required_initialiser(active),
@@ -4408,7 +4465,7 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
         spelling = NULL;
         break;
     case EXPR_BLOCK:
-        label = "block";
+        label = node->block.provider_count ? "with block" : "block";
         spelling = NULL;
         break;
     case EXPR_UNARY:
@@ -4552,6 +4609,7 @@ static void print_statement(const TreePrinter *printer, const Statement *stateme
         break;
     case STMT_DECLARATION:
         print_indent(depth);
+        if (statement->is_contextual) fputs("provider ", stdout);
         print_spelling(source, statement->keyword);
         putchar(' ');
         print_spelling(source, statement->name);
@@ -5960,7 +6018,9 @@ static bool lower_call(Lowering *lowering, const Expression *node, size_t *resul
     // The checker recorded pairs in parameter order. Read after all written arguments.
     for (size_t i = 0; i < node->forwarded_count; i++) {
         ForwardedArgument pair = node->forwarded[i];
-        if (!lower_binding_read(lowering, pair.binding_index, node->token,
+        // An implicit read has no written identifier at the call site.
+        Token provider = lowering->function->bindings.items[pair.binding_index].name;
+        if (!lower_binding_read(lowering, pair.binding_index, provider,
                                 &call.arguments[pair.parameter_index])) {
             free(call.arguments);
             return false;

@@ -41,3 +41,30 @@ Compare the two signatures and then the runtime instructions. The signatures dif
 ```
 
 In the counter example, the first expression supplies the second parameter. The next supplies the first parameter. The contextual expression is evaluated last. The digits in 213 reveal the value received by each parameter.
+
+## Lexical providers
+
+A declaration in a `with` block creates a local binding that can also supply an omitted contextual argument. Run `./ava show typed examples/contexts/contextual/shadow.ava` to see how the same spelling can refer to two different bindings in one call.
+
+| Client | Result | What to compare |
+|---|---:|---|
+| [providers](contextual/providers.ava) | 50 | Each initialiser can read the preceding declarations. |
+| [total](contextual/total.ava) | 64 | Compare [the explicit version](total.ava) with forwarding through two functions. |
+| [nested](contextual/nested.ava) | 65 | The outer scale becomes visible again after each inner block. |
+| [shadow](contextual/shadow.ava) | 21 | The ordinary argument reads 3 and the forwarded scale supplies 7. |
+| [mutable](contextual/mutable.ava) | 42 | An ordinary argument updates scale before the forwarded read. |
+| [order-bias](contextual/order-bias.ava) | 43 | A written contextual argument also runs before forwarding. |
+| [copy](contextual/copy.ava) | 78 | A mutable parameter changes only its own integer copy. |
+| [loop](contextual/loop.ava) | 15 | Three entries initialise the provider for six calls. |
+| [early](contextual/early.ava) | 17 | An early return skips forwarding and the call. |
+
+## Compile-time evaluation
+
+Use `./ava show ir examples/contexts/contextual/const-provider.ava` and repeat with `const-call.ava`. Both programs return 45. Which call survives in the first program?
+
+| Client | Result | What to compare |
+|---|---:|---|
+| [const-provider](contextual/const-provider.ava) | 45 | The compiler evaluates square and passes 9 to calculate at runtime. |
+| [const-call](contextual/const-call.ava) | 45 | The compiler evaluates both calls. |
+| [const-storage](contextual/const-storage.ava) | 42 | A nested calculation reads storage created during compile-time evaluation. |
+| [skipped-provider](contextual/skipped-provider.ava) | 42 | Change false to true to see why the runtime provider is unavailable. |

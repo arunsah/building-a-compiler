@@ -1,0 +1,13 @@
+fn calculate(x: i32) -> i32 with (scale: i32, bias: i32 = 0) {
+    return x * scale + bias
+}
+
+fn square(x: i32) -> i32 {
+    return x * x
+}
+
+fn main() -> i32 {
+    return with (const scale = square(3)) {
+        calculate(5)
+    }
+}

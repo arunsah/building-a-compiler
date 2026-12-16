@@ -1,0 +1,12 @@
+fn calculate(x: i32) -> i32 with (scale: i32, bias: i32 = 0) {
+    return x * scale + bias
+}
+
+fn main() -> i32 {
+    const result = with (var scale = 2) {
+        scale += 5
+        const product = calculate(6)
+        product
+    }
+    return result
+}

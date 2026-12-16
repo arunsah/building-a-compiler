@@ -1,0 +1,13 @@
+fn calculate(x: i32) -> i32 with (scale: i32, bias: i32 = 0) {
+    return x * scale + bias
+}
+
+fn main() -> i32 {
+    return with (let scale = 7) {
+        // A nested scope lets the ordinary local reuse the name.
+        {
+            let scale = 3
+            calculate(scale)
+        }
+    }
+}

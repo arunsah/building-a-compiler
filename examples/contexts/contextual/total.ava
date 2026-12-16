@@ -1,0 +1,19 @@
+import "./math.ava"
+
+fn pair(first: i32, second: i32) -> i32 with (scale: i32, bias: i32) {
+    let a = math.leaf(first)
+    let b = math.leaf(second)
+    return a + b
+}
+
+fn total() -> i32 with (scale: i32, bias: i32) {
+    let first = pair(9, 11)
+    let second = pair(4, 6)
+    return first + second
+}
+
+fn main() -> i32 {
+    return with (let scale = 2, let bias = 1) {
+        total()
+    }
+}

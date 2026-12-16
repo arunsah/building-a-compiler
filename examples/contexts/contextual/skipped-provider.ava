@@ -1,0 +1,10 @@
+fn calculate(x: i32) -> i32 with (scale: i32, bias: i32 = 0) {
+    return x * scale + bias
+}
+
+fn main() -> i32 {
+    return with (var scale = 7) {
+        const result = if false { calculate(6) } else { 42 }
+        result
+    }
+}

@@ -1,0 +1,19 @@
+fn calculate(x: i32) -> i32 with (scale: i32, bias: i32 = 0) {
+    return x * scale + bias
+}
+
+fn main() -> i32 {
+    var entries = 0
+    var total = 0
+    while entries < 3 {
+        with (var scale = {
+            entries += 1
+            entries
+        }) {
+            total += calculate(1)
+            scale += 1
+            total += calculate(1)
+        }
+    }
+    return total
+}

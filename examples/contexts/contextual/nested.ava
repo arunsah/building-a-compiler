@@ -1,0 +1,17 @@
+fn calculate(x: i32) -> i32 with (scale: i32, bias: i32 = 0) {
+    return x * scale + bias
+}
+
+fn main() -> i32 {
+    return with (let scale = 2) {
+        let a = calculate(5)
+        let b = with (let scale = 3) {
+            calculate(5)
+        }
+        let c = with (let scale = 6) {
+            calculate(5)
+        }
+        let d = calculate(5)
+        a + b + c + d
+    }
+}

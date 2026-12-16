@@ -1,0 +1,16 @@
+fn calculate(x: i32) -> i32 with (scale: i32, bias: i32 = 0) {
+    return x * scale + bias
+}
+
+fn middle(x: i32) -> i32 with (var scale: i32) {
+    scale += 1
+    return calculate(x)
+}
+
+fn main() -> i32 {
+    return with (let scale = 6) {
+        let a = middle(6)
+        let b = calculate(6)
+        a + b
+    }
+}
