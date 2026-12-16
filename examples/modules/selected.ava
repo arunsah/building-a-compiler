@@ -2,5 +2,5 @@ import "./math.ava" {affine as apply,}
 
 // Only the local name apply enters this scope.
 fn main() -> i32 {
-    return apply(19, offset: 4)
+    return apply(19, offset = 4)
 }

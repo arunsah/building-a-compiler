@@ -76,3 +76,7 @@ Both calls to `square` reach the same function. In the last listing, look for th
 ## Finding libraries
 
 The [library examples](libraries/README.md) compare local paths with named roots, show how to override the bundled library directory and follow a re-export through `std.math.square`. Two programs require `--library` arguments shown in the guide.
+
+## Contextual parameters
+
+The [context examples](contexts/README.md) compare ordinary and contextual calls, defaults, argument order and the resulting machine code. Start with [two named settings](contexts/contextual/explicit.ava) and try [the counter experiment](contexts/contextual/order.ava).

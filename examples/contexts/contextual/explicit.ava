@@ -1,0 +1,5 @@
+import "./math.ava"
+
+fn main() -> i32 {
+    return math.leaf(5) with (bias = 2, scale = 8)
+}

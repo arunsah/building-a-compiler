@@ -1,0 +1,12 @@
+import "./math.ava"
+
+fn middle(x: i32, scale: i32, bias: i32 = 1) -> i32 {
+    return math.leaf(x, scale)
+}
+
+fn main() -> i32 {
+    let a = middle(5, 2)
+    let b = middle(5, 3, 4)
+    let c = middle(5, 2, 2)
+    return a + b + c
+}

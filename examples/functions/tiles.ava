@@ -1,7 +1,7 @@
 fn main() -> i32 {
     // Try let here and compare the functions in show ir.
     const side = tile_side()
-    return tiles(extra_rows: 1, side: side)
+    return tiles(extra_rows = 1, side = side)
 }
 
 fn tile_side(scale: i32 = 2 + 3) -> i32 {

@@ -848,6 +848,7 @@ typedef struct {
     size_t function_index; // Direct call target established by the checker.
     Argument *arguments;
     size_t argument_count;
+    size_t ordinary_argument_count;
 } Expression;
 
 typedef struct {
@@ -887,6 +888,7 @@ typedef struct {
     Parameter *parameters;
     size_t parameter_count;
     size_t parameter_capacity;
+    size_t ordinary_parameter_count;
     Token return_type;
     TypeKind result_kind;
     Block body;
@@ -1451,10 +1453,15 @@ static bool parse_argument(Parser *parser, Argument *argument) {
         if (!next_token(&lookahead, &next)) return false;
 
         if (next.kind == TOKEN_COLON) {
+            fprintf(stderr, "%s:%zu:%zu: use '=' instead of ':' after an argument name\n",
+                    parser->lexer.source->path, next.line, next.column);
+            return false;
+        }
+        if (next.kind == TOKEN_ASSIGN) {
             argument->named = true;
             argument->label = parser->current;
             if (!advance_token(parser) ||
-                !expect_token(parser, TOKEN_COLON, "expected ':' after argument name")) {
+                !expect_token(parser, TOKEN_ASSIGN, "expected '=' after argument name")) {
                 return false;
             }
         }
@@ -1464,22 +1471,27 @@ static bool parse_argument(Parser *parser, Argument *argument) {
                             "expected an argument expression");
 }
 
-static bool parse_arguments(Parser *parser, Expression *call) {
-    // Consume the opening parenthesis left by parse_postfix.
-    if (!advance_token(parser)) return false;
+static bool at_with(const Parser *parser) {
+    return parser->current.kind == TOKEN_IDENTIFIER &&
+           spelling_equals(parser->lexer.source, &parser->current, "with");
+}
 
-    size_t capacity = 0;
+static bool parse_arguments(Parser *parser, Expression *call, size_t *capacity) {
+    if (!expect_token(parser, TOKEN_LEFT_PAREN, "expected '(' before arguments")) {
+        return false;
+    }
+
     while (parser->current.kind != TOKEN_RIGHT_PAREN) {
         Argument argument = {0};
         if (!parse_argument(parser, &argument)) return false;
 
-        if (call->argument_count == capacity) {
-            if (capacity > SIZE_MAX / sizeof(Argument) / 2) {
+        if (call->argument_count == *capacity) {
+            if (*capacity > SIZE_MAX / sizeof(Argument) / 2) {
                 fputs("too many arguments\n", stderr);
                 return false;
             }
-            capacity = capacity == 0 ? 8 : capacity * 2;
-            Argument *items = realloc(call->arguments, capacity * sizeof(Argument));
+            *capacity = *capacity == 0 ? 8 : *capacity * 2;
+            Argument *items = realloc(call->arguments, *capacity * sizeof(Argument));
             if (!items) {
                 perror("realloc");
                 return false;
@@ -1505,8 +1517,23 @@ static bool parse_call(Parser *parser, size_t callee, size_t *index) {
     };
     bool saved = parser->ignore_line_breaks;
     parser->ignore_line_breaks = true;
-    bool ok = parse_arguments(parser, &call);
+    size_t capacity = 0;
+    bool ok = parse_arguments(parser, &call, &capacity);
     parser->ignore_line_breaks = saved;
+    call.ordinary_argument_count = call.argument_count;
+
+    // A completed call may end the statement before a new with block.
+    if (ok && !parser->in_condition && !at_expression_boundary(parser) && at_with(parser)) {
+        Token token = parser->current;
+        parser->ignore_line_breaks = true;
+        ok = advance_token(parser) && parse_arguments(parser, &call, &capacity);
+        parser->ignore_line_breaks = saved;
+        if (ok && call.argument_count == call.ordinary_argument_count) {
+            fprintf(stderr, "%s:%zu:%zu: expected at least one contextual argument\n",
+                    parser->lexer.source->path, token.line, token.column);
+            ok = false;
+        }
+    }
 
     if (ok) ok = append_expression(parser->expressions, call, index);
     if (!ok) free(call.arguments);
@@ -2006,7 +2033,7 @@ static bool parse_parameter(Parser *parser, Function *function) {
 }
 
 static bool parse_parameters(Parser *parser, Function *function) {
-    if (!expect_token(parser, TOKEN_LEFT_PAREN, "expected '(' after function name")) {
+    if (!expect_token(parser, TOKEN_LEFT_PAREN, "expected '(' before parameters")) {
         return false;
     }
 
@@ -2021,6 +2048,20 @@ static bool parse_parameters(Parser *parser, Function *function) {
 
     parser->ignore_line_breaks = saved;
     return expect_token(parser, TOKEN_RIGHT_PAREN, "expected ',' or ')' after parameter");
+}
+
+static bool parse_context_parameters(Parser *parser, Function *function) {
+    function->ordinary_parameter_count = function->parameter_count;
+    if (!at_with(parser)) return true;
+
+    Token token = parser->current;
+    if (!advance_token(parser) || !parse_parameters(parser, function)) return false;
+    if (function->parameter_count == function->ordinary_parameter_count) {
+        fprintf(stderr, "%s:%zu:%zu: expected at least one contextual parameter\n",
+                parser->lexer.source->path, token.line, token.column);
+        return false;
+    }
+    return true;
 }
 
 static bool parse_members(Parser *parser, Import *item) {
@@ -2151,6 +2192,7 @@ static bool parse_function(Parser *parser, Function *function) {
         && parse_parameters(parser, function)
         && expect_token(parser, TOKEN_ARROW, "expected '->' before return type")
         && take_token(parser, TOKEN_IDENTIFIER, "expected a return type", &function->return_type)
+        && parse_context_parameters(parser, function)
         && parse_block(parser, &function->body);
 }
 
@@ -3383,29 +3425,48 @@ static bool check_call(const Source *source, Function *caller,
     const Sources *sources = &active->compilation->sources;
     if (!resolve_function(caller, active, call)) return false;
     const Function *callee = &active->compilation->program.functions[call->function_index];
+
+    // Search only the parameter range belonging to the current list.
+    size_t first = 0;
+    size_t end = callee->ordinary_parameter_count;
+    size_t next = first;
     bool saw_named = false;
 
-    // Keep arguments in source order. Record where each result will go.
     for (size_t i = 0; i < call->argument_count; i++) {
+        bool contextual = i >= call->ordinary_argument_count;
+        if (i == call->ordinary_argument_count) {
+            first = callee->ordinary_parameter_count;
+            end = callee->parameter_count;
+            next = first;
+            saw_named = false;
+        }
+
         Argument *argument = &call->arguments[i];
         Token at = caller->expressions.nodes[argument->value_index].token;
-        size_t slot = i;
+        size_t slot;
         if (argument->named) {
             saw_named = true;
             at = argument->label;
-            slot = 0;
-            while (slot < callee->parameter_count &&
-                   !same_spelling(sources, at, callee->parameters[slot].name)) {
+            slot = first;
+            while (slot < end && !same_spelling(sources, at, callee->parameters[slot].name)) {
                 slot++;
             }
-            if (slot == callee->parameter_count) {
-                return call_error(sources, at, "unknown parameter", at);
+            if (slot == end) {
+                const char *message = contextual ? "unknown contextual parameter"
+                                                 : "unknown parameter";
+                return call_error(sources, at, message, at);
             }
-        } else if (saw_named) {
-            return call_error(sources, at, "positional argument after named argument in call to",
-                              call->token);
-        } else if (slot >= callee->parameter_count) {
-            return call_error(sources, at, "too many arguments for", call->token);
+        } else {
+            if (saw_named) {
+                return call_error(sources, at, "positional argument after named argument in call to",
+                                  call->token);
+            }
+            if (next == end) {
+                const char *message = contextual ? "too many contextual arguments for"
+                                                 : "too many arguments for";
+                return call_error(sources, at, message, call->token);
+            }
+            slot = next++;
         }
 
         const Parameter *parameter = &callee->parameters[slot];
@@ -3421,9 +3482,10 @@ static bool check_call(const Source *source, Function *caller,
 
     for (size_t i = 0; i < callee->parameter_count; i++) {
         const Parameter *parameter = &callee->parameters[i];
-        if (!parameter->has_default && !supplied(call, call->argument_count, i)) {
-            return call_error(sources, call->token, "missing argument for", parameter->name);
-        }
+        if (supplied(call, call->argument_count, i) || parameter->has_default) continue;
+        const char *message = i < callee->ordinary_parameter_count
+                            ? "missing argument for" : "missing contextual argument for";
+        return call_error(sources, call->token, message, parameter->name);
     }
     return true;
 }
@@ -3857,6 +3919,7 @@ static bool check_signature(const Source *source, Function *function) {
             return false;
         }
 
+        if (i == function->ordinary_parameter_count) saw_default = false;
         if (parameter->has_default) {
             saw_default = true;
         } else if (saw_default) {
@@ -4212,6 +4275,20 @@ static void print_module_names(const Compilation *compilation) {
     }
 }
 
+static void print_parameters(const Source *source, const Function *function,
+                             size_t first, size_t end) {
+    putchar('(');
+    for (size_t j = first; j < end; j++) {
+        const Parameter *parameter = &function->parameters[j];
+        if (j != first) fputs(", ", stdout);
+        if (parameter->is_mutable) fputs("var ", stdout);
+        print_spelling(source, parameter->name);
+        printf(": %s", type_names[parameter->type_kind]);
+        if (parameter->has_default) fputs(" = ...", stdout);
+    }
+    putchar(')');
+}
+
 static void print_signatures(const Compilation *compilation) {
     const Program *program = &compilation->program;
     for (size_t i = 0; i < program->count; i++) {
@@ -4224,16 +4301,14 @@ static void print_signatures(const Compilation *compilation) {
         if (function->is_public) fputs("pub ", stdout);
         fputs("fn ", stdout);
         print_spelling(source, function->name);
-        putchar('(');
-        for (size_t j = 0; j < function->parameter_count; j++) {
-            const Parameter *parameter = &function->parameters[j];
-            if (j != 0) fputs(", ", stdout);
-            if (parameter->is_mutable) fputs("var ", stdout);
-            print_spelling(source, parameter->name);
-            printf(": %s", type_names[parameter->type_kind]);
-            if (parameter->has_default) fputs(" = ...", stdout);
+        size_t split = function->ordinary_parameter_count;
+        print_parameters(source, function, 0, split);
+        printf(" -> %s", type_names[function->result_kind]);
+        if (split < function->parameter_count) {
+            fputs(" with ", stdout);
+            print_parameters(source, function, split, function->parameter_count);
         }
-        printf(") -> %s\n", type_names[function->result_kind]);
+        putchar('\n');
     }
 }
 
@@ -4335,6 +4410,7 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
         for (size_t i = 0; i < node->argument_count; i++) {
             const Argument *argument = &node->arguments[i];
             print_indent(depth + 1);
+            if (i >= node->ordinary_argument_count) fputs("contextual ", stdout);
             fputs("argument", stdout);
             if (argument->named) {
                 putchar(' ');
@@ -4549,6 +4625,9 @@ static void print_function(const Source *source, const Function *function,
     for (size_t i = 0; i < function->parameter_count; i++) {
         const Parameter *parameter = &function->parameters[i];
         const char *label = parameter->is_mutable ? "var parameter" : "parameter";
+        if (i >= function->ordinary_parameter_count) {
+            label = parameter->is_mutable ? "contextual var parameter" : "contextual parameter";
+        }
         print_named_token(source, 1, label, parameter->name);
         print_named_token(source, 2, "type", parameter->type);
         if (parameter->has_default) {

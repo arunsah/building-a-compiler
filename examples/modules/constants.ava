@@ -2,7 +2,7 @@ import "./math.ava" as m
 import "./api.ava" {transform}
 
 fn main() -> i32 {
-    const first = m.affine(19, offset: 4)
-    const second = transform(19, offset: 4)
+    const first = m.affine(19, offset = 4)
+    const second = transform(19, offset = 4)
     return if first == second { second } else { 1 }
 }

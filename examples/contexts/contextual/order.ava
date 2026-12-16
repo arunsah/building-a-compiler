@@ -1,0 +1,12 @@
+fn digits(first: i32, second: i32) -> i32 with (third: i32) {
+    return first * 100 + second * 10 + third
+}
+
+fn main() -> i32 {
+    var n = 0
+    // The second parameter gets the first value we compute.
+    return digits(
+        second = { n += 1; n },
+        first = { n += 1; n },
+    ) with (third = { n += 1; n })
+}

@@ -4,5 +4,5 @@ import "./math.ava" *
 fn scale() -> i32 { 4 }
 
 fn main() -> i32 {
-    return affine(19, offset: scale())
+    return affine(19, offset = scale())
 }

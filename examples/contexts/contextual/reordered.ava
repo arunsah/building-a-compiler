@@ -1,0 +1,8 @@
+fn transform(x: i32, y: i32 = 1) -> i32
+with (scale: i32, bias: i32 = 0, offset: i32 = 0) {
+    return (x + y) * scale + bias + offset
+}
+
+fn main() -> i32 {
+    return transform(y = 3, x = 2) with (7, offset = 5, bias = 2)
+}

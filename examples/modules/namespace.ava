@@ -2,5 +2,5 @@ import "./math.ava"
 
 // The filename supplies the namespace. Only public names are visible.
 fn main() -> i32 {
-    return math.affine(19, offset: 4)
+    return math.affine(19, offset = 4)
 }

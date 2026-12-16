@@ -2,5 +2,5 @@ import "./facade.ava"
 
 // Each step across a module boundary requires a public name.
 fn main() -> i32 {
-    return facade.numbers.affine(19, offset: 4)
+    return facade.numbers.affine(19, offset = 4)
 }

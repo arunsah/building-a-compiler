@@ -2,6 +2,6 @@ import "./math.ava" as m
 
 fn main() -> i32 {
     // The initializer sees the namespace. The next line sees an integer.
-    let m = m.affine(19, offset: 4)
+    let m = m.affine(19, offset = 4)
     return m
 }

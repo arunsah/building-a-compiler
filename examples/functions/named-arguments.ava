@@ -4,5 +4,5 @@ fn affine(value: i32, scale: i32 = 2, offset: i32 = 0) -> i32 {
 
 fn main() -> i32 {
     // Labels select the parameters. Omitting scale supplies its default of 2.
-    return affine(offset: 4, value: 19)
+    return affine(offset = 4, value = 19)
 }

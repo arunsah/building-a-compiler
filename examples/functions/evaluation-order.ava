@@ -7,7 +7,7 @@ fn main() -> i32 {
     // Expressions run in source order. The first block yields 2, the next 6.
     // Labels then arrange the call as subtract(6, 2).
     return subtract(
-        right: { x += 1; x },
-        left: { x *= 3; x },
+        right = { x += 1; x },
+        left = { x *= 3; x },
     )
 }
