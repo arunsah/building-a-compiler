@@ -68,3 +68,13 @@ Use `./ava show ir examples/contexts/contextual/const-provider.ava` and repeat w
 | [const-call](contextual/const-call.ava) | 45 | The compiler evaluates both calls. |
 | [const-storage](contextual/const-storage.ava) | 42 | A nested calculation reads storage created during compile-time evaluation. |
 | [skipped-provider](contextual/skipped-provider.ava) | 42 | Change false to true to see why the runtime provider is unavailable. |
+
+## Scope, stack arguments and the final comparison
+
+| Client | Result | What to compare |
+|---|---:|---|
+| [consecutive](contextual/consecutive.ava) | 32 | The semicolons discard two block results. The last call uses its default. |
+| [seventh](contextual/seventh.ava) | 42 | Six integer inputs fill the argument registers. The seventh arrives on the stack. |
+| [recursive-scale](contextual/recursive-scale.ava) | 60 | The recursive calls forward 3 and then 4. |
+| [shared](shared.ava) | 42 | Ordinary calls reuse the same immutable values as the final program. |
+| [final](contextual/final/main.ava) | 42 | Compare the results 11, 19 and 12 with the opening example. Keep [math.ava](contextual/final/math.ava) beside this main file. |

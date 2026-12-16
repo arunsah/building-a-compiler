@@ -1,0 +1,10 @@
+fn read_scale() -> i32 with (scale: i32 = 2) {
+    return scale
+}
+
+fn main() -> i32 {
+    var total = 0
+    with (let scale = 10) { total += read_scale() };
+    with (let scale = 20) { total += read_scale() };
+    return total + read_scale()
+}
