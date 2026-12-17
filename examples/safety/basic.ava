@@ -1,0 +1,8 @@
+import "./operations.ava" {identity}
+
+fn main() -> i32 {
+    // SAFETY: identity accepts every i32.
+    unsafe {
+        identity(42)
+    }
+}

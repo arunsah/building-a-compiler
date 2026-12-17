@@ -1,0 +1,13 @@
+import "./operations.ava" {identity}
+
+fn main() -> i32 {
+    // SAFETY: Both calls supply valid i32 values.
+    let first = unsafe {
+        let x = unsafe { identity(20) }
+        // Leaving the inner block restores the outer permission.
+        identity(x + 1)
+    }
+
+    // The value survives. Permission to call identity ends at the brace.
+    first * 2
+}

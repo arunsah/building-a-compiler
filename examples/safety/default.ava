@@ -1,0 +1,11 @@
+import "./operations.ava" {identity}
+
+// The default is checked in its own scope and evaluated at compile time.
+// SAFETY: identity accepts every i32, including 21.
+fn double(value: i32 = unsafe { identity(21) }) -> i32 {
+    value * 2
+}
+
+fn main() -> i32 {
+    double()
+}

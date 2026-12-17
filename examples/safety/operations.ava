@@ -1,0 +1,8 @@
+// This teaching example lets us practise the rules without a system call.
+// In ordinary code, identity would be a safe function.
+
+/// # Safety
+/// Every i32 is valid. No memory outside this function is accessed.
+pub unsafe fn identity(value: i32) -> i32 {
+    value
+}

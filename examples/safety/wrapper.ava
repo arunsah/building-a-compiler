@@ -1,0 +1,17 @@
+import "./operations.ava" {identity as copy}
+
+/// # Safety
+/// Accepts every i32, just like the underlying identity function.
+unsafe fn relay(value: i32) -> i32 {
+    // SAFETY: The alias refers to identity, which accepts every i32.
+    unsafe { copy(value) }
+}
+
+fn calculate() -> i32 {
+    // SAFETY: The fixed argument satisfies relay's contract.
+    unsafe { relay(21) } * 2
+}
+
+fn main() -> i32 {
+    calculate()
+}

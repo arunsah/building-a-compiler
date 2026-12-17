@@ -257,6 +257,7 @@ typedef enum {
     TOKEN_STRING,
 
     TOKEN_FN,
+    TOKEN_UNSAFE,
     TOKEN_IMPORT,
     TOKEN_PUB,
     TOKEN_RETURN,
@@ -405,6 +406,7 @@ typedef struct {
 
 static const FixedSpelling keywords[] = {
     {"fn",       TOKEN_FN},
+    {"unsafe",   TOKEN_UNSAFE},
     {"import",   TOKEN_IMPORT},
     {"pub",      TOKEN_PUB},
     {"return",   TOKEN_RETURN},
@@ -809,6 +811,7 @@ typedef struct {
     size_t count;
     size_t provider_count;
     size_t capacity;
+    bool is_unsafe;
 } Block;
 
 typedef enum {
@@ -902,6 +905,7 @@ typedef struct {
     Token name;
     size_t module_id;
     bool is_public;
+    bool is_unsafe;
     bool is_intrinsic;
     IntrinsicKind intrinsic_kind;
     Token intrinsic_name;
@@ -1354,6 +1358,9 @@ static bool at_expression_boundary(const Parser *parser) {
 
 static bool expect_token(Parser *parser, TokenKind kind, const char *message) {
     if (parser->current.kind != kind) {
+        if (kind == TOKEN_IDENTIFIER && parser->current.kind == TOKEN_UNSAFE) {
+            message = "'unsafe' is a reserved keyword, choose another name";
+        }
         fprintf(stderr, "%s:%zu:%zu: %s\n", parser->lexer.source->path,
                 parser->current.line, parser->current.column, message);
         return false;
@@ -1458,6 +1465,11 @@ static bool parse_block_expression(Parser *parser, size_t *index) {
         .kind = EXPR_BLOCK,
         .token = parser->current,
     };
+
+    if (node.token.kind == TOKEN_UNSAFE) {
+        node.block.is_unsafe = true;
+        if (!advance_token(parser)) return false;
+    }
 
     bool saved = parser->ignore_line_breaks;
     parser->ignore_line_breaks = false;
@@ -1677,6 +1689,7 @@ static bool parse_primary(Parser *parser, size_t *index, const char *expected) {
         return ok;
     }
 
+    case TOKEN_UNSAFE:
     case TOKEN_LEFT_BRACE:
         return parse_block_expression(parser, index);
 
@@ -2077,11 +2090,10 @@ static bool parse_statement(Parser *parser, Statement *statement) {
 }
 
 static bool parse_block(Parser *parser, Block *block) {
-    if (!expect_token(parser, TOKEN_LEFT_BRACE,
-                      block->provider_count ? "expected '{' after providers"
-                                            : "expected '{' before function body")) {
-        return false;
-    }
+    const char *message = "expected '{' before function body";
+    if (block->is_unsafe) message = "expected '{' after 'unsafe'";
+    if (block->provider_count) message = "expected '{' after providers";
+    if (!expect_token(parser, TOKEN_LEFT_BRACE, message)) return false;
 
     while (parser->current.kind != TOKEN_RIGHT_BRACE &&
            parser->current.kind != TOKEN_EOF) {
@@ -2320,6 +2332,12 @@ static bool parse_function(Parser *parser, Function *function) {
         fprintf(stderr, "%s:%zu:%zu: imports must precede declarations\n",
                 source->path, first.line, first.column);
         return false;
+    }
+
+    if (first.kind == TOKEN_UNSAFE) {
+        function->is_unsafe = true;
+        if (!advance_token(parser)) return false;
+        first = parser->current;
     }
 
     function->is_intrinsic = first.kind == TOKEN_IDENTIFIER &&
@@ -2929,8 +2947,8 @@ static bool parse_declarations(Compilation *compilation, size_t module_id) {
 
 // Name resolution and type checking ==========================================
 //
-// The function keeps all declarations. ActiveBindings tracks only the names
-// visible here, the enclosing loops and any required constant calculation.
+// The function keeps all declarations. ActiveBindings tracks the names and
+// permissions in scope, enclosing loops and required constant calculations.
 
 typedef struct {
     size_t *indices;
@@ -2938,6 +2956,7 @@ typedef struct {
     size_t loop_depth;
     size_t constant_depth;
     const Statement *constant;
+    bool allow_unsafe;
     const Function *default_owner;
     const Compilation *compilation;
 } ActiveBindings;
@@ -3679,6 +3698,16 @@ static bool check_call(const Source *source, Function *caller,
     if (!resolve_function(caller, active, call)) return false;
     const Function *callee = &active->compilation->program.functions[call->function_index];
 
+    if (callee->is_unsafe && !active->allow_unsafe) {
+        call_error(sources, call->token, "call to unsafe function", call->token);
+        Token name = callee->name;
+        fprintf(stderr, "%s:%zu:%zu: note: function declared unsafe here\n",
+                sources->items[name.source_id].path, name.line, name.column);
+        fputs("help: verify the safety requirements before using an unsafe block\n",
+              stderr);
+        return false;
+    }
+
     // Search only the parameter range belonging to the current list.
     size_t first = 0;
     size_t end = callee->ordinary_parameter_count;
@@ -4065,6 +4094,9 @@ static bool check_initialiser(const Source *source, Function *function, ActiveBi
 static bool visit_block(const Source *source, Function *function,
                         ActiveBindings *active, Block *block) {
     size_t saved_count = active->count;
+    bool saved_permission = active->allow_unsafe;
+    active->allow_unsafe = saved_permission || block->is_unsafe;
+
     // Parameters share the outer block's scope. Nested blocks may shadow them.
     size_t scope_start = block == &function->body ? 0 : saved_count;
     bool ok = true;
@@ -4164,6 +4196,7 @@ static bool visit_block(const Source *source, Function *function,
     }
 
     active->count = saved_count;
+    active->allow_unsafe = saved_permission;
     return ok;
 }
 
@@ -4300,6 +4333,13 @@ static bool collect_signatures(Compilation *compilation) {
     }
 
     const Function *entry = &program->functions[program->main_index];
+    if (entry->is_unsafe) {
+        Token name = entry->name;
+        fprintf(stderr, "%s:%zu:%zu: error: main must be safe\n",
+                entry_source->path, name.line, name.column);
+        return false;
+    }
+
     if (entry->parameter_count != 0) {
         Token name = entry->name;
         fprintf(stderr, "%s:%zu:%zu: error: main takes no parameters\n",
@@ -4727,6 +4767,7 @@ static void print_signatures(const Compilation *compilation) {
             printf("module %zu ", function->module_id);
         }
         if (function->is_public) fputs("pub ", stdout);
+        if (function->is_unsafe) fputs("unsafe ", stdout);
         if (function->is_intrinsic) {
             fputs("intrinsic ", stdout);
             print_spelling(source, function->intrinsic_name);
@@ -4780,7 +4821,9 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
         spelling = NULL;
         break;
     case EXPR_BLOCK:
-        label = node->block.provider_count ? "with block" : "block";
+        if (node->block.is_unsafe) label = "unsafe block";
+        else if (node->block.provider_count) label = "with block";
+        else label = "block";
         spelling = NULL;
         break;
     case EXPR_UNARY:
@@ -5070,7 +5113,8 @@ static void print_function(const Source *source, const Function *function,
     TreePrinter printer = {
         .source = source, .function = function, .typed = typed, .constants = constants
     };
-    print_named_token(source, 0, "function", function->name);
+    print_named_token(source, 0, function->is_unsafe ? "unsafe function" : "function",
+                      function->name);
     for (size_t i = 0; i < function->parameter_count; i++) {
         const Parameter *parameter = &function->parameters[i];
         const char *label = parameter->is_mutable ? "var parameter" : "parameter";

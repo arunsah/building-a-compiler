@@ -220,3 +220,22 @@ To compare errors, try these edits in separate copies in the same directory and 
 - In `default.ava`, omit `42` from the first call to make `VALUE` depend on the unfinished default.
 - In `buffer.ava`, remove the `usize` suffix from `1024` and inspect the multiplication on the first line.
 - In `probe.ava`, change `let x` to `var x`. The compiler can no longer read `x` while calculating `y`.
+
+## Unsafe functions and blocks · Lesson 17
+
+The examples deliberately mark [identity](safety/operations.ava) as unsafe so we can study call permissions before making a system call. Returning an integer unchanged would ordinarily be safe.
+
+| Try this file | What to look for | Result |
+|---|---|---:|
+| [basic.ava](safety/basic.ava) | An unsafe block supplies the result of `main` | 42 |
+| [scope.ava](safety/scope.ava) | Leaving a nested block restores the enclosing permission | 42 |
+| [wrapper.ava](safety/wrapper.ava) | An imported alias still requires an explicit block inside an unsafe function | 42 |
+| [default.ava](safety/default.ava) | A parameter default has its own scope and supplies a compile-time value | 42 |
+
+```sh
+./ava show ast examples/safety/scope.ava
+./ava run examples/safety/wrapper.ava
+./ava show ir examples/safety/default.ava
+```
+
+In a copy of `scope.ava` in the same directory, change the final expression to `identity(first * 2)`. Run `./ava check` on the copy. The checker points to the call outside the block and to the declaration in `operations.ava`.
