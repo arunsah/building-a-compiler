@@ -1,0 +1,12 @@
+const VALUE: i32 = calculate(6) with (scale = 7)
+
+fn calculate(n: i32) -> i32 with (scale: i32 = VALUE) {
+    n * scale
+}
+
+// With no provider here, scale takes its default of 42.
+const RESULT = calculate(2)
+
+fn main() -> i32 {
+    RESULT
+}

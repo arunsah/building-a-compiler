@@ -1,0 +1,15 @@
+const TOTAL = {
+    var total = 0
+    var number = 1
+
+    while number <= 6 {
+        total += number
+        number += 1
+    }
+
+    total
+}
+
+fn main() -> i32 {
+    TOTAL
+}

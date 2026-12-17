@@ -158,15 +158,16 @@ You can inspect these listings on any compiler host. Run a specialised executabl
 
 ## Sharing constants across modules · Lesson 16
 
-At the second checkpoint, use `show calls` to check module initialisers and function bodies. A successful command prints only the calls it found, so a program with no calls produces no output. Evaluation of module constants comes later in the lesson.
+At the third checkpoint, use `show calls` to check names and types, then `show eval-ir` to inspect the calculations before execution. Follow each `module_const` request to the declaration with the same index. A `default` request identifies a function and parameter instead.
 
 ```sh
 ./ava show names examples/constants/shadow.ava --no-prelude
 ./ava show calls examples/constants/main.ava --no-prelude
-./ava show calls examples/constants/buffer.ava --no-prelude
-./ava show calls examples/constants/cycle.ava --no-prelude
-echo $?
+./ava show eval-ir examples/constants/diamond.ava --no-prelude
+./ava show eval-ir examples/constants/context.ava --no-prelude
 ```
+
+For programs with module constants, `check` evaluates the initialisers and parameter defaults. If they succeed, this intermediate compiler stops with `runtime IR for module constants is not available yet` and exits with status 1. Section 15 will replace the requests with their results. You can already use `check` to reproduce evaluation errors.
 
 | Program | What to look for |
 |---|---|
@@ -176,4 +177,9 @@ echo $?
 | [shadow.ava](constants/shadow.ava) | Compare the local `ACTIVE` with `flags.ACTIVE`. Each file has its own `MASK`. |
 | [types.ava](constants/types.ava) | Use `show typed` to compare addition in `u16` with widening a byte after addition. All constants here are local. |
 | [buffer.ava](constants/buffer.ava) | Follow the type of `BUFFER_SIZE` back to `KIB`. In a copy, remove the `usize` suffix from `1024` and check the multiplication on line 1. |
-| [cycle.ava](constants/cycle.ava) | The last command above prints `0`. In a copy, remove `: i32` from `A` and repeat `show calls` to see a circular type dependency. |
+| [sum.ava](constants/sum.ava) | Two mutable locals in a loop compute one immutable result, 21. |
+| [diamond.ava](constants/diamond.ava) | Five reads refer to four declarations. Both branches share `BASE`, giving `RESULT = 42`. |
+| [cycle.ava](constants/cycle.ava) | In separate copies, remove `: i32` to see a type cycle with `show calls`, or change `false` to `true` to see a value cycle with `check`. |
+| [recursive.ava](constants/recursive.ava) | Each call calculates its own `part`. The six contributions add up to 42. |
+| [default.ava](constants/default.ava) | Supplying 42 breaks the dependency between `VALUE` and the default for `x`. Omit 42 in a copy and use `check` to see the cycle. |
+| [context.ava](constants/context.ava) | An explicit scale of 7 produces `VALUE = 42`. The next call uses 42 as its default scale and produces 84. |

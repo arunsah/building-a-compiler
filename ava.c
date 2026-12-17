@@ -4974,6 +4974,7 @@ typedef enum {
     IR_PARAM,
     IR_CALL,
     IR_DEFAULT,
+    IR_MODULE_CONST,
     IR_CONST,
     IR_LOAD,
     IR_STORE,
@@ -5010,6 +5011,7 @@ typedef struct {
     size_t *arguments; // Owned by IR_CALL, in parameter order.
     size_t argument_count;
     size_t parameter_index;
+    size_t constant_index;
     TypeKind type;
     size_t result;
     uint64_t literal;
@@ -5024,15 +5026,16 @@ typedef struct {
 
 typedef struct {
     const struct IrProgram *owner;
-    struct IrDefault *defaults; // Owned only by evaluation bodies.
+    struct IrCalculation *defaults; // Owned only by evaluation bodies.
     const Parameter *default_parameter; // Set only on a default calculation.
+    const Statement *module_constant;   // Borrow the checked declaration.
     Value *constants; // Resolved bindings for the runtime body, if needed.
     // Borrow the signature while the checked syntax tree is alive.
     Token name;
     const Parameter *parameters;
     size_t parameter_count;
     TypeKind result_kind;
-    const Binding *initialiser; // Non-null only for a compile-time calculation.
+    const Binding *initialiser; // Local binding or import condition.
     IrInstruction *instructions;
     size_t count;
     size_t capacity;
@@ -5045,22 +5048,25 @@ typedef struct IrProgram {
     IrFunction *functions;
     size_t function_count;
     size_t main_index;
+    // Indexed by the checker's module constant index, only in evaluation IR.
+    struct IrCalculation *module_constants;
+    size_t module_constant_count;
 } IrProgram;
 
 typedef enum {
-    DEFAULT_UNEVALUATED,
-    DEFAULT_EVALUATING,
-    DEFAULT_EVALUATED
-} DefaultState;
+    CALC_UNEVALUATED,
+    CALC_EVALUATING,
+    CALC_EVALUATED
+} CalculationState;
 
-typedef struct IrDefault {
-    DefaultState state;
+typedef struct IrCalculation {
+    CalculationState state;
     IrFunction calculation;
     Value value;
-} IrDefault;
+} IrCalculation;
 
 static void print_function(const Source *source, const Function *function,
-                           bool typed, const Value *constants, const IrDefault *defaults) {
+                           bool typed, const Value *constants, const IrCalculation *defaults) {
     TreePrinter printer = {
         .source = source, .function = function, .typed = typed, .constants = constants
     };
@@ -5116,6 +5122,10 @@ static void free_ir_program(IrProgram *program) {
         free_ir_function(&program->functions[i]);
     }
     free(program->functions);
+    for (size_t i = 0; i < program->module_constant_count; i++) {
+        free_ir_function(&program->module_constants[i].calculation);
+    }
+    free(program->module_constants);
 }
 
 static bool is_comparison(IrOpcode opcode) {
@@ -5128,7 +5138,12 @@ static void print_ir_name(const Sources *sources, size_t index, Token name) {
     print_spelling(&sources->items[name.source_id], name);
 }
 
-static void print_ir(const Sources *sources, size_t function_index,
+static void print_constant_name(const Sources *sources, size_t index, Token name) {
+    printf("@c%zu.", index);
+    print_spelling(&sources->items[name.source_id], name);
+}
+
+static void print_ir(const Sources *sources, size_t index,
                      const IrFunction *program) {
     static const char *names[] = {
         [IR_ADD] = "add", [IR_SUB] = "sub", [IR_MUL] = "mul",
@@ -5145,8 +5160,13 @@ static void print_ir(const Sources *sources, size_t function_index,
         [IR_GT] = "gt",
         [IR_GE] = "ge",
     };
-    fputs(program->default_parameter ? "default @" : "fn ", stdout);
-    print_ir_name(sources, function_index, program->name);
+    if (program->module_constant) {
+        fputs("const ", stdout);
+        print_constant_name(sources, index, program->name);
+    } else {
+        fputs(program->default_parameter ? "default @" : "fn ", stdout);
+        print_ir_name(sources, index, program->name);
+    }
     if (program->default_parameter) {
         putchar('.');
         Token name = program->default_parameter->name;
@@ -5189,6 +5209,14 @@ static void print_ir(const Sources *sources, size_t function_index,
         case IR_STORE:
             printf("    store.%s local.%zu, %%%zu\n", type, instruction.slot, instruction.operand);
             break;
+        case IR_MODULE_CONST: {
+            size_t id = instruction.constant_index;
+            const IrCalculation *entry = &program->owner->module_constants[id];
+            printf("    %%%zu = module_const.%s ", instruction.result, type);
+            print_constant_name(sources, id, entry->calculation.name);
+            putchar('\n');
+            break;
+        }
         case IR_CALL:
         case IR_DEFAULT: {
             const IrFunction *callee = &program->owner->functions[instruction.function_index];
@@ -5474,7 +5502,7 @@ static bool verify_operand(const ControlFlow *flow, size_t pc, size_t operand, T
 }
 
 typedef enum {
-    IR_BEFORE_DEFAULTS,
+    IR_UNRESOLVED,
     IR_RESOLVED,
     IR_TARGET
 } IrStage;
@@ -5489,7 +5517,7 @@ static bool verify_call_site(const IrFunction *caller, const ControlFlow *flow,
     }
     const IrFunction *callee = &owner->functions[op->function_index];
     if (op->opcode == IR_DEFAULT) {
-        if (stage != IR_BEFORE_DEFAULTS) {
+        if (stage != IR_UNRESOLVED) {
             fprintf(stderr, "IR error at instruction %zu: unresolved default\n", pc);
             return false;
         }
@@ -5525,6 +5553,25 @@ static bool verify_instructions(const IrFunction *program, const ControlFlow *fl
             memcpy(initialised, block->initialised, program->local_count * sizeof *initialised);
         }
         if (op == IR_BLOCK || op == IR_PARAM) continue;
+        if (op == IR_MODULE_CONST) {
+            if (stage != IR_UNRESOLVED) {
+                fprintf(stderr, "IR error at instruction %zu: unresolved module constant\n", pc);
+                return false;
+            }
+
+            const IrProgram *owner = program->owner;
+            size_t id = instruction.constant_index;
+            if (!owner || id >= owner->module_constant_count) {
+                fprintf(stderr, "IR error at instruction %zu: unknown module constant\n", pc);
+                return false;
+            }
+            const IrCalculation *entry = &owner->module_constants[id];
+            if (type != entry->calculation.result_kind) {
+                fprintf(stderr, "IR error at instruction %zu: module constant type mismatch\n", pc);
+                return false;
+            }
+            continue;
+        }
         if (op == IR_CALL || op == IR_DEFAULT) {
             if (!verify_call_site(program, flow, pc, stage)) return false;
             continue;
@@ -5775,7 +5822,7 @@ enum {
     FRAME_LIMIT = 1024,
     TRACE_LIMIT = 8,
     CONST_INSTRUCTION_LIMIT = 1000000,
-    DEFAULT_INSTRUCTION_LIMIT = 1000000
+    REQUIRED_INSTRUCTION_LIMIT = 1000000
 };
 
 typedef struct {
@@ -5785,7 +5832,7 @@ typedef struct {
     size_t pc;
     size_t return_destination;
     Token call_site;
-    IrDefault *evaluating_default;
+    IrCalculation *pending;
 } Frame;
 
 typedef struct {
@@ -5807,9 +5854,9 @@ static void pop_frame(Interpreter *vm) {
     vm->count--;
 }
 
-// A default request has a return destination but no incoming arguments.
+// A calculation request has a return destination but no incoming arguments.
 static bool push_frame(Interpreter *vm, const IrFunction *function,
-                       const IrInstruction *call, IrDefault *pending) {
+                       const IrInstruction *call, IrCalculation *pending) {
     if (vm->count == vm->capacity) {
         size_t capacity = vm->capacity ? vm->capacity * 2 : INITIAL_FRAME_CAPACITY;
         if (capacity > FRAME_LIMIT) capacity = FRAME_LIMIT;
@@ -5822,7 +5869,7 @@ static bool push_frame(Interpreter *vm, const IrFunction *function,
         vm->capacity = capacity;
     }
 
-    Frame frame = {.function = function, .evaluating_default = pending};
+    Frame frame = {.function = function, .pending = pending};
     if (function->value_count > 0) {
         frame.values = calloc(function->value_count, sizeof *frame.values);
         if (!frame.values) {
@@ -5860,42 +5907,62 @@ static void write_diagnostic_name(const Sources *sources, Token name) {
     fwrite(file->bytes + name.start, 1, name.length, stderr);
 }
 
-static void print_default_name(const Sources *sources, const IrDefault *entry) {
-    write_diagnostic_name(sources, entry->calculation.name);
-    fputc('.', stderr);
-    write_diagnostic_name(sources, entry->calculation.default_parameter->name);
+static void print_calculation_name(const Sources *sources, const IrCalculation *entry) {
+    const IrFunction *body = &entry->calculation;
+    write_diagnostic_name(sources, body->name);
+    if (body->default_parameter) {
+        fputc('.', stderr);
+        write_diagnostic_name(sources, body->default_parameter->name);
+    }
 }
 
-static bool start_default(Interpreter *vm, IrDefault *entry, const IrInstruction *request) {
+// The verifier has already checked the declaration index and result type.
+static IrCalculation *requested_calculation(const IrProgram *owner,
+                                            const IrInstruction *op) {
+    if (op->opcode == IR_MODULE_CONST) {
+        return &owner->module_constants[op->constant_index];
+    }
+    IrFunction *function = &owner->functions[op->function_index];
+    return &function->defaults[op->parameter_index];
+}
+
+static bool start_calculation(Interpreter *vm, IrCalculation *entry,
+                              const IrInstruction *request) {
     if (!push_frame(vm, &entry->calculation, request, entry)) return false;
-    entry->state = DEFAULT_EVALUATING;
+    entry->state = CALC_EVALUATING;
     return true;
 }
 
-static bool request_default(const Sources *sources, Interpreter *vm,
-                            const IrInstruction *request) {
+static bool request_calculation(const Sources *sources, Interpreter *vm,
+                                const IrInstruction *request) {
     Frame *caller = current_frame(vm);
-    const IrProgram *owner = caller->function->owner;
-    IrFunction *function = &owner->functions[request->function_index];
-    IrDefault *entry = &function->defaults[request->parameter_index];
-    if (entry->state == DEFAULT_EVALUATED) {
+    IrCalculation *entry = requested_calculation(caller->function->owner, request);
+    if (entry->state == CALC_EVALUATED) {
         caller->values[request->result] = entry->value;
         return true;
     }
+
+    // A speculative let may use a known result, but cannot start a calculation.
+    if (vm->mode != EXEC_REQUIRED) return false;
     Token at = request->token;
     const Source *source = &sources->items[at.source_id];
-    if (entry->state == DEFAULT_EVALUATING) {
-        fprintf(stderr, "%s:%zu:%zu: compile-time error: cyclic parameter defaults: ",
-                source->path, at.line, at.column);
-        bool in_cycle = false;
-        for (size_t i = 0; i < vm->count; i++) {
-            const IrDefault *active = vm->frames[i].evaluating_default;
-            if (active == entry) in_cycle = true;
-            if (!active || !in_cycle) continue;
-            print_default_name(sources, active);
+    if (entry->state == CALC_EVALUATING) {
+        size_t first = 0;
+        while (first < vm->count && vm->frames[first].pending != entry) first++;
+        const char *kind = "parameter defaults";
+        for (size_t i = first; i < vm->count; i++) {
+            const IrCalculation *active = vm->frames[i].pending;
+            if (active && active->calculation.module_constant) kind = "calculation";
+        }
+        fprintf(stderr, "%s:%zu:%zu: compile-time error: cyclic %s: ",
+                source->path, at.line, at.column, kind);
+        for (size_t i = first; i < vm->count; i++) {
+            const IrCalculation *active = vm->frames[i].pending;
+            if (!active) continue;
+            print_calculation_name(sources, active);
             fputs(" -> ", stderr);
         }
-        print_default_name(sources, entry);
+        print_calculation_name(sources, entry);
         fputc('\n', stderr);
         return false;
     }
@@ -5904,7 +5971,8 @@ static bool request_default(const Sources *sources, Interpreter *vm,
                 source->path, at.line, at.column, FRAME_LIMIT);
         return false;
     }
-    return start_default(vm, entry, request);
+    // Pushing the frame can move the array. Do not use caller afterwards.
+    return start_calculation(vm, entry, request);
 }
 
 static void print_call_trace(const Sources *sources, const Interpreter *vm) {
@@ -5914,9 +5982,10 @@ static void print_call_trace(const Sources *sources, const Interpreter *vm) {
         const Frame *frame = &vm->frames[--i];
         Token at = frame->call_site;
         const Source *source = &sources->items[at.source_id];
-        if (frame->evaluating_default) {
-            fprintf(stderr, "%s:%zu:%zu: note: requested default '", source->path, at.line, at.column);
-            print_default_name(sources, frame->evaluating_default);
+        if (frame->pending) {
+            const char *kind = frame->pending->calculation.module_constant ? "constant" : "default";
+            fprintf(stderr, "%s:%zu:%zu: note: requested %s '", source->path, at.line, at.column, kind);
+            print_calculation_name(sources, frame->pending);
             fputs("' here\n", stderr);
             shown++;
             continue;
@@ -5943,9 +6012,10 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, Value *result)
             if (vm->remaining == 0) {
                 if (!phase) return false;
                 const IrFunction *root = vm->frames[0].function;
-                Token at = root->default_parameter ? root->default_parameter->name
-                                                   : root->initialiser->keyword;
-                int limit = root->default_parameter ? DEFAULT_INSTRUCTION_LIMIT
+                Token at = root->name;
+                if (root->default_parameter) at = root->default_parameter->name;
+                if (root->initialiser) at = root->initialiser->keyword;
+                int limit = vm->frames[0].pending ? REQUIRED_INSTRUCTION_LIMIT
                                                     : CONST_INSTRUCTION_LIMIT;
                 fprintf(stderr, "%s:%zu:%zu: compile-time error: instruction limit exceeded (%d)\n",
                         sources->items[at.source_id].path, at.line, at.column, limit);
@@ -6047,8 +6117,9 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, Value *result)
             }
             return false;
         }
+        case IR_MODULE_CONST:
         case IR_DEFAULT:
-            if (!request_default(sources, vm, &instruction)) return false;
+            if (!request_calculation(sources, vm, &instruction)) return false;
             continue;
         case IR_CALL: {
             if (vm->count >= FRAME_LIMIT) {
@@ -6065,9 +6136,9 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, Value *result)
         case IR_RETURN: {
             Value returned = values[instruction.operand];
             size_t destination = frame->return_destination;
-            if (frame->evaluating_default) {
-                frame->evaluating_default->value = returned;
-                frame->evaluating_default->state = DEFAULT_EVALUATED;
+            if (frame->pending) {
+                frame->pending->value = returned;
+                frame->pending->state = CALC_EVALUATED;
             }
             pop_frame(vm);
             if (vm->count == 0) {
@@ -6143,6 +6214,7 @@ typedef enum {
     LOWER_EVALUATION,
     LOWER_INITIALISER,
     LOWER_DEFAULT,
+    LOWER_MODULE_CONSTANT,
     LOWER_RUNTIME
 } LoweringPurpose;
 
@@ -6391,6 +6463,13 @@ static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
     const Expressions *expressions = &lowering->function->expressions;
     const Expression *node = &expressions->nodes[index];
     IrInstruction instruction = {.type = node->type, .token = node->token};
+
+    // Both a bare name and a qualified member can refer to this declaration.
+    if (node->is_module_constant) {
+        instruction.opcode = IR_MODULE_CONST;
+        instruction.constant_index = node->constant_index;
+        return emit_result(lowering->program, instruction, result);
+    }
 
     if (node->kind == EXPR_CALL) {
         return lower_call(lowering, node, result);
@@ -6834,6 +6913,8 @@ static bool lower_function(const Source *source, const Function *function,
         ok = lower_expression(&lowering, program->initialiser->initialiser_index, &result);
     } else if (purpose == LOWER_DEFAULT) {
         ok = lower_expression(&lowering, program->default_parameter->default_index, &result);
+    } else if (purpose == LOWER_MODULE_CONSTANT) {
+        ok = lower_expression(&lowering, program->module_constant->value_index, &result);
     } else {
         ok = lower_parameters(&lowering) && lower_block(&lowering, &function->body, &result);
     }
@@ -6856,8 +6937,8 @@ static bool materialise_defaults(IrFunction *body, const IrProgram *evaluation) 
         IrInstruction *op = &body->instructions[pc];
         if (op->opcode != IR_DEFAULT) continue;
         const IrFunction *function = &evaluation->functions[op->function_index];
-        const IrDefault *entry = &function->defaults[op->parameter_index];
-        if (entry->state != DEFAULT_EVALUATED || entry->value.type != op->type) {
+        const IrCalculation *entry = &function->defaults[op->parameter_index];
+        if (entry->state != CALC_EVALUATED || entry->value.type != op->type) {
             fputs("IR error: missing or mistyped default value\n", stderr);
             return false;
         }
@@ -6867,40 +6948,56 @@ static bool materialise_defaults(IrFunction *body, const IrProgram *evaluation) 
     return verify_ir(body, IR_RESOLVED);
 }
 
-static bool resolve_defaults(const Sources *sources, IrProgram *evaluation) {
-    // Reuse the same allowance even when the stack becomes empty between roots.
-    Interpreter vm = {.mode = EXEC_REQUIRED, .remaining = DEFAULT_INSTRUCTION_LIMIT};
+// A root has no caller. Its completed value is retained in the same entry.
+static bool evaluate_root(const Sources *sources, Interpreter *vm, IrCalculation *entry) {
+    if (entry->state == CALC_EVALUATED) return true;
+    Value result;
+    if (start_calculation(vm, entry, NULL) && interpret_ir(sources, vm, &result)) {
+        return true;
+    }
+    print_call_trace(sources, vm);
+    const IrFunction *body = &entry->calculation;
+    Token at = body->default_parameter ? body->default_parameter->name : body->name;
+    const char *kind = body->module_constant ? "constant" : "default";
+    fprintf(stderr, "%s:%zu:%zu: note: while evaluating %s '",
+            sources->items[at.source_id].path, at.line, at.column, kind);
+    print_calculation_name(sources, entry);
+    fputs("'\n", stderr);
+    return false;
+}
+
+static bool evaluate_required(const Sources *sources, IrProgram *evaluation) {
+    // One instruction allowance covers all roots and their dependencies.
+    Interpreter vm = {.mode = EXEC_REQUIRED, .remaining = REQUIRED_INSTRUCTION_LIMIT};
     bool ok = true;
+    for (size_t i = 0; ok && i < evaluation->module_constant_count; i++) {
+        ok = evaluate_root(sources, &vm, &evaluation->module_constants[i]);
+    }
     for (size_t i = 0; ok && i < evaluation->function_count; i++) {
         IrFunction *function = &evaluation->functions[i];
-        for (size_t j = 0; j < function->parameter_count; j++) {
+        for (size_t j = 0; ok && j < function->parameter_count; j++) {
             if (!function->parameters[j].has_default) continue;
-            IrDefault *entry = &function->defaults[j];
-            if (entry->state == DEFAULT_EVALUATED) continue;
-            Value result;
-            ok = start_default(&vm, entry, NULL) && interpret_ir(sources, &vm, &result);
-            if (!ok) {
-                print_call_trace(sources, &vm);
-                Token at = function->parameters[j].name;
-                const Source *source = &sources->items[at.source_id];
-                fprintf(stderr, "%s:%zu:%zu: note: while evaluating default '",
-                        source->path, at.line, at.column);
-                print_default_name(sources, entry);
-                fputs("'\n", stderr);
-                break;
-            }
+            ok = evaluate_root(sources, &vm, &function->defaults[j]);
         }
     }
     while (vm.count > 0) pop_frame(&vm);
     free(vm.frames);
-    if (!ok) return false;
+    return ok;
+}
 
+static bool resolve_defaults(const Sources *sources, IrProgram *evaluation) {
+    if (!evaluate_required(sources, evaluation)) return false;
+    // Section 15 will replace module reads with their completed values.
+    if (evaluation->module_constant_count != 0) {
+        fputs("runtime IR for module constants is not available yet\n", stderr);
+        return false;
+    }
     for (size_t i = 0; i < evaluation->function_count; i++) {
         IrFunction *function = &evaluation->functions[i];
         if (!materialise_defaults(function, evaluation)) return false;
         for (size_t j = 0; j < function->parameter_count; j++) {
             if (!function->parameters[j].has_default) continue;
-            IrDefault *entry = &function->defaults[j];
+            IrCalculation *entry = &function->defaults[j];
             if (!materialise_defaults(&entry->calculation, evaluation)) return false;
         }
     }
@@ -6932,7 +7029,7 @@ static bool evaluate_constants(const Sources *sources, const Function *function,
             .result_kind = binding->type
         };
         bool ok = lower_function(source, function, LOWER_INITIALISER, constants, &calculation)
-               && verify_ir(&calculation, IR_BEFORE_DEFAULTS)
+               && verify_ir(&calculation, IR_UNRESOLVED)
                && materialise_defaults(&calculation, evaluation)
                && execute_program(sources, &calculation, &constants[i]);
         free_ir_function(&calculation);
@@ -10193,7 +10290,30 @@ static bool prepare_defaults(const Source *source, const Function *function, IrF
         calculation->default_parameter = parameter;
         calculation->result_kind = parameter->type_kind;
         if (!lower_function(source, function, LOWER_DEFAULT, NULL, calculation) ||
-            !verify_ir(calculation, IR_BEFORE_DEFAULTS)) return false;
+            !verify_ir(calculation, IR_UNRESOLVED)) return false;
+    }
+    return true;
+}
+
+// Reserve every entry before lowering any body. A later declaration may
+// already be the target of a reference in an earlier one.
+static bool prepare_module_constants(const Program *program, IrProgram *ir) {
+    size_t count = program->constant_count;
+    if (count == 0) return true;
+
+    ir->module_constants = calloc(count, sizeof *ir->module_constants);
+    if (!ir->module_constants) {
+        perror("calloc");
+        return false;
+    }
+    ir->module_constant_count = count;
+    for (size_t i = 0; i < count; i++) {
+        const ModuleConstant *constant = &program->constants[i];
+        IrFunction *body = &ir->module_constants[i].calculation;
+        body->owner = ir;
+        body->name = constant->declaration.name;
+        body->module_constant = &constant->declaration;
+        body->result_kind = constant->scope.result_kind;
     }
     return true;
 }
@@ -10202,13 +10322,21 @@ static bool prepare_defaults(const Source *source, const Function *function, IrF
 // are available until the interpreter actually enters one of these bodies.
 static bool prepare_evaluation(const Sources *sources, const Program *program, IrProgram *ir) {
     if (!prepare_signatures(program, ir)) return false;
+    if (!prepare_module_constants(program, ir)) return false;
     for (size_t i = 0; i < ir->function_count; i++) {
         IrFunction *body = &ir->functions[i];
         const Function *function = &program->functions[i];
         const Source *source = &sources->items[function->name.source_id];
         if (!lower_function(source, function, LOWER_EVALUATION, NULL, body) ||
-            !verify_ir(body, IR_BEFORE_DEFAULTS) ||
+            !verify_ir(body, IR_UNRESOLVED) ||
             !prepare_defaults(source, function, body)) return false;
+    }
+    for (size_t i = 0; i < ir->module_constant_count; i++) {
+        const Function *scope = &program->constants[i].scope;
+        IrFunction *body = &ir->module_constants[i].calculation;
+        const Source *source = &sources->items[body->name.source_id];
+        if (!lower_function(source, scope, LOWER_MODULE_CONSTANT, NULL, body) ||
+            !verify_ir(body, IR_UNRESOLVED)) return false;
     }
     return true;
 }
@@ -10226,7 +10354,7 @@ static bool prepare_runtime_body(const Sources *sources, const Function *functio
     }
     return evaluate_constants(sources, function, evaluation, body->constants)
         && lower_function(source, function, LOWER_RUNTIME, body->constants, body)
-        && verify_ir(body, IR_BEFORE_DEFAULTS)
+        && verify_ir(body, IR_UNRESOLVED)
         && materialise_defaults(body, evaluation);
 }
 
@@ -10340,6 +10468,11 @@ static bool process_ir(const Compilation *compilation, const IrProgram *ir,
             }
             first = false;
         }
+        for (size_t i = 0; i < ir->module_constant_count; i++) {
+            if (!first) putchar('\n');
+            print_ir(sources, i, &ir->module_constants[i].calculation);
+            first = false;
+        }
         return true;
     }
 
@@ -10446,10 +10579,6 @@ static int process_program(Compilation *compilation, ParsedAction action,
             Function *function = &program->functions[i];
             if (function->is_intrinsic) continue;
             if (!check_function_body(compilation, function)) return 1;
-        }
-        if (program->constant_count != 0 && action != SHOW_CALLS) {
-            fputs("module constant evaluation is not available yet\n", stderr);
-            return 1;
         }
         if (action == SHOW_CALLS) {
             print_calls(compilation);
@@ -10800,7 +10929,7 @@ static bool evaluate_condition(const Compilation *c, Parser *parser,
         IrFunction unit = {.owner = &empty, .initialiser = &binding, .result_kind = TYPE_BOOL};
         Value value;
         ok = lower_function(source, &scope, LOWER_INITIALISER, NULL, &unit)
-          && verify_ir(&unit, IR_BEFORE_DEFAULTS)
+          && verify_ir(&unit, IR_UNRESOLVED)
           && execute_program(&c->sources, &unit, &value);
         if (ok) *result = value.bits != 0;
         free_ir_function(&unit);

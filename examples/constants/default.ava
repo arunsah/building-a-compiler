@@ -1,0 +1,10 @@
+const VALUE: i32 = calculate(42)
+
+fn calculate(x: i32 = VALUE) -> i32 {
+    x
+}
+
+// Try omitting 42 on the first line. The default would need VALUE itself.
+fn main() -> i32 {
+    VALUE
+}

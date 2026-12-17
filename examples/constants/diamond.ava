@@ -1,0 +1,8 @@
+const RESULT = LEFT * RIGHT
+const LEFT = BASE + 1
+const RIGHT = BASE + 2
+const BASE = 5
+
+fn main() -> i32 {
+    RESULT
+}

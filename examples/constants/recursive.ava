@@ -1,0 +1,15 @@
+const TOTAL = total(6)
+
+fn total(n: i32) -> i32 {
+    if n == 0 {
+        return 0
+    }
+
+    // Each invocation computes its own part, from 12 down to 2.
+    const part = n * 2
+    part + total(n - 1)
+}
+
+fn main() -> i32 {
+    TOTAL
+}
