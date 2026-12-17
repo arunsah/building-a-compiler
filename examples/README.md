@@ -80,3 +80,16 @@ The [library examples](libraries/README.md) compare local paths with named roots
 ## Contextual parameters
 
 The [context examples](contexts/README.md) compare ordinary and contextual calls, defaults, argument order and the resulting machine code. Start with [two named settings](contexts/contextual/explicit.ava) and try [the counter experiment](contexts/contextual/order.ava).
+
+## Intrinsic declarations · Lesson 15
+
+At the first checkpoint, use the inspection commands for programs that declare intrinsics. Execution of those programs comes later in the lesson.
+
+```sh
+./ava show signatures examples/intrinsics/distance.ava
+./ava show ast examples/intrinsics/distance.ava
+./ava show calls examples/intrinsics/alias.ava
+./ava run examples/intrinsics/ordinary.ava
+```
+
+In [distance.ava](intrinsics/distance.ava), look for the operation that counts the differing bits after XOR. In [alias.ava](intrinsics/alias.ava), follow `ones(value = ...)` back to the public declaration in [bits.ava](intrinsics/bits.ava). The parameter name survives the import. [ordinary.ava](intrinsics/ordinary.ava) returns `42` because both functions have ordinary Ava bodies.

@@ -1,0 +1,6 @@
+import "./bits.ava" {count as ones}
+
+fn main() -> i32 {
+    // The alias changes the function name. The parameter keeps its label.
+    return ones(value = 0b1010_0101u8) as i32
+}

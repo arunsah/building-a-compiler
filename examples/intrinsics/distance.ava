@@ -1,0 +1,9 @@
+intrinsic "bits.pop_count" fn count(value: u8) -> u8
+
+fn hamming_distance(a: u8, b: u8) -> u8 {
+    return count(a ^ b)
+}
+
+fn main() -> i32 {
+    return hamming_distance(0b1010_1010u8, 0b1000_0011u8) as i32
+}

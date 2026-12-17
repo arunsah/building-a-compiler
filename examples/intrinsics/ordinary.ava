@@ -1,0 +1,13 @@
+// Both names are ordinary identifiers here.
+fn intrinsic(value: u8) -> u8 {
+    return value
+}
+
+fn pop_count(value: u8) -> u8 {
+    return intrinsic(value)
+}
+
+fn main() -> i32 {
+    // The body determines the result, even when the name is pop_count.
+    return pop_count(42) as i32
+}

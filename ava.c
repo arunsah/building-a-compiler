@@ -891,10 +891,18 @@ typedef struct {
     size_t default_index;
 } Parameter;
 
+typedef enum {
+    INTRINSIC_NONE,
+    INTRINSIC_POP_COUNT
+} IntrinsicKind;
+
 typedef struct {
     Token name;
     size_t module_id;
     bool is_public;
+    bool is_intrinsic;
+    IntrinsicKind intrinsic_kind;
+    Token intrinsic_name;
     Parameter *parameters;
     size_t parameter_count;
     size_t parameter_capacity;
@@ -2242,23 +2250,53 @@ static bool parse_import_header(const Compilation *c, Parser *parser,
 }
 
 static bool parse_function(Parser *parser, Function *function) {
+    const Source *source = parser->lexer.source;
     function->is_public = parser->current.kind == TOKEN_PUB;
     if (function->is_public && !advance_token(parser)) return false;
 
-    if (parser->current.kind == TOKEN_IMPORT) {
-        Token at = parser->current;
+    Token first = parser->current;
+    if (first.kind == TOKEN_IMPORT) {
         fprintf(stderr, "%s:%zu:%zu: imports must precede function definitions\n",
-                parser->lexer.source->path, at.line, at.column);
+                source->path, first.line, first.column);
         return false;
     }
 
-    return expect_token(parser, TOKEN_FN, "expected 'fn'")
-        && take_token(parser, TOKEN_IDENTIFIER, "expected a function name", &function->name)
-        && parse_parameters(parser, function)
-        && expect_token(parser, TOKEN_ARROW, "expected '->' before return type")
-        && take_token(parser, TOKEN_IDENTIFIER, "expected a return type", &function->return_type)
-        && parse_context_parameters(parser, function)
-        && parse_block(parser, &function->body);
+    function->is_intrinsic = first.kind == TOKEN_IDENTIFIER &&
+                             spelling_equals(source, &first, "intrinsic");
+    if (function->is_intrinsic) {
+        if (!advance_token(parser) ||
+            !take_token(parser, TOKEN_STRING, "expected a quoted intrinsic name",
+                        &function->intrinsic_name)) return false;
+
+        Token name = function->intrinsic_name;
+        if (name.length == 2) {
+            fprintf(stderr, "%s:%zu:%zu: empty intrinsic name\n",
+                    source->path, name.line, name.column);
+            return false;
+        }
+    }
+
+    if (!expect_token(parser, TOKEN_FN, "expected 'fn'") ||
+        !take_token(parser, TOKEN_IDENTIFIER, "expected a function name", &function->name) ||
+        !parse_parameters(parser, function) ||
+        !expect_token(parser, TOKEN_ARROW, "expected '->' before return type") ||
+        !take_token(parser, TOKEN_IDENTIFIER, "expected a return type", &function->return_type) ||
+        !parse_context_parameters(parser, function)) return false;
+
+    if (!function->is_intrinsic) return parse_block(parser, &function->body);
+
+    Token next = parser->current;
+    if (next.kind == TOKEN_LEFT_BRACE) {
+        fprintf(stderr, "%s:%zu:%zu: an intrinsic cannot have a body\n",
+                source->path, next.line, next.column);
+        return false;
+    }
+    if (next.kind != TOKEN_EOF && !parser->line_break_before) {
+        fprintf(stderr, "%s:%zu:%zu: expected a newline after intrinsic declaration\n",
+                source->path, next.line, next.column);
+        return false;
+    }
+    return true;
 }
 
 // Module discovery ===========================================================
@@ -4020,6 +4058,50 @@ static bool duplicate_name(const Source *source, const char *kind,
     return false;
 }
 
+static bool intrinsic_error(const Source *source, Token at, const char *message) {
+    fprintf(stderr, "%s:%zu:%zu: error: %s\n",
+            source->path, at.line, at.column, message);
+    return false;
+}
+
+static bool check_intrinsic(const Source *source, Function *function) {
+    static const char *const names[] = {
+        [INTRINSIC_POP_COUNT] = "bits.pop_count"
+    };
+
+    Token name = function->intrinsic_name;
+    // Compare the contents, keeping the original quoted token for diagnostics.
+    name.start++;
+    name.length -= 2;
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+        if (names[i] && spelling_equals(source, &name, names[i])) {
+            function->intrinsic_kind = (IntrinsicKind)i;
+            break;
+        }
+    }
+
+    if (function->intrinsic_kind == INTRINSIC_NONE)
+        return intrinsic_error(source, name, "unknown intrinsic");
+    if (spelling_equals(source, &function->name, "main"))
+        return intrinsic_error(source, function->name, "main cannot be an intrinsic");
+    if (function->ordinary_parameter_count != function->parameter_count)
+        return intrinsic_error(source, name, "an intrinsic cannot have contextual parameters");
+    if (function->parameter_count != 1)
+        return intrinsic_error(source, name, "bits.pop_count requires one parameter");
+
+    const Parameter *p = &function->parameters[0];
+    if (p->is_mutable)
+        return intrinsic_error(source, p->name, "an intrinsic parameter cannot be var");
+    if (p->has_default)
+        return intrinsic_error(source, p->name, "an intrinsic parameter cannot have a default");
+    if (p->type_kind < TYPE_I8 || p->type_kind > TYPE_USIZE)
+        return intrinsic_error(source, p->type, "bits.pop_count requires an integer");
+    if (function->result_kind != p->type_kind)
+        return intrinsic_error(source, function->return_type,
+                               "bits.pop_count must return its parameter type");
+    return true;
+}
+
 static bool check_signature(const Source *source, Function *function) {
     bool saw_default = false;
     for (size_t i = 0; i < function->parameter_count; i++) {
@@ -4073,6 +4155,7 @@ static bool collect_signatures(Compilation *compilation) {
         }
 
         if (!check_signature(source, function)) return false;
+        if (function->is_intrinsic && !check_intrinsic(source, function)) return false;
 
         if (function->module_id == 0 && spelling_equals(source, &name, "main")) {
             program->main_index = i;
@@ -4417,6 +4500,11 @@ static void print_signatures(const Compilation *compilation) {
             printf("module %zu ", function->module_id);
         }
         if (function->is_public) fputs("pub ", stdout);
+        if (function->is_intrinsic) {
+            fputs("intrinsic ", stdout);
+            print_spelling(source, function->intrinsic_name);
+            putchar(' ');
+        }
         fputs("fn ", stdout);
         print_spelling(source, function->name);
         size_t split = function->ordinary_parameter_count;
@@ -4770,6 +4858,10 @@ static void print_function(const Source *source, const Function *function,
         }
     }
     print_named_token(source, 1, "return type", function->return_type);
+    if (function->is_intrinsic) {
+        print_named_token(source, 1, "intrinsic", function->intrinsic_name);
+        return;
+    }
     print_indent(1);
     puts("block");
     print_statements(&printer, &function->body, 2);
@@ -9839,6 +9931,15 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
                            const char *output_path) {
     const Sources *sources = &compilation->sources;
     Program *program = &compilation->program;
+    for (size_t i = 0; i < program->count; i++) {
+        const Function *function = &program->functions[i];
+        if (function->is_intrinsic) {
+            Token at = function->intrinsic_name;
+            fprintf(stderr, "%s:%zu:%zu: intrinsic execution is not implemented yet\n",
+                    sources->items[at.source_id].path, at.line, at.column);
+            return false;
+        }
+    }
     IrProgram evaluation = {0};
     IrProgram runtime = {0};
     bool ok = prepare_evaluation(sources, program, &evaluation);
@@ -9898,7 +9999,9 @@ static int process_program(Compilation *compilation, ParsedAction action,
             return 0;
         }
         for (size_t i = 0; i < program->count; i++) {
-            if (!check_function_body(compilation, &program->functions[i])) return 1;
+            Function *function = &program->functions[i];
+            if (function->is_intrinsic) continue;
+            if (!check_function_body(compilation, function)) return 1;
         }
         if (action == SHOW_CALLS) {
             print_calls(compilation);
