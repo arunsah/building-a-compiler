@@ -83,7 +83,7 @@ The [context examples](contexts/README.md) compare ordinary and contextual calls
 
 ## Intrinsic declarations · Lesson 15
 
-Use the inspection commands to follow a declaration from its source file to a call. From the second checkpoint onward, you can also run these programs.
+Use the inspection commands to follow a declaration from its source file to a call. The completed Lesson 15 compiler runs all the examples below.
 
 ```sh
 ./ava show signatures examples/intrinsics/distance.ava
@@ -99,6 +99,7 @@ In [distance.ava](intrinsics/distance.ava), look for the operation that counts t
 | [distance.ava](intrinsics/distance.ava) | Count the differing bits in two bytes | 3 |
 | [hamming.ava](intrinsics/hamming.ava) | Call the public library function that combines XOR and population count | 3 |
 | [alias.ava](intrinsics/alias.ava) | Call an imported intrinsic by its alias | 4 |
+| [ordinary.ava](intrinsics/ordinary.ava) | Follow ordinary functions named `intrinsic` and `pop_count` | 42 |
 | [counts.ava](intrinsics/counts.ava) | Compare a required calculation with a runtime call | 49 |
 | [widths.ava](intrinsics/widths.ava) | Count a negative byte and both halves of a 64-bit value | 11 |
 | [timing.ava](intrinsics/timing.ava) | Combine a default, a constant and a forwarded bonus | 13 |
@@ -112,6 +113,20 @@ Try these commands from the repository root. In the last two runs, any result fr
 ./ava show ir examples/intrinsics/timing.ava
 ./ava run examples/intrinsics/compare.ava
 ./ava run examples/intrinsics/compare.ava --enable sparse
+```
+
+In `timing.ava`, the default for `base` supplies eight even though the contextual parameter `bonus` that follows it has no default. Of the three calls to `count`, only the one that computes the bonus remains in the runtime IR. In a copy, change `score()` to `score(4u8)`. The result falls from 13 to 9.
+
+For `compare.ava`, use the interpreter to identify a failing byte. A Linux exit status of 255 could mean either success (−1) or a mismatch at byte 255. For a native pass/fail check, make a copy called `check-bytes.ava`. Change `return i as i32` to `return 1` and the final `return -1` to `return 0`. On x86-64 Linux with POPCNT support, both exit statuses should be zero.
+
+```sh
+./ava build check-bytes.ava check-portable
+./ava build check-bytes.ava check-special --cpu-features +popcnt
+chmod +x check-portable check-special
+./check-portable
+echo $?
+./check-special
+echo $?
 ```
 
 ### Comparing portable and target IR
