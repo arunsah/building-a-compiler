@@ -3,3 +3,7 @@ if build.has(.sparse) {
 } else {
     pub import "./internal/intrinsic.ava" {pop_count}
 }
+
+pub fn hamming_distance(a: u8, b: u8) -> u8 {
+    return pop_count(a ^ b)
+}

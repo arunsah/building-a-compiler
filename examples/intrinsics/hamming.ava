@@ -1,0 +1,6 @@
+import "std/bits"
+
+fn main() -> i32 {
+    let distance = bits.hamming_distance(0b1010_1010u8, 0b1000_0011u8)
+    return distance as i32
+}

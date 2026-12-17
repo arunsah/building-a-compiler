@@ -6778,7 +6778,7 @@ typedef enum {
     X64_SYSCALL,
     X64_PUSH, X64_POP, X64_ADD, X64_SUB, X64_IMUL, X64_MOVSXD,
     X64_MOVSX, X64_MOVZX,
-    X64_NEG, X64_NOT, X64_AND, X64_OR, X64_XOR,
+    X64_NEG, X64_NOT, X64_POPCNT, X64_AND, X64_OR, X64_XOR,
     X64_SHL, X64_SHR, X64_SAR, X64_CMP, X64_JAE,
     X64_JE, X64_JNE, X64_JMP, X64_LEA, X64_CDQ, X64_CQO, X64_DIV, X64_IDIV,
     X64_SETE, X64_SETNE, X64_SETL, X64_SETLE, X64_SETG, X64_SETGE,
@@ -7330,6 +7330,21 @@ static bool emit_call(MachineProgram *machine, const IrInstruction *call) {
     });
 }
 
+static bool emit_popcnt(MachineProgram *machine, IrInstruction instruction) {
+    MachineOperand rax = reg(X64_RAX, WIDTH_64);
+    if (!emit2(machine, X64_MOV, rax, stack_slot(instruction.operand))) return false;
+
+    // Count only the declared bits, even when the slot is sign-extended.
+    unsigned width = value_width(instruction.type);
+    if (width < 32) {
+        MachineOperand narrow = reg(X64_RAX, width == 8 ? WIDTH_8 : WIDTH_16);
+        if (!emit2(machine, X64_MOVZX, reg(X64_RAX, WIDTH_32), narrow)) return false;
+    }
+
+    MachineOperand value = reg(X64_RAX, arithmetic_width(instruction.type));
+    return emit2(machine, X64_POPCNT, value, value);
+}
+
 static bool select_function(const IrFunction *ir, MachineProgram *machine) {
     MachineFunction *function = &machine->functions[machine->current_function];
     function->begin = machine->count;
@@ -7351,6 +7366,10 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
             if (!transfer_argument(machine, slot, input)) return false;
             continue;
         }
+
+        case IR_POP_COUNT:
+            if (!emit_popcnt(machine, instruction)) return false;
+            break;
 
         case IR_CALL:
             if (!emit_call(machine, &instruction)) return false;
@@ -7640,6 +7659,10 @@ static bool valid_instruction(MachineInstruction instruction) {
     case X64_SETAE:
         return register_name(first) && first.width == WIDTH_8
             && second.kind == OPERAND_NONE;
+    case X64_POPCNT:
+        return register_name(first) && register_name(second)
+            && (first.width == WIDTH_32 || first.width == WIDTH_64)
+            && second.width == first.width;
     case X64_NEG:
     case X64_NOT:
         return register_name(first) && first.width >= WIDTH_32
@@ -7784,10 +7807,18 @@ static bool verify_body(const MachineProgram *program, size_t index,
     return true;
 }
 
-static bool verify_machine(const MachineProgram *program, const IrProgram *ir) {
+static bool verify_machine(const Compilation *compilation,
+                           const MachineProgram *program, const IrProgram *ir) {
     for (size_t i = 0; i < program->count; i++) {
-        if (!valid_instruction(program->instructions[i])) {
+        MachineInstruction item = program->instructions[i];
+        if (!valid_instruction(item)) {
             fprintf(stderr, "invalid machine instruction at index %zu\n", i);
+            return false;
+        }
+        if (item.opcode == X64_POPCNT &&
+            (!string_equals(compilation->target->arch, "x86_64") ||
+             !feature_enabled(compilation, FEATURE_POPCNT))) {
+            fprintf(stderr, "backend: POPCNT unavailable at instruction %zu\n", i);
             return false;
         }
     }
@@ -8022,6 +8053,19 @@ static bool encode_frame_reservation(ByteBuffer *buffer, uint64_t bytes) {
         && emit_byte(buffer, operands) && emit_displacement(buffer, (int32_t)bytes);
 }
 
+static bool encode_popcnt(ByteBuffer *buffer, MachineInstruction instruction) {
+    uint8_t dst = register_code(instruction.first.reg);
+    uint8_t src = register_code(instruction.second.reg);
+
+    // The mandatory F3 prefix precedes REX.W.
+    if (!emit_byte(buffer, 0xf3)) return false;
+    if (instruction.first.width == WIDTH_64 && !emit_byte(buffer, REX_W)) return false;
+
+    return emit_byte(buffer, 0x0f)
+        && emit_byte(buffer, 0xb8)
+        && emit_byte(buffer, modrm(REGISTER_MODE, dst, src));
+}
+
 static bool encode_arithmetic(ByteBuffer *buffer, MachineInstruction instruction) {
     MachineOperand first = instruction.first;
     MachineOperand second = instruction.second;
@@ -8214,6 +8258,8 @@ static bool encode_instruction(ByteBuffer *buffer, MachineInstruction instructio
             && emit_byte(buffer, modrm(0, dst, rip_relative))
             && emit_u32_le(buffer, 0);
     }
+    case X64_POPCNT:
+        return encode_popcnt(buffer, instruction);
     case X64_MOVSX:
     case X64_MOVZX:
         return encode_extension(buffer, instruction);
@@ -8588,6 +8634,7 @@ static const char *machine_name(MachineOpcode opcode) {
     case X64_SETAE: return "setae";
     case X64_NEG: return "neg";
     case X64_NOT: return "not";
+    case X64_POPCNT: return "popcnt";
     case X64_AND: return "and";
     case X64_OR: return "or";
     case X64_XOR: return "xor";
@@ -8659,7 +8706,8 @@ static void print_instruction(MachineInstruction instruction, MachineView view) 
         fputs(" = ", stdout);
         if (opcode != X64_MOV) {
             printf("%s ", name);
-            if (opcode != X64_MOVSX && opcode != X64_MOVZX && opcode != X64_MOVSXD) {
+            if (opcode != X64_MOVSX && opcode != X64_MOVZX &&
+                opcode != X64_MOVSXD && opcode != X64_POPCNT) {
                 print_operand(instruction.first);
                 fputs(", ", stdout);
             }
@@ -9837,6 +9885,15 @@ typedef enum {
     RUN_PROGRAM
 } ParsedAction;
 
+static bool needs_bytes(ParsedAction action) {
+    return action == SHOW_BYTES || action == EMIT_BIN ||
+           action == EMIT_OBJ || action == BUILD_PROGRAM;
+}
+
+static bool needs_machine(ParsedAction action) {
+    return action == SHOW_MIR || action == SHOW_ASM || needs_bytes(action);
+}
+
 static bool output_bytes(const MachineProgram *program, ParsedAction action,
                          const char *output_path) {
     EncodedProgram result = {0};
@@ -10049,8 +10106,9 @@ static bool prepare_runtime(const Compilation *compilation,
     return ok;
 }
 
-static bool process_ir(const Sources *sources, const IrProgram *ir,
+static bool process_ir(const Compilation *compilation, const IrProgram *ir,
                        ParsedAction action, const char *output_path) {
+    const Sources *sources = &compilation->sources;
     if (action == SHOW_IR || action == SHOW_EVAL_IR || action == SHOW_TARGET_IR) {
         bool first = true;
         for (size_t i = 0; i < ir->function_count; i++) {
@@ -10079,12 +10137,10 @@ static bool process_ir(const Sources *sources, const IrProgram *ir,
         return true;
     }
 
-    bool needs_bytes = action == SHOW_BYTES || action == EMIT_BIN
-                    || action == EMIT_OBJ || action == BUILD_PROGRAM;
-    if (action == SHOW_MIR || action == SHOW_ASM || needs_bytes) {
+    if (needs_machine(action)) {
         MachineProgram machine = {.sources = sources, .root_path = source->path};
-        bool ok = select_machine(ir, &machine) && verify_machine(&machine, ir);
-        if (ok && needs_bytes) {
+        bool ok = select_machine(ir, &machine) && verify_machine(compilation, &machine, ir);
+        if (ok && needs_bytes(action)) {
             ok = output_bytes(&machine, action, output_path);
         } else if (ok) {
             MachineView view = action == SHOW_MIR ? MACHINE_IR : MACHINE_ASSEMBLY;
@@ -10104,9 +10160,9 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
     IrProgram runtime = {0};
     bool ok = prepare_evaluation(sources, program, &evaluation);
     if (ok && action == SHOW_EVAL_IR) {
-        ok = process_ir(sources, &evaluation, action, output_path);
+        ok = process_ir(compilation, &evaluation, action, output_path);
     } else if (ok) {
-        bool specialise = action == SHOW_TARGET_IR;
+        bool specialise = action == SHOW_TARGET_IR || needs_machine(action);
         ok = resolve_defaults(sources, &evaluation)
           && prepare_runtime(compilation, &evaluation, &runtime, specialise);
         if (ok && action == CHECK_PROGRAM) {
@@ -10119,7 +10175,7 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
                                evaluation.functions[i].defaults);
             }
         } else if (ok) {
-            ok = process_ir(sources, &runtime, action, output_path);
+            ok = process_ir(compilation, &runtime, action, output_path);
         }
     }
     free_ir_program(&runtime);

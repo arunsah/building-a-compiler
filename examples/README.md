@@ -97,6 +97,7 @@ In [distance.ava](intrinsics/distance.ava), look for the operation that counts t
 | Program | What to look for | Result |
 |---|---|---:|
 | [distance.ava](intrinsics/distance.ava) | Count the differing bits in two bytes | 3 |
+| [hamming.ava](intrinsics/hamming.ava) | Call the public library function that combines XOR and population count | 3 |
 | [alias.ava](intrinsics/alias.ava) | Call an imported intrinsic by its alias | 4 |
 | [counts.ava](intrinsics/counts.ava) | Compare a required calculation with a runtime call | 49 |
 | [widths.ava](intrinsics/widths.ava) | Count a negative byte and both halves of a 64-bit value | 11 |
@@ -125,3 +126,17 @@ src=examples/libraries/verify.ava
 The portable listing calls both `pop_count` and `square`. In the second listing, look for `pop_count.u8` and the remaining call to `square`. The third listing keeps both calls because the sparse implementation is an ordinary Ava function.
 
 Try [once.ava](intrinsics/once.ava) with the first two commands. The increment happens before the count in both listings.
+
+### From the library to machine code
+
+```sh
+src=examples/intrinsics/hamming.ava
+./ava run "$src"
+./ava show asm "$src"
+./ava show bytes "$src" --cpu-features +popcnt
+./ava show bytes "$src" --cpu-features +popcnt --enable sparse
+```
+
+The interpreter returns `3`. With `+popcnt`, look for `popcnt eax, eax` inside `hamming_distance`. The sparse build keeps the loop. Change `let distance` to `const distance` in a copy to see both calls disappear from the runtime IR.
+
+You can inspect these listings on any compiler host. Run a specialised executable only on x86-64 Linux with POPCNT support.
