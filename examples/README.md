@@ -112,3 +112,16 @@ Try these commands from the repository root. In the last two runs, any result fr
 ./ava run examples/intrinsics/compare.ava
 ./ava run examples/intrinsics/compare.ava --enable sparse
 ```
+
+### Comparing portable and target IR
+
+```sh
+src=examples/libraries/verify.ava
+./ava show ir "$src" --cpu-features +popcnt
+./ava show target-ir "$src" --cpu-features +popcnt
+./ava show target-ir "$src" --cpu-features +popcnt --enable sparse
+```
+
+The portable listing calls both `pop_count` and `square`. In the second listing, look for `pop_count.u8` and the remaining call to `square`. The third listing keeps both calls because the sparse implementation is an ordinary Ava function.
+
+Try [once.ava](intrinsics/once.ava) with the first two commands. The increment happens before the count in both listings.

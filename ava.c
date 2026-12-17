@@ -1132,8 +1132,14 @@ typedef struct {
 } LibraryRoots;
 
 // Optional CPU features understood by our first backend.
-static const char *const feature_names[] = {"popcnt"};
-enum { FEATURE_COUNT = sizeof feature_names / sizeof feature_names[0] };
+enum {
+    FEATURE_POPCNT,
+    FEATURE_COUNT
+};
+
+static const char *const feature_names[FEATURE_COUNT] = {
+    [FEATURE_POPCNT] = "popcnt"
+};
 
 typedef enum {
     FEATURE_DEFAULT,
@@ -1160,6 +1166,11 @@ typedef struct {
     BuildOptions build;
     const char *lib_root; // Borrowed from argv when --lib-root is present.
 } Compilation;
+
+// No optional features are enabled by the baseline profile.
+static bool feature_enabled(const Compilation *compilation, size_t i) {
+    return compilation->features[i] == FEATURE_ENABLED;
+}
 
 static void free_module(Module *module) {
     for (size_t i = 0; i < module->count; i++) {
@@ -4759,6 +4770,7 @@ typedef enum {
     IR_DIV,
     IR_REM,
     IR_BIT_NOT,
+    IR_POP_COUNT,
     IR_BIT_AND,
     IR_BIT_OR,
     IR_BIT_XOR,
@@ -4992,6 +5004,10 @@ static void print_ir(const Sources *sources, size_t function_index,
             break;
         case IR_NOT:
             printf("    %%%zu = not.bool %%%zu\n", instruction.result, instruction.operand);
+            break;
+        case IR_POP_COUNT:
+            printf("    %%%zu = pop_count.%s %%%zu\n",
+                   instruction.result, type, instruction.operand);
             break;
         case IR_BIT_NOT:
             printf("    %%%zu = bit_not.%s %%%zu\n", instruction.result, type, instruction.operand);
@@ -5243,7 +5259,8 @@ static bool verify_operand(const ControlFlow *flow, size_t pc, size_t operand, T
 
 typedef enum {
     IR_BEFORE_DEFAULTS,
-    IR_RESOLVED
+    IR_RESOLVED,
+    IR_TARGET
 } IrStage;
 
 static bool verify_call_site(const IrFunction *caller, const ControlFlow *flow,
@@ -5256,7 +5273,7 @@ static bool verify_call_site(const IrFunction *caller, const ControlFlow *flow,
     }
     const IrFunction *callee = &owner->functions[op->function_index];
     if (op->opcode == IR_DEFAULT) {
-        if (stage == IR_RESOLVED) {
+        if (stage != IR_BEFORE_DEFAULTS) {
             fprintf(stderr, "IR error at instruction %zu: unresolved default\n", pc);
             return false;
         }
@@ -5346,6 +5363,13 @@ static bool verify_instructions(const IrFunction *program, const ControlFlow *fl
                 fprintf(stderr, "IR error at instruction %zu: expected an integer operand\n", pc);
                 return false;
             }
+            break;
+        case IR_POP_COUNT:
+            if (stage != IR_TARGET) {
+                fprintf(stderr, "IR error at instruction %zu: unexpected target operation\n", pc);
+                return false;
+            }
+            if (!verify_operand(flow, pc, instruction.operand, type)) return false;
             break;
         case IR_NOT:
             if (type != TYPE_BOOL) {
@@ -9803,6 +9827,7 @@ typedef enum {
     CHECK_PROGRAM,
     SHOW_EVAL_IR,
     SHOW_IR,
+    SHOW_TARGET_IR,
     SHOW_MIR,
     SHOW_ASM,
     SHOW_BYTES,
@@ -9937,8 +9962,43 @@ typedef struct {
     Token site;
 } RuntimeRequest;
 
-static bool prepare_runtime(const Sources *sources, const Program *program,
-                            const IrProgram *evaluation, IrProgram *ir) {
+static bool can_use_x64_popcnt(const Compilation *compilation,
+                               const Function *callee) {
+    if (callee->intrinsic_kind != INTRINSIC_POP_COUNT) return false;
+    if (!string_equals(compilation->target->arch, "x86_64")) return false;
+    if (!feature_enabled(compilation, FEATURE_POPCNT)) return false;
+
+    unsigned width = value_width(callee->result_kind);
+    return width == 8 || width == 16 || width == 32 || width == 64;
+}
+
+static bool specialise_calls(const Compilation *compilation, IrFunction *body) {
+    // The resolved body has already passed call and operand verification.
+    for (size_t pc = 0; pc < body->count; pc++) {
+        IrInstruction *op = &body->instructions[pc];
+        if (op->opcode != IR_CALL) continue;
+
+        const Function *callee = &compilation->program.functions[op->function_index];
+        if (!can_use_x64_popcnt(compilation, callee)) continue;
+
+        IrInstruction replacement = {
+            .opcode = IR_POP_COUNT,
+            .type = op->type,
+            .result = op->result,
+            .operand = op->arguments[0],
+            .token = op->token
+        };
+        free(op->arguments);
+        *op = replacement;
+    }
+    return verify_ir(body, IR_TARGET);
+}
+
+static bool prepare_runtime(const Compilation *compilation,
+                            const IrProgram *evaluation, IrProgram *ir,
+                            bool specialise) {
+    const Sources *sources = &compilation->sources;
+    const Program *program = &compilation->program;
     if (!prepare_signatures(program, ir)) return false;
     RuntimeRequest *queue = calloc(ir->function_count, sizeof *queue);
     bool *queued = calloc(ir->function_count, sizeof *queued);
@@ -9971,6 +10031,11 @@ static bool prepare_runtime(const Sources *sources, const Program *program,
             break;
         }
 
+        if (specialise && !specialise_calls(compilation, body)) {
+            ok = false;
+            break;
+        }
+
         // Calls already executed in a const are absent from the runtime instructions.
         for (size_t pc = 0; pc < body->count; pc++) {
             const IrInstruction *op = &body->instructions[pc];
@@ -9986,7 +10051,7 @@ static bool prepare_runtime(const Sources *sources, const Program *program,
 
 static bool process_ir(const Sources *sources, const IrProgram *ir,
                        ParsedAction action, const char *output_path) {
-    if (action == SHOW_IR || action == SHOW_EVAL_IR) {
+    if (action == SHOW_IR || action == SHOW_EVAL_IR || action == SHOW_TARGET_IR) {
         bool first = true;
         for (size_t i = 0; i < ir->function_count; i++) {
             if (ir->functions[i].count == 0) continue;
@@ -10041,8 +10106,9 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
     if (ok && action == SHOW_EVAL_IR) {
         ok = process_ir(sources, &evaluation, action, output_path);
     } else if (ok) {
+        bool specialise = action == SHOW_TARGET_IR;
         ok = resolve_defaults(sources, &evaluation)
-          && prepare_runtime(sources, program, &evaluation, &runtime);
+          && prepare_runtime(compilation, &evaluation, &runtime, specialise);
         if (ok && action == CHECK_PROGRAM) {
             puts("check ok");
         } else if (ok && action == SHOW_TYPED) {
@@ -10154,7 +10220,7 @@ static int usage(void) {
           "       ava emit {bin|obj} SOURCE_FILE OUTPUT_FILE\n"
           "       ava build SOURCE_FILE OUTPUT_FILE\n"
           "       ava link OBJECT_FILE OUTPUT_FILE\n"
-          "       ava show {source|tokens|modules|syntax|ast|signatures|names|calls|typed|eval-ir|ir|mir|asm|bytes} SOURCE_FILE\n"
+          "       ava show {source|tokens|modules|syntax|ast|signatures|names|calls|typed|eval-ir|ir|target-ir|mir|asm|bytes} SOURCE_FILE\n"
           "       ava show {target|config}\n"
           "Options: --target NAME, --arch ARCH, --os OS, --cpu-features LIST\n"
           "         --no-prelude, --enable NAME, --lib-root DIR, --library NAME=PATH\n",
@@ -10205,6 +10271,7 @@ static int show_file(Compilation *compilation, const char *view, const char *pat
         {"typed",  SHOW_TYPED},
         {"eval-ir", SHOW_EVAL_IR},
         {"ir",     SHOW_IR},
+        {"target-ir", SHOW_TARGET_IR},
         {"mir",    SHOW_MIR},
         {"asm",    SHOW_ASM},
         {"bytes",  SHOW_BYTES}
@@ -10258,11 +10325,6 @@ static bool read_features(Compilation *compilation, const char *item) {
         if (name[length] == '\0') return true;
         item = name + length + 1;
     }
-}
-
-// No optional features are enabled by the baseline profile.
-static bool feature_enabled(const Compilation *compilation, size_t i) {
-    return compilation->features[i] == FEATURE_ENABLED;
 }
 
 static void show_target(const Compilation *compilation) {
