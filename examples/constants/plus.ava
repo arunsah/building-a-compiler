@@ -1,0 +1,6 @@
+import "./flags.ava"
+
+// Compare next.ava. The addition here remains in the runtime IR.
+fn main() -> i32 {
+    (flags.ACTIVE + 1) as i32
+}

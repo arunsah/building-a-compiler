@@ -1,0 +1,4 @@
+// Linux x86-64 system call numbers.
+pub const GETPID: usize = 39
+pub const GETPPID: usize = 110
+pub const LSEEK: usize = 8

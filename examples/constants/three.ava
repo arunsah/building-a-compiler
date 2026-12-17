@@ -1,0 +1,10 @@
+import "./flags.ava"
+import "./flags.ava" {ACTIVE as count}
+import "./api.ava" *
+
+// All three names refer to the same declaration. ACTIVE is calculated once.
+const TOTAL = flags.ACTIVE + count + ACTIVE
+
+fn main() -> i32 {
+    TOTAL as i32
+}

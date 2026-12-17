@@ -1,0 +1,8 @@
+import "./flags.ava"
+
+// The same addition as in plus.ava now runs during compilation.
+const NEXT = flags.ACTIVE + 1
+
+fn main() -> i32 {
+    NEXT as i32
+}

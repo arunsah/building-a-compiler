@@ -6931,15 +6931,15 @@ static bool lower_function(const Source *source, const Function *function,
 // Each outer const gets its own IR and temporary storage. Nested constants
 // share that calculation, so they can read its current local values.
 
-// A request occupies exactly one instruction, as does its resolved literal.
-static bool materialise_defaults(IrFunction *body, const IrProgram *evaluation) {
+// Replace a request in place. Its result number, type and source token survive.
+static bool materialise_requests(IrFunction *body, const IrProgram *evaluation) {
     for (size_t pc = 0; pc < body->count; pc++) {
         IrInstruction *op = &body->instructions[pc];
-        if (op->opcode != IR_DEFAULT) continue;
-        const IrFunction *function = &evaluation->functions[op->function_index];
-        const IrCalculation *entry = &function->defaults[op->parameter_index];
+        if (op->opcode != IR_DEFAULT && op->opcode != IR_MODULE_CONST) continue;
+
+        const IrCalculation *entry = requested_calculation(evaluation, op);
         if (entry->state != CALC_EVALUATED || entry->value.type != op->type) {
-            fputs("IR error: missing or mistyped default value\n", stderr);
+            fprintf(stderr, "IR error at instruction %zu: missing or mistyped result\n", pc);
             return false;
         }
         op->opcode = IR_CONST;
@@ -6985,20 +6985,19 @@ static bool evaluate_required(const Sources *sources, IrProgram *evaluation) {
     return ok;
 }
 
-static bool resolve_defaults(const Sources *sources, IrProgram *evaluation) {
+static bool resolve_requests(const Sources *sources, IrProgram *evaluation) {
     if (!evaluate_required(sources, evaluation)) return false;
-    // Section 15 will replace module reads with their completed values.
-    if (evaluation->module_constant_count != 0) {
-        fputs("runtime IR for module constants is not available yet\n", stderr);
-        return false;
+    for (size_t i = 0; i < evaluation->module_constant_count; i++) {
+        IrFunction *body = &evaluation->module_constants[i].calculation;
+        if (!materialise_requests(body, evaluation)) return false;
     }
     for (size_t i = 0; i < evaluation->function_count; i++) {
         IrFunction *function = &evaluation->functions[i];
-        if (!materialise_defaults(function, evaluation)) return false;
+        if (!materialise_requests(function, evaluation)) return false;
         for (size_t j = 0; j < function->parameter_count; j++) {
             if (!function->parameters[j].has_default) continue;
             IrCalculation *entry = &function->defaults[j];
-            if (!materialise_defaults(&entry->calculation, evaluation)) return false;
+            if (!materialise_requests(&entry->calculation, evaluation)) return false;
         }
     }
     return true;
@@ -7030,7 +7029,7 @@ static bool evaluate_constants(const Sources *sources, const Function *function,
         };
         bool ok = lower_function(source, function, LOWER_INITIALISER, constants, &calculation)
                && verify_ir(&calculation, IR_UNRESOLVED)
-               && materialise_defaults(&calculation, evaluation)
+               && materialise_requests(&calculation, evaluation)
                && execute_program(sources, &calculation, &constants[i]);
         free_ir_function(&calculation);
         if (!ok) {
@@ -10352,10 +10351,17 @@ static bool prepare_runtime_body(const Sources *sources, const Function *functio
             return false;
         }
     }
-    return evaluate_constants(sources, function, evaluation, body->constants)
-        && lower_function(source, function, LOWER_RUNTIME, body->constants, body)
-        && verify_ir(body, IR_UNRESOLVED)
-        && materialise_defaults(body, evaluation);
+    if (!evaluate_constants(sources, function, evaluation, body->constants) ||
+        !lower_function(source, function, LOWER_RUNTIME, body->constants, body)) {
+        return false;
+    }
+
+    // Only the evaluation program has the declarations for unresolved reads.
+    // This temporary view borrows the instructions and owns no storage.
+    IrFunction unresolved = *body;
+    unresolved.owner = evaluation;
+    return verify_ir(&unresolved, IR_UNRESOLVED)
+        && materialise_requests(body, evaluation);
 }
 
 typedef struct {
@@ -10512,7 +10518,7 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
         ok = process_ir(compilation, &evaluation, action, output_path);
     } else if (ok) {
         bool specialise = action == SHOW_TARGET_IR || needs_machine(action);
-        ok = resolve_defaults(sources, &evaluation)
+        ok = resolve_requests(sources, &evaluation)
           && prepare_runtime(compilation, &evaluation, &runtime, specialise);
         if (ok && action == CHECK_PROGRAM) {
             puts("check ok");

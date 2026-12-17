@@ -1,0 +1,6 @@
+import "std/os/linux" {numbers}
+
+// Return the Linux x86-64 request number. Only the startup code calls the kernel.
+fn main() -> i32 {
+    numbers.GETPID as i32
+}

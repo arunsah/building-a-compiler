@@ -158,28 +158,48 @@ You can inspect these listings on any compiler host. Run a specialised executabl
 
 ## Sharing constants across modules · Lesson 16
 
-At the third checkpoint, use `show calls` to check names and types, then `show eval-ir` to inspect the calculations before execution. Follow each `module_const` request to the declaration with the same index. A `default` request identifies a function and parameter instead.
+Start with the two clients of [flags.ava](constants/flags.ava). The first reads `flags.ACTIVE`. The second imports the same declaration as `count`.
 
 ```sh
-./ava show names examples/constants/shadow.ava --no-prelude
-./ava show calls examples/constants/main.ava --no-prelude
-./ava show eval-ir examples/constants/diamond.ava --no-prelude
-./ava show eval-ir examples/constants/context.ava --no-prelude
+./ava check examples/constants/main.ava --no-prelude
+./ava run examples/constants/main.ava --no-prelude
+./ava run examples/constants/second.ava --no-prelude
 ```
 
-For programs with module constants, `check` evaluates the initialisers and parameter defaults. If they succeed, this intermediate compiler stops with `runtime IR for module constants is not available yet` and exits with status 1. Section 15 will replace the requests with their results. You can already use `check` to reproduce evaluation errors.
+Expect `check ok`, `2` and `42`. Follow the calculation through the compiler.
 
-| Program | What to look for |
-|---|---|
-| [local.ava](constants/local.ava) | Run the original local bit count with `./ava run examples/constants/local.ava`. It prints `2`. |
-| [main.ava](constants/main.ava) | Find the call to `pop_count` in [flags.ava](constants/flags.ava). The argument is a private constant declared later. |
-| [imports.ava](constants/imports.ava) | Follow a qualified name, an alias and a re-export through [api.ava](constants/api.ava) to the same declaration. |
-| [shadow.ava](constants/shadow.ava) | Compare the local `ACTIVE` with `flags.ACTIVE`. Each file has its own `MASK`. |
-| [types.ava](constants/types.ava) | Use `show typed` to compare addition in `u16` with widening a byte after addition. All constants here are local. |
-| [buffer.ava](constants/buffer.ava) | Follow the type of `BUFFER_SIZE` back to `KIB`. In a copy, remove the `usize` suffix from `1024` and check the multiplication on line 1. |
-| [sum.ava](constants/sum.ava) | Two mutable locals in a loop compute one immutable result, 21. |
-| [diamond.ava](constants/diamond.ava) | Five reads refer to four declarations. Both branches share `BASE`, giving `RESULT = 42`. |
-| [cycle.ava](constants/cycle.ava) | In separate copies, remove `: i32` to see a type cycle with `show calls`, or change `false` to `true` to see a value cycle with `check`. |
-| [recursive.ava](constants/recursive.ava) | Each call calculates its own `part`. The six contributions add up to 42. |
-| [default.ava](constants/default.ava) | Supplying 42 breaks the dependency between `VALUE` and the default for `x`. Omit 42 in a copy and use `check` to see the cycle. |
-| [context.ava](constants/context.ava) | An explicit scale of 7 produces `VALUE = 42`. The next call uses 42 as its default scale and produces 84. |
+```sh
+./ava show names examples/constants/imports.ava --no-prelude
+./ava show eval-ir examples/constants/main.ava --no-prelude
+./ava show ir examples/constants/main.ava --no-prelude
+./ava show asm examples/constants/main.ava --no-prelude --cpu-features +popcnt
+```
+
+The evaluation IR contains the call to `pop_count`. The runtime IR uses `const.u8 2` and the assembly contains `mov rax, 2`. Even with POPCNT enabled the calculation has already finished.
+
+| Try this file | What to look for | Result |
+|---|---|---:|
+| [local.ava](constants/local.ava) | The original calculation inside `main` | 2 |
+| [main.ava](constants/main.ava) | A public constant computed from a private mask | 2 |
+| [second.ava](constants/second.ava) | A client that adds 40 to the imported value | 42 |
+| [imports.ava](constants/imports.ava) | A qualified name, an alias and a re-export through [api.ava](constants/api.ava) | 2 |
+| [three.ava](constants/three.ava) | Three reads of one declaration inside another initialiser | 6 |
+| [shadow.ava](constants/shadow.ava) | A local `ACTIVE` and a separate `MASK` in each file | 42 |
+| [types.ava](constants/types.ava) | Addition in `u16` compared with widening a byte after addition | 42 |
+| [buffer.ava](constants/buffer.ava) | Forward references from `BUFFER_SIZE` to `KIB` | 4 |
+| [sum.ava](constants/sum.ava) | Two mutable locals in a loop compute one immutable result | 21 |
+| [nested.ava](constants/nested.ava) | An inner initialiser updates the outer calculation's local storage | 42 |
+| [diamond.ava](constants/diamond.ava) | Both branches share `BASE` | 42 |
+| [cycle.ava](constants/cycle.ava) | An annotated type and an untaken read | 42 |
+| [recursive.ava](constants/recursive.ava) | A different local `part` for each call | 42 |
+| [default.ava](constants/default.ava) | An explicit argument breaks a cycle involving a default | 42 |
+| [context.ava](constants/context.ava) | The first call supplies 7, the second uses the default of 42 | 84 |
+| [plus.ava](constants/plus.ava) | `show ir` retains the addition in `main` | 3 |
+| [next.ava](constants/next.ava) | Moving the addition into `NEXT` leaves a literal in `main` | 3 |
+| [request.ava](constants/request.ava) | The [Linux module](../lib/std/os/linux/linux.ava) selects the [x86-64 request numbers](../lib/std/os/linux/x86_64/numbers.ava). The program returns the request number for `getpid` without asking for a process ID. | 39 |
+
+To compare errors, try these edits in separate copies in the same directory and run `./ava check` on each file.
+
+- In `cycle.ava`, remove `: i32` from `A` to see a type dependency cycle. Restore the annotation and change `false` to `true` to see a cycle during evaluation.
+- In `default.ava`, omit `42` from the first call to make `VALUE` depend on the unfinished default.
+- In `buffer.ava`, remove the `usize` suffix from `1024` and inspect the multiplication on the first line.

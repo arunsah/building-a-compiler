@@ -1,0 +1,5 @@
+import "./flags.ava" {ACTIVE as count}
+
+fn main() -> i32 {
+    40 + (count as i32)
+}

@@ -1,0 +1,15 @@
+const TOTAL = {
+    var total = 10
+
+    // The inner calculation can update storage created by the outer one.
+    const part = {
+        total += 2
+        total * 2
+    }
+
+    total + part + 6
+}
+
+fn main() -> i32 {
+    TOTAL
+}
