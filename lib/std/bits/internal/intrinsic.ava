@@ -1,0 +1,1 @@
+pub intrinsic "bits.pop_count" fn pop_count(value: u8) -> u8

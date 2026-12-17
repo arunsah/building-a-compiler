@@ -1,0 +1,13 @@
+intrinsic "bits.pop_count" fn count(value: u8) -> u8
+
+fn score(base: u8 = count(255u8)) -> u8 with (bonus: u8) {
+    return base + bonus
+}
+
+fn main() -> i32 {
+    const a = count(42u8)
+    // The default supplies eight. Only the bonus needs a runtime count.
+    with (let bonus = count(3u8)) {
+        return (a + score()) as i32
+    }
+}

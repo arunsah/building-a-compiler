@@ -73,7 +73,7 @@ The expected results are 0, 1, 0 and 1. Try replacing `run` with `show modules`.
 
 ## Which calls survive compilation?
 
-[Count bits](count-bits.ava) gives 2. Both [verify](verify.ava) and [verify-const](verify-const.ava) give 42 with either algorithm. Compare the files under internal in the module listings. Compare the calls to pop_count in the two runtime IR listings.
+[Count bits](count-bits.ava) gives 2. Both [verify](verify.ava) and [verify-const](verify-const.ava) give 42 with the default intrinsic or the sparse loop. Compare the files under internal in the module listings. Compare the calls to pop_count in the two runtime IR listings.
 
 ```sh
 ./ava run examples/libraries/count-bits.ava

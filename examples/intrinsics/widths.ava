@@ -1,0 +1,9 @@
+intrinsic "bits.pop_count" fn count8(value: i8) -> i8
+intrinsic "bits.pop_count" fn count64(value: u64) -> u64
+
+fn main() -> i32 {
+    // Count the eight bits of -2 before widening the answer.
+    const a = count8(-2i8)
+    let b = count64(0x8000_0000_0000_002au64)
+    return (a as i32) + (b as i32)
+}

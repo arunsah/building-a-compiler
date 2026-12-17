@@ -6466,6 +6466,104 @@ static bool lower_parameters(Lowering *lowering) {
     return true;
 }
 
+static bool emit_literal(Lowering *lowering, TypeKind type, uint64_t bits, size_t *result) {
+    IrInstruction op = {
+        .opcode = IR_CONST, .type = type, .literal = bits,
+        .token = lowering->function->intrinsic_name
+    };
+    return emit_result(lowering->program, op, result);
+}
+
+static bool emit_binary(Lowering *lowering, IrOpcode opcode, TypeKind type,
+                        size_t left, size_t right, size_t *result) {
+    IrInstruction op = {
+        .opcode = opcode, .type = type, .left = left, .right = right,
+        .token = lowering->function->intrinsic_name
+    };
+    return emit_result(lowering->program, op, result);
+}
+
+static bool emit_pop_count32(Lowering *lowering, size_t x, size_t *result) {
+    size_t shift, mask, upper, lower, pairs, nibbles, sum, bytes, factor, product;
+
+    // Count the ones in each pair.
+    if (!emit_literal(lowering, TYPE_USIZE, 1, &shift) ||
+        !emit_binary(lowering, IR_SHR, TYPE_U32, x, shift, &upper) ||
+        !emit_literal(lowering, TYPE_U32, 0x55555555, &mask) ||
+        !emit_binary(lowering, IR_BIT_AND, TYPE_U32, upper, mask, &lower) ||
+        !emit_binary(lowering, IR_SUB, TYPE_U32, x, lower, &pairs)) return false;
+
+    // Add neighbouring pair counts.
+    if (!emit_literal(lowering, TYPE_U32, 0x33333333, &mask) ||
+        !emit_binary(lowering, IR_BIT_AND, TYPE_U32, pairs, mask, &lower) ||
+        !emit_literal(lowering, TYPE_USIZE, 2, &shift) ||
+        !emit_binary(lowering, IR_SHR, TYPE_U32, pairs, shift, &upper) ||
+        !emit_binary(lowering, IR_BIT_AND, TYPE_U32, upper, mask, &upper) ||
+        !emit_binary(lowering, IR_ADD, TYPE_U32, lower, upper, &nibbles)) return false;
+
+    // Keep one count per byte.
+    if (!emit_literal(lowering, TYPE_USIZE, 4, &shift) ||
+        !emit_binary(lowering, IR_SHR, TYPE_U32, nibbles, shift, &upper) ||
+        !emit_binary(lowering, IR_ADD, TYPE_U32, nibbles, upper, &sum) ||
+        !emit_literal(lowering, TYPE_U32, 0x0f0f0f0f, &mask) ||
+        !emit_binary(lowering, IR_BIT_AND, TYPE_U32, sum, mask, &bytes)) return false;
+
+    // The high byte of the wrapping product holds the total.
+    return emit_literal(lowering, TYPE_U32, 0x01010101, &factor)
+        && emit_binary(lowering, IR_MUL, TYPE_U32, bytes, factor, &product)
+        && emit_literal(lowering, TYPE_USIZE, 24, &shift)
+        && emit_binary(lowering, IR_SHR, TYPE_U32, product, shift, result);
+}
+
+static bool emit_cast(Lowering *lowering, size_t value, TypeKind type, size_t *result) {
+    IrInstruction cast = {
+        .opcode = IR_CAST, .type = type, .operand = value,
+        .token = lowering->function->intrinsic_name
+    };
+    return emit_result(lowering->program, cast, result);
+}
+
+static bool emit_pop_count64(Lowering *lowering, size_t bits, size_t *result) {
+    size_t low, shift, shifted, high, low_count, high_count;
+    return emit_cast(lowering, bits, TYPE_U32, &low)
+        && emit_literal(lowering, TYPE_USIZE, 32, &shift)
+        && emit_binary(lowering, IR_SHR, TYPE_U64, bits, shift, &shifted)
+        && emit_cast(lowering, shifted, TYPE_U32, &high)
+        && emit_pop_count32(lowering, low, &low_count)
+        && emit_pop_count32(lowering, high, &high_count)
+        && emit_binary(lowering, IR_ADD, TYPE_U32, low_count, high_count, result);
+}
+
+static bool lower_intrinsic(Lowering *lowering) {
+    const Function *fn = lowering->function;
+    if (fn->intrinsic_kind != INTRINSIC_POP_COUNT)
+        return intrinsic_error(lowering->source, fn->intrinsic_name,
+                               "unsupported intrinsic");
+
+    TypeKind type = fn->parameters[0].type_kind;
+    IrInstruction input = {
+        .opcode = IR_PARAM, .parameter_index = 0,
+        .type = type, .token = fn->parameters[0].name
+    };
+    size_t bits, count;
+    if (!emit_result(lowering->program, input, &bits)) return false;
+
+    // Preserve the original bit pattern before widening a signed byte or word.
+    if (type == TYPE_I8 && !emit_cast(lowering, bits, TYPE_U8, &bits)) return false;
+    if (type == TYPE_I16 && !emit_cast(lowering, bits, TYPE_U16, &bits)) return false;
+
+    if (value_width(type) == 64) {
+        if (type != TYPE_U64 && !emit_cast(lowering, bits, TYPE_U64, &bits)) return false;
+        if (!emit_pop_count64(lowering, bits, &count)) return false;
+    } else {
+        if (type != TYPE_U32 && !emit_cast(lowering, bits, TYPE_U32, &bits)) return false;
+        if (!emit_pop_count32(lowering, bits, &count)) return false;
+    }
+
+    if (type != TYPE_U32 && !emit_cast(lowering, count, type, &count)) return false;
+    return emit_return(lowering, count);
+}
+
 // Lower either a single initialiser or the entire function. The caller owns
 // the instruction and local-type arrays even if lowering stops with an error.
 static bool lower_function(const Source *source, const Function *function,
@@ -6474,6 +6572,8 @@ static bool lower_function(const Source *source, const Function *function,
         .source = source, .function = function, .program = program,
         .purpose = purpose, .constants = constants
     };
+    if (function->is_intrinsic) return lower_intrinsic(&lowering);
+
     size_t count = function->bindings.count;
     if (count > 0) {
         lowering.locations = calloc(count, sizeof *lowering.locations);
@@ -9776,15 +9876,19 @@ static bool prepare_signatures(const Program *program, IrProgram *ir) {
 
 static bool prepare_defaults(const Source *source, const Function *function, IrFunction *body) {
     size_t count = body->parameter_count;
-    if (count == 0 || !body->parameters[count - 1].has_default) return true;
-    body->defaults = calloc(count, sizeof *body->defaults);
-    if (!body->defaults) {
-        perror("calloc");
-        return false;
-    }
     for (size_t i = 0; i < count; i++) {
         const Parameter *parameter = &body->parameters[i];
         if (!parameter->has_default) continue;
+
+        // Either parameter list can contain a default. Allocate on the first one.
+        if (!body->defaults) {
+            body->defaults = calloc(count, sizeof *body->defaults);
+            if (!body->defaults) {
+                perror("calloc");
+                return false;
+            }
+        }
+
         IrFunction *calculation = &body->defaults[i].calculation;
         calculation->owner = body->owner;
         calculation->name = body->name;
@@ -9931,15 +10035,6 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
                            const char *output_path) {
     const Sources *sources = &compilation->sources;
     Program *program = &compilation->program;
-    for (size_t i = 0; i < program->count; i++) {
-        const Function *function = &program->functions[i];
-        if (function->is_intrinsic) {
-            Token at = function->intrinsic_name;
-            fprintf(stderr, "%s:%zu:%zu: intrinsic execution is not implemented yet\n",
-                    sources->items[at.source_id].path, at.line, at.column);
-            return false;
-        }
-    }
     IrProgram evaluation = {0};
     IrProgram runtime = {0};
     bool ok = prepare_evaluation(sources, program, &evaluation);

@@ -83,7 +83,7 @@ The [context examples](contexts/README.md) compare ordinary and contextual calls
 
 ## Intrinsic declarations · Lesson 15
 
-At the first checkpoint, use the inspection commands for programs that declare intrinsics. Execution of those programs comes later in the lesson.
+Use the inspection commands to follow a declaration from its source file to a call. From the second checkpoint onward, you can also run these programs.
 
 ```sh
 ./ava show signatures examples/intrinsics/distance.ava
@@ -93,3 +93,22 @@ At the first checkpoint, use the inspection commands for programs that declare i
 ```
 
 In [distance.ava](intrinsics/distance.ava), look for the operation that counts the differing bits after XOR. In [alias.ava](intrinsics/alias.ava), follow `ones(value = ...)` back to the public declaration in [bits.ava](intrinsics/bits.ava). The parameter name survives the import. [ordinary.ava](intrinsics/ordinary.ava) returns `42` because both functions have ordinary Ava bodies.
+
+| Program | What to look for | Result |
+|---|---|---:|
+| [distance.ava](intrinsics/distance.ava) | Count the differing bits in two bytes | 3 |
+| [alias.ava](intrinsics/alias.ava) | Call an imported intrinsic by its alias | 4 |
+| [counts.ava](intrinsics/counts.ava) | Compare a required calculation with a runtime call | 49 |
+| [widths.ava](intrinsics/widths.ava) | Count a negative byte and both halves of a 64-bit value | 11 |
+| [timing.ava](intrinsics/timing.ava) | Combine a default, a constant and a forwarded bonus | 13 |
+| [once.ava](intrinsics/once.ava) | One evaluation of the argument and three set bits | 13 |
+| [compare.ava](intrinsics/compare.ava) | Compare every byte with the shift loop | -1 |
+
+Try these commands from the repository root. In the last two runs, any result from 0 through 255 identifies the first byte where the counts differ.
+
+```sh
+./ava show eval-ir examples/intrinsics/timing.ava
+./ava show ir examples/intrinsics/timing.ava
+./ava run examples/intrinsics/compare.ava
+./ava run examples/intrinsics/compare.ava --enable sparse
+```

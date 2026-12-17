@@ -1,0 +1,11 @@
+intrinsic "bits.pop_count" fn count(value: u8) -> u8
+
+fn main() -> i32 {
+    var calls = 0
+    // The argument runs once even though the algorithm reads its input twice.
+    let n = count({
+        calls += 1
+        42u8
+    })
+    return calls * 10 + (n as i32)
+}

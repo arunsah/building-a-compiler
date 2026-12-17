@@ -1,0 +1,15 @@
+import "std/bits"
+import "std/bits/internal/shift.ava" as reference
+
+fn main() -> i32 {
+    // The counter must reach 256. Return the first mismatch, or -1 for success.
+    var i = 0u32
+    while i < 256 {
+        let byte = i as u8
+        if bits.pop_count(value = byte) != reference.pop_count(byte) {
+            return i as i32
+        }
+        i += 1
+    }
+    return -1
+}
