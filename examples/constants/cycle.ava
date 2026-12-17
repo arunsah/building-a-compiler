@@ -1,0 +1,7 @@
+const A: i32 = B
+const B = if false { A } else { 42 }
+
+// The annotation supplies A's type. The false condition avoids reading A.
+fn main() -> i32 {
+    A
+}

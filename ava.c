@@ -850,6 +850,8 @@ typedef struct {
     bool has_else;
     size_t else_index;
     size_t binding_index;
+    bool is_module_constant;
+    size_t constant_index;
     size_t base_index;     // Expression to the left of a dot.
     size_t callee_index;   // Expression to the left of the argument list.
     size_t function_index; // Direct call target established by the checker.
@@ -914,8 +916,15 @@ typedef struct {
     Bindings bindings;
 } Function;
 
+typedef enum {
+    INIT_UNCHECKED,
+    INIT_CHECKING,
+    INIT_CHECKED
+} InitialiserState;
+
 typedef struct {
     bool is_public;
+    InitialiserState state;
     Statement declaration;
     Function scope;
 } ModuleConstant;
@@ -2927,6 +2936,7 @@ typedef struct {
     size_t *indices;
     size_t count;
     size_t loop_depth;
+    size_t constant_depth;
     const Statement *constant;
     const Function *default_owner;
     const Compilation *compilation;
@@ -3032,39 +3042,46 @@ static bool find_binding(const Source *source, const Bindings *bindings,
     return false;
 }
 
-static bool resolve_name(const Source *source, const Bindings *bindings,
+static void name_location(const Sources *sources, Token at, const char *message);
+static bool resolve_module_name(const Function *scope, const ActiveBindings *active,
+                                const Expression *node, ModuleNameKind wanted,
+                                const ModuleName **result);
+
+static bool resolve_name(const Source *source, Function *scope,
                          const ActiveBindings *active, Expression *node) {
     Token name = node->token;
-    if (find_binding(source, bindings, active, name, &node->binding_index)) {
-        node->type = bindings->items[node->binding_index].type;
-        if (node->type != TYPE_UNKNOWN) return true;
+    if (node->kind == EXPR_LEAF) {
+        const Bindings *bindings = &scope->bindings;
+        if (find_binding(source, bindings, active, name, &node->binding_index)) {
+            node->type = bindings->items[node->binding_index].type;
+            if (node->type != TYPE_UNKNOWN) return true;
 
-        fprintf(stderr, "%s:%zu:%zu: error: cannot infer the type of '",
-                source->path, name.line, name.column);
-        fwrite(&source->bytes[name.start], 1, name.length, stderr);
-        fputs("' because its initialiser always exits\n", stderr);
-        return false;
-    }
+            fprintf(stderr, "%s:%zu:%zu: error: cannot infer the type of '",
+                    source->path, name.line, name.column);
+            fwrite(&source->bytes[name.start], 1, name.length, stderr);
+            fputs("' because its initialiser always exits\n", stderr);
+            return false;
+        }
 
-    // A local with the same spelling would already have resolved above.
-    const Function *owner = active->default_owner;
-    if (owner) {
-        for (size_t i = 0; i < owner->parameter_count; i++) {
-            if (same_name(source, name, owner->parameters[i].name)) {
-                fprintf(stderr, "%s:%zu:%zu: error: a default cannot read parameter '",
-                        source->path, name.line, name.column);
-                fwrite(&source->bytes[name.start], 1, name.length, stderr);
-                fputs("'\n", stderr);
-                return false;
+        const Function *owner = active->default_owner;
+        if (owner) {
+            for (size_t i = 0; i < owner->parameter_count; i++) {
+                if (same_name(source, name, owner->parameters[i].name)) {
+                    fprintf(stderr, "%s:%zu:%zu: error: a default cannot read parameter '",
+                            source->path, name.line, name.column);
+                    fwrite(&source->bytes[name.start], 1, name.length, stderr);
+                    fputs("'\n", stderr);
+                    return false;
+                }
             }
         }
     }
 
-    fprintf(stderr, "%s:%zu:%zu: error: unknown name '",
-            source->path, name.line, name.column);
-    fwrite(&source->bytes[name.start], 1, name.length, stderr);
-    fputs("'\n", stderr);
-    return false;
+    const ModuleName *entry;
+    if (!resolve_module_name(scope, active, node, NAME_CONSTANT, &entry)) return false;
+    node->is_module_constant = true;
+    node->constant_index = entry->target;
+    return true;
 }
 
 static bool check_declaration_name(const Source *source, const Bindings *bindings,
@@ -3090,7 +3107,12 @@ static bool check_declaration_name(const Source *source, const Bindings *binding
 static bool check_assignment_target(const Source *source, Function *function,
                                     const ActiveBindings *active, size_t target_index) {
     Expression *target = &function->expressions.nodes[target_index];
-    if (!resolve_name(source, &function->bindings, active, target)) {
+    if (!resolve_name(source, function, active, target)) return false;
+    if (target->is_module_constant) {
+        const Compilation *c = active->compilation;
+        const ModuleConstant *constant = &c->program.constants[target->constant_index];
+        name_location(&c->sources, target->token, "error: cannot assign to a module constant\n");
+        name_location(&c->sources, constant->declaration.name, "note: constant declared here\n");
         return false;
     }
 
@@ -3527,7 +3549,6 @@ static bool check_comparison(const Source *source, Function *function,
 static bool same_spelling(const Sources *sources, Token a, Token b);
 static const ModuleName *find_module_name(const Sources *sources,
                                           const Module *module, Token name);
-static void name_location(const Sources *sources, Token at, const char *message);
 
 static bool call_error(const Sources *sources, Token at, const char *message, Token name) {
     const Source *file = &sources->items[at.source_id];
@@ -3538,20 +3559,20 @@ static bool call_error(const Sources *sources, Token at, const char *message, To
     return false;
 }
 
-// Resolve the leftmost name in the caller. Each dot then crosses an
-// interface, so every subsequent lookup must find a public binding.
-static bool resolve_callee(const Function *caller, const ActiveBindings *active,
-                           size_t index, bool before_dot, const ModuleName **result) {
-    const Compilation *compilation = active->compilation;
-    const Sources *sources = &compilation->sources;
-    const Module *modules = compilation->modules.items;
-    const Expression *node = &caller->expressions.nodes[index];
+// Start in the enclosing module. Each dot crosses a public interface.
+static bool resolve_module_name(const Function *scope, const ActiveBindings *active,
+                                const Expression *node, ModuleNameKind wanted,
+                                const ModuleName **result) {
+    const Compilation *c = active->compilation;
+    const Sources *sources = &c->sources;
+    const Module *modules = c->modules.items;
     Token name = node->token;
     const ModuleName *entry;
 
     if (node->kind == EXPR_MEMBER) {
+        const Expression *left = &scope->expressions.nodes[node->base_index];
         const ModuleName *base;
-        if (!resolve_callee(caller, active, node->base_index, true, &base)) return false;
+        if (!resolve_module_name(scope, active, left, NAME_NAMESPACE, &base)) return false;
         entry = find_module_name(sources, &modules[base->target], name);
         if (!entry) return call_error(sources, name, "unknown member", name);
         if (!entry->is_public) {
@@ -3562,36 +3583,51 @@ static bool resolve_callee(const Function *caller, const ActiveBindings *active,
     } else if (node->kind == EXPR_LEAF && name.kind == TOKEN_IDENTIFIER) {
         const Source *source = &sources->items[name.source_id];
         size_t binding;
-        if (find_binding(source, &caller->bindings, active, name, &binding)) {
-            const char *message = before_dot ? "cannot use local binding as a namespace"
-                                             : "cannot call local binding";
+        // resolve_name has already checked locals for a bare value.
+        if (wanted != NAME_CONSTANT &&
+            find_binding(source, &scope->bindings, active, name, &binding)) {
+            const char *message = wanted == NAME_NAMESPACE
+                ? "cannot use local binding as a namespace" : "cannot call local binding";
             call_error(sources, name, message, name);
-            name_location(sources, caller->bindings.items[binding].name,
+            name_location(sources, scope->bindings.items[binding].name,
                           "note: local binding declared here\n");
             return false;
         }
-        entry = find_module_name(sources, &modules[caller->module_id], name);
-        // Only an absent unqualified name may fall back to core.
-        if (!entry && compilation->has_core) {
-            entry = find_module_name(sources, &modules[compilation->core_id], name);
+        entry = find_module_name(sources, &modules[scope->module_id], name);
+        if (!entry && c->has_core) {
+            entry = find_module_name(sources, &modules[c->core_id], name);
             if (entry && !entry->is_public) entry = NULL;
         }
         if (!entry) {
-            return call_error(sources, name, before_dot ? "unknown namespace" : "unknown function",
-                              name);
+            const char *message = "unknown name";
+            if (wanted == NAME_NAMESPACE) message = "unknown namespace";
+            if (wanted == NAME_FUNCTION) message = "unknown function";
+            return call_error(sources, name, message, name);
         }
     } else if (node->kind == EXPR_CALL) {
-        return call_error(sources, name, before_dot ? "cannot access members of the result of"
-                                                    : "cannot yet call the result of", name);
+        const char *message = wanted == NAME_NAMESPACE
+            ? "cannot access members of the result of" : "cannot yet call the result of";
+        return call_error(sources, name, message, name);
     } else {
         return call_error(sources, name, "expected a function or namespace name, found", name);
     }
 
-    if (before_dot && entry->kind != NAME_NAMESPACE) {
-        return call_error(sources, name, "cannot use function as a namespace", name);
-    }
-    if (!before_dot && entry->kind != NAME_FUNCTION) {
-        return call_error(sources, name, "cannot call namespace", name);
+    if (entry->kind != wanted) {
+        if (entry->kind == NAME_CONSTANT) {
+            const ModuleConstant *constant = &c->program.constants[entry->target];
+            const char *message = wanted == NAME_FUNCTION
+                ? "cannot call module constant" : "cannot use module constant as a namespace";
+            call_error(sources, name, message, name);
+            name_location(sources, constant->declaration.name, "note: constant declared here\n");
+            return false;
+        }
+        if (wanted == NAME_NAMESPACE)
+            return call_error(sources, name, "cannot use function as a namespace", name);
+        if (wanted == NAME_FUNCTION)
+            return call_error(sources, name, "cannot call namespace", name);
+        const char *message = entry->kind == NAME_FUNCTION
+            ? "cannot use function as a value" : "cannot use namespace as a value";
+        return call_error(sources, name, message, name);
     }
     *result = entry;
     return true;
@@ -3599,8 +3635,9 @@ static bool resolve_callee(const Function *caller, const ActiveBindings *active,
 
 static bool resolve_function(const Function *caller, const ActiveBindings *active,
                              Expression *call) {
+    const Expression *callee = &caller->expressions.nodes[call->callee_index];
     const ModuleName *entry;
-    if (!resolve_callee(caller, active, call->callee_index, false, &entry)) return false;
+    if (!resolve_module_name(caller, active, callee, NAME_FUNCTION, &entry)) return false;
     call->function_index = entry->target;
     call->type = active->compilation->program.functions[entry->target].result_kind;
     return true;
@@ -3735,20 +3772,31 @@ static bool check_call(const Source *source, Function *caller,
     return true;
 }
 
+static bool check_module_constant(const Compilation *compilation,
+                                  ModuleConstant *constant, Token use, size_t depth);
+
 static bool visit_expression(const Source *source, Function *function,
                              ActiveBindings *active, size_t index) {
     Expression *node = &function->expressions.nodes[index];
 
     switch (node->kind) {
-    case EXPR_MEMBER:
-        return call_error(&active->compilation->sources, node->token, "cannot yet resolve member", node->token);
-
     case EXPR_CALL:
         return check_call(source, function, active, node);
 
+    case EXPR_MEMBER:
     case EXPR_LEAF:
-        if (node->token.kind == TOKEN_IDENTIFIER) {
-            return resolve_name(source, &function->bindings, active, node);
+        if (node->kind == EXPR_MEMBER || node->token.kind == TOKEN_IDENTIFIER) {
+            if (!resolve_name(source, function, active, node)) return false;
+            if (!node->is_module_constant) return true;
+
+            const Compilation *c = active->compilation;
+            ModuleConstant *constant = &c->program.constants[node->constant_index];
+            if (constant->scope.result_kind == TYPE_UNKNOWN &&
+                !check_module_constant(c, constant, node->token, active->constant_depth)) {
+                return false;
+            }
+            node->type = constant->scope.result_kind;
+            return true;
         }
         if (node->token.kind == TOKEN_TRUE || node->token.kind == TOKEN_FALSE) {
             node->type = TYPE_BOOL;
@@ -3990,8 +4038,12 @@ static void note_constant(const Source *source, Token name) {
     fputs("'\n", stderr);
 }
 
+static bool resolve_type(const Source *source, Token token, TypeKind *kind);
+
+// On entry, type holds the annotation or TYPE_UNKNOWN. On success it
+// holds the declaration's type, inferred from the initialiser if necessary.
 static bool check_initialiser(const Source *source, Function *function, ActiveBindings *active,
-                              const Statement *statement, TypeKind expected) {
+                              const Statement *statement, TypeKind *type) {
     // Names remain visible, but a required calculation starts with no enclosing loops.
     const Statement *outer = active->constant;
     size_t depth = active->loop_depth;
@@ -4000,9 +4052,13 @@ static bool check_initialiser(const Source *source, Function *function, ActiveBi
         active->loop_depth = 0;
     }
     bool ok = visit_expected_expression(source, function, active, statement->value_index,
-                                        expected, "the initialiser");
+                                        *type, "the initialiser");
     active->constant = outer;
     active->loop_depth = depth;
+
+    if (ok && *type == TYPE_UNKNOWN) {
+        *type = function->expressions.nodes[statement->value_index].type;
+    }
     return ok;
 }
 
@@ -4035,30 +4091,16 @@ static bool visit_block(const Source *source, Function *function,
                 break;
             }
 
-            TypeKind expected = TYPE_UNKNOWN;
-            if (statement->has_type) {
-                Token annotation = statement->type;
-                expected = lookup_type(source, annotation);
-                if (expected == TYPE_UNKNOWN) {
-                    fprintf(stderr, "%s:%zu:%zu: error: unknown type '",
-                            source->path, annotation.line, annotation.column);
-                    fwrite(&source->bytes[annotation.start], 1, annotation.length, stderr);
-                    fputs("'\n", stderr);
-                    ok = false;
-                    break;
-                }
+            TypeKind type = TYPE_UNKNOWN;
+            if (statement->has_type && !resolve_type(source, statement->type, &type)) {
+                ok = false;
+                break;
             }
 
-            ok = check_initialiser(source, function, active, statement, expected);
+            ok = check_initialiser(source, function, active, statement, &type);
             if (ok) {
-                TypeKind binding_type = expected;
-                if (binding_type == TYPE_UNKNOWN) {
-                    const Expression *initialiser =
-                        &function->expressions.nodes[statement->value_index];
-                    binding_type = initialiser->type;
-                }
                 // In let x = x + 1, the initialiser must still see the outer x.
-                record_binding(&function->bindings, active, statement, binding_type);
+                record_binding(&function->bindings, active, statement, type);
             }
             break;
         }
@@ -4468,6 +4510,96 @@ static bool bind_module_names(Compilation *compilation) {
     return true;
 }
 
+// A constant block can declare locals just as a function body can.
+static bool prepare_bindings(Function *scope, ActiveBindings *active) {
+    size_t capacity = count_bindings(scope);
+    if (capacity == 0) return true;
+
+    Bindings *bindings = &scope->bindings;
+    bindings->items = calloc(capacity, sizeof *bindings->items);
+    active->indices = calloc(capacity, sizeof *active->indices);
+    if (bindings->items == NULL || active->indices == NULL) {
+        perror("calloc");
+        free(active->indices);
+        return false;
+    }
+    return true;
+}
+
+enum { MAX_CONSTANT_DEPTH = 128 };
+
+static bool check_module_constant(const Compilation *compilation,
+                                  ModuleConstant *constant, Token use, size_t depth) {
+    if (constant->state == INIT_CHECKED) return true;
+
+    const Sources *sources = &compilation->sources;
+    const Statement *decl = &constant->declaration;
+    if (constant->state == INIT_CHECKING) {
+        call_error(sources, use, "circular type dependency for", decl->name);
+        name_location(sources, decl->name, "note: constant declared here\n");
+        fputs("help: give one of the constants in this cycle an explicit type\n", stderr);
+        return false;
+    }
+    if (depth >= MAX_CONSTANT_DEPTH) {
+        return call_error(sources, use, "type dependency too deep for", decl->name);
+    }
+
+    constant->state = INIT_CHECKING;
+    Function *scope = &constant->scope;
+    const Source *source = &sources->items[decl->name.source_id];
+    ActiveBindings active = {
+        .compilation = compilation,
+        .constant_depth = depth + 1
+    };
+    if (!prepare_bindings(scope, &active)) return false;
+    bool ok = check_initialiser(source, scope, &active, decl, &scope->result_kind);
+    free(active.indices);
+    if (!ok) return false;
+
+    constant->state = INIT_CHECKED;
+    return true;
+}
+
+static bool check_module_initialisers(const Compilation *compilation,
+                                      size_t id, bool annotated) {
+    const Module *module = &compilation->modules.items[id];
+    for (size_t i = 0; i < module->name_count; i++) {
+        const ModuleName *entry = &module->names[i];
+        if (entry->kind != NAME_CONSTANT) continue;
+
+        // Imports and re-exports belong to the defining module.
+        ModuleConstant *constant = &compilation->program.constants[entry->target];
+        if (constant->scope.module_id != id) continue;
+        const Statement *decl = &constant->declaration;
+        if (decl->has_type != annotated) continue;
+        if (!check_module_constant(compilation, constant, decl->name, 0)) return false;
+    }
+    return true;
+}
+
+static bool check_module_constants(Compilation *compilation) {
+    Program *program = &compilation->program;
+    if (program->constant_count == 0) return true;
+
+    // An annotation makes the type available before any initialiser is checked.
+    for (size_t i = 0; i < program->constant_count; i++) {
+        ModuleConstant *constant = &program->constants[i];
+        const Statement *decl = &constant->declaration;
+        if (!decl->has_type) continue;
+        const Source *source = &compilation->sources.items[decl->name.source_id];
+        if (!resolve_type(source, decl->type, &constant->scope.result_kind)) return false;
+    }
+
+    const Modules *modules = &compilation->modules;
+    for (size_t i = 0; i < modules->order.count; i++) {
+        size_t id = modules->order.items[i];
+        // First infer missing types, then validate annotated declarations.
+        if (!check_module_initialisers(compilation, id, false)) return false;
+        if (!check_module_initialisers(compilation, id, true)) return false;
+    }
+    return true;
+}
+
 static bool check_defaults(const Source *source, Function *function,
                            const ActiveBindings *body) {
     for (size_t i = 0; i < function->parameter_count; i++) {
@@ -4498,19 +4630,8 @@ static bool check_defaults(const Source *source, Function *function,
 // reaching the end of the function supplies a result.
 static bool check_function_body(const Compilation *compilation, Function *function) {
     const Source *source = &compilation->sources.items[function->name.source_id];
-    size_t capacity = count_bindings(function);
-    Bindings *bindings = &function->bindings;
     ActiveBindings active = {.compilation = compilation};
-
-    if (capacity > 0) {
-        bindings->items = calloc(capacity, sizeof *bindings->items);
-        active.indices = calloc(capacity, sizeof *active.indices);
-        if (bindings->items == NULL || active.indices == NULL) {
-            perror("calloc");
-            free(active.indices);
-            return false;
-        }
-    }
+    if (!prepare_bindings(function, &active)) return false;
 
     bind_parameters(function, &active);
     bool ok = check_defaults(source, function, &active);
@@ -4541,21 +4662,27 @@ static void print_spelling(const Source *source, Token token) {
     fwrite(&source->bytes[token.start], 1, token.length, stdout);
 }
 
-// List call sites, including defaults, before any compile-time evaluation.
+static void print_scope_calls(const Compilation *compilation, const Function *caller) {
+    const Expressions *expressions = &caller->expressions;
+    for (size_t j = 0; j < expressions->count; j++) {
+        const Expression *call = &expressions->nodes[j];
+        if (call->kind != EXPR_CALL) continue;
+        Token at = call->token;
+        const Source *file = &compilation->sources.items[at.source_id];
+        printf("module %zu  %zu:%zu  ", caller->module_id, at.line, at.column);
+        print_spelling(file, at);
+        printf(" -> function %zu\n", call->function_index);
+    }
+}
+
+// Include calls in defaults and module initialisers before evaluation.
 static void print_calls(const Compilation *compilation) {
     const Program *program = &compilation->program;
     for (size_t i = 0; i < program->count; i++) {
-        const Function *caller = &program->functions[i];
-        const Expressions *expressions = &caller->expressions;
-        for (size_t j = 0; j < expressions->count; j++) {
-            const Expression *call = &expressions->nodes[j];
-            if (call->kind != EXPR_CALL) continue;
-            Token at = call->token;
-            const Source *file = &compilation->sources.items[at.source_id];
-            printf("module %zu  %zu:%zu  ", caller->module_id, at.line, at.column);
-            print_spelling(file, at);
-            printf(" -> function %zu\n", call->function_index);
-        }
+        print_scope_calls(compilation, &program->functions[i]);
+    }
+    for (size_t i = 0; i < program->constant_count; i++) {
+        print_scope_calls(compilation, &program->constants[i].scope);
     }
 }
 
@@ -10304,12 +10431,6 @@ static int process_program(Compilation *compilation, ParsedAction action,
             print_statement(&printer, decl, 0);
         }
     } else {
-        // Temporary until the checker understands module constants.
-        if (program->constant_count != 0 && action != SHOW_NAMES) {
-            fputs("module constants currently support only show syntax, ast and names\n",
-                  stderr);
-            return 1;
-        }
         if (!collect_signatures(compilation)) return 1;
         if (action == SHOW_SIGNATURES) {
             print_signatures(compilation);
@@ -10320,10 +10441,15 @@ static int process_program(Compilation *compilation, ParsedAction action,
             print_module_names(compilation);
             return 0;
         }
+        if (!check_module_constants(compilation)) return 1;
         for (size_t i = 0; i < program->count; i++) {
             Function *function = &program->functions[i];
             if (function->is_intrinsic) continue;
             if (!check_function_body(compilation, function)) return 1;
+        }
+        if (program->constant_count != 0 && action != SHOW_CALLS) {
+            fputs("module constant evaluation is not available yet\n", stderr);
+            return 1;
         }
         if (action == SHOW_CALLS) {
             print_calls(compilation);

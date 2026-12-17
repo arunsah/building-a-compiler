@@ -155,3 +155,25 @@ src=examples/intrinsics/hamming.ava
 The interpreter returns `3`. With `+popcnt`, look for `popcnt eax, eax` inside `hamming_distance`. The sparse build keeps the loop. Change `let distance` to `const distance` in a copy to see both calls disappear from the runtime IR.
 
 You can inspect these listings on any compiler host. Run a specialised executable only on x86-64 Linux with POPCNT support.
+
+## Sharing constants across modules · Lesson 16
+
+At the second checkpoint, use `show calls` to check module initialisers and function bodies. A successful command prints only the calls it found, so a program with no calls produces no output. Evaluation of module constants comes later in the lesson.
+
+```sh
+./ava show names examples/constants/shadow.ava --no-prelude
+./ava show calls examples/constants/main.ava --no-prelude
+./ava show calls examples/constants/buffer.ava --no-prelude
+./ava show calls examples/constants/cycle.ava --no-prelude
+echo $?
+```
+
+| Program | What to look for |
+|---|---|
+| [local.ava](constants/local.ava) | Run the original local bit count with `./ava run examples/constants/local.ava`. It prints `2`. |
+| [main.ava](constants/main.ava) | Find the call to `pop_count` in [flags.ava](constants/flags.ava). The argument is a private constant declared later. |
+| [imports.ava](constants/imports.ava) | Follow a qualified name, an alias and a re-export through [api.ava](constants/api.ava) to the same declaration. |
+| [shadow.ava](constants/shadow.ava) | Compare the local `ACTIVE` with `flags.ACTIVE`. Each file has its own `MASK`. |
+| [types.ava](constants/types.ava) | Use `show typed` to compare addition in `u16` with widening a byte after addition. All constants here are local. |
+| [buffer.ava](constants/buffer.ava) | Follow the type of `BUFFER_SIZE` back to `KIB`. In a copy, remove the `usize` suffix from `1024` and check the multiplication on line 1. |
+| [cycle.ava](constants/cycle.ava) | The last command above prints `0`. In a copy, remove `: i32` from `A` and repeat `show calls` to see a circular type dependency. |

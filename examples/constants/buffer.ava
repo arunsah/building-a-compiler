@@ -1,0 +1,12 @@
+pub const BUFFER_SIZE = PAGE_SIZE * PAGES
+const PAGES = 4usize
+const PAGE_SIZE = KIB * 4
+const KIB = 1024usize
+
+fn pages(bytes: usize) -> usize {
+    bytes / PAGE_SIZE
+}
+
+fn main() -> i32 {
+    pages(BUFFER_SIZE) as i32
+}

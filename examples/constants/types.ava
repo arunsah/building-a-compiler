@@ -1,0 +1,12 @@
+// The addition in A wraps before C widens the result.
+fn main() -> i32 {
+    const A = 255u8 + 1
+    const B: u16 = 255 + 1
+    const C = (255u8 + 1) as u16
+
+    if A == 0u8 and B == 256u16 and C == 0u16 {
+        42
+    } else {
+        0
+    }
+}

@@ -1,0 +1,9 @@
+import "./flags.ava"
+import "./flags.ava" {ACTIVE}
+
+const MASK = 0xffu8
+
+fn main() -> i32 {
+    let ACTIVE = 40
+    ACTIVE + (flags.ACTIVE as i32)
+}
