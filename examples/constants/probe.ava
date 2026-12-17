@@ -1,0 +1,8 @@
+const BASE = 40
+
+fn main() -> i32 {
+    // The compiler can use x to calculate y. Try changing let to var.
+    let x = BASE + 1
+    const y = x + 1
+    y
+}

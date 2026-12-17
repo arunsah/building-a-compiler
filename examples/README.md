@@ -177,9 +177,24 @@ Expect `check ok`, `2` and `42`. Follow the calculation through the compiler.
 
 The evaluation IR contains the call to `pop_count`. The runtime IR uses `const.u8 2` and the assembly contains `mov rax, 2`. Even with POPCNT enabled the calculation has already finished.
 
+### When does the addition or call happen?
+
+```sh
+./ava show ir examples/constants/direct.ava --no-prelude
+./ava show target-ir examples/constants/direct.ava --no-prelude --cpu-features +popcnt
+./ava show ir examples/constants/probe.ava --no-prelude
+```
+
+In `direct.ava`, the ordinary call survives in the runtime IR. Enabling POPCNT replaces it with `pop_count.u8` in the target IR. Compare this with `main.ava`, where the compiler already knows the answer.
+
+In `probe.ava`, look for both `add.i32` and `const.i32 42`. The compiler could calculate `y` using the value of `x`, even though the addition for `x` remains in the runtime IR.
+
+### Examples and expected results
+
 | Try this file | What to look for | Result |
 |---|---|---:|
 | [local.ava](constants/local.ava) | The original calculation inside `main` | 2 |
+| [direct.ava](constants/direct.ava) | The same bit count performed at runtime | 2 |
 | [main.ava](constants/main.ava) | A public constant computed from a private mask | 2 |
 | [second.ava](constants/second.ava) | A client that adds 40 to the imported value | 42 |
 | [imports.ava](constants/imports.ava) | A qualified name, an alias and a re-export through [api.ava](constants/api.ava) | 2 |
@@ -189,6 +204,7 @@ The evaluation IR contains the call to `pop_count`. The runtime IR uses `const.u
 | [buffer.ava](constants/buffer.ava) | Forward references from `BUFFER_SIZE` to `KIB` | 4 |
 | [sum.ava](constants/sum.ava) | Two mutable locals in a loop compute one immutable result | 21 |
 | [nested.ava](constants/nested.ava) | An inner initialiser updates the outer calculation's local storage | 42 |
+| [probe.ava](constants/probe.ava) | A local `const` reads a known `let` binding from Appendix T | 42 |
 | [diamond.ava](constants/diamond.ava) | Both branches share `BASE` | 42 |
 | [cycle.ava](constants/cycle.ava) | An annotated type and an untaken read | 42 |
 | [recursive.ava](constants/recursive.ava) | A different local `part` for each call | 42 |
@@ -203,3 +219,4 @@ To compare errors, try these edits in separate copies in the same directory and 
 - In `cycle.ava`, remove `: i32` from `A` to see a type dependency cycle. Restore the annotation and change `false` to `true` to see a cycle during evaluation.
 - In `default.ava`, omit `42` from the first call to make `VALUE` depend on the unfinished default.
 - In `buffer.ava`, remove the `usize` suffix from `1024` and inspect the multiplication on the first line.
+- In `probe.ava`, change `let x` to `var x`. The compiler can no longer read `x` while calculating `y`.

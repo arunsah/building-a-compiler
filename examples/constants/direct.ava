@@ -1,0 +1,6 @@
+import "std/bits"
+
+// Compare main.ava. This ordinary call remains in the runtime IR.
+fn main() -> i32 {
+    bits.pop_count(0x81u8) as i32
+}
