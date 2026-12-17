@@ -1,0 +1,5 @@
+import "./flags.ava"
+
+fn main() -> i32 {
+    flags.ACTIVE as i32
+}

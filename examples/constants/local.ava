@@ -1,0 +1,7 @@
+import "std/bits"
+
+fn main() -> i32 {
+    const MASK = 0x81u8
+    const ACTIVE = bits.pop_count(MASK)
+    ACTIVE as i32
+}

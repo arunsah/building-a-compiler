@@ -1,0 +1,5 @@
+import "std/bits"
+
+pub const ACTIVE: u8 = bits.pop_count(MASK)
+
+const MASK = 0x81u8

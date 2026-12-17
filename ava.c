@@ -915,10 +915,20 @@ typedef struct {
 } Function;
 
 typedef struct {
+    bool is_public;
+    Statement declaration;
+    Function scope;
+} ModuleConstant;
+
+typedef struct {
     Function *functions;
     size_t count;
     size_t capacity;
     size_t main_index;
+
+    ModuleConstant *constants;
+    size_t constant_count;
+    size_t constant_capacity;
 } Program;
 
 typedef struct {
@@ -1075,8 +1085,15 @@ typedef enum {
 
 typedef enum {
     NAME_FUNCTION,
-    NAME_NAMESPACE
+    NAME_NAMESPACE,
+    NAME_CONSTANT
 } ModuleNameKind;
+
+static const char *const module_name_kinds[] = {
+    [NAME_FUNCTION] = "function",
+    [NAME_NAMESPACE] = "module",
+    [NAME_CONSTANT] = "constant"
+};
 
 typedef struct {
     Token name;
@@ -1242,7 +1259,33 @@ static void free_program(Program *program) {
     for (size_t i = 0; i < program->count; i++) {
         free_function(&program->functions[i]);
     }
+    for (size_t i = 0; i < program->constant_count; i++) {
+        free_function(&program->constants[i].scope);
+    }
     free(program->functions);
+    free(program->constants);
+}
+
+static bool append_module_constant(Program *program, ModuleConstant *constant) {
+    if (program->constant_count == program->constant_capacity) {
+        if (program->constant_capacity > SIZE_MAX / sizeof(ModuleConstant) / 2) {
+            fputs("too many module constants\n", stderr);
+            return false;
+        }
+
+        size_t capacity = program->constant_capacity ? program->constant_capacity * 2 : 8;
+        ModuleConstant *items = realloc(program->constants, capacity * sizeof *items);
+        if (!items) {
+            perror("realloc");
+            return false;
+        }
+        program->constants = items;
+        program->constant_capacity = capacity;
+    }
+
+    program->constants[program->constant_count++] = *constant;
+    *constant = (ModuleConstant){0};
+    return true;
 }
 
 // Transfer the function's buffers to the program only on success.
@@ -2262,12 +2305,10 @@ static bool parse_import_header(const Compilation *c, Parser *parser,
 
 static bool parse_function(Parser *parser, Function *function) {
     const Source *source = parser->lexer.source;
-    function->is_public = parser->current.kind == TOKEN_PUB;
-    if (function->is_public && !advance_token(parser)) return false;
 
     Token first = parser->current;
     if (first.kind == TOKEN_IMPORT) {
-        fprintf(stderr, "%s:%zu:%zu: imports must precede function definitions\n",
+        fprintf(stderr, "%s:%zu:%zu: imports must precede declarations\n",
                 source->path, first.line, first.column);
         return false;
     }
@@ -2809,7 +2850,22 @@ static void print_modules(const Compilation *compilation) {
     }
 }
 
-static bool parse_functions(Compilation *compilation, size_t module_id) {
+// The caller has consumed any pub and left const as the current token.
+static bool parse_module_constant(Parser *parser, ModuleConstant *constant) {
+    parser->expressions = &constant->scope.expressions;
+    if (!parse_declaration(parser, &constant->declaration)) return false;
+    constant->scope.name = constant->declaration.name;
+
+    Token next = parser->current;
+    if (next.kind == TOKEN_SEMICOLON) return advance_token(parser);
+    if (next.kind == TOKEN_EOF || parser->line_break_before) return true;
+
+    fprintf(stderr, "%s:%zu:%zu: expected a newline or ';' after module constant\n",
+            parser->lexer.source->path, next.line, next.column);
+    return false;
+}
+
+static bool parse_declarations(Compilation *compilation, size_t module_id) {
     const Module *module = &compilation->modules.items[module_id];
     const Sources *sources = &compilation->sources;
     Program *program = &compilation->program;
@@ -2827,7 +2883,29 @@ static bool parse_functions(Compilation *compilation, size_t module_id) {
     };
 
     while (parser.current.kind != TOKEN_EOF) {
-        Function function = {.module_id = module_id};
+        bool is_public = parser.current.kind == TOKEN_PUB;
+        if (is_public && !advance_token(&parser)) return false;
+
+        Token first = parser.current;
+        if (first.kind == TOKEN_CONST) {
+            ModuleConstant constant = {.is_public = is_public};
+            constant.scope.module_id = module_id;
+
+            if (!parse_module_constant(&parser, &constant) ||
+                !append_module_constant(program, &constant)) {
+                free_function(&constant.scope);
+                return false;
+            }
+            continue;
+        }
+
+        if (first.kind == TOKEN_LET || first.kind == TOKEN_VAR) {
+            fprintf(stderr, "%s:%zu:%zu: module bindings must use 'const'\n",
+                    parser.lexer.source->path, first.line, first.column);
+            return false;
+        }
+
+        Function function = {.module_id = module_id, .is_public = is_public};
         parser.expressions = &function.expressions;
 
         if (!parse_function(&parser, &function) ||
@@ -4363,6 +4441,17 @@ static bool bind_module_names(Compilation *compilation) {
         if (!add_module_name(sources, module, entry)) return false;
     }
 
+    for (size_t i = 0; i < program->constant_count; i++) {
+        const ModuleConstant *constant = &program->constants[i];
+        Module *module = &modules->items[constant->scope.module_id];
+        Token name = constant->declaration.name;
+        ModuleName entry = {
+            .name = name, .site = name, .kind = NAME_CONSTANT,
+            .target = i, .is_public = constant->is_public,
+        };
+        if (!add_module_name(sources, module, entry)) return false;
+    }
+
     // At this point in the traversal each dependency has its re-exports too.
     for (size_t i = 0; i < modules->order.count; i++) {
         Module *module = &modules->items[modules->order.items[i]];
@@ -4481,7 +4570,7 @@ static void print_module_names(const Compilation *compilation) {
             const ModuleName *entry = &module->names[j];
             fputs(entry->is_public ? "  pub " : "  ", stdout);
             print_spelling(&sources->items[entry->name.source_id], entry->name);
-            const char *kind = entry->kind == NAME_FUNCTION ? "function" : "module";
+            const char *kind = module_name_kinds[entry->kind];
             printf(" -> %s %zu\n", kind, entry->target);
         }
     }
@@ -10192,7 +10281,7 @@ static int process_program(Compilation *compilation, ParsedAction action,
     // the separate dependency-first completion order.
     for (size_t i = 0; i < modules->count; i++) {
         if (modules->items[i].kind == MODULE_FOLDER) continue;
-        if (!parse_functions(compilation, i)) return 1;
+        if (!parse_declarations(compilation, i)) return 1;
     }
 
     bool ok = true;
@@ -10204,7 +10293,23 @@ static int process_program(Compilation *compilation, ParsedAction action,
             const Source *file = &sources->items[function->name.source_id];
             print_function(file, function, false, NULL, NULL);
         }
+        for (size_t i = 0; i < program->constant_count; i++) {
+            const ModuleConstant *constant = &program->constants[i];
+            const Statement *decl = &constant->declaration;
+            TreePrinter printer = {
+                .source = &sources->items[decl->name.source_id],
+                .function = &constant->scope
+            };
+            if (constant->is_public) fputs("pub ", stdout);
+            print_statement(&printer, decl, 0);
+        }
     } else {
+        // Temporary until the checker understands module constants.
+        if (program->constant_count != 0 && action != SHOW_NAMES) {
+            fputs("module constants currently support only show syntax, ast and names\n",
+                  stderr);
+            return 1;
+        }
         if (!collect_signatures(compilation)) return 1;
         if (action == SHOW_SIGNATURES) {
             print_signatures(compilation);
