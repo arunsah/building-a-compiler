@@ -278,6 +278,7 @@ typedef enum {
 
     TOKEN_LEFT_PAREN,
     TOKEN_DOT,
+    TOKEN_ELLIPSIS,
     TOKEN_RIGHT_PAREN,
     TOKEN_LEFT_BRACE,
     TOKEN_RIGHT_BRACE,
@@ -633,7 +634,7 @@ static const FixedSpelling symbols[] = {
     {">>", TOKEN_SHIFT_RIGHT}, {">>=", TOKEN_SHIFT_RIGHT_ASSIGN},
     {"/", TOKEN_SLASH},        {"/=", TOKEN_SLASH_ASSIGN},
     {",", TOKEN_COMMA},
-    {".", TOKEN_DOT},
+    {".", TOKEN_DOT},          {"...", TOKEN_ELLIPSIS},
     {":",  TOKEN_COLON},       {";",   TOKEN_SEMICOLON},
     {"-=", TOKEN_MINUS_ASSIGN},
     {"*",  TOKEN_STAR},        {"*=",  TOKEN_STAR_ASSIGN},
@@ -664,6 +665,9 @@ static bool scan_symbol(Lexer *lexer, Token *token) {
             end++;
         }
         length = end - start;
+    } else if (first == '.' && source->length - start >= 3 &&
+               source->bytes[start + 1] == '.' && source->bytes[start + 2] == '.') {
+        length = 3;
     }
 
     *token = (Token){
@@ -830,6 +834,7 @@ typedef struct {
     Token label;
     size_t value_index;
     size_t parameter_index;
+    TypeKind word_type; // Required only for a system call's additional arguments.
 } Argument;
 
 typedef struct {
@@ -898,8 +903,14 @@ typedef struct {
 
 typedef enum {
     INTRINSIC_NONE,
-    INTRINSIC_POP_COUNT
+    INTRINSIC_POP_COUNT,
+    INTRINSIC_LINUX_SYSCALL
 } IntrinsicKind;
+
+enum {
+    LINUX_X64_MAX_WORDS = 6,
+    LINUX_X64_WORD_BITS = 64
+};
 
 typedef struct {
     Token name;
@@ -909,6 +920,7 @@ typedef struct {
     bool is_intrinsic;
     IntrinsicKind intrinsic_kind;
     Token intrinsic_name;
+    Token ellipsis;
     Parameter *parameters;
     size_t parameter_count;
     size_t parameter_capacity;
@@ -2180,7 +2192,7 @@ static bool parse_parameter(Parser *parser, Function *function) {
     return append_parameter(function, parameter);
 }
 
-static bool parse_parameters(Parser *parser, Function *function) {
+static bool parse_parameters(Parser *parser, Function *function, Token *ellipsis) {
     if (!expect_token(parser, TOKEN_LEFT_PAREN, "expected '(' before parameters")) {
         return false;
     }
@@ -2189,6 +2201,14 @@ static bool parse_parameters(Parser *parser, Function *function) {
     parser->ignore_line_breaks = true;
 
     while (parser->current.kind != TOKEN_RIGHT_PAREN) {
+        if (ellipsis && parser->current.kind == TOKEN_ELLIPSIS) {
+            *ellipsis = parser->current;
+            if (!advance_token(parser)) return false;
+            if (parser->current.kind == TOKEN_COMMA && !advance_token(parser)) return false;
+            parser->ignore_line_breaks = saved;
+            return expect_token(parser, TOKEN_RIGHT_PAREN, "expected ')' after '...'");
+        }
+
         if (!parse_parameter(parser, function)) return false;
         if (parser->current.kind != TOKEN_COMMA) break;
         if (!advance_token(parser)) return false;
@@ -2203,7 +2223,7 @@ static bool parse_context_parameters(Parser *parser, Function *function) {
     if (!at_with(parser)) return true;
 
     Token token = parser->current;
-    if (!advance_token(parser) || !parse_parameters(parser, function)) return false;
+    if (!advance_token(parser) || !parse_parameters(parser, function, NULL)) return false;
     if (function->parameter_count == function->ordinary_parameter_count) {
         fprintf(stderr, "%s:%zu:%zu: expected at least one contextual parameter\n",
                 parser->lexer.source->path, token.line, token.column);
@@ -2357,7 +2377,7 @@ static bool parse_function(Parser *parser, Function *function) {
 
     if (!expect_token(parser, TOKEN_FN, "expected 'fn'") ||
         !take_token(parser, TOKEN_IDENTIFIER, "expected a function name", &function->name) ||
-        !parse_parameters(parser, function) ||
+        !parse_parameters(parser, function, &function->ellipsis) ||
         !expect_token(parser, TOKEN_ARROW, "expected '->' before return type") ||
         !take_token(parser, TOKEN_IDENTIFIER, "expected a return type", &function->return_type) ||
         !parse_context_parameters(parser, function)) return false;
@@ -3692,6 +3712,32 @@ static void note_context_parameter(const Sources *sources, const Parameter *para
             type_names[parameter->type_kind]);
 }
 
+static bool check_syscall_word(const Source *source, Function *caller,
+                               ActiveBindings *active, Argument *argument) {
+    size_t index = argument->value_index;
+    if (!visit_expected_expression(source, caller, active, index,
+                                   TYPE_UNKNOWN, "a system call argument")) return false;
+    if (expression_flow(caller, index) == FLOW_EXITS) return true;
+
+    const Expression *value = &caller->expressions.nodes[index];
+    Token at = value->token;
+    TypeKind type = value->type;
+    if (type < TYPE_I8 || type > TYPE_USIZE) {
+        fprintf(stderr, "%s:%zu:%zu: error: expected an integer system call argument\n",
+                source->path, at.line, at.column);
+        return false;
+    }
+    if (value_width(type) > LINUX_X64_WORD_BITS) {
+        fprintf(stderr, "%s:%zu:%zu: error: '%s' is wider than one system call word\n",
+                source->path, at.line, at.column, type_names[type]);
+        return false;
+    }
+
+    // Convert only the result. The expression keeps its original arithmetic type.
+    argument->word_type = is_signed_integer(type) ? TYPE_I64 : TYPE_USIZE;
+    return true;
+}
+
 static bool check_call(const Source *source, Function *caller,
                        ActiveBindings *active, Expression *call) {
     const Sources *sources = &active->compilation->sources;
@@ -3742,6 +3788,15 @@ static bool check_call(const Source *source, Function *caller,
             if (saw_named) {
                 return call_error(sources, at, "positional argument after named argument in call to",
                                   call->token);
+            }
+            if (next == end && !contextual && callee->intrinsic_kind == INTRINSIC_LINUX_SYSCALL) {
+                if (i - end >= LINUX_X64_MAX_WORDS) {
+                    return call_error(sources, at, "at most six words may follow the number in",
+                                      call->token);
+                }
+                argument->parameter_index = SIZE_MAX;
+                if (!check_syscall_word(source, caller, active, argument)) return false;
+                continue;
             }
             if (next == end) {
                 const char *message = contextual ? "too many contextual arguments for"
@@ -4228,9 +4283,10 @@ static bool intrinsic_error(const Source *source, Token at, const char *message)
     return false;
 }
 
-static bool check_intrinsic(const Source *source, Function *function) {
+static bool check_intrinsic(const Source *source, Function *function, const Target *target) {
     static const char *const names[] = {
-        [INTRINSIC_POP_COUNT] = "bits.pop_count"
+        [INTRINSIC_POP_COUNT] = "bits.pop_count",
+        [INTRINSIC_LINUX_SYSCALL] = "linux.syscall"
     };
 
     Token name = function->intrinsic_name;
@@ -4250,14 +4306,33 @@ static bool check_intrinsic(const Source *source, Function *function) {
         return intrinsic_error(source, function->name, "main cannot be an intrinsic");
     if (function->ordinary_parameter_count != function->parameter_count)
         return intrinsic_error(source, name, "an intrinsic cannot have contextual parameters");
-    if (function->parameter_count != 1)
-        return intrinsic_error(source, name, "bits.pop_count requires one parameter");
+    bool syscall = function->intrinsic_kind == INTRINSIC_LINUX_SYSCALL;
+    if (function->parameter_count != 1) {
+        const char *message = syscall ? "linux.syscall requires one fixed parameter"
+                                      : "bits.pop_count requires one parameter";
+        return intrinsic_error(source, name, message);
+    }
 
     const Parameter *p = &function->parameters[0];
     if (p->is_mutable)
         return intrinsic_error(source, p->name, "an intrinsic parameter cannot be var");
     if (p->has_default)
         return intrinsic_error(source, p->name, "an intrinsic parameter cannot have a default");
+
+    if (syscall) {
+        if (!string_equals(target->os, "linux") || !string_equals(target->arch, "x86_64"))
+            return intrinsic_error(source, name, "linux.syscall requires Linux x86-64");
+        if (!function->is_unsafe)
+            return intrinsic_error(source, function->name, "linux.syscall must be unsafe");
+        if (function->ellipsis.kind != TOKEN_ELLIPSIS)
+            return intrinsic_error(source, name, "linux.syscall requires a trailing '...'");
+        if (p->type_kind != TYPE_USIZE)
+            return intrinsic_error(source, p->type, "linux.syscall requires a usize number");
+        if (function->result_kind != TYPE_I64)
+            return intrinsic_error(source, function->return_type, "linux.syscall must return i64");
+        return true;
+    }
+
     if (p->type_kind < TYPE_I8 || p->type_kind > TYPE_USIZE)
         return intrinsic_error(source, p->type, "bits.pop_count requires an integer");
     if (function->result_kind != p->type_kind)
@@ -4319,7 +4394,12 @@ static bool collect_signatures(Compilation *compilation) {
         }
 
         if (!check_signature(source, function)) return false;
-        if (function->is_intrinsic && !check_intrinsic(source, function)) return false;
+        if (function->is_intrinsic && !check_intrinsic(source, function, compilation->target))
+            return false;
+        if (function->ellipsis.kind == TOKEN_ELLIPSIS &&
+            function->intrinsic_kind != INTRINSIC_LINUX_SYSCALL) {
+            return intrinsic_error(source, function->ellipsis, "only linux.syscall accepts '...'");
+        }
 
         if (function->module_id == 0 && spelling_equals(source, &name, "main")) {
             program->main_index = i;
@@ -4754,6 +4834,7 @@ static void print_parameters(const Source *source, const Function *function,
         printf(": %s", type_names[parameter->type_kind]);
         if (parameter->has_default) fputs(" = ...", stdout);
     }
+    if (first == 0 && function->ellipsis.kind == TOKEN_ELLIPSIS) fputs(", ...", stdout);
     putchar(')');
 }
 
@@ -4892,7 +4973,15 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
                 putchar(' ');
                 print_spelling(printer->source, argument->label);
             }
-            if (printer->typed) printf(" [parameter %zu]", argument->parameter_index);
+            if (printer->typed) {
+                if (argument->parameter_index != SIZE_MAX) {
+                    printf(" [parameter %zu]", argument->parameter_index);
+                } else if (argument->word_type != TYPE_UNKNOWN) {
+                    printf(" [word %s]", type_names[argument->word_type]);
+                } else {
+                    fputs(" [exits]", stdout);
+                }
+            }
             putchar('\n');
             print_expression(printer, argument->value_index, depth + 2);
         }
@@ -5075,6 +5164,7 @@ typedef struct {
     Value *constants; // Resolved bindings for the runtime body, if needed.
     // Borrow the signature while the checked syntax tree is alive.
     Token name;
+    IntrinsicKind intrinsic_kind;
     const Parameter *parameters;
     size_t parameter_count;
     TypeKind result_kind;
@@ -5134,6 +5224,9 @@ static void print_function(const Source *source, const Function *function,
             }
             print_expression(&printer, parameter->default_index, 3);
         }
+    }
+    if (function->ellipsis.kind == TOKEN_ELLIPSIS) {
+        print_named_token(source, 1, "variadic tail", function->ellipsis);
     }
     print_named_token(source, 1, "return type", function->return_type);
     if (function->is_intrinsic) {
@@ -6436,6 +6529,11 @@ static bool lower_call(Lowering *lowering, const Expression *node, size_t *resul
         return emit_result(caller, unknown, result);
     }
     const IrFunction *callee = &caller->owner->functions[node->function_index];
+    if (callee->intrinsic_kind == INTRINSIC_LINUX_SYSCALL) {
+        return intrinsic_error(lowering->source, node->token,
+                               "linux.syscall lowering is not yet implemented");
+    }
+
     IrInstruction call = {
         .opcode = IR_CALL,
         .function_index = node->function_index,
@@ -7019,6 +7117,7 @@ static bool evaluate_required(const Sources *sources, IrProgram *evaluation) {
     }
     for (size_t i = 0; ok && i < evaluation->function_count; i++) {
         IrFunction *function = &evaluation->functions[i];
+        if (function->intrinsic_kind == INTRINSIC_LINUX_SYSCALL) continue;
         for (size_t j = 0; ok && j < function->parameter_count; j++) {
             if (!function->parameters[j].has_default) continue;
             ok = evaluate_root(sources, &vm, &function->defaults[j]);
@@ -7037,6 +7136,7 @@ static bool resolve_requests(const Sources *sources, IrProgram *evaluation) {
     }
     for (size_t i = 0; i < evaluation->function_count; i++) {
         IrFunction *function = &evaluation->functions[i];
+        if (function->intrinsic_kind == INTRINSIC_LINUX_SYSCALL) continue;
         if (!materialise_requests(function, evaluation)) return false;
         for (size_t j = 0; j < function->parameter_count; j++) {
             if (!function->parameters[j].has_default) continue;
@@ -10304,6 +10404,7 @@ static bool prepare_signatures(const Program *program, IrProgram *ir) {
         IrFunction *target = &ir->functions[i];
         target->owner = ir;
         target->name = function->name;
+        target->intrinsic_kind = function->intrinsic_kind;
         target->parameters = function->parameters;
         target->parameter_count = function->parameter_count;
         target->result_kind = function->result_kind;
@@ -10361,13 +10462,15 @@ static bool prepare_module_constants(const Program *program, IrProgram *ir) {
     return true;
 }
 
-// Every checked body is callable during a required calculation. No arguments
-// are available until the interpreter actually enters one of these bodies.
+// Prepare all signatures before lowering any body. A raw system call
+// belongs to its caller and has no function body of its own.
 static bool prepare_evaluation(const Sources *sources, const Program *program, IrProgram *ir) {
     if (!prepare_signatures(program, ir)) return false;
     if (!prepare_module_constants(program, ir)) return false;
     for (size_t i = 0; i < ir->function_count; i++) {
         IrFunction *body = &ir->functions[i];
+        if (body->intrinsic_kind == INTRINSIC_LINUX_SYSCALL) continue;
+
         const Function *function = &program->functions[i];
         const Source *source = &sources->items[function->name.source_id];
         if (!lower_function(source, function, LOWER_EVALUATION, NULL, body) ||
