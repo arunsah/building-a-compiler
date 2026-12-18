@@ -483,10 +483,19 @@ Both lines should show `RW`. The assembler learns that the stack needs no execut
 
 ## Linking several object files
 
-At the second Lesson 19 checkpoint, try `./ava link main.o arithmetic.o app` with the pair from Lesson 18. Ava resolves symbols, plans the loadable segments and reports the entry address. A successful multi-object plan still stops with status 1 and leaves no executable. Look for this final line.
+Use the two objects and the LLD executable from Lesson 18. Ava now links multiple objects into a static Linux x86-64 executable. Choose fresh output names because Ava refuses to overwrite an existing file.
 
-```text
-relocations still pending, no executable written
+```sh
+./ava link main.o arithmetic.o app
+llvm-objdump -d -M intel reference app
+```
+
+Compare the destinations of the two calls to `add_external`. The linkers can choose different addresses. On Linux x86-64 both programs should return `42`.
+
+```sh
+chmod +x app
+./app
+echo $?
 ```
 
 ### Which file defines the function?
@@ -501,11 +510,13 @@ cp ../examples/linking/main.ava .
 clang --target=x86_64-linux-gnu -ffreestanding -O2 -fno-optimize-sibling-calls -c ../examples/linking/helper.c -o helper.o
 clang --target=x86_64-linux-gnu -ffreestanding -O2 -fno-optimize-sibling-calls -c ../examples/linking/adjust.c -o adjust.o
 llvm-readelf -rs main.o helper.o adjust.o
-../ava link main.o helper.o adjust.o app
-../ava link adjust.o helper.o main.o app
+../ava link main.o helper.o adjust.o chain
+../ava link adjust.o helper.o main.o chain-reversed
+llvm-readelf -Ws chain
+llvm-objdump -d -M intel chain
 ```
 
-Both orders should reach the same stopping point. Follow the symbol index of each call through its own file's symbol table. Removing the division by one in the copy of `main.ava` changes the index of `add_external`. The two calls still refer to the same function.
+Both orders should return `42` on Linux x86-64. In `chain`, look for two local symbols named `local` at different addresses. Follow the symbol index of each call through its own file's symbol table. Removing the division by one in the copy of `main.ava` changes the index of `add_external`. The two calls still refer to the same function.
 
 ### What counts as a definition?
 
@@ -522,11 +533,11 @@ Try these commands separately from the same directory.
 
 | Command | Expected result |
 |---|---|
-| `../ava link main.o helper.o private.o app` | The local `adjust` cannot satisfy the reference in `helper.o`. |
-| `../ava link main.o helper.o private.o another.o app` | The global `adjust` in `another.o` resolves the call. |
-| `../ava link main.o helper.o adjust.o another.o app` | Two global definitions of `adjust`. The diagnostic names both files. |
-| `../ava link main.o helper.o adjust.o unused.o app` | Symbols resolve because no relocation needs `never_called`. |
-| `../ava link helper.o adjust.o app` | Missing `_start`. |
+| `../ava link main.o helper.o private.o missing-adjust` | The local `adjust` cannot satisfy the reference in `helper.o`. |
+| `../ava link main.o helper.o private.o another.o resolved` | The global `adjust` in `another.o` resolves the call. |
+| `../ava link main.o helper.o adjust.o another.o duplicate` | Two global definitions of `adjust`. The diagnostic names both files. |
+| `../ava link main.o helper.o adjust.o unused.o unused-name` | Symbols resolve because no relocation needs `never_called`. |
+| `../ava link helper.o adjust.o missing-entry` | Missing `_start`. |
 
 For an independent check, link the three original objects with LLD. Run the resulting executable on Linux x86-64. The exit status should be `42`.
 
@@ -544,14 +555,15 @@ Return to the `symbols` directory from the previous example. Increase the alignm
 ```sh
 cd symbols
 llvm-objcopy --set-section-alignment .text=64 helper.o aligned.o
-../ava link main.o aligned.o adjust.o app
+../ava link main.o aligned.o adjust.o aligned
+llvm-readelf -lW aligned
 ```
 
 With the lesson's 329, 36 and 20 bytes of code, the three contributions begin at offsets 0, 384 and 432. The RX segment now occupies 452 bytes. Compiler versions can change these sizes.
 
 ### Which bytes must come from the file?
 
-Keep `main.o`. Each of the following C files supplies its own `add_external`, so link just one at a time. The last column gives the exit status when linked with LLD and run on Linux x86-64.
+Keep `main.o`. Each of the following C files supplies its own `add_external`, so link just one at a time. The last column gives the exit status when linked with Ava and run on Linux x86-64.
 
 | C source | What to inspect | RW file / memory bytes | Exit |
 |---|---|---:|---:|
@@ -569,11 +581,14 @@ done
 clang --target=x86_64-linux-gnu -O0 -ffreestanding -fpie -c ../examples/linking/table.c -o table0.o
 llvm-readelf -SWr table0.o table.o
 llvm-readelf -SW mixed.o
-../ava link main.o mixed.o app
-../ava link mixed.o main.o app
+for name in table table0 automatic data bss mixed large; do
+    ../ava link main.o "$name.o" "$name"
+done
+../ava link mixed.o main.o mixed-reversed
+llvm-readelf -lW mixed mixed-reversed
 ```
 
-With Clang 22.1.5, the two plans put `_start` at `0x401000` and `0x401030`. The 33 bytes of C code in the second plan need 15 bytes of padding before Ava's code. Compare the entry address with the start of the RX segment in LLD's executable. LLD may choose a different image base.
+With Clang 22.1.5, the two input orders put `_start` at `0x401000` and `0x401030`. The 33 bytes of C code in the second plan need 15 bytes of padding before Ava's code. Compare the entry address with the start of the RX segment in LLD's executable. LLD may choose a different image base.
 
 ```sh
 ld.lld -m elf_x86_64 -z separate-code --fatal-warnings -e _start mixed.o main.o -o reverse
@@ -584,13 +599,74 @@ Try two changes independently. First, give the zero-filled counter in `mixed.o` 
 
 ```sh
 llvm-objcopy --set-section-alignment .bss=16 mixed.o aligned-bss.o
-../ava link main.o aligned-bss.o app
+../ava link main.o aligned-bss.o aligned-bss
 clang --target=x86_64-linux-gnu -O2 -ffreestanding -fpie -DCAPACITY=64 -c ../examples/linking/large.c -o small.o
-../ava link main.o small.o seed.o app
-../ava link main.o seed.o small.o app
+../ava link main.o small.o seed.o small-first
+../ava link main.o seed.o small.o seed-first
+llvm-readelf -lW aligned-bss small-first seed-first
 cd ..
 ```
 
 The aligned counter needs 4 file bytes and 20 memory bytes. With 16-byte array alignment, either order of `small.o` and `seed.o` needs 4 file bytes and 80 memory bytes. The padding belongs to the zero-filled part of the segment.
 
 Why might the RX sizes differ by one byte? Inspect `llvm-readelf -SW seed.o` inside `symbols`. Clang 22.1.5 emitted an empty `.text` section with four-byte alignment. Placing it last rounds 363 bytes of code up to 364. Placing it before `small.o` lets the next section's alignment absorb the padding.
+
+### How many bytes does a relocation change?
+
+Return to `symbols`. [store.c](linking/store.c) reads a variable and writes 42 to it. Inspect the two displacements. Clang emits addends of −4 and −8 because the store has another four bytes after the displacement. Each relocation changes only four bytes.
+
+```sh
+cd symbols
+clang --target=x86_64-linux-gnu -O2 -ffreestanding -fpie -c ../examples/linking/store.c -o store.o
+llvm-objdump -dr -M intel store.o
+../ava link main.o store.o store
+llvm-objdump -d -M intel store
+```
+
+Try four ways of reading the same table. Keep `table.o` from the earlier example. Compile [address.c](linking/address.c) and [read.c](linking/read.c) separately so that the table address crosses a C function boundary. [full.s](linking/full.s) explicitly reserves eight bytes for that address.
+
+```sh
+for name in table address read; do
+    clang --target=x86_64-linux-gnu -O2 -ffreestanding -fno-pic -fno-pie -c "../examples/linking/$name.c" -o "fixed-$name.o"
+done
+clang --target=x86_64-linux-gnu -c ../examples/linking/full.s -o full.o
+llvm-readelf -rW table.o fixed-table.o fixed-address.o full.o
+../ava link main.o fixed-table.o fixed
+../ava link main.o fixed-address.o fixed-read.o address
+../ava link main.o full.o full
+```
+
+| Input | Table reference with Clang 22.1.5 |
+|---|---|
+| `table.o` | `R_X86_64_PC32` uses a relative displacement. |
+| `fixed-table.o` | `R_X86_64_32S` requires the address to survive sign extension. |
+| `fixed-address.o` | `R_X86_64_32` requires the address to survive zero extension. |
+| `full.o` | `R_X86_64_64` stores the full address. |
+
+### Can a pointer refer to zero-filled storage?
+
+In [pointer.c](linking/pointer.c), `slot` holds the address of an integer initialised to 40. In [zero-pointer.c](linking/zero-pointer.c), it points into `.bss`. In both cases the linker must write the pointer into `.data`.
+
+```sh
+for name in pointer zero-pointer; do
+    clang --target=x86_64-linux-gnu -O2 -ffreestanding -fpie -c "../examples/linking/$name.c" -o "$name.o"
+    ../ava link main.o "$name.o" "$name"
+done
+../ava link main.o seed.o pointer.o seeded
+llvm-readelf -rW pointer.o zero-pointer.o
+llvm-readelf -sW -x .data seeded
+llvm-objdump -d -M intel seeded
+```
+
+Read the eight bytes at `slot` in little-endian order and compare the result with the address of `id`. Both `seed` and `id` start at 40. To tell them apart, change `seed` to 100 in a copy of [seed.c](linking/seed.c), recompile that copy and relink under a fresh name. The program should still return 42. Following a pointer to `seed` by mistake would give 102.
+
+On Linux x86-64, each of these programs should return 42 except `automatic`, which returns 41.
+
+```sh
+for name in chain chain-reversed automatic data bss mixed table table0 large store fixed address full pointer zero-pointer seeded; do
+    chmod +x "$name"
+    "./$name"
+    echo "$name returned $?"
+done
+cd ..
+```
