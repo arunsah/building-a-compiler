@@ -1208,6 +1208,12 @@ typedef struct {
     size_t capacity;
 } BuildOptions;
 
+// The paths are borrowed from argv until the build finishes.
+typedef struct {
+    char **paths;
+    size_t count;
+} ObjectPaths;
+
 typedef struct {
     Sources sources;
     Modules modules;
@@ -1219,6 +1225,7 @@ typedef struct {
     const Target *target;
     FeatureSetting features[FEATURE_COUNT];
     BuildOptions build;
+    ObjectPaths objects;
     const char *lib_root; // Borrowed from argv when --lib-root is present.
 } Compilation;
 
@@ -10035,13 +10042,17 @@ enum {
     SHN_UNDEF = 0,
     SHN_LORESERVE = 0xff00,
     SHN_ABS = 0xfff1,
+    SHN_COMMON = 0xfff2,
     STB_LOCAL = 0,
     STB_GLOBAL = 1,
+    STB_WEAK = 2,
     STT_NOTYPE = 0,
     STT_OBJECT = 1,
     STT_FUNC = 2,
     STT_SECTION = 3,
-    STT_FILE = 4
+    STT_FILE = 4,
+    STT_COMMON = 5,
+    STT_TLS = 6
 };
 
 static uint8_t symbol_info(uint8_t binding, uint8_t type) {
@@ -10144,8 +10155,11 @@ enum {
     R_X86_64_64 = 1,
     R_X86_64_PC32 = 2,
     R_X86_64_PLT32 = 4,
+    R_X86_64_GOTPCREL = 9,
     R_X86_64_32 = 10,
-    R_X86_64_32S = 11
+    R_X86_64_32S = 11,
+    R_X86_64_GOTPCRELX = 41,
+    R_X86_64_REX_GOTPCRELX = 42
 };
 
 static uint64_t relocation_info(uint32_t symbol_index, uint32_t type) {
@@ -10468,86 +10482,6 @@ static const char *table_string(const Source *file, const ElfSectionHeader *tabl
     return name;
 }
 
-typedef struct {
-    const Source *file;
-    ElfSectionHeader text;
-    ElfSectionHeader rodata;
-    ElfSectionHeader symbols;
-    ElfSectionHeader strings;
-    ElfSectionHeader relocations;
-    uint32_t text_index;
-    uint32_t rodata_index;
-    uint64_t entry_offset;
-} SingleObject;
-
-static bool read_sections(const Source *file, const ElfHeader *header,
-                          SingleObject *object) {
-    ElfSectionHeader names;
-    if (!read_section(file, header, header->section_names, &names)) return false;
-    if (names.type != SHT_STRTAB) return object_error(file, "expected section names");
-
-    uint32_t symbol_index = 0;
-    for (uint32_t i = 1; i < header->section_count; i++) {
-        ElfSectionHeader section;
-        if (!read_section(file, header, i, &section)) return false;
-        const char *name = table_string(file, &names, section.name);
-        if (!name) return object_error(file, "invalid section name");
-
-        if (string_equals(name, ".text")) {
-            if (object->text_index || section.type != SHT_PROGBITS ||
-                section.flags != (SHF_ALLOC | SHF_EXECINSTR)) {
-                return object_error(file, "duplicate or unsupported .text");
-            }
-            object->text = section;
-            object->text_index = i;
-        } else if (string_equals(name, ".rodata")) {
-            if (object->rodata_index || section.type != SHT_PROGBITS ||
-                section.flags != SHF_ALLOC) {
-                return object_error(file, "duplicate or unsupported .rodata");
-            }
-            object->rodata = section;
-            object->rodata_index = i;
-        } else if (string_equals(name, ".symtab")) {
-            if (symbol_index || section.type != SHT_SYMTAB || section.flags ||
-                section.entry_size != ELF_SYMBOL_SIZE || section.size < ELF_SYMBOL_SIZE ||
-                section.size % ELF_SYMBOL_SIZE != 0) {
-                return object_error(file, "duplicate or unsupported .symtab");
-            }
-            object->symbols = section;
-            symbol_index = i;
-        } else if (string_equals(name, ".rela.text")) {
-            if (object->relocations.type || section.type != SHT_RELA ||
-                (section.flags != 0 && section.flags != SHF_INFO_LINK) ||
-                section.entry_size != ELF_RELA_SIZE || section.size % ELF_RELA_SIZE != 0) {
-                return object_error(file, "duplicate or unsupported .rela.text");
-            }
-            object->relocations = section;
-        } else if (section.type == SHT_RELA || section.type == SHT_REL ||
-                   section.type == SHT_SYMTAB) {
-            return object_error(file, "unsupported additional table");
-        } else if (string_equals(name, ".note.GNU-stack") &&
-                   (section.flags & SHF_EXECINSTR)) {
-            return object_error(file, "executable stack requested");
-        } else if ((section.flags & SHF_ALLOC) && section.size != 0) {
-            return object_error(file, "unsupported allocated section");
-        }
-    }
-
-    if (!object->text_index || !symbol_index) {
-        return object_error(file, "expected .text and .symtab");
-    }
-    ElfSectionHeader rel = object->relocations;
-    if (rel.type && (rel.link != symbol_index || rel.info != object->text_index)) {
-        return object_error(file, "invalid .rela.text links");
-    }
-
-    if (!read_section(file, header, object->symbols.link, &object->strings)) return false;
-    if (object->strings.type != SHT_STRTAB) {
-        return object_error(file, "expected symbol names");
-    }
-    return true;
-}
-
 static ElfSymbol read_symbol(const Source *file, const ElfSectionHeader *table,
                              uint64_t index) {
     uint64_t offset = table->offset + index * ELF_SYMBOL_SIZE;
@@ -10562,42 +10496,6 @@ static ElfSymbol read_symbol(const Source *file, const ElfSectionHeader *table,
     };
 }
 
-static bool find_entry(SingleObject *object) {
-    const Source *file = object->file;
-    uint64_t count = object->symbols.size / ELF_SYMBOL_SIZE;
-    bool found = false;
-
-    for (uint64_t i = 1; i < count; i++) {
-        ElfSymbol symbol = read_symbol(object->file, &object->symbols, i);
-        const char *name = table_string(file, &object->strings, symbol.name);
-        if (!name) return object_error(file, "invalid symbol name");
-        if (symbol.section == 0) return object_error(file, "undefined symbol");
-        if (!string_equals(name, "_start")) continue;
-
-        bool function = symbol.info == symbol_info(STB_GLOBAL, STT_FUNC);
-        bool label = symbol.info == symbol_info(STB_GLOBAL, STT_NOTYPE);
-        if (found || (!function && !label) || symbol.section != object->text_index ||
-            symbol.value >= object->text.size) {
-            return object_error(file, "duplicate or invalid _start");
-        }
-        object->entry_offset = symbol.value;
-        found = true;
-    }
-
-    if (!found) return object_error(file, "missing _start");
-    return true;
-}
-
-// The object borrows the file buffer. Its section offsets remain relative
-// to the input file even after we choose a layout for the executable.
-static bool read_link_object(const Source *file, SingleObject *object) {
-    *object = (SingleObject){.file = file};
-    ElfHeader header;
-    return read_object_header(file, &header)
-        && read_sections(file, &header, object)
-        && find_entry(object);
-}
-
 // Linking a Linux executable =================================================
 //
 // Choose segment addresses, copy sections, patch references and keep a
@@ -10610,16 +10508,6 @@ enum {
     IMAGE_BASE = 0x400000
 };
 
-typedef struct {
-    uint64_t rodata_offset;
-    uint64_t rodata_address;
-    uint64_t read_only_size;
-    uint64_t text_offset;
-    uint64_t text_address;
-    uint64_t entry_address;
-    uint64_t code_end;
-} ExecutableLayout;
-
 static bool align_offset(uint64_t offset, uint64_t alignment, uint64_t *result) {
     if (alignment == 0) alignment = 1;
     if (X64_PAGE_SIZE % alignment != 0) return false;
@@ -10630,43 +10518,6 @@ static bool align_offset(uint64_t offset, uint64_t alignment, uint64_t *result) 
 
     if (padding > UINT64_MAX - offset) return false;
     *result = offset + padding;
-    return true;
-}
-
-// File offsets tell us where to write. Virtual addresses tell the loader
-// where those bytes belong in memory. Keep both in the layout.
-static bool plan_executable(const SingleObject *object, ExecutableLayout *layout) {
-    const Source *file = object->file;
-    uint64_t headers = ELF_HEADER_SIZE + BASE_PROGRAM_HEADER_COUNT * ELF_PROGRAM_HEADER_SIZE;
-
-    if (!align_offset(headers, object->rodata.alignment, &layout->rodata_offset)) {
-        return object_error(file, "unsupported .rodata alignment");
-    }
-    if (object->rodata.size > UINT64_MAX - layout->rodata_offset) {
-        return object_error(file, "read-only segment too large");
-    }
-    layout->read_only_size = layout->rodata_offset + object->rodata.size;
-
-    uint64_t alignment = object->text.alignment;
-    if (alignment != 0 && X64_PAGE_SIZE % alignment != 0) {
-        return object_error(file, "unsupported .text alignment");
-    }
-    // Start code on a fresh page so the loader can give it execute permission
-    // without also making the messages executable.
-    if (!align_offset(layout->read_only_size, X64_PAGE_SIZE, &layout->text_offset)) {
-        return object_error(file, "cannot align code segment");
-    }
-    if (object->text.size > UINT64_MAX - layout->text_offset) {
-        return object_error(file, "code segment too large");
-    }
-    layout->code_end = layout->text_offset + object->text.size;
-
-    if (layout->code_end > SIZE_MAX || layout->code_end > UINT64_MAX - IMAGE_BASE) {
-        return object_error(file, "executable too large");
-    }
-    layout->rodata_address = IMAGE_BASE + layout->rodata_offset;
-    layout->text_address = IMAGE_BASE + layout->text_offset;
-    layout->entry_address = layout->text_address + object->entry_offset;
     return true;
 }
 
@@ -10701,54 +10552,6 @@ static bool write_program_header(ByteBuffer *out, const ElfProgramHeader *p) {
         && emit_u64_le(out, p->alignment);
 }
 
-static bool write_executable_headers(ByteBuffer *out, const SingleObject *object,
-                                     const ExecutableLayout *layout) {
-    for (size_t i = 0; i < ELF_HEADER_SIZE; i++) {
-        if (!emit_byte(out, 0)) return false;
-    }
-
-    ElfProgramHeader data = {
-        .type = PT_LOAD,
-        .flags = PF_R,
-        .offset = 0,
-        .virtual_address = IMAGE_BASE,
-        .file_size = layout->read_only_size,
-        .memory_size = layout->read_only_size,
-        .alignment = X64_PAGE_SIZE
-    };
-
-    ElfProgramHeader code = {
-        .type = PT_LOAD,
-        .flags = PF_R | PF_X,
-        .offset = layout->text_offset,
-        .virtual_address = layout->text_address,
-        .file_size = object->text.size,
-        .memory_size = object->text.size,
-        .alignment = X64_PAGE_SIZE
-    };
-
-    ElfProgramHeader stack = {
-        .type = PT_GNU_STACK,
-        .flags = PF_R | PF_W
-    };
-
-    return write_program_header(out, &data)
-        && write_program_header(out, &code)
-        && write_program_header(out, &stack);
-}
-
-static bool copy_section_at(ByteBuffer *out, uint64_t offset,
-                            const Source *file, const ElfSectionHeader *section) {
-    if (out->count > offset) return false;
-    while (out->count < offset) {
-        if (!emit_byte(out, 0)) return false;
-    }
-    for (uint64_t i = 0; i < section->size; i++) {
-        if (!emit_byte(out, file->bytes[section->offset + i])) return false;
-    }
-    return true;
-}
-
 static ElfRela read_relocation(const Source *file, const ElfSectionHeader *table,
                                uint64_t index) {
     uint64_t offset = table->offset + index * ELF_RELA_SIZE;
@@ -10769,200 +10572,6 @@ static ElfRela read_relocation(const Source *file, const ElfSectionHeader *table
     };
 }
 
-static bool apply_relocations(const SingleObject *object,
-                              const ExecutableLayout *layout, ByteBuffer *out) {
-    const Source *file = object->file;
-    uint64_t count = object->relocations.size / ELF_RELA_SIZE;
-    uint64_t symbols = object->symbols.size / ELF_SYMBOL_SIZE;
-    const uint64_t width = REL32_BYTES;
-
-    for (uint64_t i = 0; i < count; i++) {
-        ElfRela ref = read_relocation(object->file, &object->relocations, i);
-        uint32_t type = (uint32_t)ref.info;
-        uint32_t index = (uint32_t)(ref.info >> 32);
-
-        if (type != R_X86_64_PC32) {
-            return object_error(file, "unsupported relocation type");
-        }
-        if (index == 0 || index >= symbols) {
-            return object_error(file, "invalid relocation symbol index");
-        }
-
-        ElfSymbol symbol = read_symbol(object->file, &object->symbols, index);
-        if (!object->rodata_index || symbol.section != object->rodata_index ||
-            symbol.info != symbol_info(STB_LOCAL, STT_SECTION) || symbol.value != 0) {
-            return object_error(file, "expected a .rodata section symbol");
-        }
-
-        if (ref.offset > object->text.size || width > object->text.size - ref.offset) {
-            return object_error(file, "relocation field outside .text");
-        }
-
-        if (ref.addend < -REL32_BYTES || ref.addend > INT64_MAX - REL32_BYTES) {
-            return object_error(file, "invalid message addend");
-        }
-        uint64_t message_offset = (uint64_t)(ref.addend + REL32_BYTES);
-        if (message_offset >= object->rodata.size) {
-            return object_error(file, "message begins outside .rodata");
-        }
-
-        // Both segments use the same address bias. Subtracting their file offsets
-        // therefore gives the same distance as subtracting their virtual addresses.
-        size_t next = layout->text_offset + ref.offset + width;
-        size_t target = layout->rodata_offset + message_offset;
-        if (!patch_rel32(out, next, target)) return false;
-    }
-    return true;
-}
-
-enum {
-    EXE_NULL,
-    EXE_TEXT,
-    EXE_RODATA,
-    EXE_SYMTAB,
-    EXE_STRTAB,
-    EXE_SHSTRTAB,
-    EXE_COUNT
-};
-
-static bool executable_symbols(const SingleObject *object, ElfTables *tables) {
-    const Source *file = object->file;
-    ElfSectionHeader *sections = tables->sections;
-    ElfSymbol empty = {0};
-    if (!write_symbol(&tables->symbols, &empty)) return false;
-    if (!emit_byte(&tables->symbol_names, 0)) return false;
-
-    uint64_t count = object->symbols.size / ELF_SYMBOL_SIZE;
-    if (count > UINT32_MAX) return object_error(file, "too many symbols");
-
-    uint32_t first_global = 1;
-    for (uint32_t i = 1; i < count; i++) {
-        ElfSymbol symbol = read_symbol(object->file, &object->symbols, i);
-        const char *name = table_string(file, &object->strings, symbol.name);
-        if (!name) return object_error(file, "invalid symbol name");
-
-        unsigned binding = symbol.info >> 4;
-        if (binding == STB_LOCAL) {
-            if (i != first_global) return object_error(file, "local after global symbol");
-            first_global++;
-        } else if (binding != STB_GLOBAL) {
-            return object_error(file, "unsupported symbol binding");
-        }
-
-        if (symbol.section == object->text_index) {
-            symbol.section = EXE_TEXT;
-        } else if (object->rodata_index && symbol.section == object->rodata_index) {
-            symbol.section = EXE_RODATA;
-        } else {
-            return object_error(file, "unsupported symbol section");
-        }
-
-        const ElfSectionHeader *section = &sections[symbol.section];
-        if (symbol.value > section->size || symbol.size > section->size - symbol.value) {
-            return object_error(file, "symbol outside its section");
-        }
-        symbol.value += section->address;
-
-        if (name[0] != '\0') {
-            if (tables->symbol_names.count > UINT32_MAX) return false;
-            if (!append_name(&tables->symbol_names, name, &symbol.name)) return false;
-        } else {
-            symbol.name = 0;
-        }
-        if (!write_symbol(&tables->symbols, &symbol)) return false;
-    }
-    sections[EXE_SYMTAB].info = first_global;
-    return true;
-}
-
-static bool executable_sections(ByteBuffer *out, const SingleObject *object,
-                                const ExecutableLayout *layout, ElfTables *tables) {
-    ElfSectionHeader *sections = tables->sections;
-    sections[EXE_TEXT] = (ElfSectionHeader){
-        .type = SHT_PROGBITS, .flags = SHF_ALLOC | SHF_EXECINSTR,
-        .offset = layout->text_offset, .address = layout->text_address,
-        .size = object->text.size, .alignment = object->text.alignment
-    };
-
-    sections[EXE_RODATA] = (ElfSectionHeader){
-        .type = SHT_PROGBITS, .flags = SHF_ALLOC,
-        .offset = layout->rodata_offset, .address = layout->rodata_address,
-        .size = object->rodata.size, .alignment = object->rodata.alignment
-    };
-    sections[EXE_SYMTAB] = (ElfSectionHeader){
-        .type = SHT_SYMTAB, .link = EXE_STRTAB,
-        .alignment = ELF_TABLE_ALIGNMENT, .entry_size = ELF_SYMBOL_SIZE
-    };
-    sections[EXE_STRTAB] = (ElfSectionHeader){.type = SHT_STRTAB, .alignment = 1};
-    sections[EXE_SHSTRTAB] = sections[EXE_STRTAB];
-
-    const char *names[EXE_COUNT] = {
-        "", ".text", ".rodata", ".symtab", ".strtab", ".shstrtab"
-    };
-    for (size_t i = 0; i < EXE_COUNT; i++) {
-        if (!append_name(&tables->section_names, names[i], &sections[i].name)) {
-            return false;
-        }
-    }
-
-    if (!executable_symbols(object, tables)) return false;
-    return append_section(out, &sections[EXE_SYMTAB], &tables->symbols)
-        && append_section(out, &sections[EXE_STRTAB], &tables->symbol_names)
-        && append_section(out, &sections[EXE_SHSTRTAB], &tables->section_names);
-}
-
-static bool finish_executable(ByteBuffer *out, const SingleObject *object,
-                              const ExecutableLayout *layout) {
-    ElfTables tables = {0};
-    bool ok = executable_sections(out, object, layout, &tables);
-    free_elf_tables(&tables);
-    if (!ok || !align_buffer(out, ELF_TABLE_ALIGNMENT)) return false;
-
-    ElfHeader header = {
-        .ident = {0x7f, 'E', 'L', 'F', ELFCLASS64, ELFDATA2LSB, EV_CURRENT},
-        .type = ET_EXEC,
-        .machine = EM_X86_64,
-        .version = EV_CURRENT,
-        .entry = layout->entry_address,
-        .program_offset = ELF_HEADER_SIZE,
-        .section_offset = out->count,
-        .header_size = ELF_HEADER_SIZE,
-        .program_entry_size = ELF_PROGRAM_HEADER_SIZE,
-        .program_count = BASE_PROGRAM_HEADER_COUNT,
-        .section_entry_size = ELF_SECTION_HEADER_SIZE,
-        .section_count = EXE_COUNT,
-        .section_names = EXE_SHSTRTAB
-    };
-    for (size_t i = 0; i < EXE_COUNT; i++) {
-        if (!write_section_header(out, &tables.sections[i])) return false;
-    }
-    return install_elf_header(out, &header);
-}
-
-static bool make_executable(const SingleObject *object, ByteBuffer *out) {
-    ExecutableLayout layout;
-    if (!plan_executable(object, &layout)) return false;
-
-    return write_executable_headers(out, object, &layout)
-        && copy_section_at(out, layout.rodata_offset, object->file, &object->rodata)
-        && copy_section_at(out, layout.text_offset, object->file, &object->text)
-        && out->count == layout.code_end
-        && apply_relocations(object, &layout, out)
-        && finish_executable(out, object, &layout);
-}
-
-static bool link_object(const Source *file, const char *output_path) {
-    SingleObject object;
-    ByteBuffer image = {0};
-
-    bool ok = read_link_object(file, &object)
-           && make_executable(&object, &image)
-           && write_binary(output_path, &image);
-
-    free(image.bytes);
-    return ok;
-}
-
 // Linker inputs =============================================================
 //
 // Input offsets always describe the original file. Layout assigns a separate
@@ -10972,7 +10581,8 @@ typedef enum {
     PLACE_TEXT,
     PLACE_RODATA,
     PLACE_DATA,
-    PLACE_BSS
+    PLACE_BSS,
+    PLACE_GOT
 } OutputGroup;
 
 typedef struct {
@@ -11150,6 +10760,15 @@ static bool collect_definitions(const LinkObject *objects, size_t object_index,
 
         unsigned binding = symbol.info >> 4;
         unsigned type = symbol.info & 15;
+        const char *unsupported = NULL;
+        if (binding == STB_WEAK) unsupported = "weak";
+        else if (type == STT_TLS) unsupported = "thread-local";
+        else if (symbol.section == SHN_COMMON || type == STT_COMMON) unsupported = "COMMON";
+        if (unsupported) {
+            fprintf(stderr, "%s: unsupported %s symbol '%s'\n",
+                    file->path, unsupported, name);
+            return false;
+        }
         if (binding != STB_LOCAL && binding != STB_GLOBAL) {
             return object_error(file, "unsupported symbol binding");
         }
@@ -11207,29 +10826,64 @@ static bool find_start(const LinkObject *objects, const GlobalSymbols *globals,
     return true;
 }
 
+static const char *relocation_name(uint32_t type) {
+    switch (type) {
+        case R_X86_64_64:            return "R_X86_64_64";
+        case R_X86_64_PC32:          return "R_X86_64_PC32";
+        case R_X86_64_PLT32:         return "R_X86_64_PLT32";
+        case R_X86_64_GOTPCREL:      return "R_X86_64_GOTPCREL";
+        case R_X86_64_32:            return "R_X86_64_32";
+        case R_X86_64_32S:           return "R_X86_64_32S";
+        case R_X86_64_GOTPCRELX:     return "R_X86_64_GOTPCRELX";
+        case R_X86_64_REX_GOTPCRELX: return "R_X86_64_REX_GOTPCRELX";
+        default: return NULL;
+    }
+}
+
+static bool relocation_error(const LinkObject *object, const LinkSection *target,
+                             ElfRela ref, const char *message) {
+    const Source *file = object->file;
+    const ElfSectionHeader *names = &object->sections[object->section_names_index].header;
+    const char *section = table_string(file, names, target->header.name);
+    fprintf(stderr, "%s: %s+0x%" PRIx64 ": %s", file->path, section, ref.offset, message);
+
+    uint32_t type = (uint32_t)ref.info;
+    const char *kind = relocation_name(type);
+    if (kind) fprintf(stderr, " (%s", kind);
+    else fprintf(stderr, " (relocation type %" PRIu32, type);
+    // A diagnostic can itself be caused by an invalid symbol index.
+    const ElfSectionHeader *table = symbol_table(object);
+    uint32_t index = (uint32_t)(ref.info >> 32);
+    if (index && index < table->size / ELF_SYMBOL_SIZE) {
+        ElfSymbol symbol = read_symbol(file, table, index);
+        const char *name = symbol_name(object, symbol);
+        if ((symbol.info & 15) == STT_SECTION && valid_section_index(object, symbol.section)) {
+            name = table_string(file, names, object->sections[symbol.section].header.name);
+        }
+        if (name && *name) fprintf(stderr, ", symbol '%s'", name);
+    }
+
+    fputs(")\n", stderr);
+    return false;
+}
+
 // A defined reference stays in its own object. Only an undefined reference
 // needs a name lookup. Check the index before reading a symbol from the file.
 static bool resolve_symbol(const LinkObject *objects, const GlobalSymbols *globals,
-                           size_t origin, const ElfSectionHeader *target,
+                           size_t origin, const LinkSection *target,
                            ElfRela ref, SymbolRef *definition) {
     const LinkObject *object = &objects[origin];
     const ElfSectionHeader *table = symbol_table(object);
     uint32_t index = (uint32_t)(ref.info >> 32);
     if (!index || index >= table->size / ELF_SYMBOL_SIZE) {
-        return object_error(object->file, "invalid relocation symbol index");
+        return relocation_error(object, target, ref, "invalid relocation symbol index");
     }
 
     ElfSymbol symbol = read_symbol(object->file, table, index);
     if (symbol.section == SHN_UNDEF) {
         const char *name = symbol_name(object, symbol);
         const GlobalSymbol *global = find_global(globals, name);
-        if (!global) {
-            const ElfSectionHeader *names = &object->sections[object->section_names_index].header;
-            const char *section = table_string(object->file, names, target->name);
-            fprintf(stderr, "%s: %s+0x%" PRIx64 ": undefined symbol '%s'\n",
-                    object->file->path, section, ref.offset, name);
-            return false;
-        }
+        if (!global) return relocation_error(object, target, ref, "undefined symbol");
         *definition = global->definition;
         object = &objects[definition->object_index];
         symbol = read_symbol(object->file, symbol_table(object), definition->symbol_index);
@@ -11239,7 +10893,7 @@ static bool resolve_symbol(const LinkObject *objects, const GlobalSymbols *globa
 
     if (!valid_section_index(object, symbol.section) ||
         object->sections[symbol.section].placement.group == PLACE_NONE) {
-        return object_error(objects[origin].file, "reference to discarded section");
+        return relocation_error(&objects[origin], target, ref, "reference to discarded section");
     }
     return true;
 }
@@ -11361,6 +11015,65 @@ static bool plan_writable(const SectionGroups *groups, WritableLayout *layout) {
     return true;
 }
 
+enum { GOT_SLOT_BYTES = 8 };
+
+// Before layout each slot holds the identity of its definition.
+typedef struct {
+    SymbolRef *items;
+    size_t count;
+    size_t capacity;
+} Got;
+
+static bool needs_got(uint32_t type) {
+    return type == R_X86_64_GOTPCREL || type == R_X86_64_GOTPCRELX ||
+           type == R_X86_64_REX_GOTPCRELX;
+}
+
+// A missing definition has index count, the next free position.
+static size_t got_index(const Got *got, SymbolRef def) {
+    for (size_t i = 0; i < got->count; i++) {
+        if (got->items[i].object_index == def.object_index &&
+            got->items[i].symbol_index == def.symbol_index) return i;
+    }
+    return got->count;
+}
+
+static bool add_slot(Got *got, SymbolRef def) {
+    if (got_index(got, def) < got->count) return true;
+    if (got->count == got->capacity) {
+        if (got->capacity > SIZE_MAX / sizeof *got->items / 2) return false;
+        size_t capacity = got->capacity ? got->capacity * 2 : 8;
+        SymbolRef *items = realloc(got->items, capacity * sizeof *items);
+        if (!items) return false;
+        got->items = items;
+        got->capacity = capacity;
+    }
+    got->items[got->count++] = def;
+    return true;
+}
+
+static bool collect_slots(Got *got, const LinkObject *objects,
+                          const GlobalSymbols *globals, size_t origin) {
+    const LinkObject *object = &objects[origin];
+    for (size_t i = 1; i < object->section_count; i++) {
+        const ElfSectionHeader *rel = &object->sections[i].header;
+        if (rel->type != SHT_RELA) continue;
+        const LinkSection *target = &object->sections[rel->info];
+        if (target->placement.group == PLACE_NONE) continue;
+        uint64_t count = rel->size / ELF_RELA_SIZE;
+        for (uint64_t j = 0; j < count; j++) {
+            ElfRela ref = read_relocation(object->file, rel, j);
+            if (!needs_got((uint32_t)ref.info)) continue;
+            SymbolRef def;
+            if (!resolve_symbol(objects, globals, origin, target, ref, &def)) return false;
+            if (!add_slot(got, def)) {
+                return relocation_error(object, target, ref, "cannot grow GOT");
+            }
+        }
+    }
+    return true;
+}
+
 typedef struct {
     uint16_t program_count;
     ElfProgramHeader read_only;
@@ -11368,6 +11081,8 @@ typedef struct {
     ElfProgramHeader writable;
     ElfProgramHeader stack;
     uint64_t rodata_offset;
+    const Got *got;
+    uint64_t got_offset;
     uint64_t bss_address;
     uint64_t entry_address;
     uint64_t file_end;
@@ -11424,7 +11139,7 @@ static bool symbol_address(const LinkObject *objects, const LinkLayout *layout,
     return true;
 }
 
-static bool plan_link(const LinkObject *objects, SymbolRef entry,
+static bool plan_link(const LinkObject *objects, SymbolRef entry, const Got *got,
                       const SectionGroups *groups, LinkLayout *layout) {
     const LinkObject *owner = &objects[entry.object_index];
     const Source *file = owner->file;
@@ -11442,6 +11157,14 @@ static bool plan_link(const LinkObject *objects, SymbolRef entry,
         return object_error(file, "cannot place read-only data");
     }
     uint64_t read_end = layout->rodata_offset + groups->rodata.size;
+    layout->got = got;
+    if (got->count) {
+        if (!align_offset(read_end, GOT_SLOT_BYTES, &layout->got_offset) ||
+            got->count > (UINT64_MAX - layout->got_offset) / GOT_SLOT_BYTES) {
+            return object_error(file, "GOT too large");
+        }
+        read_end = layout->got_offset + (uint64_t)got->count * GOT_SLOT_BYTES;
+    }
     if (!plan_load(&layout->read_only, PF_R, 0, read_end, read_end)) {
         return object_error(file, "read-only segment too large");
     }
@@ -11492,15 +11215,6 @@ static bool relative32(uint64_t symbol, int64_t addend, uint64_t place,
     if (distance > limit) return false;
     *bits = (uint32_t)(negative ? -distance : distance);
     return true;
-}
-
-static bool relocation_error(const LinkObject *object, const LinkSection *target,
-                             ElfRela ref, const char *message) {
-    const ElfSectionHeader *names = &object->sections[object->section_names_index].header;
-    const char *name = table_string(object->file, names, target->header.name);
-    fprintf(stderr, "%s: %s+0x%" PRIx64 ": %s\n",
-            object->file->path, name, ref.offset, message);
-    return false;
 }
 
 // A reference may name a BSS symbol, but the field must have bytes in the file.
@@ -11580,6 +11294,27 @@ static bool copy_object(ByteBuffer *out, const LinkObject *object,
     return true;
 }
 
+// plan_link has checked the whole table fits in the read-only load.
+static uint64_t slot_address(const LinkLayout *layout, size_t index) {
+    return IMAGE_BASE + layout->got_offset + (uint64_t)index * GOT_SLOT_BYTES;
+}
+
+static bool fill_slots(ByteBuffer *out, const LinkObject *objects,
+                       const LinkLayout *layout) {
+    for (size_t i = 0; i < layout->got->count; i++) {
+        SymbolRef def = layout->got->items[i];
+        uint8_t *dest = image_field(out, slot_address(layout, i), GOT_SLOT_BYTES);
+        if (!dest) return object_error(objects[def.object_index].file, "GOT outside image");
+        uint64_t address;
+        if (!symbol_address(objects, layout, def, &address)) return false;
+        for (size_t j = 0; j < GOT_SLOT_BYTES; j++) {
+            dest[j] = (uint8_t)address;
+            address >>= 8;
+        }
+    }
+    return true;
+}
+
 static bool patch_relocation(const LinkObject *objects, const GlobalSymbols *globals,
                              const LinkLayout *layout, size_t origin,
                              const LinkSection *target, ElfRela ref, ByteBuffer *out) {
@@ -11591,6 +11326,9 @@ static bool patch_relocation(const LinkObject *objects, const GlobalSymbols *glo
             return true;
         case R_X86_64_PC32:
         case R_X86_64_PLT32:
+        case R_X86_64_GOTPCREL:
+        case R_X86_64_GOTPCRELX:
+        case R_X86_64_REX_GOTPCRELX:
         case R_X86_64_32:
         case R_X86_64_32S:
             width = 4;
@@ -11599,20 +11337,30 @@ static bool patch_relocation(const LinkObject *objects, const GlobalSymbols *glo
             width = 8;
             break;
         default:
-            return relocation_error(object, target, ref, "unsupported relocation type");
+            return relocation_error(object, target, ref, "unsupported relocation");
     }
 
     uint64_t place, symbol;
     SymbolRef definition;
     if (!relocation_field(object, layout, target, ref, width, &place) ||
-        !resolve_symbol(objects, globals, origin, &target->header, ref, &definition) ||
-        !symbol_address(objects, layout, definition, &symbol)) {
+        !resolve_symbol(objects, globals, origin, target, ref, &definition)) {
+        return false;
+    }
+
+    // A GOT reference measures the distance to the slot holding the address.
+    bool indirect = needs_got(type);
+    if (indirect) {
+        size_t i = got_index(layout->got, definition);
+        if (i == layout->got->count) {
+            return relocation_error(object, target, ref, "missing GOT slot");
+        }
+        symbol = slot_address(layout, i);
+    } else if (!symbol_address(objects, layout, definition, &symbol)) {
         return false;
     }
 
     uint64_t bits;
-    if (type == R_X86_64_PC32 || type == R_X86_64_PLT32) {
-        // A statically bound PLT32 transfer goes directly to the definition.
+    if (type == R_X86_64_PC32 || type == R_X86_64_PLT32 || indirect) {
         uint32_t displacement;
         if (!relative32(symbol, ref.addend, place, &displacement)) {
             return relocation_error(object, target, ref, "relative displacement out of range");
@@ -11624,10 +11372,10 @@ static bool patch_relocation(const LinkObject *objects, const GlobalSymbols *glo
         }
         // The processor must recover the original address from the field.
         if (type == R_X86_64_32 && bits > UINT32_MAX) {
-            return relocation_error(object, target, ref, "R_X86_64_32 address out of range");
+            return relocation_error(object, target, ref, "address out of range");
         }
         if (type == R_X86_64_32S && !fits_signed_32(bits)) {
-            return relocation_error(object, target, ref, "R_X86_64_32S address out of range");
+            return relocation_error(object, target, ref, "address out of range");
         }
     }
 
@@ -11660,14 +11408,14 @@ static bool patch_object(const LinkObject *objects, const GlobalSymbols *globals
     return true;
 }
 
-// A null header, at most four allocated sections and three tables.
+// A null header, at most five allocated sections and three tables.
 // The output index of a group depends on which earlier groups are empty.
-enum { MAX_LINK_SECTIONS = 1 + 4 + 3 };
+enum { MAX_LINK_SECTIONS = 1 + 5 + 3 };
 
 typedef struct {
     ElfSectionHeader headers[MAX_LINK_SECTIONS];
     uint16_t count;
-    uint16_t index[PLACE_BSS + 1];
+    uint16_t index[PLACE_GOT + 1];
     ByteBuffer names;
     ByteBuffer strings;
     ByteBuffer symbols;
@@ -11696,6 +11444,9 @@ static bool describe_groups(ImageTables *tables, const SectionGroups *groups,
                      layout->code.virtual_address, layout->code.offset, SHF_EXECINSTR)
         && add_group(tables, PLACE_RODATA, ".rodata", groups->rodata,
                      IMAGE_BASE + layout->rodata_offset, layout->rodata_offset, 0)
+        && add_group(tables, PLACE_GOT, ".got",
+                     (GroupLayout){(uint64_t)layout->got->count * GOT_SLOT_BYTES, GOT_SLOT_BYTES},
+                     IMAGE_BASE + layout->got_offset, layout->got_offset, 0)
         && add_group(tables, PLACE_DATA, ".data", groups->data,
                      layout->writable.virtual_address, layout->writable.offset, SHF_WRITE)
         && add_group(tables, PLACE_BSS, ".bss", groups->bss,
@@ -11799,11 +11550,6 @@ static bool link_objects(const Source *generated, const Sources *files,
                          const char *output_path) {
     size_t first_disk = generated ? 1 : 0;
     size_t count = first_disk + files->count;
-    if (count == 1) {
-        const Source *file = generated ? generated : &files->items[0];
-        return link_object(file, output_path);
-    }
-
     LinkObject *objects = calloc(count, sizeof *objects);
     if (!objects) {
         perror("calloc");
@@ -11829,11 +11575,18 @@ static bool link_objects(const Source *generated, const Sources *files,
         .bss = {.alignment = 1}
     };
     if (ok) ok = place_sections(objects, count, &groups);
+
+    Got got = {0};
+    for (size_t i = 0; ok && i < count; i++) {
+        ok = collect_slots(&got, objects, &globals, i);
+    }
+
     LinkLayout layout;
-    if (ok) ok = plan_link(objects, entry, &groups, &layout);
+    if (ok) ok = plan_link(objects, entry, &got, &groups, &layout);
 
     ByteBuffer image = {0};
     if (ok) ok = begin_image(&image, &layout);
+    if (ok) ok = fill_slots(&image, objects, &layout);
     for (size_t i = 0; ok && i < count; i++) {
         ok = copy_object(&image, &objects[i], &layout);
     }
@@ -11844,6 +11597,7 @@ static bool link_objects(const Source *generated, const Sources *files,
     if (ok) ok = write_binary(output_path, &image);
 
     free(image.bytes);
+    free(got.items);
     free(globals.items);
     for (size_t i = 0; i < count; i++) free(objects[i].sections);
     free(objects);
@@ -11899,7 +11653,7 @@ static bool needs_machine(ParsedAction action) {
 }
 
 static bool output_bytes(const MachineProgram *program, ParsedAction action,
-                         const char *output_path) {
+                         ObjectPaths objects, const char *output_path) {
     if (action == EMIT_BIN) {
         for (size_t i = program->startup_end; i < program->count; i++) {
             if (!is_external_call(program, i)) continue;
@@ -11936,7 +11690,7 @@ static bool output_bytes(const MachineProgram *program, ParsedAction action,
             .bytes = image.bytes,
             .length = image.count
         };
-        ok = link_files(&object, NULL, 0, output_path);
+        ok = link_files(&object, objects.paths, objects.count, output_path);
     } else if (ok) {
         ok = write_binary(output_path, &image);
     }
@@ -12243,7 +11997,7 @@ static bool process_ir(const Compilation *compilation, const IrProgram *ir,
         MachineProgram machine = {.sources = sources, .root_path = source->path};
         bool ok = select_machine(ir, &machine) && verify_machine(compilation, &machine, ir);
         if (ok && needs_bytes(action)) {
-            ok = output_bytes(&machine, action, output_path);
+            ok = output_bytes(&machine, action, compilation->objects, output_path);
         } else if (ok) {
             MachineView view = action == SHOW_MIR ? MACHINE_IR : MACHINE_ASSEMBLY;
             ok = print_machine(&machine, view);
@@ -12388,7 +12142,7 @@ static int usage(void) {
     fputs("Usage: ava check SOURCE_FILE\n"
           "       ava run SOURCE_FILE\n"
           "       ava emit {bin|obj} SOURCE_FILE OUTPUT_FILE\n"
-          "       ava build SOURCE_FILE OUTPUT_FILE\n"
+          "       ava build SOURCE_FILE [OBJECT_FILE ...] OUTPUT_FILE\n"
           "       ava link OBJECT_FILE [OBJECT_FILE ...] OUTPUT_FILE\n"
           "       ava show {source|tokens|modules|syntax|ast|signatures|names|calls|typed|eval-ir|ir|target-ir|mir|asm|bytes} SOURCE_FILE\n"
           "       ava show {target|config}\n"
@@ -12739,8 +12493,9 @@ static int dispatch(Compilation *compilation, int argc, char *argv[]) {
         }
         return usage();
     }
-    if (argc == 4 && string_equals(command, "build")) {
-        return process_source_file(compilation, argv[2], BUILD_PROGRAM, argv[3]);
+    if (argc >= 4 && string_equals(command, "build")) {
+        compilation->objects = (ObjectPaths){argv + 3, (size_t)argc - 4};
+        return process_source_file(compilation, argv[2], BUILD_PROGRAM, argv[argc - 1]);
     }
     if (argc >= 4 && string_equals(command, "link")) {
         size_t count = (size_t)argc - 3;

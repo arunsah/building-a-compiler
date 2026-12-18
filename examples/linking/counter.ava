@@ -1,0 +1,8 @@
+unsafe extern "c" fn add_external(left: u32, right: u32) -> u32
+
+fn main() -> i32 {
+    unsafe {
+        add_external(0, 0); // Discard 41. The counter in data.c keeps it.
+        add_external(0, 0) as i32
+    }
+}

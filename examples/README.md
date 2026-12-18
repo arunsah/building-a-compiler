@@ -670,3 +670,73 @@ for name in chain chain-reversed automatic data bss mixed table table0 large sto
 done
 cd ..
 ```
+
+### Does the order of the objects affect a diagnostic?
+
+Return to `symbols` with `helper.o` and `adjust.o` from the earlier example. In [failure.ava](linking/failure.ava), the two C calls produce 21 and 42. The division in Ava then fails. Move the caller between the C objects and check that the error still points at the division.
+
+```sh
+cd symbols
+cp ../examples/linking/failure.ava .
+../ava emit obj failure.ava failure.o
+../ava link failure.o helper.o adjust.o failure-first
+../ava link helper.o failure.o adjust.o failure-middle
+```
+
+Both programs should print `failure.ava:7:12: runtime error: zero divisor` and exit with status 1 on Linux x86-64. The address of the instruction changes. Its location in the source stays the same.
+
+### Which references need a Global Offset Table?
+
+Keep working in `symbols`. Compile [table.c](linking/table.c) and [mixed.c](linking/mixed.c) with the same flags. Compare the relocations that Clang chose for a private table and two global counters.
+
+```sh
+for name in table mixed; do
+    clang --target=x86_64-linux-gnu -O2 -fPIC -c "../examples/linking/$name.c" -o "pic-$name.o"
+    ../ava link main.o "pic-$name.o" "pic-$name"
+done
+llvm-readelf -rW pic-table.o pic-mixed.o
+llvm-readelf -SWl pic-table pic-mixed
+llvm-readelf -x .got pic-mixed
+```
+
+With Clang 22.1.5, only `pic-mixed` needs a `.got`. Its two eight-byte entries hold the addresses of `id` and `calls`. The entries stay read-only as the counters change.
+
+Now compile [helper.c](linking/helper.c) with `-fno-plt`. Compare the call to `adjust` with the one in `helper.o`. Then try [twice.c](linking/twice.c), which calls `adjust` twice.
+
+```sh
+clang --target=x86_64-linux-gnu -O2 -ffreestanding -fPIE -fno-optimize-sibling-calls -fno-plt -c ../examples/linking/helper.c -o indirect.o
+llvm-objdump -dr -M intel helper.o indirect.o
+../ava link main.o indirect.o adjust.o via-slot
+for opt in 0 2; do
+    clang --target=x86_64-linux-gnu -O"$opt" -ffreestanding -fPIE -fno-plt -c ../examples/linking/twice.c -o "twice$opt.o"
+    ../ava link main.o "twice$opt.o" adjust.o "twice$opt"
+done
+llvm-objdump -dr -M intel twice0.o twice2.o
+llvm-readelf -x .got via-slot twice0 twice2
+```
+
+Look for two memory operands at `-O0` and one load into `r14` at `-O2`. Both versions need just one slot for `adjust`. Omitting `adjust.o` from the `via-slot` link should produce an undefined symbol error naming `indirect.o`.
+
+### Can we skip the intermediate Ava object?
+
+Give `build` the Ava source first, any additional objects in order and the output path last. Keep the same spelling of the source path used to generate `main.o` so the embedded diagnostics match.
+
+```sh
+../ava build main.ava indirect.o adjust.o built
+cmp built via-slot
+echo $?
+../ava build ../examples/linking/counter.ava data.o counter
+```
+
+Expect `cmp` to print nothing and `echo` to print 0. Repeating the build with the same destination should fail and leave `built` unchanged.
+
+In [counter.ava](linking/counter.ava), the first call discards its result. The second call sees the increment in [data.c](linking/data.c). On Linux x86-64 every program below should return 42, including both runs of `counter`.
+
+```sh
+for name in pic-table pic-mixed via-slot twice0 twice2 built counter counter; do
+    chmod +x "$name"
+    "./$name"
+    echo "$name returned $?"
+done
+cd ..
+```
