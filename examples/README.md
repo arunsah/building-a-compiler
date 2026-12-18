@@ -483,10 +483,10 @@ Both lines should show `RW`. The assembler learns that the stack needs no execut
 
 ## Linking several object files
 
-At the first Lesson 19 checkpoint, try `./ava link main.o arithmetic.o app` with the pair from Lesson 18. Ava can now read both inputs and resolve their symbols. It deliberately stops with status 1 and leaves no executable.
+At the second Lesson 19 checkpoint, try `./ava link main.o arithmetic.o app` with the pair from Lesson 18. Ava resolves symbols, plans the loadable segments and reports the entry address. A successful multi-object plan still stops with status 1 and leaves no executable. Look for this final line.
 
 ```text
-symbols resolved, multi-object layout is not implemented yet
+relocations still pending, no executable written
 ```
 
 ### Which file defines the function?
@@ -536,3 +536,61 @@ ld.lld -m elf_x86_64 --fatal-warnings -e _start main.o helper.o adjust.o -o refe
 echo $?
 cd ..
 ```
+
+### Where do the instructions begin?
+
+Return to the `symbols` directory from the previous example. Increase the alignment of the helper's code without changing its instructions.
+
+```sh
+cd symbols
+llvm-objcopy --set-section-alignment .text=64 helper.o aligned.o
+../ava link main.o aligned.o adjust.o app
+```
+
+With the lesson's 329, 36 and 20 bytes of code, the three contributions begin at offsets 0, 384 and 432. The RX segment now occupies 452 bytes. Compiler versions can change these sizes.
+
+### Which bytes must come from the file?
+
+Keep `main.o`. Each of the following C files supplies its own `add_external`, so link just one at a time. The last column gives the exit status when linked with LLD and run on Linux x86-64.
+
+| C source | What to inspect | RW file / memory bytes | Exit |
+|---|---|---:|---:|
+| [table.c](linking/table.c) | Four read-only integers and a reference to their address | No RW load | 42 |
+| [automatic.c](linking/automatic.c) | A fresh counter on each call | No RW load | 41 |
+| [data.c](linking/data.c) | A shared counter starting at 40 | 4 / 4 | 42 |
+| [bss.c](linking/bss.c) | A shared counter starting at zero | 0 / 4 | 42 |
+| [mixed.c](linking/mixed.c) | Initialised and zero-filled storage in one load | 4 / 8 | 42 |
+| [large.c](linking/large.c) | A one-mebibyte array | 0 / 1,048,576 | 42 |
+
+```sh
+for src in table automatic data bss mixed large seed; do
+    clang --target=x86_64-linux-gnu -O2 -ffreestanding -fpie -c "../examples/linking/$src.c" -o "$src.o"
+done
+clang --target=x86_64-linux-gnu -O0 -ffreestanding -fpie -c ../examples/linking/table.c -o table0.o
+llvm-readelf -SWr table0.o table.o
+llvm-readelf -SW mixed.o
+../ava link main.o mixed.o app
+../ava link mixed.o main.o app
+```
+
+With Clang 22.1.5, the two plans put `_start` at `0x401000` and `0x401030`. The 33 bytes of C code in the second plan need 15 bytes of padding before Ava's code. Compare the entry address with the start of the RX segment in LLD's executable. LLD may choose a different image base.
+
+```sh
+ld.lld -m elf_x86_64 -z separate-code --fatal-warnings -e _start mixed.o main.o -o reverse
+llvm-readelf -lWs reverse
+```
+
+Try two changes independently. First, give the zero-filled counter in `mixed.o` a 16-byte alignment. Then shrink the array in `large.c` to 64 bytes and link it alongside the four-byte variable from [seed.c](linking/seed.c).
+
+```sh
+llvm-objcopy --set-section-alignment .bss=16 mixed.o aligned-bss.o
+../ava link main.o aligned-bss.o app
+clang --target=x86_64-linux-gnu -O2 -ffreestanding -fpie -DCAPACITY=64 -c ../examples/linking/large.c -o small.o
+../ava link main.o small.o seed.o app
+../ava link main.o seed.o small.o app
+cd ..
+```
+
+The aligned counter needs 4 file bytes and 20 memory bytes. With 16-byte array alignment, either order of `small.o` and `seed.o` needs 4 file bytes and 80 memory bytes. The padding belongs to the zero-filled part of the segment.
+
+Why might the RX sizes differ by one byte? Inspect `llvm-readelf -SW seed.o` inside `symbols`. Clang 22.1.5 emitted an empty `.text` section with four-byte alignment. Placing it last rounds 363 bytes of code up to 364. Placing it before `small.o` lets the next section's alignment absorb the padding.

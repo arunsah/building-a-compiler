@@ -10205,7 +10205,9 @@ enum {
     SHT_REL = 9,
     SHT_X86_64_UNWIND = 0x70000001,
 
+    SHF_WRITE = 0x1,
     SHF_ALLOC = 0x2,
+    SHF_MERGE = 0x10,
     SHF_EXECINSTR = 0x4,
     SHF_INFO_LINK = 0x40,
 
@@ -10600,7 +10602,7 @@ static bool read_link_object(const Source *file, SingleObject *object) {
 
 enum {
     ELF_PROGRAM_HEADER_SIZE = 56,
-    PROGRAM_HEADER_COUNT = 3,
+    BASE_PROGRAM_HEADER_COUNT = 3,
     X64_PAGE_SIZE = 4096,
     IMAGE_BASE = 0x400000
 };
@@ -10632,7 +10634,7 @@ static bool align_offset(uint64_t offset, uint64_t alignment, uint64_t *result) 
 // where those bytes belong in memory. Keep both in the layout.
 static bool plan_executable(const SingleObject *object, ExecutableLayout *layout) {
     const Source *file = object->file;
-    uint64_t headers = ELF_HEADER_SIZE + PROGRAM_HEADER_COUNT * ELF_PROGRAM_HEADER_SIZE;
+    uint64_t headers = ELF_HEADER_SIZE + BASE_PROGRAM_HEADER_COUNT * ELF_PROGRAM_HEADER_SIZE;
 
     if (!align_offset(headers, object->rodata.alignment, &layout->rodata_offset)) {
         return object_error(file, "unsupported .rodata alignment");
@@ -10923,7 +10925,7 @@ static bool finish_executable(ByteBuffer *out, const SingleObject *object,
         .section_offset = out->count,
         .header_size = ELF_HEADER_SIZE,
         .program_entry_size = ELF_PROGRAM_HEADER_SIZE,
-        .program_count = PROGRAM_HEADER_COUNT,
+        .program_count = BASE_PROGRAM_HEADER_COUNT,
         .section_entry_size = ELF_SECTION_HEADER_SIZE,
         .section_count = EXE_COUNT,
         .section_names = EXE_SHSTRTAB
@@ -11215,25 +11217,27 @@ static bool resolve_symbol(const LinkObject *objects, const GlobalSymbols *globa
     }
 
     ElfSymbol symbol = read_symbol(object->file, table, index);
-    if (symbol.section != SHN_UNDEF) {
-        if (!valid_section_index(object, symbol.section) ||
-            !(object->sections[symbol.section].header.flags & SHF_ALLOC)) {
-            return object_error(object->file, "reference to non-allocated section");
+    if (symbol.section == SHN_UNDEF) {
+        const char *name = symbol_name(object, symbol);
+        const GlobalSymbol *global = find_global(globals, name);
+        if (!global) {
+            const ElfSectionHeader *names = &object->sections[object->section_names_index].header;
+            const char *section = table_string(object->file, names, target->name);
+            fprintf(stderr, "%s: %s+0x%" PRIx64 ": undefined symbol '%s'\n",
+                    object->file->path, section, ref.offset, name);
+            return false;
         }
+        *definition = global->definition;
+        object = &objects[definition->object_index];
+        symbol = read_symbol(object->file, symbol_table(object), definition->symbol_index);
+    } else {
         *definition = (SymbolRef){origin, index};
-        return true;
     }
 
-    const char *name = symbol_name(object, symbol);
-    const GlobalSymbol *global = find_global(globals, name);
-    if (!global) {
-        const ElfSectionHeader *names = &object->sections[object->section_names_index].header;
-        const char *section = table_string(object->file, names, target->name);
-        fprintf(stderr, "%s: %s+0x%" PRIx64 ": undefined symbol '%s'\n",
-                object->file->path, section, ref.offset, name);
-        return false;
+    if (!valid_section_index(object, symbol.section) ||
+        object->sections[symbol.section].placement.group == PLACE_NONE) {
+        return object_error(objects[origin].file, "reference to discarded section");
     }
-    *definition = global->definition;
     return true;
 }
 
@@ -11244,22 +11248,217 @@ static bool check_references(const LinkObject *objects, const GlobalSymbols *glo
     for (size_t i = 1; i < object->section_count; i++) {
         const ElfSectionHeader *rel = &object->sections[i].header;
         if (rel->type != SHT_RELA) continue;
-        const ElfSectionHeader *target = &object->sections[rel->info].header;
-        if (!(target->flags & SHF_ALLOC)) continue;
-        const ElfSectionHeader *names = &object->sections[object->section_names_index].header;
-        const char *name = table_string(object->file, names, target->name);
-        if (string_equals(name, ".eh_frame") &&
-            (target->type == SHT_X86_64_UNWIND || target->type == SHT_PROGBITS)) continue;
+        const LinkSection *target = &object->sections[rel->info];
+        if (target->placement.group == PLACE_NONE) continue;
 
         uint64_t count = rel->size / ELF_RELA_SIZE;
         for (uint64_t j = 0; j < count; j++) {
             ElfRela ref = read_relocation(object->file, rel, j);
             if ((uint32_t)ref.info == R_X86_64_NONE) continue;
             SymbolRef definition;
-            if (!resolve_symbol(objects, globals, origin, target, ref, &definition)) {
+            if (!resolve_symbol(objects, globals, origin, &target->header, ref, &definition)) {
                 return false;
             }
         }
+    }
+    return true;
+}
+
+// Offsets in each group start at zero. Later we will align the group itself
+// to the strictest alignment requested by any of its input sections.
+typedef struct {
+    uint64_t size;
+    uint64_t alignment;
+} GroupLayout;
+
+static bool place_section(const Source *file, LinkSection *section,
+                          OutputGroup group, GroupLayout *layout) {
+    const ElfSectionHeader *header = &section->header;
+    uint64_t offset;
+    if (!align_offset(layout->size, header->alignment, &offset)) {
+        return object_error(file, "unsupported section alignment or layout overflow");
+    }
+    if (header->size > UINT64_MAX - offset) {
+        return object_error(file, "output group too large");
+    }
+
+    section->placement = (Placement){group, offset};
+    layout->size = offset + header->size;
+    if (header->alignment > layout->alignment) {
+        layout->alignment = header->alignment;
+    }
+    return true;
+}
+
+typedef struct {
+    GroupLayout text;
+    GroupLayout rodata;
+    GroupLayout data;
+    GroupLayout bss;
+} SectionGroups;
+
+static bool section_family(const char *name, const char *family) {
+    size_t n = strlen(family);
+    return strncmp(name, family, n) == 0 && (name[n] == '\0' || name[n] == '.');
+}
+
+// A mergeable constant occupies a whole number of fixed-size records.
+// Preserve all records in their original order, including duplicates.
+static bool supported_rodata(const ElfSectionHeader *header) {
+    if (header->type != SHT_PROGBITS) return false;
+    if (header->flags == SHF_ALLOC) return true;
+    if (header->flags != (SHF_ALLOC | SHF_MERGE)) return false;
+    return header->entry_size != 0 && header->size % header->entry_size == 0;
+}
+
+static bool place_input(const Source *file, const char *name,
+                        LinkSection *section, SectionGroups *groups) {
+    const ElfSectionHeader *header = &section->header;
+    if (!(header->flags & SHF_ALLOC)) return true;
+
+    // The standalone image does not provide foreign stack unwinding.
+    if (string_equals(name, ".eh_frame")) {
+        if (header->flags == SHF_ALLOC &&
+            (header->type == SHT_X86_64_UNWIND || header->type == SHT_PROGBITS)) {
+            return true;
+        }
+    } else if (section_family(name, ".rodata")) {
+        if (supported_rodata(header)) {
+            return place_section(file, section, PLACE_RODATA, &groups->rodata);
+        }
+    } else if (section_family(name, ".data")) {
+        if (header->type == SHT_PROGBITS &&
+            header->flags == (SHF_ALLOC | SHF_WRITE)) {
+            return place_section(file, section, PLACE_DATA, &groups->data);
+        }
+    } else if (section_family(name, ".bss")) {
+        if (header->type == SHT_NOBITS &&
+            header->flags == (SHF_ALLOC | SHF_WRITE)) {
+            return place_section(file, section, PLACE_BSS, &groups->bss);
+        }
+    } else if (header->flags & SHF_EXECINSTR) {
+        if (header->type != SHT_PROGBITS ||
+            header->flags != (SHF_ALLOC | SHF_EXECINSTR)) {
+            return object_error(file, "unsupported executable section");
+        }
+        return place_section(file, section, PLACE_TEXT, &groups->text);
+    }
+
+    fprintf(stderr, "%s: unsupported allocated section '%s'\n", file->path, name);
+    return false;
+}
+
+static bool place_sections(LinkObject *objects, size_t count, SectionGroups *groups) {
+    for (size_t i = 0; i < count; i++) {
+        LinkObject *object = &objects[i];
+        const ElfSectionHeader *names = &object->sections[object->section_names_index].header;
+        for (size_t j = 1; j < object->section_count; j++) {
+            LinkSection *section = &object->sections[j];
+            const char *name = table_string(object->file, names, section->header.name);
+            if (!place_input(object->file, name, section, groups)) return false;
+        }
+    }
+    return true;
+}
+
+typedef struct {
+    uint64_t file_size;
+    uint64_t bss_offset;
+    uint64_t memory_size;
+} WritableLayout;
+
+// One writable load has a file-backed prefix and a zero-filled tail.
+// Measure both from the start of the segment, after placing every input.
+static bool plan_writable(const SectionGroups *groups, WritableLayout *layout) {
+    layout->file_size = groups->data.size;
+    layout->bss_offset = layout->file_size;
+    if (groups->bss.size != 0 &&
+        !align_offset(layout->file_size, groups->bss.alignment, &layout->bss_offset)) {
+        return false;
+    }
+    if (groups->bss.size > UINT64_MAX - layout->bss_offset) return false;
+    layout->memory_size = layout->bss_offset + groups->bss.size;
+    return true;
+}
+
+typedef struct {
+    uint16_t program_count;
+    ElfProgramHeader read_only;
+    ElfProgramHeader code;
+    ElfProgramHeader writable;
+    ElfProgramHeader stack;
+    uint64_t rodata_offset;
+    uint64_t bss_address;
+    uint64_t entry_address;
+    uint64_t file_end;
+} LinkLayout;
+
+// Each load starts on a page boundary. Check the whole range before
+// calculating addresses or converting file offsets to size_t.
+static bool plan_load(ElfProgramHeader *load, uint32_t flags, uint64_t offset,
+                      uint64_t file_size, uint64_t memory_size) {
+    if (offset % X64_PAGE_SIZE != 0 || file_size > memory_size) return false;
+    if (offset > SIZE_MAX || file_size > SIZE_MAX - offset) return false;
+    if (offset > UINT64_MAX - IMAGE_BASE) return false;
+    uint64_t address = IMAGE_BASE + offset;
+    if (memory_size > UINT64_MAX - address) return false;
+
+    *load = (ElfProgramHeader){
+        .type = PT_LOAD, .flags = flags, .offset = offset,
+        .virtual_address = address,
+        .file_size = file_size, .memory_size = memory_size,
+        .alignment = X64_PAGE_SIZE
+    };
+    return true;
+}
+
+static bool plan_link(const LinkObject *objects, SymbolRef entry,
+                      const SectionGroups *groups, LinkLayout *layout) {
+    const LinkObject *owner = &objects[entry.object_index];
+    const Source *file = owner->file;
+    WritableLayout rw;
+    if (!plan_writable(groups, &rw)) {
+        return object_error(file, "writable segment too large");
+    }
+
+    *layout = (LinkLayout){0};
+    layout->program_count = BASE_PROGRAM_HEADER_COUNT + (rw.memory_size != 0);
+    layout->stack = (ElfProgramHeader){.type = PT_GNU_STACK, .flags = PF_R | PF_W};
+    uint64_t headers = ELF_HEADER_SIZE + layout->program_count * ELF_PROGRAM_HEADER_SIZE;
+    if (!align_offset(headers, groups->rodata.alignment, &layout->rodata_offset) ||
+        groups->rodata.size > UINT64_MAX - layout->rodata_offset) {
+        return object_error(file, "cannot place read-only data");
+    }
+    uint64_t read_end = layout->rodata_offset + groups->rodata.size;
+    if (!plan_load(&layout->read_only, PF_R, 0, read_end, read_end)) {
+        return object_error(file, "read-only segment too large");
+    }
+
+    uint64_t text_offset;
+    if (!align_offset(read_end, X64_PAGE_SIZE, &text_offset) ||
+        !plan_load(&layout->code, PF_R | PF_X, text_offset,
+                   groups->text.size, groups->text.size)) {
+        return object_error(file, "cannot place code segment");
+    }
+    layout->file_end = text_offset + groups->text.size;
+
+    // find_start checked st_value against the input section. Placement
+    // put that section wholly inside the combined code.
+    ElfSymbol start = read_symbol(file, symbol_table(owner), entry.symbol_index);
+    Placement place = owner->sections[start.section].placement;
+    if (place.group != PLACE_TEXT) return object_error(file, "_start outside code");
+    layout->entry_address = layout->code.virtual_address + place.offset + start.value;
+
+    if (rw.memory_size != 0) {
+        uint64_t offset;
+        if (!align_offset(layout->file_end, X64_PAGE_SIZE, &offset) ||
+            !plan_load(&layout->writable, PF_R | PF_W, offset,
+                       rw.file_size, rw.memory_size)) {
+            return object_error(file, "cannot place writable segment");
+        }
+        layout->bss_address = layout->writable.virtual_address + rw.bss_offset;
+        // Later symbol and section tables can follow the file-backed bytes.
+        layout->file_end = offset + rw.file_size;
     }
     return true;
 }
@@ -11292,11 +11491,26 @@ static bool link_objects(const Source *generated, const Sources *files,
     }
     SymbolRef entry;
     if (ok) ok = find_start(objects, &globals, &entry);
+    SectionGroups groups = {
+        .text = {.alignment = 1},
+        .rodata = {.alignment = 1},
+        .data = {.alignment = 1},
+        .bss = {.alignment = 1}
+    };
+    if (ok) ok = place_sections(objects, count, &groups);
     for (size_t i = 0; ok && i < count; i++) {
         ok = check_references(objects, &globals, i);
     }
+    LinkLayout layout;
+    if (ok) ok = plan_link(objects, entry, &groups, &layout);
     if (ok) {
-        fputs("symbols resolved, multi-object layout is not implemented yet\n", stderr);
+        fprintf(stderr, "%u program headers, entry 0x%" PRIx64 "\n"
+                "R  %" PRIu64 " bytes, RX %" PRIu64 " bytes, "
+                "RW %" PRIu64 " file bytes / %" PRIu64 " memory bytes\n"
+                "relocations still pending, no executable written\n",
+                (unsigned)layout.program_count, layout.entry_address,
+                layout.read_only.file_size, layout.code.file_size,
+                layout.writable.file_size, layout.writable.memory_size);
         ok = false;
     }
 
