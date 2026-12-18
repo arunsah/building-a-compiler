@@ -242,11 +242,19 @@ In a copy of `scope.ava` in the same directory, change the final expression to `
 
 ## Following a Linux request · Lesson 17
 
-The examples use a local [intrinsic declaration](syscalls/raw.ava) and a [safe wrapper](syscalls/process.ava). All five pass `ava check`. The interpreter stops only if execution reaches a request.
+Start with [std/process](../lib/std/process/process.ava). It selects the [Linux x86-64 implementation](../lib/std/os/linux/x86_64/process.ava). The wrappers choose the [request numbers](../lib/std/os/linux/x86_64/numbers.ava) and call the [unsafe intrinsic](../lib/std/os/linux/x86_64/raw.ava). The [error helpers](../lib/std/os/linux/x86_64/errors.ava) interpret the signed result.
+
+All eleven examples pass `ava check`. The interpreter stops only if execution reaches a request. Use `ava build` for those examples and run the resulting executables on Linux x86-64.
 
 | Try this file | What to look for in `show ir` | `ava run` |
 |---|---|---|
+| [pid.ava](syscalls/pid.ava) | A safe call to `id` reaches request 39 | Requires native execution |
+| [parent-id.ava](syscalls/parent-id.ava) | Only `parent_id` remains alongside `main`. A zero parent ID is valid. | Requires native execution |
+| [named.ava](syscalls/named.ava) | The direct request with a named number and the safe wrapper both obtain the same PID | Requires native execution |
+| [pid-byte.ava](syscalls/pid-byte.ava) | The PID becomes the return value. The shell sees only the low byte. | Requires native execution |
 | [seek.ava](syscalls/seek.ava) | The request number is separate from three words. The result of `twice` is widened to `i64`. | Requires native execution |
+| [bad-fd.ava](syscalls/bad-fd.ava) | The full signed result is checked against the error range and then against `-EBADF` | Requires native execution |
+| [boundary.ava](syscalls/boundary.ava) | Tests both ends of the Linux error range using ordinary comparisons | 42 |
 | [early.ava](syscalls/early.ava) | The final argument returns from `main`. The call to `twice` survives and the request disappears. | 42 |
 | [discard.ava](syscalls/discard.ava) | Two calls share a single implementation of `id`. | Requires native execution |
 | [constant.ava](syscalls/constant.ava) | Only `main` remains after compile-time evaluation. | 42 |
@@ -260,3 +268,26 @@ The examples use a local [intrinsic declaration](syscalls/raw.ava) and a [safe w
 ```
 
 In a copy of `constant.ava`, change `const` to `let`. Find the call to `choose` in the runtime IR. Then change `false` to `true` and compare `ava check` with `ava run`.
+
+On Linux x86-64, build and run the invalid descriptor example. A status of 42 means the program received the expected raw value of −9.
+
+```sh
+./ava build examples/syscalls/bad-fd.ava bad-fd
+chmod +x bad-fd
+./bad-fd
+echo $?
+```
+
+Every executable in this group should exit with 42 except `pid-byte`. In a shell with `set -e` disabled, compare its status with the low byte of the child's PID.
+
+```sh
+./ava build examples/syscalls/pid-byte.ava pid-byte
+chmod +x pid-byte
+./pid-byte &
+child=$!
+wait "$child"
+status=$?
+printf 'PID %s, expected %s, observed %s\n' "$child" "$((child % 256))" "$status"
+```
+
+Adding 256 to a PID would pass this last test. Lesson 17 shows how to compare the complete PID inside Ava.

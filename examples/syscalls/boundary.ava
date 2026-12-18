@@ -1,0 +1,12 @@
+import "std/os/linux" {errors}
+
+fn main() -> i32 {
+    // Test both ends of the Linux error range without entering the kernel.
+    if errors.is_error(-4096) { return 1 }
+    if not errors.is_error(-4095) { return 2 }
+    if not errors.is_error(-9) { return 3 }
+    if not errors.is_error(-1) { return 4 }
+    if errors.is_error(0) { return 5 }
+    if errors.is_error(42) { return 6 }
+    42
+}

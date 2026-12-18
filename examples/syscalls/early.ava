@@ -1,5 +1,4 @@
-import "./raw.ava" as raw
-import "std/os/linux" {numbers}
+import "std/os/linux" {numbers, raw}
 
 fn twice(n: i32) -> i32 {
     n * 2

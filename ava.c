@@ -7304,7 +7304,7 @@ static bool evaluate_constants(const Sources *sources, const Function *function,
 
 typedef enum {
     X64_RAX, X64_RCX, X64_RDI, X64_RSI, X64_RDX, X64_RBP, X64_RSP,
-    X64_R8, X64_R9, X64_RBX
+    X64_R8, X64_R9, X64_R10, X64_RBX
 } MachineRegister;
 
 typedef enum {
@@ -7502,6 +7502,11 @@ static bool emit_start(MachineProgram *program, const char *entry) {
 // Both sides of a private Ava call transfer the complete, normalised slot.
 static const MachineRegister argument_registers[] = {
     X64_RDI, X64_RSI, X64_RDX, X64_RCX, X64_R8, X64_R9
+};
+
+// Linux uses r10 for the fourth word. The request number goes in rax.
+static const MachineRegister syscall_registers[LINUX_X64_MAX_WORDS] = {
+    X64_RDI, X64_RSI, X64_RDX, X64_R10, X64_R8, X64_R9
 };
 
 enum {
@@ -7898,6 +7903,24 @@ static bool emit_call(MachineProgram *machine, const IrInstruction *call) {
     });
 }
 
+// All input expressions have finished. Their values are safe in frame slots.
+// syscall clobbers rcx and r11. The common result path saves rax.
+static bool emit_linux_syscall(MachineProgram *machine, const IrInstruction *request) {
+    for (size_t i = 0; i < request->argument_count; i++) {
+        MachineOperand destination = reg(syscall_registers[i], WIDTH_64);
+        MachineOperand value = stack_slot(request->arguments[i]);
+        if (!emit2(machine, X64_MOV, destination, value)) return false;
+    }
+
+    MachineOperand rax = reg(X64_RAX, WIDTH_64);
+    if (!emit2(machine, X64_MOV, rax, stack_slot(request->operand))) return false;
+
+    return emit_machine(machine, (MachineInstruction){
+        .opcode = X64_SYSCALL,
+        .token = request->token
+    });
+}
+
 static bool emit_popcnt(MachineProgram *machine, IrInstruction instruction) {
     MachineOperand rax = reg(X64_RAX, WIDTH_64);
     if (!emit2(machine, X64_MOV, rax, stack_slot(instruction.operand))) return false;
@@ -7937,6 +7960,10 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
 
         case IR_POP_COUNT:
             if (!emit_popcnt(machine, instruction)) return false;
+            break;
+
+        case IR_LINUX_SYSCALL:
+            if (!emit_linux_syscall(machine, &instruction)) return false;
             break;
 
         case IR_CALL:
@@ -8156,6 +8183,7 @@ static const char *register_name(MachineOperand operand) {
     case X64_RDI: return wide ? "rdi" : "edi";
     case X64_R8:  return wide ? "r8" : "r8d";
     case X64_R9:  return wide ? "r9" : "r9d";
+    case X64_R10: return wide ? "r10" : "r10d";
     }
     return NULL;
 }
@@ -8170,16 +8198,21 @@ static bool valid_slot(MachineOperand operand) {
     }
 }
 
+static bool extended_register(MachineOperand operand) {
+    return operand.kind == OPERAND_REGISTER &&
+           (operand.reg == X64_R8 || operand.reg == X64_R9 || operand.reg == X64_R10);
+}
+
 // Check the operand forms supported by this encoder, a subset of x86-64.
 static bool valid_instruction(MachineInstruction instruction) {
     MachineOperand first = instruction.first;
     MachineOperand second = instruction.second;
 
     // Only frame loads and stores encode extended registers so far.
-    if (first.kind == OPERAND_REGISTER && (first.reg == X64_R8 || first.reg == X64_R9)) {
+    if (extended_register(first)) {
         return instruction.opcode == X64_MOV && first.width == WIDTH_64 && valid_slot(second);
     }
-    if (second.kind == OPERAND_REGISTER && (second.reg == X64_R8 || second.reg == X64_R9)) {
+    if (extended_register(second)) {
         return instruction.opcode == X64_MOV && second.width == WIDTH_64 && valid_slot(first);
     }
 
@@ -8307,7 +8340,57 @@ static bool slot_in_frame(MachineOperand operand, const IrFunction *body,
     }
 }
 
-// Our selector emits exactly one direct call per IR_CALL, in the same order.
+static bool is_call_or_request(IrOpcode op) {
+    return op == IR_CALL || op == IR_LINUX_SYSCALL;
+}
+
+static bool same_location(Token a, Token b) {
+    return a.source_id == b.source_id && a.start == b.start &&
+           a.length == b.length && a.line == b.line && a.column == b.column;
+}
+
+// A load reads the slot. A store writes it.
+static bool moves_slot(MachineInstruction move, MachineRegister id,
+                       size_t value, bool load) {
+    MachineOperand r = load ? move.first : move.second;
+    MachineOperand slot = load ? move.second : move.first;
+    return move.opcode == X64_MOV &&
+           r.kind == OPERAND_REGISTER && r.reg == id && r.width == WIDTH_64 &&
+           slot.kind == OPERAND_STACK && slot.offset == stack_slot(value).offset;
+}
+
+// The selector places the loads and the result store next to syscall.
+static bool verify_syscall(const MachineProgram *program, const MachineFunction *fn,
+                           size_t i, const IrInstruction *request) {
+    const MachineInstruction *code = program->instructions;
+    size_t n = request->argument_count;
+    if (n > LINUX_X64_MAX_WORDS || i - fn->begin < n + 1 || fn->end - i < 2) {
+        fprintf(stderr, "backend: incomplete syscall in %s at instruction %zu\n", fn->symbol, i);
+        return false;
+    }
+
+    size_t first = i - 1 - n;
+    for (size_t j = 0; j < n; j++) {
+        if (!moves_slot(code[first + j], syscall_registers[j], request->arguments[j], true)) {
+            fprintf(stderr, "backend: wrong syscall argument %zu in %s at instruction %zu\n",
+                    j + 1, fn->symbol, first + j);
+            return false;
+        }
+    }
+    if (!moves_slot(code[i - 1], X64_RAX, request->operand, true)) {
+        fprintf(stderr, "backend: wrong syscall number load in %s at instruction %zu\n",
+                fn->symbol, i - 1);
+        return false;
+    }
+    if (!moves_slot(code[i + 1], X64_RAX, request->result, false)) {
+        fprintf(stderr, "backend: wrong syscall result store in %s at instruction %zu\n",
+                fn->symbol, i + 1);
+        return false;
+    }
+    return true;
+}
+
+// Match ordinary calls and system calls in the order they appear in this body.
 static bool verify_body(const MachineProgram *program, size_t index,
                         const IrFunction *body) {
     const MachineFunction *function = &program->functions[index];
@@ -8342,33 +8425,47 @@ static bool verify_body(const MachineProgram *program, size_t index,
                     function->symbol, i);
             return false;
         }
-        if (item.opcode != X64_CALL) continue;
+        if (item.opcode != X64_CALL && item.opcode != X64_SYSCALL) continue;
 
-        while (pc < body->count && body->instructions[pc].opcode != IR_CALL) pc++;
+        while (pc < body->count && !is_call_or_request(body->instructions[pc].opcode)) pc++;
+        bool syscall = item.opcode == X64_SYSCALL;
+        const char *kind = syscall ? "syscall" : "call";
         if (pc == body->count) {
-            fprintf(stderr, "backend: unexpected call in %s\n", function->symbol);
+            fprintf(stderr, "backend: unexpected %s in %s\n", kind, function->symbol);
             return false;
         }
-        size_t target = body->instructions[pc].function_index;
-        const char *expected = program->functions[target].symbol;
-        Token at = body->instructions[pc].token;
-        if (item.token.source_id != at.source_id || item.token.start != at.start ||
-            item.token.line != at.line || item.token.column != at.column) {
-            fprintf(stderr, "backend: wrong call location in %s at instruction %zu\n",
+
+        const IrInstruction *op = &body->instructions[pc++];
+        if (op->opcode != (syscall ? IR_LINUX_SYSCALL : IR_CALL)) {
+            fprintf(stderr, "backend: wrong call order in %s at instruction %zu\n",
                     function->symbol, i);
             return false;
         }
+        if (!same_location(item.token, op->token)) {
+            fprintf(stderr, "backend: wrong %s location in %s at instruction %zu\n",
+                    kind, function->symbol, i);
+            return false;
+        }
+        if (syscall) {
+            if (!verify_syscall(program, function, i, op)) return false;
+            continue;
+        }
+
+        size_t target = op->function_index;
+        const char *expected = program->functions[target].symbol;
         if (item.function_index != target || !expected ||
             !string_equals(item.first.label, expected)) {
             fprintf(stderr, "backend: wrong call target in %s at instruction %zu\n",
                     function->symbol, i);
             return false;
         }
-        pc++;
     }
+
     for (; pc < body->count; pc++) {
-        if (body->instructions[pc].opcode == IR_CALL) {
-            fprintf(stderr, "backend: missing call in %s\n", function->symbol);
+        IrOpcode op = body->instructions[pc].opcode;
+        if (is_call_or_request(op)) {
+            const char *kind = op == IR_CALL ? "call" : "syscall";
+            fprintf(stderr, "backend: missing %s in %s\n", kind, function->symbol);
             return false;
         }
     }
@@ -8528,6 +8625,7 @@ static uint8_t register_code(MachineRegister id) {
     case X64_RDI: return 7;
     case X64_R8:  return 8;
     case X64_R9:  return 9;
+    case X64_R10: return 10;
     }
     abort();
 }

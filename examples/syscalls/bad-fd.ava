@@ -1,0 +1,15 @@
+import "std/os/linux" {numbers, raw, errors}
+
+fn main() -> i32 {
+    const SEEK_SET: usize = 0
+
+    // SAFETY: LSEEK takes three integers and accesses no user memory.
+    // The invalid descriptor deliberately exercises the error path.
+    let result = unsafe {
+        raw.syscall(numbers.LSEEK, -1, 0, SEEK_SET)
+    }
+
+    if not errors.is_error(result) { return 1 }
+    if result != -errors.EBADF { return 2 }
+    42
+}

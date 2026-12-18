@@ -1,0 +1,17 @@
+import "./numbers.ava" as numbers
+import "./raw.ava" as raw
+
+pub fn id() -> i64 {
+    // SAFETY: GETPID requires no arguments or user addresses.
+    unsafe {
+        raw.syscall(numbers.GETPID)
+    }
+}
+
+/// Returns zero if the parent is outside the caller's PID namespace.
+pub fn parent_id() -> i64 {
+    // SAFETY: GETPPID requires no arguments or user addresses.
+    unsafe {
+        raw.syscall(numbers.GETPPID)
+    }
+}

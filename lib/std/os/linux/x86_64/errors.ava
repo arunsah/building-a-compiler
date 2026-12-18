@@ -1,0 +1,6 @@
+pub const EBADF: i64 = 9
+
+pub fn is_error(result: i64) -> bool {
+    const MAX_ERRNO: i64 = 4095
+    result >= -MAX_ERRNO and result < 0
+}

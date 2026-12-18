@@ -1,7 +1,0 @@
-import "./raw.ava" as raw
-import "std/os/linux" {numbers}
-
-pub fn id() -> i64 {
-    // SAFETY: GETPID takes no additional arguments.
-    unsafe { raw.syscall(numbers.GETPID) }
-}

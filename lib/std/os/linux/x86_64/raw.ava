@@ -1,0 +1,4 @@
+/// # Safety
+/// Supply the number and arguments required by the Linux x86-64 service.
+/// The caller must uphold its memory and resource requirements.
+pub unsafe intrinsic "linux.syscall" fn syscall(number: usize, ...) -> i64

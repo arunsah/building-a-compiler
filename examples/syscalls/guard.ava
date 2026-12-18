@@ -1,4 +1,4 @@
-import "./process.ava" as process
+import "std/process"
 
 fn main() -> i32 {
     // The request survives in the IR. Short-circuiting skips it at runtime.

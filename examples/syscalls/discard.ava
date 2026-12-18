@@ -1,4 +1,4 @@
-import "./process.ava" as process
+import "std/process"
 
 fn main() -> i32 {
     // Both calls survive even though we discard both results.

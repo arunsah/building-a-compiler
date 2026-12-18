@@ -1,0 +1,7 @@
+import "std/process"
+
+fn main() -> i32 {
+    // Linux reports zero if the parent is outside our PID namespace.
+    let parent = process.parent_id()
+    if parent >= 0 { 42 } else { 1 }
+}

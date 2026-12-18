@@ -1,0 +1,7 @@
+import "std/process"
+
+fn main() -> i32 {
+    // The shell sees only the low eight bits of the exit status.
+    // Compare them with the child's PID modulo 256.
+    process.id() as i32
+}

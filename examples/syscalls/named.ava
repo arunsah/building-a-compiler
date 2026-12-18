@@ -1,0 +1,9 @@
+import "std/os/linux" {numbers, raw}
+import "std/process"
+
+fn main() -> i32 {
+    // Only the fixed parameter has a name. GETPID needs no extra words.
+    // SAFETY: The request takes no arguments or user addresses.
+    let pid = unsafe { raw.syscall(number = numbers.GETPID) }
+    if pid == process.id() { 42 } else { 1 }
+}

@@ -1,0 +1,8 @@
+import "std/process"
+
+fn main() -> i32 {
+    // The library chooses the request number and makes the unsafe call.
+    // This checks the sign. See pid-byte.ava to compare with the shell.
+    let pid = process.id()
+    if pid > 0 { 42 } else { 1 }
+}

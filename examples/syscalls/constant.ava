@@ -1,4 +1,4 @@
-import "./process.ava" as process
+import "std/process"
 
 fn choose(ask: bool) -> i32 {
     if ask {

@@ -1,4 +1,0 @@
-/// # Safety
-/// Use the Linux x86-64 request number and supply the words its service
-/// expects. The caller must uphold the service's memory and resource rules.
-pub unsafe intrinsic "linux.syscall" fn syscall(number: usize, ...) -> i64
