@@ -5105,6 +5105,7 @@ typedef enum {
     IR_UNAVAILABLE,
     IR_PARAM,
     IR_CALL,
+    IR_LINUX_SYSCALL,
     IR_DEFAULT,
     IR_MODULE_CONST,
     IR_CONST,
@@ -5140,7 +5141,7 @@ typedef enum {
 typedef struct {
     IrOpcode opcode;
     size_t function_index;
-    size_t *arguments; // Owned by IR_CALL, in parameter order.
+    size_t *arguments; // Owned by a call or request. The request number is in operand.
     size_t argument_count;
     size_t parameter_index;
     size_t constant_index;
@@ -5178,6 +5179,7 @@ typedef struct {
 } IrFunction;
 
 typedef struct IrProgram {
+    const Sources *sources; // Borrowed for checking source locations.
     IrFunction *functions;
     size_t function_count;
     size_t main_index;
@@ -5241,7 +5243,8 @@ static void print_function(const Source *source, const Function *function,
 static void free_ir_function(IrFunction *function) {
     for (size_t i = 0; i < function->count; i++) {
         IrInstruction *instruction = &function->instructions[i];
-        if (instruction->opcode == IR_CALL) free(instruction->arguments);
+        if (instruction->opcode == IR_CALL || instruction->opcode == IR_LINUX_SYSCALL)
+            free(instruction->arguments);
     }
     if (function->defaults) {
         for (size_t i = 0; i < function->parameter_count; i++) {
@@ -5278,6 +5281,15 @@ static void print_ir_name(const Sources *sources, size_t index, Token name) {
 static void print_constant_name(const Sources *sources, size_t index, Token name) {
     printf("@c%zu.", index);
     print_spelling(&sources->items[name.source_id], name);
+}
+
+static void print_ir_arguments(const IrInstruction *instruction) {
+    putchar('(');
+    for (size_t j = 0; j < instruction->argument_count; j++) {
+        if (j != 0) fputs(", ", stdout);
+        printf("%%%zu", instruction->arguments[j]);
+    }
+    puts(")");
 }
 
 static void print_ir(const Sources *sources, size_t index,
@@ -5354,6 +5366,11 @@ static void print_ir(const Sources *sources, size_t index,
             putchar('\n');
             break;
         }
+        case IR_LINUX_SYSCALL:
+            printf("    %%%zu = linux_syscall.%s %%%zu", instruction.result,
+                   type, instruction.operand);
+            print_ir_arguments(&instruction);
+            break;
         case IR_CALL:
         case IR_DEFAULT: {
             const IrFunction *callee = &program->owner->functions[instruction.function_index];
@@ -5364,12 +5381,7 @@ static void print_ir(const Sources *sources, size_t index,
                 printf(", %zu\n", instruction.parameter_index);
                 break;
             }
-            putchar('(');
-            for (size_t j = 0; j < instruction.argument_count; j++) {
-                if (j != 0) fputs(", ", stdout);
-                printf("%%%zu", instruction.arguments[j]);
-            }
-            puts(")");
+            print_ir_arguments(&instruction);
             break;
         }
         case IR_PARAM:
@@ -5667,6 +5679,10 @@ static bool verify_call_site(const IrFunction *caller, const ControlFlow *flow,
         return true;
     }
 
+    if (callee->intrinsic_kind == INTRINSIC_LINUX_SYSCALL) {
+        fprintf(stderr, "IR error at instruction %zu: cannot call linux.syscall as a function\n", pc);
+        return false;
+    }
     if (op->type != callee->result_kind || op->argument_count != callee->parameter_count ||
         (op->argument_count && !op->arguments)) {
         fprintf(stderr, "IR error at instruction %zu: call does not match signature\n", pc);
@@ -5675,6 +5691,40 @@ static bool verify_call_site(const IrFunction *caller, const ControlFlow *flow,
     for (size_t i = 0; i < op->argument_count; i++) {
         TypeKind expected = callee->parameters[i].type_kind;
         if (!verify_operand(flow, pc, op->arguments[i], expected)) return false;
+    }
+    return true;
+}
+
+static bool verify_linux_syscall(const IrFunction *body, const ControlFlow *flow, size_t pc) {
+    const IrInstruction *op = &body->instructions[pc];
+    const Sources *sources = body->owner ? body->owner->sources : NULL;
+    Token at = op->token;
+    Token origin = body->initialiser ? body->initialiser->name : body->name;
+    if (!sources || at.source_id >= sources->count || at.source_id != origin.source_id) {
+        fprintf(stderr, "IR error at instruction %zu: invalid system call source\n", pc);
+        return false;
+    }
+    const Source *file = &sources->items[at.source_id];
+    if (at.kind != TOKEN_IDENTIFIER || !at.line || !at.column || !at.length ||
+        at.start >= file->length || at.length > file->length - at.start) {
+        fprintf(stderr, "IR error at instruction %zu: invalid system call location\n", pc);
+        return false;
+    }
+
+    if (op->type != TYPE_I64 || op->argument_count > LINUX_X64_MAX_WORDS ||
+        (op->argument_count && !op->arguments)) {
+        fprintf(stderr, "IR error at instruction %zu: invalid Linux system call\n", pc);
+        return false;
+    }
+    if (!verify_operand(flow, pc, op->operand, TYPE_USIZE)) return false;
+    for (size_t i = 0; i < op->argument_count; i++) {
+        size_t word = op->arguments[i];
+        if (!value_available(flow, pc, word)) return false;
+        TypeKind kind = flow->definitions[word].type;
+        if (kind != TYPE_I64 && kind != TYPE_USIZE) {
+            fprintf(stderr, "IR error at instruction %zu: invalid system call word\n", pc);
+            return false;
+        }
     }
     return true;
 }
@@ -5707,6 +5757,10 @@ static bool verify_instructions(const IrFunction *program, const ControlFlow *fl
                 fprintf(stderr, "IR error at instruction %zu: module constant type mismatch\n", pc);
                 return false;
             }
+            continue;
+        }
+        if (op == IR_LINUX_SYSCALL) {
+            if (!verify_linux_syscall(program, flow, pc)) return false;
             continue;
         }
         if (op == IR_CALL || op == IR_DEFAULT) {
@@ -6241,6 +6295,13 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, Value *result)
                 return false;
             }
             continue;
+        case IR_LINUX_SYSCALL: {
+            if (!phase) return false;
+            Token at = instruction.token;
+            fprintf(stderr, "%s:%zu:%zu: %s error: Linux system calls require native execution\n",
+                    source->path, at.line, at.column, phase);
+            return false;
+        }
         case IR_UNAVAILABLE: {
             if (!phase) return false;
             Token at = instruction.token;
@@ -6520,6 +6581,58 @@ static bool lower_binding_read(Lowering *lowering, size_t index, Token at, size_
     return emit_result(lowering->program, instruction, result);
 }
 
+static bool lower_linux_syscall(Lowering *lowering, const Expression *node, size_t *result) {
+    IrFunction *caller = lowering->program;
+    IrInstruction request = {
+        .opcode = IR_LINUX_SYSCALL,
+        .type = TYPE_I64,
+        .token = node->token,
+        .argument_count = node->ordinary_argument_count - 1
+    };
+
+    // The checker guarantees one fixed argument, even when supplied by name.
+    size_t number = node->arguments[0].value_index;
+    if (!lower_expression(lowering, number, &request.operand)) return false;
+    if (lowering->terminated) return true;
+
+    if (request.argument_count > 0) {
+        request.arguments = calloc(request.argument_count, sizeof *request.arguments);
+        if (!request.arguments) {
+            perror("calloc");
+            return false;
+        }
+    }
+
+    for (size_t i = 0; i < request.argument_count; i++) {
+        const Argument *argument = &node->arguments[i + 1];
+        size_t value;
+        bool ok = lower_expression(lowering, argument->value_index, &value);
+        if (!ok || lowering->terminated) {
+            free(request.arguments);
+            return ok;
+        }
+
+        // Widen the completed result, preserving the argument's source location.
+        const Expression *expr = &lowering->function->expressions.nodes[argument->value_index];
+        if (expr->type != argument->word_type) {
+            IrInstruction cast = {
+                .opcode = IR_CAST, .operand = value,
+                .type = argument->word_type, .token = expr->token
+            };
+            if (!emit_result(caller, cast, &value)) {
+                free(request.arguments);
+                return false;
+            }
+        }
+        request.arguments[i] = value;
+    }
+
+    // Successful emission transfers ownership to the caller's IR.
+    if (emit_result(caller, request, result)) return true;
+    free(request.arguments);
+    return false;
+}
+
 static bool lower_call(Lowering *lowering, const Expression *node, size_t *result) {
     IrFunction *caller = lowering->program;
     // A later const cannot force an earlier ordinary let call.
@@ -6530,8 +6643,7 @@ static bool lower_call(Lowering *lowering, const Expression *node, size_t *resul
     }
     const IrFunction *callee = &caller->owner->functions[node->function_index];
     if (callee->intrinsic_kind == INTRINSIC_LINUX_SYSCALL) {
-        return intrinsic_error(lowering->source, node->token,
-                               "linux.syscall lowering is not yet implemented");
+        return lower_linux_syscall(lowering, node, result);
     }
 
     IrInstruction call = {
@@ -10658,8 +10770,8 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
                            const char *output_path) {
     const Sources *sources = &compilation->sources;
     Program *program = &compilation->program;
-    IrProgram evaluation = {0};
-    IrProgram runtime = {0};
+    IrProgram evaluation = {.sources = sources};
+    IrProgram runtime = {.sources = sources};
     bool ok = prepare_evaluation(sources, program, &evaluation);
     if (ok && action == SHOW_EVAL_IR) {
         ok = process_ir(compilation, &evaluation, action, output_path);

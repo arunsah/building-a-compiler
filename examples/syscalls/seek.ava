@@ -1,0 +1,16 @@
+import "./raw.ava" as raw
+import "std/os/linux" {numbers}
+
+fn twice(n: i32) -> i32 {
+    n * 2
+}
+
+fn main() -> i32 {
+    // Inspect the call to twice and the widening of its result in show ir.
+    // SAFETY: LSEEK takes three integers. Descriptor -1 deliberately
+    // selects no open file. The final zero means SEEK_SET.
+    let result = unsafe {
+        raw.syscall(numbers.LSEEK, -1, twice(21), 0usize)
+    }
+    if result < 0 { 42 } else { 1 }
+}

@@ -1,0 +1,16 @@
+import "./process.ava" as process
+
+fn choose(ask: bool) -> i32 {
+    if ask {
+        process.id() as i32
+    } else {
+        42
+    }
+}
+
+fn main() -> i32 {
+    // The compiler takes the second branch. Only main survives in show ir.
+    // Try true to see where the required calculation stops.
+    const answer = choose(false)
+    answer
+}

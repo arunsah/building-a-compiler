@@ -239,3 +239,24 @@ The examples deliberately mark [identity](safety/operations.ava) as unsafe so we
 ```
 
 In a copy of `scope.ava` in the same directory, change the final expression to `identity(first * 2)`. Run `./ava check` on the copy. The checker points to the call outside the block and to the declaration in `operations.ava`.
+
+## Following a Linux request · Lesson 17
+
+The examples use a local [intrinsic declaration](syscalls/raw.ava) and a [safe wrapper](syscalls/process.ava). All five pass `ava check`. The interpreter stops only if execution reaches a request.
+
+| Try this file | What to look for in `show ir` | `ava run` |
+|---|---|---|
+| [seek.ava](syscalls/seek.ava) | The request number is separate from three words. The result of `twice` is widened to `i64`. | Requires native execution |
+| [early.ava](syscalls/early.ava) | The final argument returns from `main`. The call to `twice` survives and the request disappears. | 42 |
+| [discard.ava](syscalls/discard.ava) | Two calls share a single implementation of `id`. | Requires native execution |
+| [constant.ava](syscalls/constant.ava) | Only `main` remains after compile-time evaluation. | 42 |
+| [guard.ava](syscalls/guard.ava) | The branch skips a request that is still present in the program. | 42 |
+
+```sh
+./ava show eval-ir examples/syscalls/constant.ava
+./ava show ir examples/syscalls/constant.ava
+./ava show ir examples/syscalls/guard.ava
+./ava run examples/syscalls/guard.ava
+```
+
+In a copy of `constant.ava`, change `const` to `let`. Find the call to `choose` in the runtime IR. Then change `false` to `true` and compare `ava check` with `ava run`.

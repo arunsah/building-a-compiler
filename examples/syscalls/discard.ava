@@ -1,0 +1,9 @@
+import "./process.ava" as process
+
+fn main() -> i32 {
+    // Both calls survive even though we discard both results.
+    // The shared body of id contains one linux_syscall instruction.
+    process.id();
+    process.id();
+    42
+}

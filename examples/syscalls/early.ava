@@ -1,0 +1,14 @@
+import "./raw.ava" as raw
+import "std/os/linux" {numbers}
+
+fn twice(n: i32) -> i32 {
+    n * 2
+}
+
+fn main() -> i32 {
+    // SAFETY: The last argument returns from main before Linux is called.
+    // The call to twice has already been emitted. Look for it in show ir.
+    unsafe {
+        raw.syscall(numbers.LSEEK, -1, twice(21), { return 42 }) as i32
+    }
+}

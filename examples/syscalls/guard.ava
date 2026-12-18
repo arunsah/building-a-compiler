@@ -1,0 +1,8 @@
+import "./process.ava" as process
+
+fn main() -> i32 {
+    // The request survives in the IR. Short-circuiting skips it at runtime.
+    // Reverse the operands of and to make the interpreter reach it.
+    let ask = false
+    if ask and process.id() > 0 { 1 } else { 42 }
+}
