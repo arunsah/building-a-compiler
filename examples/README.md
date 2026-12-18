@@ -286,8 +286,8 @@ chmod +x pid-byte
 ./pid-byte &
 child=$!
 wait "$child"
-status=$?
-printf 'PID %s, expected %s, observed %s\n' "$child" "$((child % 256))" "$status"
+child_status=$?
+printf 'PID %s, expected %s, observed %s\n' "$child" "$((child % 256))" "$child_status"
 ```
 
 Adding 256 to a PID would pass this last test. Lesson 17 shows how to compare the complete PID inside Ava.
