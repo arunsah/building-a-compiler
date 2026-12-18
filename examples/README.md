@@ -366,14 +366,14 @@ Look for `pop_count.u8` and `call.c.u8` in the first listing. In the second, `%0
 
 ### Following a call into machine code
 
-At the end of Section 14, use `show mir` and `show asm` to inspect external calls. Ava's own encoder still stops at a surviving external call. The commands below use Clang and LLD to assemble and link the Linux x86-64 program.
+Use `show mir` and `show asm` to inspect the arguments, then let Ava write the object file directly. Use fresh output names when repeating these commands. Clang compiles the C helper and LLD links the two Linux x86-64 objects. You can build and inspect them on macOS with these LLVM tools. Run the executables on Linux x86-64.
 
 ```sh
 ./ava show mir examples/ffi/eight.ava
 ./ava show asm examples/ffi/eight.ava > caller.s
-clang --target=x86_64-linux-gnu -c caller.s -o caller.o
+./ava emit obj examples/ffi/eight.ava caller.o
 clang --target=x86_64-linux-gnu -ffreestanding -O2 -c examples/ffi/eight.c -o eight.o
-ld.lld -e _start caller.o eight.o -o eight
+ld.lld -m elf_x86_64 --fatal-warnings -e _start caller.o eight.o -o eight
 ```
 
 In `caller.s`, look for the last two argument transfers before the call. Ava evaluates `h` first and stores it at `[rbp - 56]`. The C function expects `g` in the first outgoing slot.
@@ -401,3 +401,61 @@ For each program below, repeat the commands with the indicated source and helper
 | [trace.ava](ffi/trace.ava) | [clobber.s](ffi/clobber.s) | Both calls have return-address records. Only `divide` is still active when the division occurs. | 42 |
 
 In a copy of `trace.ava`, change `other - 22` to `other - 23` and rebuild. The resulting division by zero should produce a caller note for `divide`. The earlier call to `clobber` has already returned.
+
+### Two calls, one symbol
+
+Compare [aliases/main.ava](ffi/aliases/main.ava) with [aliases/divide.ava](ffi/aliases/divide.ava). Both call `multiply` twice through different declarations. Dividing the sum by one keeps the answer at 42 and adds references to diagnostic data.
+
+```sh
+./ava show bytes examples/ffi/aliases/main.ava
+./ava emit obj examples/ffi/aliases/main.ava aliases.o
+./ava emit obj examples/ffi/aliases/divide.ava divide.o
+llvm-readelf -rs aliases.o divide.o
+```
+
+Find the two `R_X86_64_PLT32` records at offsets `0x3b` and `0x68`. They share one undefined `multiply` symbol. In `divide.o`, the local `.rodata` symbol moves `multiply` from index 3 to 4. The two additional `R_X86_64_PC32` records refer to the error message and the call table.
+
+### Replacing the C implementation
+
+Compile [main.ava](ffi/main.ava) once. In the byte listing, look for the unresolved call to `add_external`. A flat binary cannot carry that relocation, so use `emit obj`. Ava supplies `_start`. Its single-object linker cannot yet combine these files.
+
+```sh
+./ava show bytes examples/ffi/main.ava
+./ava emit obj examples/ffi/main.ava main.o
+clang --target=x86_64-linux-gnu -O2 -ffreestanding -c examples/ffi/arithmetic.c -o arithmetic.o
+ld.lld -m elf_x86_64 --fatal-warnings -e _start main.o arithmetic.o -o reference
+llvm-objdump -d -M intel reference
+```
+
+Follow the call to `add_external` in the disassembly. Now link the same `main.o` with [changed.c](ffi/changed.c), which adds one to the sum. Each executable needs exactly one definition of `add_external`.
+
+```sh
+clang --target=x86_64-linux-gnu -O2 -ffreestanding -c examples/ffi/changed.c -o changed.o
+ld.lld -m elf_x86_64 --fatal-warnings -e _start main.o changed.o -o changed
+```
+
+On Linux x86-64 the three exit statuses should be `42`, `43` and `42`.
+
+```sh
+./reference
+echo $?
+./changed
+echo $?
+./reference
+echo $?
+```
+
+### Checking the encoder against Clang
+
+Assemble the same caller separately and compare just the instructions. The complete objects can differ in symbol types and section layout.
+
+```sh
+./ava show asm examples/ffi/main.ava > main.s
+clang --target=x86_64-linux-gnu -c main.s -o assembled.o
+llvm-objcopy -O binary --only-section=.text main.o main.text
+llvm-objcopy -O binary --only-section=.text assembled.o assembled.text
+cmp main.text assembled.text
+echo $?
+```
+
+For this caller, `cmp` should print nothing and return `0`. Keep `main.o`, `arithmetic.o` and `reference` for Lesson 19.

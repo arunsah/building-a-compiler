@@ -9360,6 +9360,8 @@ static bool find_label(const MachineProgram *program, const size_t *offsets,
     return found;
 }
 
+enum { REL32_BYTES = 4 };
+
 // The four-byte field ends at next. Compute distance in the appropriate
 // direction so a backward jump cannot wrap an unsigned subtraction.
 static bool patch_rel32(ByteBuffer *buffer, size_t next, size_t target) {
@@ -9373,16 +9375,23 @@ static bool patch_rel32(ByteBuffer *buffer, size_t next, size_t target) {
 
     int64_t delta = forward ? (int64_t)distance : -(int64_t)distance;
     uint32_t bits = (uint32_t)delta;
-    size_t field = next - 4;
-    for (size_t i = 0; i < 4; i++) {
+    size_t field = next - REL32_BYTES;
+    for (size_t i = 0; i < REL32_BYTES; i++) {
         buffer->bytes[field + i] = (uint8_t)bits;
         bits >>= 8;
     }
     return true;
 }
 
+// The synthetic call to main has no IR function index.
+static bool is_external_call(const MachineProgram *program, size_t i) {
+    const MachineInstruction *item = &program->instructions[i];
+    return i >= program->startup_end && item->opcode == X64_CALL &&
+           program->functions[item->function_index].external;
+}
+
 // Record byte boundaries while encoding. In the second pass even a forward
-// label has a known offset, so we can fill in each relative displacement.
+// local label has a known offset. External calls need the linker.
 static bool encode_code(const MachineProgram *program, ByteBuffer *buffer,
                         size_t *offsets) {
     for (size_t i = 0; i < program->count; i++) {
@@ -9399,6 +9408,7 @@ static bool encode_code(const MachineProgram *program, ByteBuffer *buffer,
             continue;
         }
         if (!has_code_target(item.opcode)) continue;
+        if (is_external_call(program, i)) continue;
 
         size_t target;
         if (!find_label(program, offsets, item.first, &target)) return false;
@@ -9757,13 +9767,6 @@ static bool print_trace_table(const MachineProgram *program) {
     return true;
 }
 
-// The synthetic call to main has no IR function index.
-static bool is_external_call(const MachineProgram *program, size_t i) {
-    const MachineInstruction *item = &program->instructions[i];
-    return i >= program->startup_end && item->opcode == X64_CALL &&
-           program->functions[item->function_index].external;
-}
-
 static bool print_machine(const MachineProgram *program, MachineView view) {
     if (view == MACHINE_ASSEMBLY) {
         puts(".intel_syntax noprefix");
@@ -9798,7 +9801,10 @@ static bool print_machine(const MachineProgram *program, MachineView view) {
             putchar('\n');
         }
     }
-    return print_trace_table(program);
+    if (!print_trace_table(program)) return false;
+    // Match the ELF writer. Our generated code never needs an executable stack.
+    if (view == MACHINE_ASSEMBLY) puts(".section .note.GNU-stack,\"\",@progbits");
+    return true;
 }
 
 static uint32_t read_u32_le(const unsigned char *p);
@@ -9827,7 +9833,12 @@ static void print_listing(const MachineProgram *program,
         for (size_t j = end - start; j < BYTE_COLUMNS; j++) {
             fputs("   ", stdout);
         }
-        print_instruction(item, MACHINE_ASSEMBLY);
+        if (is_external_call(program, i)) {
+            printf("    call %s@PLT  # unresolved, rel32 at 0x%zx\n",
+                   item.first.label, end - REL32_BYTES);
+        } else {
+            print_instruction(item, MACHINE_ASSEMBLY);
+        }
     }
 
     if (result->data.count == 0) return;
@@ -9980,6 +9991,7 @@ typedef struct {
     ByteBuffer symbols;
     ByteBuffer relocations;
     uint32_t rodata_symbol;
+    uint32_t *external_symbols; // Function index to ELF symbol index. Zero means unassigned.
 } ElfTables;
 
 static void free_elf_tables(ElfTables *tables) {
@@ -9987,6 +9999,7 @@ static void free_elf_tables(ElfTables *tables) {
     free(tables->symbol_names.bytes);
     free(tables->symbols.bytes);
     free(tables->relocations.bytes);
+    free(tables->external_symbols);
 }
 
 static bool append_name(ByteBuffer *strings, const char *name, uint32_t *offset) {
@@ -10019,6 +10032,7 @@ static bool build_section_names(ElfTables *tables) {
 }
 
 enum {
+    SHN_UNDEF = 0,
     STB_LOCAL = 0,
     STB_GLOBAL = 1,
     STT_NOTYPE = 0,
@@ -10034,8 +10048,43 @@ static uint32_t symbol_count(const ElfTables *tables) {
     return (uint32_t)(tables->symbols.count / ELF_SYMBOL_SIZE);
 }
 
-// Write local symbols before globals. Relocations use symbol indices, so
-// establish the .rodata index here before building the relocation table.
+// Assign one symbol per external link name, in order of first emitted use.
+static bool build_external_symbols(const MachineProgram *program, ElfTables *tables) {
+    uint32_t *indices = calloc(program->function_count, sizeof *indices);
+    if (!indices) {
+        perror("calloc");
+        return false;
+    }
+    tables->external_symbols = indices;
+
+    for (size_t i = program->startup_end; i < program->count; i++) {
+        if (!is_external_call(program, i)) continue;
+        size_t id = program->instructions[i].function_index;
+        if (indices[id]) continue;
+
+        // Another module may have declared the same C function.
+        const char *name = program->functions[id].symbol;
+        for (size_t j = 0; j < program->function_count; j++) {
+            if (indices[j] && string_equals(name, program->functions[j].symbol)) {
+                indices[id] = indices[j];
+                break;
+            }
+        }
+        if (indices[id]) continue;
+
+        ElfSymbol symbol = {
+            .info = symbol_info(STB_GLOBAL, STT_FUNC),
+            .section = SHN_UNDEF,
+        };
+        uint32_t index = symbol_count(tables);
+        if (!append_name(&tables->symbol_names, name, &symbol.name)) return false;
+        if (!write_symbol(&tables->symbols, &symbol)) return false;
+        indices[id] = index;
+    }
+    return true;
+}
+
+// Write local symbols before globals. Assign indices before building relocations.
 static bool build_symbols(const MachineProgram *program,
                           const EncodedProgram *encoded,
                           ElfTables *tables) {
@@ -10045,7 +10094,7 @@ static bool build_symbols(const MachineProgram *program,
     ByteBuffer *names = &tables->symbol_names;
     ByteBuffer *symbols = &tables->symbols;
     ElfSymbol empty = {0};
-    // ELF reserves string offset zero for the empty name and symbol zero for undefined.
+    // Reserve string offset zero for the empty name and symbol index zero for the null entry.
     if (!emit_byte(names, 0) || !write_symbol(symbols, &empty)) return false;
 
     if (encoded->reference_count > 0) {
@@ -10082,32 +10131,54 @@ static bool build_symbols(const MachineProgram *program,
         .size = encoded->offsets[program->startup_end] - start_offset,
     };
     if (!append_name(names, "_start", &start_symbol.name)) return false;
-    return write_symbol(symbols, &start_symbol);
+    if (!write_symbol(symbols, &start_symbol)) return false;
+    return build_external_symbols(program, tables);
 }
 
 enum {
     R_X86_64_PC32 = 2,
-    LEA_DISPLACEMENT_BYTES = 4
+    R_X86_64_PLT32 = 4
 };
 
 static uint64_t relocation_info(uint32_t symbol_index, uint32_t type) {
     return ((uint64_t)symbol_index << 32) | type;
 }
 
-static bool build_relocations(const EncodedProgram *encoded, ElfTables *tables) {
+static bool build_relocations(const MachineProgram *program,
+                              const EncodedProgram *encoded,
+                              ElfTables *tables) {
     uint64_t info = relocation_info(tables->rodata_symbol, R_X86_64_PC32);
 
     for (size_t i = 0; i < encoded->reference_count; i++) {
         DataReference ref = encoded->references[i];
         // ELF measures from the field, x86 from the following instruction.
         // Subtract the field width from the addend to account for that difference.
-        size_t field_offset = ref.next - LEA_DISPLACEMENT_BYTES;
-        int64_t addend = (int64_t)ref.data_offset - LEA_DISPLACEMENT_BYTES;
+        size_t field_offset = ref.next - REL32_BYTES;
+        int64_t addend = (int64_t)ref.data_offset - REL32_BYTES;
 
         ElfRela relocation = {
             .offset = field_offset,
             .info = info,
             .addend = addend,
+        };
+        if (!write_relocation(&tables->relocations, &relocation)) return false;
+    }
+
+    // Calls share symbols, but each displacement needs its own relocation.
+    for (size_t i = program->startup_end; i < program->count; i++) {
+        if (!is_external_call(program, i)) continue;
+
+        size_t id = program->instructions[i].function_index;
+        uint32_t index = tables->external_symbols[id];
+        if (index == 0) {
+            fputs("ELF: missing external call symbol\n", stderr);
+            return false;
+        }
+
+        ElfRela relocation = {
+            .offset = encoded->offsets[i + 1] - REL32_BYTES,
+            .info = relocation_info(index, R_X86_64_PLT32),
+            .addend = -REL32_BYTES,
         };
         if (!write_relocation(&tables->relocations, &relocation)) return false;
     }
@@ -10259,7 +10330,7 @@ static bool make_elf_object(const MachineProgram *program,
 
     bool ok = build_section_names(&tables)
            && build_symbols(program, encoded, &tables)
-           && build_relocations(encoded, &tables)
+           && build_relocations(program, encoded, &tables)
            && layout_object(encoded, &tables, out);
 
     free_elf_tables(&tables);
@@ -10690,7 +10761,7 @@ static bool apply_relocations(const LinkObject *object,
     const Source *file = object->file;
     uint64_t count = object->relocations.size / ELF_RELA_SIZE;
     uint64_t symbols = object->symbols.size / ELF_SYMBOL_SIZE;
-    const uint64_t width = LEA_DISPLACEMENT_BYTES;
+    const uint64_t width = REL32_BYTES;
 
     for (uint64_t i = 0; i < count; i++) {
         ElfRela ref = read_relocation(object, i);
@@ -10714,10 +10785,10 @@ static bool apply_relocations(const LinkObject *object,
             return object_error(file, "relocation field outside .text");
         }
 
-        if (ref.addend < -LEA_DISPLACEMENT_BYTES || ref.addend > INT64_MAX - LEA_DISPLACEMENT_BYTES) {
+        if (ref.addend < -REL32_BYTES || ref.addend > INT64_MAX - REL32_BYTES) {
             return object_error(file, "invalid message addend");
         }
-        uint64_t message_offset = (uint64_t)(ref.addend + LEA_DISPLACEMENT_BYTES);
+        uint64_t message_offset = (uint64_t)(ref.addend + REL32_BYTES);
         if (message_offset >= object->rodata.size) {
             return object_error(file, "message begins outside .rodata");
         }
@@ -10916,12 +10987,14 @@ static bool needs_machine(ParsedAction action) {
 
 static bool output_bytes(const MachineProgram *program, ParsedAction action,
                          const char *output_path) {
-    // Temporary until the encoder and object writer support external references.
-    for (size_t i = program->startup_end; i < program->count; i++) {
-        if (!is_external_call(program, i)) continue;
-        Token at = program->instructions[i].token;
-        const Source *source = &program->sources->items[at.source_id];
-        return declaration_error(source, at, "cannot yet encode an external call");
+    if (action == EMIT_BIN) {
+        for (size_t i = program->startup_end; i < program->count; i++) {
+            if (!is_external_call(program, i)) continue;
+            Token at = program->instructions[i].token;
+            const Source *source = &program->sources->items[at.source_id];
+            return declaration_error(source, at,
+                "cannot emit a flat binary with an unresolved external call");
+        }
     }
     EncodedProgram result = {0};
     ByteBuffer image = {0};
