@@ -294,6 +294,8 @@ Adding 256 to a PID would pass this last test. Lesson 17 shows how to compare th
 
 ## Calling C functions · Lesson 18
 
+Keep the compiler beside its matching `lib` directory. Even the examples with no explicit imports use `lib/core` by default. The commands below start in the repository root. Choose fresh output names if you have already worked through the lesson.
+
 ### Declarations and aliases
 
 [providers.ava](intrinsics/providers.ava) uses `builtin` twice in different roles. The compiler supplies the operation named `"bits.pop_count"`. An ordinary Ava function called `builtin` adds 40. The earlier spelling `intrinsic` still works.
@@ -415,14 +417,26 @@ llvm-readelf -rs aliases.o divide.o
 
 Find the two `R_X86_64_PLT32` records at offsets `0x3b` and `0x68`. They share one undefined `multiply` symbol. In `divide.o`, the local `.rodata` symbol moves `multiply` from index 3 to 4. The two additional `R_X86_64_PC32` records refer to the error message and the call table.
 
+Why does the call table have a different addend from the one in Section 17? The path `examples/ffi/aliases/divide.ava` adds 13 bytes to the diagnostic compared with `aliases/divide.ava`. The table follows that message, so its addend increases from `0x31` to `0x3e`. The two call sites stay in place.
+
 ### Replacing the C implementation
 
 Compile [main.ava](ffi/main.ava) once. In the byte listing, look for the unresolved call to `add_external`. A flat binary cannot carry that relocation, so use `emit obj`. Ava supplies `_start`. Its single-object linker cannot yet combine these files.
 
+For the small object we carry into Lesson 19, save just the header and the first function from [arithmetic.c](ffi/arithmetic.c) as `arithmetic.c` in the repository root. Leave the longer file in `examples/ffi` intact. It supplies the other examples as well.
+
+```c
+#include <stdint.h>
+
+uint32_t add_external(uint32_t left, uint32_t right) {
+    return left + right;
+}
+```
+
 ```sh
 ./ava show bytes examples/ffi/main.ava
 ./ava emit obj examples/ffi/main.ava main.o
-clang --target=x86_64-linux-gnu -O2 -ffreestanding -c examples/ffi/arithmetic.c -o arithmetic.o
+clang --target=x86_64-linux-gnu -O2 -ffreestanding -c arithmetic.c -o arithmetic.o
 ld.lld -m elf_x86_64 --fatal-warnings -e _start main.o arithmetic.o -o reference
 llvm-objdump -d -M intel reference
 ```
@@ -458,4 +472,11 @@ cmp main.text assembled.text
 echo $?
 ```
 
-For this caller, `cmp` should print nothing and return `0`. Keep `main.o`, `arithmetic.o` and `reference` for Lesson 19.
+For this caller, `cmp` should print nothing and return `0`. Does matching code also guarantee matching stack permissions? Link the assembled caller and check both program headers.
+
+```sh
+ld.lld -m elf_x86_64 --fatal-warnings -e _start assembled.o arithmetic.o -o via-assembly
+llvm-readelf -lW reference via-assembly | grep GNU_STACK
+```
+
+Both lines should show `RW`. The assembler learns that the stack needs no execute permission from the `.note.GNU-stack` directive in `main.s`. Ava writes that section directly into `main.o`. Keep `main.o`, `arithmetic.o` and `reference` for Lesson 19.
