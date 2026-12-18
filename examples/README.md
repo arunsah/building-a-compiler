@@ -291,3 +291,38 @@ printf 'PID %s, expected %s, observed %s\n' "$child" "$((child % 256))" "$child_
 ```
 
 Adding 256 to a PID would pass this last test. Lesson 17 shows how to compare the complete PID inside Ava.
+
+## Calling C functions · Lesson 18, Sections 2–5
+
+[providers.ava](intrinsics/providers.ava) uses `builtin` twice in different roles. The compiler supplies the operation named `"bits.pop_count"`. An ordinary Ava function called `builtin` adds 40. The earlier spelling `intrinsic` still works.
+
+```sh
+./ava run examples/intrinsics/providers.ava
+./ava show target-ir examples/intrinsics/providers.ava --cpu-features +popcnt
+```
+
+The first command prints `42`. In the second listing, look for `pop_count.u8` followed by a call to the ordinary function.
+
+The external declarations below describe functions in [arithmetic.c](ffi/arithmetic.c). At this checkpoint, use `show signatures`, `show names` and `show calls` to inspect them. Commands that prepare IR, including `check` and `run`, stop with `external declarations are not yet supported in IR`.
+
+| Try this file | What to look for |
+|---|---|
+| [main.ava](ffi/main.ava) | The two inputs and result of `add_external` are all `u32`. |
+| [scalars.ava](ffi/scalars.ava) | C's `answer(void)` has an empty argument list in Ava. The result of `odd` is a Boolean. |
+| [aliases/main.ava](ffi/aliases/main.ava) | [first.ava](ffi/aliases/first.ava) and [second.ava](ffi/aliases/second.ava) give the same C parameters different labels. |
+| [aliases/wrapper.ava](ffi/aliases/wrapper.ava) | The Ava wrapper supplies a default and keeps the unsafe call inside a small block. |
+
+```sh
+./ava show signatures examples/ffi/scalars.ava
+./ava show names examples/ffi/aliases/main.ava
+./ava show calls examples/ffi/aliases/main.ava
+```
+
+The last command shows two local names for one C symbol.
+
+```text
+module 0  7:17  scale_by -> function 1 (C symbol multiply)
+module 0  8:17  product -> function 2 (C symbol multiply)
+```
+
+Try changing the result type in a copy of the `aliases` directory. Change only `second.ava` from `-> u32` to `-> i32` and run `show signatures` on the copied `main.ava`. The error points to the new result type and a note points to the original declaration in `first.ava`.

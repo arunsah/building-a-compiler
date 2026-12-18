@@ -1,0 +1,1 @@
+pub unsafe extern "c" fn multiply(value: u32, scale: u32) -> u32

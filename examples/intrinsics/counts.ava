@@ -1,4 +1,4 @@
-intrinsic "bits.pop_count" fn count(value: u32) -> u32
+builtin "bits.pop_count" fn count(value: u32) -> u32
 
 fn main() -> i32 {
     // Compare show eval-ir and show ir. Only the second call survives.

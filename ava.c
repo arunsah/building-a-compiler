@@ -907,6 +907,17 @@ typedef enum {
     INTRINSIC_LINUX_SYSCALL
 } IntrinsicKind;
 
+typedef enum {
+    IMPL_SOURCE,
+    IMPL_INTRINSIC,
+    IMPL_EXTERNAL
+} ImplementationKind;
+
+typedef enum {
+    ABI_AVA,
+    ABI_C
+} FunctionAbi;
+
 enum {
     LINUX_X64_MAX_WORDS = 6,
     LINUX_X64_WORD_BITS = 64
@@ -917,7 +928,9 @@ typedef struct {
     size_t module_id;
     bool is_public;
     bool is_unsafe;
-    bool is_intrinsic;
+    ImplementationKind implementation;
+    FunctionAbi abi;
+    Token abi_name;
     IntrinsicKind intrinsic_kind;
     Token intrinsic_name;
     Token ellipsis;
@@ -2360,9 +2373,28 @@ static bool parse_function(Parser *parser, Function *function) {
         first = parser->current;
     }
 
-    function->is_intrinsic = first.kind == TOKEN_IDENTIFIER &&
-                             spelling_equals(source, &first, "intrinsic");
-    if (function->is_intrinsic) {
+    if (first.kind == TOKEN_IDENTIFIER && spelling_equals(source, &first, "extern")) {
+        if (!function->is_unsafe) {
+            fprintf(stderr, "%s:%zu:%zu: expected 'unsafe' before 'extern'\n",
+                    source->path, first.line, first.column);
+            return false;
+        }
+        if (!advance_token(parser) ||
+            !take_token(parser, TOKEN_STRING, "expected a quoted ABI name",
+                        &function->abi_name)) return false;
+
+        Token abi = function->abi_name;
+        if (!spelling_equals(source, &abi, "\"c\"")) {
+            fprintf(stderr, "%s:%zu:%zu: unsupported ABI, expected \"c\"\n",
+                    source->path, abi.line, abi.column);
+            return false;
+        }
+        function->implementation = IMPL_EXTERNAL;
+        function->abi = ABI_C;
+    } else if (first.kind == TOKEN_IDENTIFIER &&
+               (spelling_equals(source, &first, "builtin") ||
+                spelling_equals(source, &first, "intrinsic"))) {
+        function->implementation = IMPL_INTRINSIC;
         if (!advance_token(parser) ||
             !take_token(parser, TOKEN_STRING, "expected a quoted intrinsic name",
                         &function->intrinsic_name)) return false;
@@ -2382,17 +2414,20 @@ static bool parse_function(Parser *parser, Function *function) {
         !take_token(parser, TOKEN_IDENTIFIER, "expected a return type", &function->return_type) ||
         !parse_context_parameters(parser, function)) return false;
 
-    if (!function->is_intrinsic) return parse_block(parser, &function->body);
+    if (function->implementation == IMPL_SOURCE)
+        return parse_block(parser, &function->body);
+
+    const char *kind = function->implementation == IMPL_EXTERNAL ? "external" : "intrinsic";
 
     Token next = parser->current;
     if (next.kind == TOKEN_LEFT_BRACE) {
-        fprintf(stderr, "%s:%zu:%zu: an intrinsic cannot have a body\n",
-                source->path, next.line, next.column);
+        fprintf(stderr, "%s:%zu:%zu: an %s declaration cannot have a body\n",
+                source->path, next.line, next.column, kind);
         return false;
     }
     if (next.kind != TOKEN_EOF && !parser->line_break_before) {
-        fprintf(stderr, "%s:%zu:%zu: expected a newline after intrinsic declaration\n",
-                source->path, next.line, next.column);
+        fprintf(stderr, "%s:%zu:%zu: expected a newline after %s declaration\n",
+                source->path, next.line, next.column, kind);
         return false;
     }
     return true;
@@ -4277,7 +4312,7 @@ static bool duplicate_name(const Source *source, const char *kind,
     return false;
 }
 
-static bool intrinsic_error(const Source *source, Token at, const char *message) {
+static bool declaration_error(const Source *source, Token at, const char *message) {
     fprintf(stderr, "%s:%zu:%zu: error: %s\n",
             source->path, at.line, at.column, message);
     return false;
@@ -4301,42 +4336,42 @@ static bool check_intrinsic(const Source *source, Function *function, const Targ
     }
 
     if (function->intrinsic_kind == INTRINSIC_NONE)
-        return intrinsic_error(source, name, "unknown intrinsic");
+        return declaration_error(source, name, "unknown intrinsic");
     if (spelling_equals(source, &function->name, "main"))
-        return intrinsic_error(source, function->name, "main cannot be an intrinsic");
+        return declaration_error(source, function->name, "main cannot be an intrinsic");
     if (function->ordinary_parameter_count != function->parameter_count)
-        return intrinsic_error(source, name, "an intrinsic cannot have contextual parameters");
+        return declaration_error(source, name, "an intrinsic cannot have contextual parameters");
     bool syscall = function->intrinsic_kind == INTRINSIC_LINUX_SYSCALL;
     if (function->parameter_count != 1) {
         const char *message = syscall ? "linux.syscall requires one fixed parameter"
                                       : "bits.pop_count requires one parameter";
-        return intrinsic_error(source, name, message);
+        return declaration_error(source, name, message);
     }
 
     const Parameter *p = &function->parameters[0];
     if (p->is_mutable)
-        return intrinsic_error(source, p->name, "an intrinsic parameter cannot be var");
+        return declaration_error(source, p->name, "an intrinsic parameter cannot be var");
     if (p->has_default)
-        return intrinsic_error(source, p->name, "an intrinsic parameter cannot have a default");
+        return declaration_error(source, p->name, "an intrinsic parameter cannot have a default");
 
     if (syscall) {
         if (!string_equals(target->os, "linux") || !string_equals(target->arch, "x86_64"))
-            return intrinsic_error(source, name, "linux.syscall requires Linux x86-64");
+            return declaration_error(source, name, "linux.syscall requires Linux x86-64");
         if (!function->is_unsafe)
-            return intrinsic_error(source, function->name, "linux.syscall must be unsafe");
+            return declaration_error(source, function->name, "linux.syscall must be unsafe");
         if (function->ellipsis.kind != TOKEN_ELLIPSIS)
-            return intrinsic_error(source, name, "linux.syscall requires a trailing '...'");
+            return declaration_error(source, name, "linux.syscall requires a trailing '...'");
         if (p->type_kind != TYPE_USIZE)
-            return intrinsic_error(source, p->type, "linux.syscall requires a usize number");
+            return declaration_error(source, p->type, "linux.syscall requires a usize number");
         if (function->result_kind != TYPE_I64)
-            return intrinsic_error(source, function->return_type, "linux.syscall must return i64");
+            return declaration_error(source, function->return_type, "linux.syscall must return i64");
         return true;
     }
 
     if (p->type_kind < TYPE_I8 || p->type_kind > TYPE_USIZE)
-        return intrinsic_error(source, p->type, "bits.pop_count requires an integer");
+        return declaration_error(source, p->type, "bits.pop_count requires an integer");
     if (function->result_kind != p->type_kind)
-        return intrinsic_error(source, function->return_type,
+        return declaration_error(source, function->return_type,
                                "bits.pop_count must return its parameter type");
     return true;
 }
@@ -4371,6 +4406,45 @@ static bool check_signature(const Source *source, Function *function) {
     return resolve_type(source, function->return_type, &function->result_kind);
 }
 
+static bool is_c_scalar(TypeKind type) {
+    switch (type) {
+    case TYPE_I8:  case TYPE_I16: case TYPE_I32: case TYPE_I64:
+    case TYPE_U8:  case TYPE_U16: case TYPE_U32: case TYPE_U64:
+    case TYPE_USIZE: case TYPE_BOOL:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool check_external(const Source *source, const Function *fn, const Target *target) {
+    if (fn->abi != ABI_C || !string_equals(target->os, "linux") ||
+        !string_equals(target->arch, "x86_64"))
+        return declaration_error(source, fn->abi_name, "only the Linux x86-64 C ABI is supported");
+
+    if (fn->ellipsis.kind == TOKEN_ELLIPSIS)
+        return declaration_error(source, fn->ellipsis, "variadic C functions are not supported yet");
+
+    if (fn->ordinary_parameter_count < fn->parameter_count) {
+        const Parameter *first = &fn->parameters[fn->ordinary_parameter_count];
+        return declaration_error(source, first->name, "a C function cannot have contextual parameters");
+    }
+
+    for (size_t i = 0; i < fn->parameter_count; i++) {
+        const Parameter *p = &fn->parameters[i];
+        if (p->is_mutable)
+            return declaration_error(source, p->name, "a C parameter cannot be var");
+        if (p->has_default)
+            return declaration_error(source, p->name, "a C parameter cannot have a default");
+        if (!is_c_scalar(p->type_kind))
+            return declaration_error(source, p->type, "unsupported C parameter type");
+    }
+
+    if (!is_c_scalar(fn->result_kind))
+        return declaration_error(source, fn->return_type, "unsupported C result type");
+    return true;
+}
+
 // Module zero is the file supplied on the command line.
 static bool collect_signatures(Compilation *compilation) {
     const Sources *sources = &compilation->sources;
@@ -4394,11 +4468,15 @@ static bool collect_signatures(Compilation *compilation) {
         }
 
         if (!check_signature(source, function)) return false;
-        if (function->is_intrinsic && !check_intrinsic(source, function, compilation->target))
+        if (function->implementation == IMPL_EXTERNAL &&
+            !check_external(source, function, compilation->target))
+            return false;
+        if (function->implementation == IMPL_INTRINSIC &&
+            !check_intrinsic(source, function, compilation->target))
             return false;
         if (function->ellipsis.kind == TOKEN_ELLIPSIS &&
             function->intrinsic_kind != INTRINSIC_LINUX_SYSCALL) {
-            return intrinsic_error(source, function->ellipsis, "only linux.syscall accepts '...'");
+            return declaration_error(source, function->ellipsis, "only linux.syscall accepts '...'");
         }
 
         if (function->module_id == 0 && spelling_equals(source, &name, "main")) {
@@ -4465,6 +4543,61 @@ static void name_error(const Sources *sources, Token at, const char *message, To
     fputs(" '", stderr);
     fwrite(sources->items[name.source_id].bytes + name.start, 1, name.length, stderr);
     fputs("'\n", stderr);
+}
+
+static bool is_external_c(const Function *fn) {
+    return fn->implementation == IMPL_EXTERNAL && fn->abi == ABI_C;
+}
+
+static bool compatible_c_signatures(const Sources *sources,
+                                    const Function *first, const Function *next) {
+    if (first->parameter_count != next->parameter_count) {
+        name_error(sources, next->name, "error: conflicting parameter count for C symbol", next->name);
+        name_location(sources, first->name, "note: previous declaration is here\n");
+        return false;
+    }
+
+    for (size_t i = 0; i < first->parameter_count; i++) {
+        const Parameter *a = &first->parameters[i];
+        const Parameter *b = &next->parameters[i];
+        if (a->type_kind != b->type_kind) {
+            name_error(sources, b->type, "error: conflicting parameter type for C symbol", next->name);
+            name_error(sources, a->type, "note: previous declaration uses", a->type);
+            return false;
+        }
+    }
+
+    if (first->result_kind != next->result_kind) {
+        name_error(sources, next->return_type, "error: conflicting result type for C symbol", next->name);
+        name_error(sources, first->return_type, "note: previous declaration uses", first->return_type);
+        return false;
+    }
+    return true;
+}
+
+static bool check_c_symbols(const Compilation *compilation) {
+    const Program *program = &compilation->program;
+    const Sources *sources = &compilation->sources;
+
+    for (size_t i = 0; i < program->count; i++) {
+        const Function *fn = &program->functions[i];
+        if (!is_external_c(fn)) continue;
+
+        const Source *file = &sources->items[fn->name.source_id];
+        if (spelling_equals(file, &fn->name, "_start"))
+            return declaration_error(file, fn->name, "'_start' is reserved for program startup");
+
+        for (size_t j = 0; j < i; j++) {
+            const Function *first = &program->functions[j];
+            if (!is_external_c(first)) continue;
+            if (!same_spelling(sources, first->name, fn->name)) continue;
+            if (!compatible_c_signatures(sources, first, fn)) return false;
+
+            // All earlier declarations already agree with the first one.
+            break;
+        }
+    }
+    return true;
 }
 
 static bool add_module_name(const Sources *sources, Module *module, ModuleName entry) {
@@ -4791,7 +4924,14 @@ static void print_scope_calls(const Compilation *compilation, const Function *ca
         const Source *file = &compilation->sources.items[at.source_id];
         printf("module %zu  %zu:%zu  ", caller->module_id, at.line, at.column);
         print_spelling(file, at);
-        printf(" -> function %zu\n", call->function_index);
+        printf(" -> function %zu", call->function_index);
+        const Function *callee = &compilation->program.functions[call->function_index];
+        if (is_external_c(callee)) {
+            fputs(" (C symbol ", stdout);
+            print_spelling(&compilation->sources.items[callee->name.source_id], callee->name);
+            putchar(')');
+        }
+        putchar('\n');
     }
 }
 
@@ -4849,8 +4989,12 @@ static void print_signatures(const Compilation *compilation) {
         }
         if (function->is_public) fputs("pub ", stdout);
         if (function->is_unsafe) fputs("unsafe ", stdout);
-        if (function->is_intrinsic) {
-            fputs("intrinsic ", stdout);
+        if (function->implementation == IMPL_EXTERNAL) {
+            fputs("extern ", stdout);
+            print_spelling(source, function->abi_name);
+            putchar(' ');
+        } else if (function->implementation == IMPL_INTRINSIC) {
+            fputs("builtin ", stdout);
             print_spelling(source, function->intrinsic_name);
             putchar(' ');
         }
@@ -5231,8 +5375,12 @@ static void print_function(const Source *source, const Function *function,
         print_named_token(source, 1, "variadic tail", function->ellipsis);
     }
     print_named_token(source, 1, "return type", function->return_type);
-    if (function->is_intrinsic) {
-        print_named_token(source, 1, "intrinsic", function->intrinsic_name);
+    if (function->implementation == IMPL_EXTERNAL) {
+        print_named_token(source, 1, "extern", function->abi_name);
+        return;
+    }
+    if (function->implementation == IMPL_INTRINSIC) {
+        print_named_token(source, 1, "builtin", function->intrinsic_name);
         return;
     }
     print_indent(1);
@@ -7110,7 +7258,7 @@ static bool emit_pop_count64(Lowering *lowering, size_t bits, size_t *result) {
 static bool lower_intrinsic(Lowering *lowering) {
     const Function *fn = lowering->function;
     if (fn->intrinsic_kind != INTRINSIC_POP_COUNT)
-        return intrinsic_error(lowering->source, fn->intrinsic_name,
+        return declaration_error(lowering->source, fn->intrinsic_name,
                                "unsupported intrinsic");
 
     TypeKind type = fn->parameters[0].type_kind;
@@ -7145,7 +7293,10 @@ static bool lower_function(const Source *source, const Function *function,
         .source = source, .function = function, .program = program,
         .purpose = purpose, .constants = constants
     };
-    if (function->is_intrinsic) return lower_intrinsic(&lowering);
+    // Temporary until evaluation IR can represent a declaration without a body.
+    if (function->implementation == IMPL_EXTERNAL)
+        return declaration_error(source, function->name, "external declarations are not yet supported in IR");
+    if (function->implementation == IMPL_INTRINSIC) return lower_intrinsic(&lowering);
 
     size_t count = function->bindings.count;
     if (count > 0) {
@@ -10928,6 +11079,7 @@ static int process_program(Compilation *compilation, ParsedAction action,
         }
     } else {
         if (!collect_signatures(compilation)) return 1;
+        if (!check_c_symbols(compilation)) return 1;
         if (action == SHOW_SIGNATURES) {
             print_signatures(compilation);
             return 0;
@@ -10940,7 +11092,7 @@ static int process_program(Compilation *compilation, ParsedAction action,
         if (!check_module_constants(compilation)) return 1;
         for (size_t i = 0; i < program->count; i++) {
             Function *function = &program->functions[i];
-            if (function->is_intrinsic) continue;
+            if (function->implementation != IMPL_SOURCE) continue;
             if (!check_function_body(compilation, function)) return 1;
         }
         if (action == SHOW_CALLS) {

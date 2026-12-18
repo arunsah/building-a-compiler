@@ -1,2 +1,2 @@
 // The operation has a compiler identity and a public Ava name.
-pub intrinsic "bits.pop_count" fn count(value: u8) -> u8
+pub builtin "bits.pop_count" fn count(value: u8) -> u8

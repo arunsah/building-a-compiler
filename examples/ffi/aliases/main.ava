@@ -1,0 +1,11 @@
+import "./first.ava" {multiply as scale_by}
+import "./second.ava" {multiply as product}
+
+fn main() -> i32 {
+    // Both declarations refer to the same unsigned C multiplication.
+    unsafe {
+        let a = scale_by(scale = 3, value = 7)
+        let b = product(y = 7, x = 3)
+        (a + b) as i32
+    }
+}

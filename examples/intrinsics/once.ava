@@ -1,4 +1,4 @@
-intrinsic "bits.pop_count" fn count(value: u8) -> u8
+builtin "bits.pop_count" fn count(value: u8) -> u8
 
 fn main() -> i32 {
     var calls = 0

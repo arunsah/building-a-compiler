@@ -1,0 +1,12 @@
+import "./first.ava" {multiply as raw_multiply}
+
+fn scaled(value: u32, scale: u32 = 2) -> u32 {
+    // The C implementation accepts all u32 pairs and wraps on overflow.
+    unsafe {
+        raw_multiply(value, scale)
+    }
+}
+
+fn main() -> i32 {
+    scaled(21) as i32
+}

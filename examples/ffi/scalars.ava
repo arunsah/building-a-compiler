@@ -1,0 +1,14 @@
+// C's answer(void) takes no arguments. The result of odd is a C _Bool.
+unsafe extern "c" fn answer() -> i32
+unsafe extern "c" fn odd(value: u32) -> bool
+
+fn main() -> i32 {
+    // Both functions in arithmetic.c accept every input in their signatures.
+    unsafe {
+        if odd(256) {
+            0
+        } else {
+            answer()
+        }
+    }
+}

@@ -1,0 +1,9 @@
+builtin "bits.pop_count" fn count(value: u8) -> u8
+
+fn builtin(value: u8) -> u8 {
+    value + 40
+}
+
+fn main() -> i32 {
+    builtin(count(5u8)) as i32
+}

@@ -1,4 +1,4 @@
-intrinsic "bits.pop_count" fn count(value: u8) -> u8
+builtin "bits.pop_count" fn count(value: u8) -> u8
 
 fn hamming_distance(a: u8, b: u8) -> u8 {
     return count(a ^ b)
