@@ -481,19 +481,31 @@ llvm-readelf -lW reference via-assembly | grep GNU_STACK
 
 Both lines should show `RW`. The assembler learns that the stack needs no execute permission from the `.note.GNU-stack` directive in `main.s`. Ava writes that section directly into `main.o`. Keep `main.o`, `arithmetic.o` and `reference` for Lesson 19.
 
-## Linking several object files
+## Linking several object files · Lesson 19
 
-Use the two objects and the LLD executable from Lesson 18. Ava now links multiple objects into a static Linux x86-64 executable. Choose fresh output names because Ava refuses to overwrite an existing file.
+Ava now links multiple objects into a static Linux x86-64 executable. Choose fresh output names because Ava refuses to overwrite an existing file.
+
+If you kept `main.o`, `arithmetic.o` and `reference` from Lesson 18, skip this first block. Otherwise start in the repository root with the one-call [main.ava](ffi/main.ava) and the short [arithmetic.c](linking/arithmetic.c).
+
+```sh
+./ava emit obj examples/ffi/main.ava main.o
+clang --target=x86_64-linux-gnu -O2 -ffreestanding -c examples/linking/arithmetic.c -o arithmetic.o
+ld.lld -m elf_x86_64 --fatal-warnings -e _start main.o arithmetic.o -o reference
+```
+
+Give Ava the same two inputs.
 
 ```sh
 ./ava link main.o arithmetic.o app
 llvm-objdump -d -M intel reference app
 ```
 
-Compare the destinations of the two calls to `add_external`. The linkers can choose different addresses. On Linux x86-64 both programs should return `42`.
+Find the call to `add_external` in each executable. The linkers can choose different addresses. On Linux x86-64 both programs should return `42`.
 
 ```sh
 chmod +x app
+./reference
+echo $?
 ./app
 echo $?
 ```
@@ -516,7 +528,7 @@ llvm-readelf -Ws chain
 llvm-objdump -d -M intel chain
 ```
 
-Both orders should return `42` on Linux x86-64. In `chain`, look for two local symbols named `local` at different addresses. Follow the symbol index of each call through its own file's symbol table. Removing the division by one in the copy of `main.ava` changes the index of `add_external`. The two calls still refer to the same function.
+Both orders should return `42` on Linux x86-64. In `chain`, look for two local symbols named `local` at different addresses. Follow the symbol index of each call through its own file's symbol table. Try removing the division by one in a separate copy of `main.ava`. It changes the index of `add_external`. The two calls still refer to the same function. Keep the original `main.ava` and `main.o` for the remaining examples.
 
 ### What counts as a definition?
 
@@ -717,6 +729,20 @@ llvm-readelf -x .got via-slot twice0 twice2
 
 Look for two memory operands at `-O0` and one load into `r14` at `-O2`. Both versions need just one slot for `adjust`. Omitting `adjust.o` from the `via-slot` link should produce an undefined symbol error naming `indirect.o`.
 
+### Can two objects share one slot?
+
+In Appendix V, [second-ref.s](linking/second-ref.s) adds another reference to `adjust`. Stay in `symbols` and compare the symbol indices in the two relocation records.
+
+```sh
+clang --target=x86_64-linux-gnu -c ../examples/linking/second-ref.s -o second-ref.o
+llvm-readelf -rW indirect.o second-ref.o
+../ava link main.o indirect.o second-ref.o adjust.o shared-slot
+llvm-readelf -x .got shared-slot
+llvm-readelf -sW shared-slot | grep ' adjust$'
+```
+
+Both references resolve to the same definition. Expect exactly eight bytes in `.got`. Read them in little-endian order and compare the address with the value of `adjust`. A program with two identical slots would also return 42, so the exit status alone cannot tell us whether the linker shared the slot.
+
 ### Can we skip the intermediate Ava object?
 
 Give `build` the Ava source first, any additional objects in order and the output path last. Keep the same spelling of the source path used to generate `main.o` so the embedded diagnostics match.
@@ -733,7 +759,7 @@ Expect `cmp` to print nothing and `echo` to print 0. Repeating the build with th
 In [counter.ava](linking/counter.ava), the first call discards its result. The second call sees the increment in [data.c](linking/data.c). On Linux x86-64 every program below should return 42, including both runs of `counter`.
 
 ```sh
-for name in pic-table pic-mixed via-slot twice0 twice2 built counter counter; do
+for name in pic-table pic-mixed via-slot twice0 twice2 shared-slot built counter counter; do
     chmod +x "$name"
     "./$name"
     echo "$name returned $?"
