@@ -421,7 +421,7 @@ Why does the call table have a different addend from the one in Section 17? The 
 
 ### Replacing the C implementation
 
-Compile [main.ava](ffi/main.ava) once. In the byte listing, look for the unresolved call to `add_external`. A flat binary cannot carry that relocation, so use `emit obj`. Ava supplies `_start`. Its single-object linker cannot yet combine these files.
+Compile [main.ava](ffi/main.ava) once. In the byte listing, look for the unresolved call to `add_external`. A flat binary cannot carry that relocation, so use `emit obj`. Ava supplies `_start`. The Lesson 18 linker accepts only one input.
 
 For the small object we carry into Lesson 19, save just the header and the first function from [arithmetic.c](ffi/arithmetic.c) as `arithmetic.c` in the repository root. Leave the longer file in `examples/ffi` intact. It supplies the other examples as well.
 
@@ -480,3 +480,59 @@ llvm-readelf -lW reference via-assembly | grep GNU_STACK
 ```
 
 Both lines should show `RW`. The assembler learns that the stack needs no execute permission from the `.note.GNU-stack` directive in `main.s`. Ava writes that section directly into `main.o`. Keep `main.o`, `arithmetic.o` and `reference` for Lesson 19.
+
+## Linking several object files
+
+At the first Lesson 19 checkpoint, try `./ava link main.o arithmetic.o app` with the pair from Lesson 18. Ava can now read both inputs and resolve their symbols. It deliberately stops with status 1 and leaves no executable.
+
+```text
+symbols resolved, multi-object layout is not implemented yet
+```
+
+### Which file defines the function?
+
+Use a fresh directory to keep the original pair intact. [main.ava](linking/main.ava) calls `add_external` twice. In [helper.c](linking/helper.c) a private function called `local` adds one to the sum. In [adjust.c](linking/adjust.c) a different `local` subtracts one. Keep the calls visible by disabling tail-call optimisation.
+
+```sh
+mkdir symbols
+cd symbols
+cp ../examples/linking/main.ava .
+../ava emit obj main.ava main.o
+clang --target=x86_64-linux-gnu -ffreestanding -O2 -fno-optimize-sibling-calls -c ../examples/linking/helper.c -o helper.o
+clang --target=x86_64-linux-gnu -ffreestanding -O2 -fno-optimize-sibling-calls -c ../examples/linking/adjust.c -o adjust.o
+llvm-readelf -rs main.o helper.o adjust.o
+../ava link main.o helper.o adjust.o app
+../ava link adjust.o helper.o main.o app
+```
+
+Both orders should reach the same stopping point. Follow the symbol index of each call through its own file's symbol table. Removing the division by one in the copy of `main.ava` changes the index of `add_external`. The two calls still refer to the same function.
+
+### What counts as a definition?
+
+[private.c](linking/private.c) keeps a local definition of `adjust` in the object. [unused.s](linking/unused.s) declares a global name without referring to it in a relocation.
+
+```sh
+clang --target=x86_64-linux-gnu -ffreestanding -O2 -c ../examples/linking/private.c -o private.o
+clang --target=x86_64-linux-gnu -c ../examples/linking/unused.s -o unused.o
+llvm-readelf -rs private.o unused.o
+cp adjust.o another.o
+```
+
+Try these commands separately from the same directory.
+
+| Command | Expected result |
+|---|---|
+| `../ava link main.o helper.o private.o app` | The local `adjust` cannot satisfy the reference in `helper.o`. |
+| `../ava link main.o helper.o private.o another.o app` | The global `adjust` in `another.o` resolves the call. |
+| `../ava link main.o helper.o adjust.o another.o app` | Two global definitions of `adjust`. The diagnostic names both files. |
+| `../ava link main.o helper.o adjust.o unused.o app` | Symbols resolve because no relocation needs `never_called`. |
+| `../ava link helper.o adjust.o app` | Missing `_start`. |
+
+For an independent check, link the three original objects with LLD. Run the resulting executable on Linux x86-64. The exit status should be `42`.
+
+```sh
+ld.lld -m elf_x86_64 --fatal-warnings -e _start main.o helper.o adjust.o -o reference
+./reference
+echo $?
+cd ..
+```

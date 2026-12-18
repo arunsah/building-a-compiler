@@ -1,0 +1,9 @@
+unsafe extern "c" fn add_external(left: u32, right: u32) -> u32
+
+fn main() -> i32 {
+    unsafe {
+        let a = add_external(19, 2)
+        let b = add_external(a, 21)
+        (b / 1) as i32 // Division keeps the diagnostic data in the object.
+    }
+}
