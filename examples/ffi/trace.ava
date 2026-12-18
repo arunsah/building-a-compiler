@@ -1,0 +1,11 @@
+unsafe extern "c" fn clobber() -> i32
+
+fn divide(value: i32) -> i32 {
+    42 / value
+}
+
+fn main() -> i32 {
+    let other = unsafe { clobber() }
+    // Change 22 to 23 to trigger the fault after clobber has returned.
+    divide(other - 22)
+}

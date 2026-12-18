@@ -1,0 +1,17 @@
+unsafe extern "c" fn minus_two() -> i8
+unsafe extern "c" fn high_byte() -> u8
+unsafe extern "c" fn flag() -> i32
+unsafe extern "c" fn odd(value: u32) -> bool
+
+fn main() -> i32 {
+    // Check the complete values here. Both -2 and 254 give exit status 254.
+    unsafe {
+        if (minus_two() as i32) != -2 { return 1 }
+        if (high_byte() as i32) != 254 { return 2 }
+        // The integer flag and the Boolean result use different widths.
+        if flag() == 0 { return 3 }
+        if odd(256) { return 4 }
+        if not odd(257) { return 5 }
+    };
+    42
+}

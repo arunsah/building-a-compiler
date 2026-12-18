@@ -1,0 +1,8 @@
+unsafe extern "c" fn clobber() -> i32
+
+fn main() -> i32 {
+    // The slot for saved must survive the call even though rcx changes.
+    let saved = 19
+    let other = unsafe { clobber() }
+    saved + other
+}

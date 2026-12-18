@@ -1,0 +1,8 @@
+unsafe extern "c" fn clobber() -> i32
+
+fn main() -> i32 {
+    // Each call returns 23. The second call overwrites the return register.
+    let a = unsafe { clobber() }
+    let b = unsafe { clobber() }
+    a + b
+}

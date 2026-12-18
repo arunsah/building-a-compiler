@@ -1,0 +1,12 @@
+unsafe extern "c" fn calculate(
+    a: i32, b: i32, c: i32, d: i32,
+    e: i32, f: i32, g: i32, h: i32,
+) -> i32
+
+fn main() -> i32 {
+    // Evaluate h before g. The caller places g at [rsp] and h at [rsp + 8].
+    // These small inputs keep the C calculation within the range of int32_t.
+    unsafe {
+        calculate(1, 2, 3, 4, 5, 6, h = 8, g = 7)
+    }
+}

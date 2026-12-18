@@ -342,7 +342,7 @@ Compare [choose.ava](ffi/choose.ava) and [skip.ava](ffi/skip.ava). Both call `ch
 
 Both runs print `42`. In the first listing only `main` remains. In the second, look inside `choose` for `call.c.u32`. The interpreter skips that branch, but the generated program still needs a definition of `add_external`.
 
-At the end of Section 9, `ava run` reports `external call requires native execution` if it reaches a C call. Machine code generation stops if any C call remains in the runtime IR. You can already build [early.ava](ffi/early.ava) and [choose.ava](ffi/choose.ava) without a C object file.
+`ava run` reports `external call requires native execution` if it reaches a C call. You can build [early.ava](ffi/early.ava) and [choose.ava](ffi/choose.ava) without a C object file because no external calls remain in their runtime IR.
 
 | Try this file | What to look for |
 |---|---|
@@ -363,3 +363,41 @@ Look for `pop_count.u8` and `call.c.u8` in the first listing. In the second, `%0
 ```text
 %4 = call.c.u32 @f0.combine(%3, %2, %1, %0)
 ```
+
+### Following a call into machine code
+
+At the end of Section 14, use `show mir` and `show asm` to inspect external calls. Ava's own encoder still stops at a surviving external call. The commands below use Clang and LLD to assemble and link the Linux x86-64 program.
+
+```sh
+./ava show mir examples/ffi/eight.ava
+./ava show asm examples/ffi/eight.ava > caller.s
+clang --target=x86_64-linux-gnu -c caller.s -o caller.o
+clang --target=x86_64-linux-gnu -ffreestanding -O2 -c examples/ffi/eight.c -o eight.o
+ld.lld -e _start caller.o eight.o -o eight
+```
+
+In `caller.s`, look for the last two argument transfers before the call. Ava evaluates `h` first and stores it at `[rbp - 56]`. The C function expects `g` in the first outgoing slot.
+
+```asm
+mov rax, QWORD PTR [rbp - 64]
+mov QWORD PTR [rsp], rax
+mov rax, QWORD PTR [rbp - 56]
+mov QWORD PTR [rsp + 8], rax
+call calculate@PLT
+```
+
+On Linux x86-64, run `./eight` followed by `echo $?`. The expected status is `78`. Swapping the two values would give `87`.
+
+For each program below, repeat the commands with the indicated source and helper. For [clobber.s](ffi/clobber.s), use `clang --target=x86_64-linux-gnu -c examples/ffi/clobber.s -o clobber.o` and link `caller.o` with `clobber.o`.
+
+| Ava source | Helper | What to inspect | Exit status |
+|---|---|---|---:|
+| [combine.ava](ffi/combine.ava) | [arithmetic.c](ffi/arithmetic.c) | The fourth integer travels in `rcx`. | 30 |
+| [eight.ava](ffi/eight.ava) | [eight.c](ffi/eight.c) | Two arguments travel on the stack. | 78 |
+| [scalars.ava](ffi/scalars.ava) | [arithmetic.c](ffi/arithmetic.c) | `movzx eax, al` reads the Boolean returned by `odd(256)`. | 42 |
+| [width.ava](ffi/width.ava) | [arithmetic.c](ffi/arithmetic.c) | The same byte means −2 as `i8` and 254 as `u8`. An integer flag of 256 is nonzero. | 42 |
+| [live.ava](ffi/live.ava) | [clobber.s](ffi/clobber.s) | The value 19 survives a call that changes every caller-saved integer register. | 42 |
+| [two.ava](ffi/two.ava) | [clobber.s](ffi/clobber.s) | The first result survives the second call in `[rbp - 8]`. | 46 |
+| [trace.ava](ffi/trace.ava) | [clobber.s](ffi/clobber.s) | Both calls have return-address records. Only `divide` is still active when the division occurs. | 42 |
+
+In a copy of `trace.ava`, change `other - 22` to `other - 23` and rebuild. The resulting division by zero should produce a caller note for `divide`. The earlier call to `clobber` has already returned.
