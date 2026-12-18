@@ -1,0 +1,15 @@
+unsafe extern "c" fn subtract(left: u32, right: u32) -> u32
+
+fn twice(n: u32) -> u32 {
+    n + n
+}
+
+fn main() -> i32 {
+    unsafe {
+        // Evaluate 8 before 50, then pass 50 as left and 8 as right.
+        subtract(
+            right = twice(4),
+            left = twice(25),
+        ) as i32
+    }
+}

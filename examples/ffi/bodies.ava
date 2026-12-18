@@ -1,0 +1,13 @@
+unsafe extern "c" fn add_external(left: u32, right: u32) -> u32
+
+fn twice(value: u32) -> u32 {
+    value + value
+}
+
+fn main() -> i32 {
+    // Only main needs a runtime body. The compiler evaluates twice(10) here.
+    const left = twice(10)
+    unsafe {
+        add_external(left, 22) as i32
+    }
+}

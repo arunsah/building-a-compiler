@@ -292,7 +292,9 @@ printf 'PID %s, expected %s, observed %s\n' "$child" "$((child % 256))" "$child_
 
 Adding 256 to a PID would pass this last test. Lesson 17 shows how to compare the complete PID inside Ava.
 
-## Calling C functions · Lesson 18, Sections 2–5
+## Calling C functions · Lesson 18
+
+### Declarations and aliases
 
 [providers.ava](intrinsics/providers.ava) uses `builtin` twice in different roles. The compiler supplies the operation named `"bits.pop_count"`. An ordinary Ava function called `builtin` adds 40. The earlier spelling `intrinsic` still works.
 
@@ -303,7 +305,7 @@ Adding 256 to a PID would pass this last test. Lesson 17 shows how to compare th
 
 The first command prints `42`. In the second listing, look for `pop_count.u8` followed by a call to the ordinary function.
 
-The external declarations below describe functions in [arithmetic.c](ffi/arithmetic.c). At this checkpoint, use `show signatures`, `show names` and `show calls` to inspect them. Commands that prepare IR, including `check` and `run`, stop with `external declarations are not yet supported in IR`.
+The external declarations below describe functions in [arithmetic.c](ffi/arithmetic.c). You can check each program before compiling the C file. The declarations give Ava enough information to check the arguments and result.
 
 | Try this file | What to look for |
 |---|---|
@@ -326,3 +328,38 @@ module 0  8:17  product -> function 2 (C symbol multiply)
 ```
 
 Try changing the result type in a copy of the `aliases` directory. Change only `second.ava` from `-> u32` to `-> i32` and run `show signatures` on the copied `main.ava`. The error points to the new result type and a note points to the original declaration in `first.ava`.
+
+### Which calls survive?
+
+Compare [choose.ava](ffi/choose.ava) and [skip.ava](ffi/skip.ava). Both call `choose(false)`. Only the first requires the compiler to calculate the answer.
+
+```sh
+./ava run examples/ffi/choose.ava
+./ava run examples/ffi/skip.ava
+./ava show ir examples/ffi/choose.ava
+./ava show ir examples/ffi/skip.ava
+```
+
+Both runs print `42`. In the first listing only `main` remains. In the second, look inside `choose` for `call.c.u32`. The interpreter skips that branch, but the generated program still needs a definition of `add_external`.
+
+At the end of Section 9, `ava run` reports `external call requires native execution` if it reaches a C call. Machine code generation stops if any C call remains in the runtime IR. You can already build [early.ava](ffi/early.ava) and [choose.ava](ffi/choose.ava) without a C object file.
+
+| Try this file | What to look for |
+|---|---|
+| [bodies.ava](ffi/bodies.ava) | Compare `show eval-ir` with `show ir`. The compiler evaluates `twice(10)` and leaves the call to `add_external`. |
+| [order.ava](ffi/order.ava) | In `show ir`, the two calls to `twice` produce 8 and 50 in that order. The call to `subtract` passes 50 first. |
+| [early.ava](ffi/early.ava) | The first call to `twice` remains. Evaluating the next argument returns 42 from `main` before the subtraction. |
+| [discard.ava](ffi/discard.ava) | Discarding the result still leaves a call. Try `run` to see where the interpreter stops. |
+| [count.ava](ffi/count.ava) | Only the compiler builtin can become a POPCNT instruction. The C symbol named `pop_count` still requires a call. |
+| [combine.ava](ffi/combine.ava) | The arguments are written in reverse order. The C function weights them by position, so passing them in the wrong order changes the answer. |
+
+```sh
+./ava show target-ir examples/ffi/count.ava --cpu-features +popcnt
+./ava show ir examples/ffi/combine.ava
+```
+
+Look for `pop_count.u8` and `call.c.u8` in the first listing. In the second, `%0` holds 4 and `%3` holds 1. The call puts the values in parameter order, giving the C function everything it needs to calculate 1 + 4 + 9 + 16 = 30.
+
+```text
+%4 = call.c.u32 @f0.combine(%3, %2, %1, %0)
+```

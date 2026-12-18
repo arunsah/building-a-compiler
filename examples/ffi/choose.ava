@@ -1,0 +1,15 @@
+unsafe extern "c" fn add_external(left: u32, right: u32) -> u32
+
+fn choose(ask: bool) -> u32 {
+    if ask {
+        unsafe { add_external(19, 23) }
+    } else {
+        42u32
+    }
+}
+
+fn main() -> i32 {
+    // The compiler evaluates choose(false) and keeps only its result.
+    const answer = choose(false)
+    answer as i32
+}

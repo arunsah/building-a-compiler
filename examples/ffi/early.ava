@@ -1,0 +1,15 @@
+unsafe extern "c" fn subtract(left: u32, right: u32) -> u32
+
+fn twice(n: u32) -> u32 {
+    n + n
+}
+
+fn main() -> i32 {
+    unsafe {
+        // The second argument returns from main before we can call subtract.
+        subtract(
+            right = twice(4),
+            left = { return 42 },
+        ) as i32
+    }
+}

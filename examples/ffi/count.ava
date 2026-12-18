@@ -1,0 +1,9 @@
+unsafe extern "c" fn pop_count(value: u8) -> u8
+builtin "bits.pop_count" fn count(value: u8) -> u8
+
+fn main() -> i32 {
+    // Only the builtin is eligible for the POPCNT instruction.
+    let a = count(5u8)
+    let b = unsafe { pop_count(5u8) }
+    (a + b) as i32
+}

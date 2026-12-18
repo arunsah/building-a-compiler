@@ -1,0 +1,14 @@
+unsafe extern "c" fn add_external(left: u32, right: u32) -> u32
+
+fn choose(ask: bool) -> u32 {
+    if ask {
+        unsafe { add_external(19, 23) }
+    } else {
+        42u32
+    }
+}
+
+fn main() -> i32 {
+    // The interpreter skips the call, but the runtime IR still contains it.
+    choose(false) as i32
+}

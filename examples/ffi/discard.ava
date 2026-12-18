@@ -1,0 +1,6 @@
+unsafe extern "c" fn add_external(left: u32, right: u32) -> u32
+
+fn main() -> i32 {
+    // Ignoring the result still requires making the call.
+    unsafe { add_external(19, 23); 42 }
+}

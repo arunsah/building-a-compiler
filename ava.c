@@ -5309,6 +5309,8 @@ typedef struct {
     Value *constants; // Resolved bindings for the runtime body, if needed.
     // Borrow the signature while the checked syntax tree is alive.
     Token name;
+    ImplementationKind implementation;
+    FunctionAbi abi;
     IntrinsicKind intrinsic_kind;
     const Parameter *parameters;
     size_t parameter_count;
@@ -5321,6 +5323,30 @@ typedef struct {
     TypeKind *local_types;
     size_t local_count;
 } IrFunction;
+
+// Only local implementations can have a body in this IR program.
+typedef enum {
+    BODY_LOCAL,
+    BODY_AT_CALL,
+    BODY_EXTERNAL,
+    BODY_INVALID
+} BodyPlan;
+
+static BodyPlan body_plan(const IrFunction *fn) {
+    switch (fn->implementation) {
+    case IMPL_SOURCE:
+        if (fn->intrinsic_kind == INTRINSIC_NONE) return BODY_LOCAL;
+        break;
+    case IMPL_INTRINSIC:
+        if (fn->intrinsic_kind == INTRINSIC_POP_COUNT) return BODY_LOCAL;
+        if (fn->intrinsic_kind == INTRINSIC_LINUX_SYSCALL) return BODY_AT_CALL;
+        break;
+    case IMPL_EXTERNAL:
+        if (fn->intrinsic_kind == INTRINSIC_NONE) return BODY_EXTERNAL;
+        break;
+    }
+    return BODY_INVALID;
+}
 
 typedef struct IrProgram {
     const Sources *sources; // Borrowed for checking source locations.
@@ -5461,6 +5487,8 @@ static void print_ir(const Sources *sources, size_t index,
         fputs("const ", stdout);
         print_constant_name(sources, index, program->name);
     } else {
+        if (program->implementation == IMPL_EXTERNAL)
+            fputs(program->abi == ABI_C ? "extern \"c\" " : "extern \"ava\" ", stdout);
         fputs(program->default_parameter ? "default @" : "fn ", stdout);
         print_ir_name(sources, index, program->name);
     }
@@ -5474,7 +5502,12 @@ static void print_ir(const Sources *sources, size_t index,
         if (i != 0) fputs(", ", stdout);
         fputs(type_names[program->parameters[i].type_kind], stdout);
     }
-    printf(") -> %s {\n", type_names[program->result_kind]);
+    printf(") -> %s", type_names[program->result_kind]);
+    if (program->implementation == IMPL_EXTERNAL) {
+        putchar('\n');
+        return;
+    }
+    puts(" {");
     for (size_t i = 0; i < program->local_count; i++) {
         printf("    local.%zu: %s\n", i, type_names[program->local_types[i]]);
     }
@@ -5522,7 +5555,10 @@ static void print_ir(const Sources *sources, size_t index,
         case IR_CALL:
         case IR_DEFAULT: {
             const IrFunction *callee = &program->owner->functions[instruction.function_index];
-            const char *op = instruction.opcode == IR_CALL ? "call" : "default";
+            const char *op = "default";
+            if (instruction.opcode == IR_CALL) {
+                op = callee->abi == ABI_C ? "call.c" : "call";
+            }
             printf("    %%%zu = %s.%s @", instruction.result, op, type);
             print_ir_name(sources, instruction.function_index, callee->name);
             if (instruction.opcode == IR_DEFAULT) {
@@ -6468,6 +6504,14 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, Value *result)
             if (!request_calculation(sources, vm, &instruction)) return false;
             continue;
         case IR_CALL: {
+            const IrFunction *callee = &program->owner->functions[instruction.function_index];
+            if (callee->implementation == IMPL_EXTERNAL) {
+                if (!phase) return false;
+                Token at = instruction.token;
+                fprintf(stderr, "%s:%zu:%zu: %s error: external call requires native execution\n",
+                        source->path, at.line, at.column, phase);
+                return false;
+            }
             if (vm->count >= FRAME_LIMIT) {
                 if (!phase) return false;
                 Token at = instruction.token;
@@ -6475,7 +6519,6 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, Value *result)
                         source->path, at.line, at.column, phase, FRAME_LIMIT);
                 return false;
             }
-            const IrFunction *callee = &program->owner->functions[instruction.function_index];
             if (!push_frame(vm, callee, &instruction, NULL)) return false;
             continue;
         }
@@ -7293,9 +7336,6 @@ static bool lower_function(const Source *source, const Function *function,
         .source = source, .function = function, .program = program,
         .purpose = purpose, .constants = constants
     };
-    // Temporary until evaluation IR can represent a declaration without a body.
-    if (function->implementation == IMPL_EXTERNAL)
-        return declaration_error(source, function->name, "external declarations are not yet supported in IR");
     if (function->implementation == IMPL_INTRINSIC) return lower_intrinsic(&lowering);
 
     size_t count = function->bindings.count;
@@ -7380,7 +7420,7 @@ static bool evaluate_required(const Sources *sources, IrProgram *evaluation) {
     }
     for (size_t i = 0; ok && i < evaluation->function_count; i++) {
         IrFunction *function = &evaluation->functions[i];
-        if (function->intrinsic_kind == INTRINSIC_LINUX_SYSCALL) continue;
+        if (body_plan(function) != BODY_LOCAL) continue;
         for (size_t j = 0; ok && j < function->parameter_count; j++) {
             if (!function->parameters[j].has_default) continue;
             ok = evaluate_root(sources, &vm, &function->defaults[j]);
@@ -7399,7 +7439,7 @@ static bool resolve_requests(const Sources *sources, IrProgram *evaluation) {
     }
     for (size_t i = 0; i < evaluation->function_count; i++) {
         IrFunction *function = &evaluation->functions[i];
-        if (function->intrinsic_kind == INTRINSIC_LINUX_SYSCALL) continue;
+        if (body_plan(function) != BODY_LOCAL) continue;
         if (!materialise_requests(function, evaluation)) return false;
         for (size_t j = 0; j < function->parameter_count; j++) {
             if (!function->parameters[j].has_default) continue;
@@ -8118,6 +8158,12 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
             break;
 
         case IR_CALL:
+            // Until the backend can record an unresolved symbol, stop at the call.
+            if (ir->owner->functions[instruction.function_index].implementation == IMPL_EXTERNAL) {
+                Token at = instruction.token;
+                const Source *file = &machine->sources->items[at.source_id];
+                return declaration_error(file, at, "external calls are not yet supported in machine code");
+            }
             if (!emit_call(machine, &instruction)) return false;
             // The common result path below saves rax before the next call.
             break;
@@ -10765,10 +10811,17 @@ static bool prepare_signatures(const Program *program, IrProgram *ir) {
         IrFunction *target = &ir->functions[i];
         target->owner = ir;
         target->name = function->name;
+        target->implementation = function->implementation;
+        target->abi = function->abi;
         target->intrinsic_kind = function->intrinsic_kind;
         target->parameters = function->parameters;
         target->parameter_count = function->parameter_count;
         target->result_kind = function->result_kind;
+
+        if (body_plan(target) == BODY_INVALID) {
+            fprintf(stderr, "IR error: invalid implementation for function %zu\n", i);
+            return false;
+        }
     }
 
     return true;
@@ -10830,7 +10883,7 @@ static bool prepare_evaluation(const Sources *sources, const Program *program, I
     if (!prepare_module_constants(program, ir)) return false;
     for (size_t i = 0; i < ir->function_count; i++) {
         IrFunction *body = &ir->functions[i];
-        if (body->intrinsic_kind == INTRINSIC_LINUX_SYSCALL) continue;
+        if (body_plan(body) != BODY_LOCAL) continue;
 
         const Function *function = &program->functions[i];
         const Source *source = &sources->items[function->name.source_id];
@@ -10909,6 +10962,40 @@ static bool specialise_calls(const Compilation *compilation, IrFunction *body) {
     return verify_ir(body, IR_TARGET);
 }
 
+// A forward call may precede its callee. Check bodies after the queue drains.
+static bool verify_runtime_bodies(const IrProgram *ir) {
+    if (ir->main_index >= ir->function_count || !ir->functions[ir->main_index].count) {
+        fputs("IR error: missing runtime body for main\n", stderr);
+        return false;
+    }
+
+    for (size_t i = 0; i < ir->function_count; i++) {
+        const IrFunction *caller = &ir->functions[i];
+        if (caller->count == 0) continue;
+        if (body_plan(caller) != BODY_LOCAL) {
+            fprintf(stderr, "IR error: unexpected runtime body for function %zu\n", i);
+            return false;
+        }
+
+        for (size_t pc = 0; pc < caller->count; pc++) {
+            const IrInstruction *op = &caller->instructions[pc];
+            if (op->opcode != IR_CALL) continue;
+
+            // verify_call_site has already checked the index and signature.
+            const IrFunction *callee = &ir->functions[op->function_index];
+            if (body_plan(callee) == BODY_EXTERNAL) continue;
+            if (callee->count == 0) {
+                fprintf(stderr, "IR error: call in function %zu at instruction %zu "
+                        "requires a runtime body for '", i, pc);
+                write_diagnostic_name(ir->sources, callee->name);
+                fputs("'\n", stderr);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 static bool prepare_runtime(const Compilation *compilation,
                             const IrProgram *evaluation, IrProgram *ir,
                             bool specialise) {
@@ -10955,13 +11042,14 @@ static bool prepare_runtime(const Compilation *compilation,
         for (size_t pc = 0; pc < body->count; pc++) {
             const IrInstruction *op = &body->instructions[pc];
             if (op->opcode != IR_CALL || queued[op->function_index]) continue;
+            if (body_plan(&ir->functions[op->function_index]) != BODY_LOCAL) continue;
             queued[op->function_index] = true;
             queue[count++] = (RuntimeRequest){op->function_index, op->token};
         }
     }
     free(queue);
     free(queued);
-    return ok;
+    return ok && verify_runtime_bodies(ir);
 }
 
 static bool process_ir(const Compilation *compilation, const IrProgram *ir,
@@ -10970,9 +11058,10 @@ static bool process_ir(const Compilation *compilation, const IrProgram *ir,
     if (action == SHOW_IR || action == SHOW_EVAL_IR || action == SHOW_TARGET_IR) {
         bool first = true;
         for (size_t i = 0; i < ir->function_count; i++) {
-            if (ir->functions[i].count == 0) continue;
-            if (!first) putchar('\n');
             const IrFunction *body = &ir->functions[i];
+            bool declaration = action == SHOW_EVAL_IR && body->implementation == IMPL_EXTERNAL;
+            if (!declaration && body->count == 0) continue;
+            if (!first) putchar('\n');
             print_ir(sources, i, body);
             if (!body->defaults) continue;
             for (size_t j = 0; j < body->parameter_count; j++) {
