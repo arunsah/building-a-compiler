@@ -61,7 +61,7 @@ The group acknowledges responsibility for the handwritten declarations. Its memb
     %3 = call.i32 @f1.score(%1, %2, %0)
 ```
 
-Try replacing `math.score(10)` with `math.score(offset = 2, value = 10) with (scale = 4)`. The evaluation order changes. The function still receives `10`, `2` and `4` in that order.
+In a scratch copy, try replacing `math.score(10)` with `math.score(offset = 2, value = 10) with (scale = 4)`. The evaluation order changes. The function still receives `10`, `2` and `4` in that order.
 
 ## Can we avoid executing the external call?
 
@@ -70,7 +70,7 @@ Try replacing `math.score(10)` with `math.score(offset = 2, value = 10) with (sc
 ./ava show ir "$client/choose.ava" --no-prelude
 ```
 
-[choose.ava](client/choose.ava) prints `42`. Only `main` remains in the runtime IR. Try `choose(false)` and observe when Ava first needs the missing implementation. Repeat both cases with `let` in place of `const`.
+[choose.ava](client/choose.ava) prints `42`. Only `main` remains in the runtime IR. In a copy beside its interface, try `choose(false)` and observe when Ava first needs the missing implementation. Repeat both cases with `let` in place of `const`. Keep the original files for the link experiment below.
 
 | Declaration | Interpreter | Does the client object need the library? |
 |---|---|---|
@@ -110,7 +110,7 @@ cp "$dir/independent/main.ava" "$dir/independent/math.ava" "$out/handwritten/"
 ./ava build "$client/choose.ava" "$out/local" --no-prelude
 ```
 
-On Linux x86-64, each programme exits with status `42`. For example, run
+On Linux x86-64, each program exits with status `42`. Try the first one.
 
 ```sh
 chmod +x "$out/app"
@@ -118,7 +118,15 @@ chmod +x "$out/app"
 echo $?
 ```
 
-Compare `$out/handwritten/math.ava` with the generated `$out/math.ava`. Both describe `affine`. The compiler also included the other public function, `double`.
+Compare `$out/handwritten/math.ava` with the generated `$out/math.ava`. Both describe `affine`. The compiler also included the other public function, `double`. Does that extra declaration change this caller? Copy only the client source next to the generated file.
+
+```sh
+cp "$out/handwritten/main.ava" "$out/"
+./ava emit obj "$out/main.ava" "$out/full.o" --no-prelude
+cmp "$out/main.o" "$out/full.o"
+```
+
+`cmp` prints nothing. Both objects request the same definition of `affine`. A client calling `double` would need the extra declaration.
 
 Try `./ava link "$out/main.o" "$out/alone"`. Expect an undefined symbol for `acme.math.affine` at `.text+0x4f`. The `local` build above succeeds without `math.o` because the required evaluation of `choose(true)` removed the call.
 
@@ -208,6 +216,24 @@ cp "$defaults/main.ava" "$defaults/context.ava" "$defaults/limits-client.ava" "$
 | [context](defaults/context.ava) | `19`, default scale `2`, local bias `5` | 43 |
 | [limits](defaults/limits-client.ava) | [Signed and unsigned limits, a Boolean and unit](defaults/limits.ava) | 42 |
 
+## Can we rename both files?
+
+Keep using the library from [defaults/math.ava](defaults/math.ava). Its `affine(19)` uses a scale of 2 and a bias of 4. The [new client](defaults/renamed.ava) imports `vendor/renamed.ava` as `calc`. The provider still calls itself `acme.math`.
+
+```sh
+mkdir "$out/moved"
+cp "$pkg/math.ava" "$out/moved/renamed.ava"
+cp "$pkg/math.o" "$out/ship.o"
+./ava emit obj "$defaults/renamed.ava" "$out/renamed.o" --library vendor="$out/moved" --no-prelude
+./ava link "$out/renamed.o" "$out/ship.o" "$out/renamed"
+```
+
+On Linux x86-64, `renamed` returns `42`. Use `nm -u "$out/renamed.o"` and `nm -g "$out/ship.o"` (`llvm-nm` on macOS). The caller needs the same name that the library defines.
+
+```text
+ava_v1.m2.acme.math.affine.safe.p2.i32.i32.c1.bias.i32.r.i32
+```
+
 ## Which library supplies a re-export?
 
 Build [arithmetic](forwarding/arithmetic.ava) first. Put [math.ava](forwarding/math.ava) beside the generated `arithmetic.ava` so its import sees only the external declaration. Put the resulting pair in a separate directory for the client.
@@ -241,7 +267,15 @@ cp "$fwd/sum.ava" "$out/wrapped/"
 ./ava build "$out/wrapped/sum.ava" "$out/wrapped/math.o" "$out/lib/arithmetic.o" "$out/wrapper" --no-prelude
 ```
 
-The result is still `42`. This time the client calls `acme.math.sum`, which calls `acme.arithmetic.add`. Both objects are required.
+The result is still `42`. This time the client calls `acme.math.sum`, which calls `acme.arithmetic.add`. Both objects are required. To see the difference, keep a copy of each client object and inspect the call relocation. On macOS use `llvm-readelf`.
+
+```sh
+./ava emit obj "$out/dist/sum.ava" "$out/direct.o" --no-prelude
+./ava emit obj "$out/wrapped/sum.ava" "$out/wrapped.o" --no-prelude
+readelf -rW "$out/direct.o" "$out/wrapped.o"
+```
+
+Each caller has one `R_X86_64_PLT32` relocation. The first names `acme.arithmetic.add` and the second names `acme.math.sum`. The additional call lives in the wrapper. Even a client that uses only `square` needs `arithmetic.o` when linked with this wrapper because Ava resolves every relocation in the supplied objects.
 
 ## Protect the source file
 

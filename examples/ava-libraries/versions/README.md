@@ -95,7 +95,21 @@ cmp old/math.o new/math.o
 | `rebuilt` | New | New | 43 |
 | `reversed` | New | Old | 43 |
 
-Run `cmp -l old/main.o new/main.o`. A status of `1` means the files differ. With this compiler, byte 120 changes from `2` to `3`. It is the first byte of the immediate operand at instruction offset `.text+0x34`.
+Compare the executables first. Then find the change in the caller.
+
+```sh
+cmp original relinked
+cmp rebuilt reversed
+cmp -l old/main.o new/main.o
+```
+
+The first two comparisons are silent. The last one exits with status `1` and reports one difference.
+
+```text
+120   2   3
+```
+
+The instruction starts at `.text+0x34`. Its immediate operand starts three bytes later. Add the section's file offset of `0x40` and we get `0x77`, or 119. Since `cmp` counts from one, it reports byte 120.
 
 ## Supply one body as source
 

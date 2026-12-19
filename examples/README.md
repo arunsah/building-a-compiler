@@ -789,6 +789,8 @@ Start with [a call through the source](ava-libraries/distinct.ava). Then check [
 
 Link [an independent client](ava-libraries/independent/main.ava) with the compiled library. Compare [two calls to one export](ava-libraries/client/names.ava) with [two calls to different exports](ava-libraries/client/both.ava). Finally, try [two libraries that both define `add`](ava-libraries/addition/main.ava).
 
-Generate a library interface with [private expressions as defaults](ava-libraries/defaults/math.ava). Compare [forwarding a declaration](ava-libraries/forwarding/math.ava) with [writing a wrapper](ava-libraries/forwarding/wrapper.ava). The [distribution walkthrough](ava-libraries/README.md#generate-an-interface-and-an-object-together) shows which files the client needs at each step.
+Generate a library interface with [private expressions as defaults](ava-libraries/defaults/math.ava). Then [rename the interface and object](ava-libraries/README.md#can-we-rename-both-files) and follow the call through a different library root.
+
+Compare [forwarding a declaration](ava-libraries/forwarding/math.ava) with [writing a wrapper](ava-libraries/forwarding/wrapper.ava). The [distribution walkthrough](ava-libraries/README.md#which-library-supplies-a-re-export) shows which files the client needs and how to identify the requested function in each object.
 
 [Replace a library](ava-libraries/versions/README.md) while keeping the original client object. Compare [a change in argument order](ava-libraries/versions/roles/second.ava) with [a change in a default](ava-libraries/versions/offset/revised.ava), then [evaluate one function from source and link another](ava-libraries/versions/mixed/main.ava).

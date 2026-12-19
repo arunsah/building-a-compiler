@@ -1,0 +1,7 @@
+// Map vendor to the directory containing the renamed interface with --library.
+import "vendor/renamed.ava" as calc
+
+fn main() -> i32 {
+    // The declaration still names acme.math.affine and supplies both defaults.
+    calc.affine(19)
+}
