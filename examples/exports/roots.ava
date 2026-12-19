@@ -1,0 +1,17 @@
+fn twice(x: i32) -> i32 {
+    x * 2
+}
+
+// An Ava module can import square. Neither root calls it.
+pub fn square(x: i32) -> i32 {
+    x * x
+}
+
+export "c" fn answer() -> i32 {
+    twice(21)
+}
+
+// In library mode this is an ordinary unused function.
+fn main() -> i32 {
+    0
+}

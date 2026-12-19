@@ -1,0 +1,12 @@
+// The helper name and the call are ordinary uses of the identifier export.
+fn export() -> i32 {
+    42
+}
+
+export "c" fn answer() -> i32 {
+    export()
+}
+
+fn main() -> i32 {
+    answer()
+}

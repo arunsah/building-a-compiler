@@ -1,0 +1,9 @@
+export "c" fn square(x: i32) -> i32 {
+    x * x
+}
+
+fn main() -> i32 {
+    // This call disappears. The exported body remains available to callers.
+    const result = square(6)
+    result
+}

@@ -1,0 +1,8 @@
+pub import "./math" {add as sum}
+import "./math" as m
+
+export "c" fn answer() -> i32 {
+    // Only the compiler needs the body of twice.
+    const result = m.twice(21)
+    result
+}

@@ -957,6 +957,7 @@ typedef struct {
     bool is_unsafe;
     ImplementationKind implementation;
     FunctionAbi abi;
+    bool is_c_export; // Selected by the root module for this compilation.
     Token abi_name;
     IntrinsicKind intrinsic_kind;
     Token intrinsic_name;
@@ -1241,9 +1242,15 @@ typedef struct {
     size_t count;
 } ObjectPaths;
 
+typedef enum {
+    COMPILE_PROGRAM,
+    COMPILE_LIBRARY
+} CompilationKind;
+
 typedef struct {
     Sources sources;
     Modules modules;
+    CompilationKind kind;
     bool no_prelude;
     bool has_core;
     size_t core_id;
@@ -2421,8 +2428,13 @@ static bool parse_function(Parser *parser, Function *function) {
         first = parser->current;
     }
 
-    if (first.kind == TOKEN_IDENTIFIER && spelling_equals(source, &first, "extern")) {
-        if (!function->is_unsafe) {
+    bool imports = first.kind == TOKEN_IDENTIFIER &&
+                   spelling_equals(source, &first, "extern");
+    bool exports = first.kind == TOKEN_IDENTIFIER &&
+                   spelling_equals(source, &first, "export");
+
+    if (imports || exports) {
+        if (imports && !function->is_unsafe) {
             fprintf(stderr, "%s:%zu:%zu: expected 'unsafe' before 'extern'\n",
                     source->path, first.line, first.column);
             return false;
@@ -2437,7 +2449,7 @@ static bool parse_function(Parser *parser, Function *function) {
                     source->path, abi.line, abi.column);
             return false;
         }
-        function->implementation = IMPL_EXTERNAL;
+        function->implementation = imports ? IMPL_EXTERNAL : IMPL_SOURCE;
         function->abi = ABI_C;
     } else if (first.kind == TOKEN_IDENTIFIER &&
                (spelling_equals(source, &first, "builtin") ||
@@ -4470,10 +4482,16 @@ static bool is_c_result(TypeKind type) {
     return type == TYPE_UNIT || is_c_scalar(type);
 }
 
-static bool check_external(const Source *source, const Function *fn, const Target *target) {
+static bool check_c_signature(const Source *source, const Function *fn, const Target *target) {
     if (fn->abi != ABI_C || !string_equals(target->os, "linux") ||
         !string_equals(target->arch, "x86_64"))
         return declaration_error(source, fn->abi_name, "only the Linux x86-64 C ABI is supported");
+
+    if (fn->implementation == IMPL_SOURCE &&
+        (spelling_equals(source, &fn->name, "main") ||
+         spelling_equals(source, &fn->name, "_start"))) {
+        return declaration_error(source, fn->name, "cannot export a C name reserved for startup");
+    }
 
     if (fn->ellipsis.kind == TOKEN_ELLIPSIS)
         return declaration_error(source, fn->ellipsis, "variadic C functions are not supported yet");
@@ -4498,13 +4516,9 @@ static bool check_external(const Source *source, const Function *fn, const Targe
     return true;
 }
 
-// Module zero is the file supplied on the command line.
 static bool collect_signatures(Compilation *compilation) {
     const Sources *sources = &compilation->sources;
-    const Module *root = &compilation->modules.items[0];
-    const Source *entry_source = &sources->items[root->source_id];
     Program *program = &compilation->program;
-    bool found_main = false;
     for (size_t i = 0; i < program->count; i++) {
         Function *function = &program->functions[i];
         Token name = function->name;
@@ -4521,8 +4535,8 @@ static bool collect_signatures(Compilation *compilation) {
         }
 
         if (!check_signature(source, function)) return false;
-        if (function->implementation == IMPL_EXTERNAL &&
-            !check_external(source, function, compilation->target))
+        if (function->abi == ABI_C &&
+            !check_c_signature(source, function, compilation->target))
             return false;
         if (function->implementation == IMPL_INTRINSIC &&
             !check_intrinsic(source, function, compilation->target))
@@ -4531,14 +4545,29 @@ static bool collect_signatures(Compilation *compilation) {
             function->intrinsic_kind != INTRINSIC_LINUX_SYSCALL) {
             return declaration_error(source, function->ellipsis, "only linux.syscall accepts '...'");
         }
+    }
+    return true;
+}
 
-        if (function->module_id == 0 && spelling_equals(source, &name, "main")) {
+static const size_t NO_MAIN = SIZE_MAX;
+
+static bool select_entry(Compilation *compilation) {
+    Program *program = &compilation->program;
+    program->main_index = NO_MAIN;
+    if (compilation->kind == COMPILE_LIBRARY) return true;
+
+    // Only the file supplied on the command line can provide the entry.
+    const Module *root = &compilation->modules.items[0];
+    const Source *entry_source = &compilation->sources.items[root->source_id];
+    for (size_t i = 0; i < program->count; i++) {
+        const Function *fn = &program->functions[i];
+        if (fn->module_id == 0 && spelling_equals(entry_source, &fn->name, "main")) {
             program->main_index = i;
-            found_main = true;
+            break;
         }
     }
 
-    if (!found_main) {
+    if (program->main_index == NO_MAIN) {
         fprintf(stderr, "%s: error: missing entry function 'main'\n", entry_source->path);
         return false;
     }
@@ -4829,6 +4858,45 @@ static bool bind_module_names(Compilation *compilation) {
     return true;
 }
 
+// The root table already accounts for folder imports, aliases and re-exports.
+static bool select_c_exports(Compilation *compilation) {
+    const Module *root = &compilation->modules.items[0];
+    const Sources *sources = &compilation->sources;
+    Program *program = &compilation->program;
+    bool found = false;
+
+    for (size_t i = 0; i < root->name_count; i++) {
+        const ModuleName *entry = &root->names[i];
+        if (entry->kind != NAME_FUNCTION) continue;
+        Function *fn = &program->functions[entry->target];
+        if (fn->implementation != IMPL_SOURCE || fn->abi != ABI_C) continue;
+        if (fn->module_id != 0 && !entry->is_public) continue;
+        if (fn->is_c_export) continue;
+
+        // Compare the names on the definitions, even when Ava uses aliases.
+        for (size_t j = 0; j < program->count; j++) {
+            const Function *other = &program->functions[j];
+            if (!other->is_c_export && !is_external_c(other)) continue;
+            if (!same_spelling(sources, other->name, fn->name)) continue;
+            if (other->is_c_export) {
+                name_error(sources, fn->name, "error: duplicate C export", fn->name);
+                name_location(sources, other->name, "note: previous definition is here\n");
+                return false;
+            }
+            if (!compatible_c_signatures(sources, other, fn)) return false;
+        }
+        fn->is_c_export = true;
+        found = true;
+    }
+
+    if (!found && compilation->kind == COMPILE_LIBRARY) {
+        fprintf(stderr, "%s: error: library has no C exports\n",
+                sources->items[root->source_id].path);
+        return false;
+    }
+    return true;
+}
+
 // A constant block can declare locals just as a function body can.
 static bool prepare_bindings(Function *scope, ActiveBindings *active) {
     size_t capacity = count_bindings(scope);
@@ -5058,8 +5126,8 @@ static void print_signatures(const Compilation *compilation) {
         }
         if (function->is_public) fputs("pub ", stdout);
         if (function->is_unsafe) fputs("unsafe ", stdout);
-        if (function->implementation == IMPL_EXTERNAL) {
-            fputs("extern ", stdout);
+        if (function->abi == ABI_C) {
+            fputs(function->implementation == IMPL_EXTERNAL ? "extern " : "export ", stdout);
             print_spelling(source, function->abi_name);
             putchar(' ');
         } else if (function->implementation == IMPL_INTRINSIC) {
@@ -5414,6 +5482,7 @@ typedef struct {
     Token name;
     ImplementationKind implementation;
     FunctionAbi abi;
+    bool is_c_export; // Selected by the root module for this compilation.
     IntrinsicKind intrinsic_kind;
     const Parameter *parameters;
     size_t parameter_count;
@@ -12017,6 +12086,7 @@ static bool prepare_signatures(const Program *program, IrProgram *ir) {
         target->name = function->name;
         target->implementation = function->implementation;
         target->abi = function->abi;
+        target->is_c_export = function->is_c_export;
         target->intrinsic_kind = function->intrinsic_kind;
         target->parameters = function->parameters;
         target->parameter_count = function->parameter_count;
@@ -12166,15 +12236,25 @@ static bool specialise_calls(const Compilation *compilation, IrFunction *body) {
     return verify_ir(body, IR_TARGET);
 }
 
+static bool is_runtime_root(const IrProgram *ir, size_t index) {
+    return index == ir->main_index || ir->functions[index].is_c_export;
+}
+
 // A forward call may precede its callee. Check bodies after the queue drains.
 static bool verify_runtime_bodies(const IrProgram *ir) {
-    if (ir->main_index >= ir->function_count || !ir->functions[ir->main_index].count) {
-        fputs("IR error: missing runtime body for main\n", stderr);
+    if (ir->main_index != NO_MAIN && ir->main_index >= ir->function_count) {
+        fputs("IR error: invalid main index\n", stderr);
         return false;
     }
 
     for (size_t i = 0; i < ir->function_count; i++) {
         const IrFunction *caller = &ir->functions[i];
+        if (is_runtime_root(ir, i) && caller->count == 0) {
+            fputs("IR error: missing runtime body for '", stderr);
+            write_diagnostic_name(ir->sources, caller->name);
+            fputs("'\n", stderr);
+            return false;
+        }
         if (caller->count == 0) continue;
         if (body_plan(caller) != BODY_LOCAL) {
             fprintf(stderr, "IR error: unexpected runtime body for function %zu\n", i);
@@ -12215,16 +12295,20 @@ static bool prepare_runtime(const Compilation *compilation,
         return false;
     }
 
-    queue[0].index = ir->main_index;
-    queued[ir->main_index] = true;
-    size_t count = 1;
+    // Seed every root before following any calls. Each index enters once.
+    size_t count = 0;
+    for (size_t i = 0; i < ir->function_count; i++) {
+        if (!is_runtime_root(ir, i)) continue;
+        queued[i] = true;
+        queue[count++] = (RuntimeRequest){.index = i};
+    }
     bool ok = true;
     for (size_t next = 0; next < count; next++) {
         size_t index = queue[next].index;
         const Function *function = &program->functions[index];
         IrFunction *body = &ir->functions[index];
         if (!prepare_runtime_body(sources, function, evaluation, body)) {
-            if (index != ir->main_index) {
+            if (!is_runtime_root(ir, index)) {
                 Token at = queue[next].site;
                 const Source *source = &sources->items[at.source_id];
                 Token name = function->name;
@@ -12283,6 +12367,11 @@ static bool process_ir(const Compilation *compilation, const IrProgram *ir,
         return true;
     }
 
+    // Native startup still assumes that the object supplies an entry.
+    if (ir->main_index == NO_MAIN) {
+        fputs("ava: native library output is not available yet\n", stderr);
+        return false;
+    }
     const IrFunction *entry = &ir->functions[ir->main_index];
     const Source *source = &sources->items[entry->name.source_id];
     if (action == RUN_PROGRAM) {
@@ -12372,6 +12461,7 @@ static int process_program(Compilation *compilation, ParsedAction action,
         }
     } else {
         if (!collect_signatures(compilation)) return 1;
+        if (!select_entry(compilation)) return 1;
         if (!check_c_symbols(compilation)) return 1;
         if (action == SHOW_SIGNATURES) {
             print_signatures(compilation);
@@ -12382,6 +12472,7 @@ static int process_program(Compilation *compilation, ParsedAction action,
             print_module_names(compilation);
             return 0;
         }
+        if (!select_c_exports(compilation)) return 1;
         if (!check_module_constants(compilation)) return 1;
         for (size_t i = 0; i < program->count; i++) {
             Function *function = &program->functions[i];
@@ -12447,7 +12538,8 @@ static int usage(void) {
           "       ava show {source|tokens|modules|syntax|ast|signatures|names|calls|typed|eval-ir|ir|target-ir|mir|asm|bytes} SOURCE_FILE\n"
           "       ava show {target|config}\n"
           "Options: --target NAME, --arch ARCH, --os OS, --cpu-features LIST\n"
-          "         --no-prelude, --enable NAME, --lib-root DIR, --library NAME=PATH\n",
+          "         --no-prelude, --enable NAME, --lib-root DIR, --library NAME=PATH\n"
+          "         --as-library (check, show and emit obj only)\n",
           stderr);
     return 1;
 }
@@ -12764,6 +12856,12 @@ static void show_config(const Compilation *compilation) {
 
 static int dispatch(Compilation *compilation, int argc, char *argv[]) {
     const char *command = argv[1];
+    if (compilation->kind == COMPILE_LIBRARY &&
+        !string_equals(command, "check") && !string_equals(command, "show") &&
+        !(string_equals(command, "emit") && argc >= 3 && string_equals(argv[2], "obj"))) {
+        fputs("ava: --as-library requires check, show or emit obj\n", stderr);
+        return 1;
+    }
 
     if (argc == 3 && string_equals(command, "show") &&
         string_equals(argv[2], "target")) {
@@ -12833,6 +12931,8 @@ static bool read_options(Compilation *compilation, int *argc, char **argv) {
             options = false;
         } else if (options && string_equals(argv[i], "--no-prelude")) {
             compilation->no_prelude = true;
+        } else if (options && string_equals(argv[i], "--as-library")) {
+            compilation->kind = COMPILE_LIBRARY;
         } else if (options && string_equals(argv[i], "--enable")) {
             const char *name = NULL;
             if (!take_option(*argc, argv, &i, &name)) return false;

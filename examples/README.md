@@ -774,3 +774,7 @@ The [unit examples](unit/README.md) follow a call from Ava source through the in
 In Section 16, try [overridden-default.ava](unit/overridden-default.ava) to see when the compiler evaluates a default. For the stack experiment in Appendix M, compare [padding.ava](unit/padding.ava) and [nested-arguments.ava](unit/nested-arguments.ava).
 
 In Sections 20–22, try the [C examples](unit/README.md#calling-c--sections-2022). Compare the two writes in `check-both.ava` with the same operations in reverse order.
+
+## Calling Ava from C · Lesson 21
+
+The [C export examples](exports/README.md) start with a C caller looking for `answer`. Compare the runtime IR of the same Ava file with and without `--as-library`, then follow a public alias and a private helper through a folder import.

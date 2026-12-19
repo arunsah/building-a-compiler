@@ -1,0 +1,2 @@
+// The folder sees the same definition through this file and add.ava.
+pub import "./add.ava" {add}

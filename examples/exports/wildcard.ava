@@ -1,0 +1,2 @@
+// Two paths to add share one definition. The nested folder is skipped.
+pub import "./math" *

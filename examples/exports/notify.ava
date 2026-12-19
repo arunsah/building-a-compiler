@@ -1,0 +1,21 @@
+unsafe extern "c" fn record(value: i32) -> void
+
+fn twice(x: i32) -> i32 {
+    x * 2
+}
+
+fn seed() -> i32 {
+    21
+}
+
+export "c" fn answer() -> i32 {
+    const n = seed()
+    twice(n)
+}
+
+// Add export "c" after pub to see record appear in the runtime IR.
+pub fn notify() -> void {
+    unsafe {
+        record(7)
+    }
+}

@@ -1,0 +1,8 @@
+// The Ava name sum points to the C definition named add.
+pub import "./math" {add as sum}
+import "./math" as m
+
+export "c" fn answer() -> i32 {
+    // This runtime call keeps twice local to the library.
+    m.twice(21)
+}

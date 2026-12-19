@@ -1,0 +1,4 @@
+// Importing math alone does not visit this nested folder.
+pub export "c" fn square(x: i32) -> i32 {
+    x * x
+}
