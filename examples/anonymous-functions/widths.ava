@@ -1,0 +1,8 @@
+fn main() -> i32 {
+    let a: fn(u8) -> u8 = fn(x) { x * 2 }
+    let b: fn(i32) -> i32 = fn(x) { x * 2 }
+
+    let small = a(200) // The product wraps to 144 in u8.
+    let large = b(200) // The same expression produces 400 in i32.
+    if small == 144 and large == 400 { 42 } else { 0 }
+}

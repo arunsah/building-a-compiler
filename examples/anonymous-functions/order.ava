@@ -1,0 +1,18 @@
+fn main() -> i32 {
+    let first = fn(flag: bool, x: u8) {
+        if flag { return 250 + 10 }
+        x
+    }
+
+    // Move the addition to the end. The other result still fixes its width.
+    let second = fn(flag: bool, x: u8) {
+        if not flag { return x }
+        250 + 10
+    }
+
+    let a = first(true, 7)
+    let b = second(true, 7)
+    let c = first(false, 7)
+    let d = second(false, 7)
+    (a as i32) + (b as i32) + (c as i32) + (d as i32)
+}

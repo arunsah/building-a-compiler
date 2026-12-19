@@ -1,0 +1,13 @@
+fn apply(operation: fn(i32) -> i32, value: i32) -> i32 {
+    operation(value)
+}
+
+fn main() -> i32 {
+    let call = apply
+    let a = call(fn(x) { x * 2 }, 21) // The indirect call expects a callback.
+
+    var op: fn(i32) -> i32 = fn(x) { x + 1 }
+    let b = op(21)
+    op = fn(x) { x + 10 } // Reuse the type of op for the new body.
+    a + b + op(21)
+}

@@ -1,0 +1,6 @@
+fn main() -> i32 {
+    // Keep both role names in order even though they have the same type.
+    let affine: fn(i32) -> i32 with (scale: i32, bias: i32) =
+        fn(x) with (scale, bias) { x * scale + bias }
+    affine(19) with (scale = 2, bias = 4)
+}

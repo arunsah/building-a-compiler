@@ -1,0 +1,7 @@
+fn main() -> i32 {
+    let sum = fn() {
+        let n = 250 + 10 // The declaration settles the width before we return n.
+        n
+    }
+    sum()
+}

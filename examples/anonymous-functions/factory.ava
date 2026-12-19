@@ -1,0 +1,7 @@
+fn main() -> i32 {
+    let make = fn() {
+        let double = fn(x: i32) { return x * 2 }
+        double // The outer function returns a function. The inner one returns i32.
+    }
+    make()(21)
+}

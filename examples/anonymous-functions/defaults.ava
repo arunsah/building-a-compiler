@@ -1,0 +1,8 @@
+fn score(operation: fn(i32) -> i32 = fn(x) { x * 2 }) -> i32 {
+    operation(21)
+}
+
+fn main() -> i32 {
+    // The parameter gives both the default and its replacement their type.
+    score() + score(fn(x) { x + 10 })
+}

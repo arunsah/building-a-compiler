@@ -1,0 +1,9 @@
+fn main() -> i32 {
+    let magnitude = fn(x: i32) {
+        if x < 0 { return -x } else { return x }
+    }
+    // Both branches above return integers. Only discard finishes with unit.
+    let discard = fn(x: i32) { x * 2; }
+    discard(21)
+    magnitude(-42)
+}

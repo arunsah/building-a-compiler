@@ -3546,6 +3546,18 @@ static bool parse_declarations(Compilation *compilation, size_t module_id) {
 typedef struct ScopeLink ScopeLink;
 
 typedef struct {
+    Expression *node;
+    bool directly_negated; // The magnitude of -128 can fit an i8 here.
+} PendingInteger;
+
+typedef struct {
+    TypeId type;
+    Token first;
+    PendingInteger *pending;
+    size_t count;
+} ResultInference;
+
+typedef struct {
     size_t *indices;
     size_t count;
     size_t loop_depth;
@@ -3555,6 +3567,7 @@ typedef struct {
     const Function *default_owner;
     Compilation *compilation;
     const ScopeLink *outer;
+    ResultInference results;
 } ActiveBindings;
 
 // Borrow the enclosing scope only while its checker is paused.
@@ -4103,7 +4116,8 @@ static void supply_integer_type(Function *function, size_t index, TypeId type) {
 }
 
 static bool visit_block(const Source *source, Function *function,
-                        ActiveBindings *active, Block *block);
+                        ActiveBindings *active, Block *block, TypeId expected,
+                        bool pending_integer);
 
 static bool visit_expected_expression(const Source *source, Function *function,
                                       ActiveBindings *active, size_t index,
@@ -4716,16 +4730,30 @@ static TypeId type_from_syntax(const Source *source, const TypeSyntax *node) {
     return TYPE_UNKNOWN;
 }
 
+static bool check_expected_type(const Compilation *c, Token at, TypeId expected,
+                                TypeId actual, const char *role) {
+    if (expected == TYPE_UNKNOWN || actual == TYPE_UNKNOWN || actual == expected)
+        return true;
+
+    const Source *source = &c->sources.items[at.source_id];
+    fprintf(stderr, "%s:%zu:%zu: error: expected '", source->path, at.line, at.column);
+    write_checked_type(stderr, c, expected);
+    fprintf(stderr, "' as %s, found '", role);
+    write_checked_type(stderr, c, actual);
+    fputs("'\n", stderr);
+    return false;
+}
+
 static bool check_anonymous_function(const Function *parent, const ActiveBindings *active,
-                                     Expression *node);
+                                     Expression *node, TypeId expected);
 
 static bool visit_expression(const Source *source, Function *function,
-                             ActiveBindings *active, size_t index) {
+                             ActiveBindings *active, size_t index, TypeId expected) {
     Expression *node = &function->expressions.nodes[index];
 
     switch (node->kind) {
     case EXPR_ANONYMOUS_FUNCTION:
-        return check_anonymous_function(function, active, node);
+        return check_anonymous_function(function, active, node, expected);
     case EXPR_UNIT:
         node->type = TYPE_UNIT;
         return true;
@@ -4881,7 +4909,7 @@ static bool visit_expression(const Source *source, Function *function,
         return true;
     }
     case EXPR_BLOCK: {
-        if (!visit_block(source, function, active, &node->block)) {
+        if (!visit_block(source, function, active, &node->block, expected, false)) {
             return false;
         }
 
@@ -4919,18 +4947,23 @@ static bool visit_expression(const Source *source, Function *function,
 
         for (size_t i = 0; i < 2; i++) {
             size_t branch = branches[i];
-
-            if (expression_flow(function, branch) == FLOW_VALUE) {
-                if (!visit_expected_expression(source, function, active, branch,
-                                               result_type, "a branch of 'if'")) {
+            if (expression_flow(function, branch) == FLOW_EXITS) {
+                if (!visit_expression(source, function, active, branch, TYPE_UNKNOWN))
                     return false;
-                }
-                if (result_type == TYPE_UNKNOWN) {
-                    result_type = function->expressions.nodes[branch].type;
-                }
-            } else if (!visit_expression(source, function, active, branch)) {
-                return false;
+                continue;
             }
+
+            // A sibling can settle an integer width. A function signature
+            // must come from outside the conditional.
+            TypeId hint = expected >= FIRST_FUNCTION ? expected : TYPE_UNKNOWN;
+            if (is_integer(result_type)) hint = result_type;
+            if (!visit_expected_expression(source, function, active, branch,
+                                           hint, "a branch of 'if'")) return false;
+
+            const Expression *value = &function->expressions.nodes[branch];
+            if (!check_expected_type(active->compilation, value->token, result_type,
+                                     value->type, "a branch of 'if'")) return false;
+            if (result_type == TYPE_UNKNOWN) result_type = value->type;
         }
 
         node->type = result_type;
@@ -4953,23 +4986,9 @@ static bool visit_expected_expression(const Source *source, Function *function,
         supply_integer_type(function, index, literal_type);
     }
 
-    if (!visit_expression(source, function, active, index)) {
-        return false;
-    }
-
+    if (!visit_expression(source, function, active, index, expected)) return false;
     if (expression_flow(function, index) == FLOW_EXITS) return true;
-
-    if (expected != TYPE_UNKNOWN && value->type != TYPE_UNKNOWN &&
-        value->type != expected) {
-        Token at = value->token;
-        fprintf(stderr, "%s:%zu:%zu: error: expected '", source->path, at.line, at.column);
-        write_checked_type(stderr, active->compilation, expected);
-        fprintf(stderr, "' as %s, found '", role);
-        write_checked_type(stderr, active->compilation, value->type);
-        fputs("'\n", stderr);
-        return false;
-    }
-    return true;
+    return check_expected_type(active->compilation, value->token, expected, value->type, role);
 }
 
 static void note_constant(const Source *source, Token name) {
@@ -5003,8 +5022,119 @@ static bool check_initialiser(const Source *source, Function *function, ActiveBi
     return ok;
 }
 
+// A concrete result constrains every exit of this function.
+static bool record_result(ActiveBindings *active, Token at, TypeId type) {
+    ResultInference *results = &active->results;
+    if (results->type == TYPE_UNKNOWN) {
+        results->type = type;
+        results->first = at;
+        return true;
+    }
+    if (check_expected_type(active->compilation, at, results->type, type,
+                            "the function result")) return true;
+
+    name_location(&active->compilation->sources, results->first,
+                  "note: other result here\n");
+    return false;
+}
+
+// Only enter for a result that satisfies needs_integer_type. Check everything
+// outside the width-dependent calculation while its names are in scope.
+static bool defer_integer(const Source *source, Function *function,
+                          ActiveBindings *active, size_t index, bool negated) {
+    Expression *node = &function->expressions.nodes[index];
+    ResultInference *results = &active->results;
+    if (!results->pending) {
+        // Each expression belongs to at most one such calculation.
+        results->pending = calloc(function->expressions.count, sizeof *results->pending);
+        if (!results->pending) {
+            perror("calloc");
+            return false;
+        }
+    }
+    results->pending[results->count++] = (PendingInteger){node, negated};
+
+    switch (node->kind) {
+    case EXPR_LEAF:
+        return true;
+    case EXPR_UNARY:
+        return defer_integer(source, function, active, node->operand,
+                             node->token.kind == TOKEN_MINUS);
+    case EXPR_BINARY:
+        if (!defer_integer(source, function, active, node->left, false)) return false;
+        if (is_shift(node->token.kind))
+            return check_shift(source, function, active, node->token, TYPE_UNKNOWN, node->right);
+        return defer_integer(source, function, active, node->right, false);
+    case EXPR_BLOCK:
+        return visit_block(source, function, active, &node->block, TYPE_UNKNOWN, true);
+    case EXPR_IF: {
+        if (!visit_expected_expression(source, function, active, node->condition_index,
+                                       TYPE_BOOL, "the if condition")) return false;
+
+        size_t branches[] = {node->then_index, node->else_index};
+        for (size_t i = 0; i < 2; i++) {
+            size_t branch = branches[i];
+            if (expression_flow(function, branch) == FLOW_EXITS) {
+                if (!visit_expression(source, function, active, branch, TYPE_UNKNOWN))
+                    return false;
+            } else if (!defer_integer(source, function, active, branch, false)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    default:
+        abort();
+    }
+}
+
+static bool visit_result(const Source *source, Function *function,
+                         ActiveBindings *active, size_t index) {
+    if (function->result_kind != TYPE_UNKNOWN)
+        return visit_expected_expression(source, function, active, index,
+                                         function->result_kind, "the function result");
+
+    if (expression_flow(function, index) == FLOW_EXITS)
+        return visit_expression(source, function, active, index, TYPE_UNKNOWN);
+    if (needs_integer_type(function, index))
+        return defer_integer(source, function, active, index, false);
+
+    if (!visit_expression(source, function, active, index, TYPE_UNKNOWN)) return false;
+    const Expression *value = &function->expressions.nodes[index];
+    return record_result(active, value->token, value->type);
+}
+
+static bool finish_result(const Source *source, Function *function, ActiveBindings *active) {
+    ResultInference *results = &active->results;
+    bool has_evidence = results->type != TYPE_UNKNOWN;
+    // The existing missing-return check will reject a non-unit result
+    // if control can reach the end without producing a value.
+    if (results->type == TYPE_UNKNOWN) {
+        results->type = results->count ? TYPE_I32 : TYPE_UNIT;
+        if (results->count) results->first = results->pending[0].node->token;
+    }
+
+    if (results->count && !is_integer(results->type))
+        return record_result(active, results->pending[0].node->token, TYPE_I32);
+
+    for (size_t i = 0; i < results->count; i++) {
+        PendingInteger item = results->pending[i];
+        item.node->type = results->type;
+        if (item.node->kind == EXPR_LEAF &&
+            !check_integer_literal(source, item.node, item.directly_negated)) {
+            if (has_evidence)
+                name_location(&active->compilation->sources, results->first,
+                              "note: result type inferred here\n");
+            return false;
+        }
+    }
+    function->result_kind = results->type;
+    return true;
+}
+
 static bool visit_block(const Source *source, Function *function,
-                        ActiveBindings *active, Block *block) {
+                        ActiveBindings *active, Block *block, TypeId expected,
+                        bool pending_integer) {
     size_t saved_count = active->count;
     bool saved_permission = active->allow_unsafe;
     active->allow_unsafe = saved_permission || block->is_unsafe;
@@ -5072,18 +5202,25 @@ static bool visit_block(const Source *source, Function *function,
         }
         case STMT_RETURN:
         case STMT_RESULT: {
-            bool returns_from_function = statement->kind == STMT_RETURN
-                                      || block == &function->body;
-            if (returns_from_function) {
-                ok = visit_expected_expression(source, function, active, statement->value_index,
-                                               function->result_kind, "the function result");
+            size_t index = statement->value_index;
+            if (statement->kind == STMT_RETURN) {
+                ok = visit_result(source, function, active, index);
+            } else if (block == &function->body) {
+                // An unreachable final expression is checked but cannot add a result.
+                if (function->result_kind == TYPE_UNKNOWN &&
+                    block_flow(function, block) == FLOW_EXITS)
+                    ok = visit_expression(source, function, active, index, TYPE_UNKNOWN);
+                else
+                    ok = visit_result(source, function, active, index);
+            } else if (pending_integer) {
+                ok = defer_integer(source, function, active, index, false);
             } else {
-                ok = visit_expression(source, function, active, statement->value_index);
+                ok = visit_expression(source, function, active, index, expected);
             }
             break;
         }
         case STMT_DISCARD:
-            ok = visit_expression(source, function, active, statement->value_index);
+            ok = visit_expression(source, function, active, statement->value_index, TYPE_UNKNOWN);
             break;
         case STMT_EXPRESSION:
             ok = visit_expected_expression(source, function, active, statement->value_index,
@@ -5286,7 +5423,38 @@ static bool record_signature(Compilation *c, Function *fn) {
     return intern_signature(c, s, &fn->signature_id);
 }
 
-static bool check_signature(Compilation *c, Function *function) {
+static bool check_literal_shape(const Compilation *c, const Function *fn,
+                                const Signature *expected) {
+    const Source *source = &c->sources.items[fn->name.source_id];
+    if (fn->abi != expected->abi)
+        return declaration_error(source, fn->name, expected->abi == ABI_C
+            ? "expected an explicit 'abi \"c\"' function" : "expected an Ava function");
+    if (fn->is_unsafe != expected->is_unsafe)
+        return declaration_error(source, fn->name, expected->is_unsafe
+            ? "expected an unsafe function" : "expected a safe function");
+    if (fn->ordinary_parameter_count != expected->ordinary_count ||
+        fn->parameter_count != expected->count)
+        return declaration_error(source, fn->name,
+                                 "parameter counts do not match the expected function type");
+
+    for (size_t i = expected->ordinary_count; i < expected->count; i++) {
+        Token name = fn->parameters[i].name;
+        Token role = expected->roles[i - expected->ordinary_count];
+        if (!same_spelling(&c->sources, name, role))
+            return call_error(&c->sources, name, "expected contextual parameter", role);
+    }
+    return true;
+}
+
+static bool check_signature(Compilation *c, Function *function, TypeId expected) {
+    const Signature *sig = signature_for(&c->signatures, expected);
+    if (sig && !check_literal_shape(c, function, sig)) return false;
+
+    // Resolving a written type can grow the signature table. The input
+    // array is separately allocated and the result is a stable type ID.
+    const TypeId *inputs = sig ? sig->parameters : NULL;
+    TypeId result = sig ? sig->result : TYPE_UNKNOWN;
+
     const Source *source = &c->sources.items[function->name.source_id];
     bool saw_default = false;
     for (size_t i = 0; i < function->parameter_count; i++) {
@@ -5300,11 +5468,18 @@ static bool check_signature(Compilation *c, Function *function) {
             }
         }
 
-        if (parameter->type == NO_TYPE_SYNTAX)
-            return declaration_error(source, name, "expected an explicit parameter type");
-
-        if (!resolve_type(c, parameter->type, &parameter->type_kind)) {
-            return false;
+        if (parameter->type == NO_TYPE_SYNTAX) {
+            if (!inputs) {
+                call_error(&c->sources, name, "cannot infer the type of parameter", name);
+                fputs("help: annotate the parameter or supply a function type\n", stderr);
+                return false;
+            }
+            parameter->type_kind = inputs[i];
+        } else {
+            if (!resolve_type(c, parameter->type, &parameter->type_kind)) return false;
+            Token at = type_node(&c->program.types, parameter->type)->first;
+            if (inputs && !check_expected_type(c, at, inputs[i], parameter->type_kind,
+                                               "the parameter type")) return false;
         }
 
         if (i == function->ordinary_parameter_count) saw_default = false;
@@ -5317,10 +5492,19 @@ static bool check_signature(Compilation *c, Function *function) {
         }
     }
 
-    if (function->return_type == NO_TYPE_SYNTAX)
-        return declaration_error(source, function->name, "expected an explicit result type");
+    if (function->return_type == NO_TYPE_SYNTAX) {
+        // With no expected signature the body will supply the result.
+        function->result_kind = result;
+        return true;
+    }
 
-    return resolve_type(c, function->return_type, &function->result_kind);
+    if (!resolve_type(c, function->return_type, &function->result_kind)) return false;
+    Token at = type_node(&c->program.types, function->return_type)->first;
+    return check_expected_type(c, at, result, function->result_kind, "the result type");
+}
+
+static Token type_location(const TypeNodes *types, TypeSyntaxIndex index, Token fallback) {
+    return index == NO_TYPE_SYNTAX ? fallback : type_node(types, index)->first;
 }
 
 static bool check_c_signature(const Compilation *c, const Function *fn) {
@@ -5354,12 +5538,12 @@ static bool check_c_signature(const Compilation *c, const Function *fn) {
         if (p->has_default)
             return declaration_error(source, p->name, "a C parameter cannot have a default");
         if (!is_c_value(c, p->type_kind))
-            return declaration_error(source, type_node(types, p->type)->first,
+            return declaration_error(source, type_location(types, p->type, p->name),
                                      "unsupported C parameter type");
     }
 
     if (!is_c_result(c, fn->result_kind))
-        return declaration_error(source, type_node(types, fn->return_type)->first,
+        return declaration_error(source, type_location(types, fn->return_type, fn->name),
                                  "unsupported C result type");
     return true;
 }
@@ -5383,7 +5567,7 @@ static bool collect_signatures(Compilation *compilation) {
             }
         }
 
-        if (!check_signature(compilation, function)) return false;
+        if (!check_signature(compilation, function, TYPE_UNKNOWN)) return false;
         if (function->abi == ABI_C &&
             !check_c_signature(compilation, function))
             return false;
@@ -5948,8 +6132,12 @@ static bool check_function(Compilation *compilation, Function *function,
 
     bind_parameters(function, &active);
     bool ok = check_defaults(source, function, &active);
-    if (ok && function->implementation == IMPL_SOURCE)
-        ok = visit_block(source, function, &active, &function->body);
+    if (ok && function->implementation == IMPL_SOURCE) {
+        ok = visit_block(source, function, &active, &function->body, function->result_kind, false);
+        if (ok && function->result_kind == TYPE_UNKNOWN)
+            ok = finish_result(source, function, &active);
+    }
+    free(active.results.pending);
     free(active.indices);
     if (!ok || function->implementation != IMPL_SOURCE) return ok;
 
@@ -5957,30 +6145,36 @@ static bool check_function(Compilation *compilation, Function *function,
     if (function->result_kind != TYPE_UNIT &&
         block_result(&function->body) == NULL &&
         block_flow(function, &function->body) == FLOW_VALUE) {
-        Token at = type_node(&compilation->program.types, function->return_type)->first;
+        Token at = type_location(&compilation->program.types, function->return_type,
+                                 function->name);
         fprintf(stderr, "%s:%zu:%zu: error: function can finish without returning '",
                 source->path, at.line, at.column);
         write_checked_type(stderr, compilation, function->result_kind);
         fputs("'\n", stderr);
+        if (active.results.type != TYPE_UNKNOWN)
+            name_location(&compilation->sources, active.results.first,
+                          "note: result type inferred here\n");
         return false;
     }
     return ok;
 }
 
 static bool check_anonymous_function(const Function *parent, const ActiveBindings *active,
-                                     Expression *node) {
+                                     Expression *node, TypeId expected) {
     Compilation *c = active->compilation;
     Function *child = &c->program.functions[node->function_index];
-    if (!check_signature(c, child)) return false;
-    if (child->abi == ABI_C && !check_c_signature(c, child)) return false;
-    if (!record_signature(c, child)) return false;
+    if (!check_signature(c, child, expected)) return false;
 
     ScopeLink link = {
         .bindings = &parent->bindings,
         .active = active,
         .outer = active->outer,
     };
-    if (!check_function(c, child, &link)) return false;
+    bool infer = child->result_kind == TYPE_UNKNOWN;
+    if (infer && !check_function(c, child, &link)) return false;
+    if (child->abi == ABI_C && !check_c_signature(c, child)) return false;
+    if (!record_signature(c, child)) return false;
+    if (!infer && !check_function(c, child, &link)) return false;
     node->type = child->signature_id;
     return true;
 }

@@ -810,3 +810,5 @@ Run the [evaluation order examples](function-types/README.md#when-is-the-destina
 ## Writing a function where we need it · Lesson 24
 
 Replace [a named function](function-types/apply.ava) with [a function literal](anonymous-functions/literal.ava), then [pass two different operations](anonymous-functions/two.ava) through the same call site. The [walkthrough](anonymous-functions/README.md) follows a returned function, explains which declarations its body can use and shows how an argument can change the next call.
+
+Try [leaving out both annotations](anonymous-functions/inferred.ava) when the caller knows the signature. Then [move an early return](anonymous-functions/order.ava) and compare the two byte additions with [a sum bound to a local](anonymous-functions/independent.ava).

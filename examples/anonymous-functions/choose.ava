@@ -1,0 +1,14 @@
+fn choose(flag: bool) -> fn(u8) -> u8 {
+    // Both branches receive the function type declared by choose.
+    if flag {
+        fn(x) { x * 2 }
+    } else {
+        fn(x) { x + 10 }
+    }
+}
+
+fn main() -> i32 {
+    let a = choose(true)(200)
+    let b = choose(false)(200)
+    (a as i32) + (b as i32)
+}

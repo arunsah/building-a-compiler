@@ -1,0 +1,8 @@
+fn apply(operation: fn(i32) -> i32, value: i32) -> i32 {
+    operation(value)
+}
+
+fn main() -> i32 {
+    // The type of operation supplies both the input and result types.
+    apply(fn(x) { x * 2 }, 21)
+}

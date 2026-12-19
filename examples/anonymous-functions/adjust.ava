@@ -1,0 +1,9 @@
+fn main() -> i32 {
+    let adjust = fn(flag: bool) {
+        if flag { return 250 + 10 }
+        7u8 // Remove the suffix to see both results use i32.
+    }
+    let a = adjust(true)
+    let b = adjust(false)
+    (a as i32) + (b as i32)
+}

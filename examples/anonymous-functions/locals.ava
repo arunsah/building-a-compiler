@@ -1,0 +1,13 @@
+fn main() -> i32 {
+    let select = fn(flag: bool, x: u8) {
+        if flag {
+            return {
+                // The count stays usize even though x makes the shifted value a byte.
+                let count: usize = 1
+                if count == 1 { 130 << count } else { 0 }
+            }
+        }
+        x
+    }
+    select(true, 7) as i32
+}
