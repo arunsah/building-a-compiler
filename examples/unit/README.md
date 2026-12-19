@@ -95,4 +95,35 @@ In `main`, the compiler removes two completed unit requests and replaces the int
 | [cached.ava](cached.ava) | Find both requests for `DONE` in `show eval-ir`. The compiler evaluates its initialiser once. |
 | [default-dependency.ava](default-dependency.ava) | Replace `mark(())` with `mark()` in the declaration of `READY`. The compiler reports the cycle `READY -> mark.x -> READY`. |
 
-At this checkpoint, use `run` to execute these programs in the interpreter. Native calls involving unit come next.
+## Native calls · Sections 17–19
+
+With the Section 19 compiler, compare the argument list in the IR with the transfers just before the call to `pick`.
+
+```sh
+./ava show ir examples/unit/pick.ava --no-prelude
+./ava show asm examples/unit/pick.ava --no-prelude
+./ava run examples/unit/pick.ava
+```
+
+The interpreter prints 67. The caller evaluates `g` first, calls `mark` third and passes `f` in `r9`. Look for the store of `g` at `[rsp]` and the corresponding load at `[rbp + 16]` inside `pick`.
+
+| Example | What to try | Result |
+|---|---|---:|
+| [pick.ava](pick.ava) | Move `checked` after `f` in the signature. Which argument gets the last register? | 67 |
+| [padding.ava](padding.ava) | Change `checked: void` to `checked: i32` and pass `x` in place of `()`. Both versions reserve 32 bytes in `main`. Only the second writes to `[rsp + 8]`. | 33 |
+| [shared-frame.ava](shared-frame.ava) | Count the outgoing stack slots for each call. The shorter parameter list determines the space required. | 42 |
+| [live.ava](live.ava) | Find the store of 42 before `touch` and the reload after it. | 42 |
+| [return-unit.ava](return-unit.ava) | Find both `return.void` instructions in `touch`. Follow each path in the assembly. | 42 |
+| [argument-effect.ava](argument-effect.ava) | Replace the first argument to `answer` with `()`. Without the increment, the result becomes 41. | 42 |
+| [trace.ava](trace.ava) | Change `inspect(2)` to `inspect(0)` and compare the interpreter and native error locations and caller notes. | 42 |
+
+To run [live.ava](live.ava) as a Linux x86-64 executable, choose a fresh output path.
+
+```sh
+./ava build examples/unit/live.ava live --no-prelude
+chmod +x live
+./live
+echo $?
+```
+
+The shell prints 42. The executable itself produces no output.

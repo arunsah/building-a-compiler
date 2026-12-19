@@ -1,0 +1,14 @@
+fn answer() -> i32 {
+    42
+}
+
+fn touch() -> void {
+    7;
+}
+
+fn main() -> i32 {
+    // The caller must preserve saved even though touch returns unit.
+    let saved = answer()
+    touch()
+    saved
+}

@@ -7971,14 +7971,24 @@ enum {
     FIRST_STACK_ARGUMENT = 2 * SLOT_BYTES // Saved rbp and return address.
 };
 
+// The IR verifier has matched each argument to its declared parameter.
+static size_t physical_argument_count(const IrInstruction *call) {
+    size_t count = 0;
+    for (size_t i = 0; i < call->argument_count; i++) {
+        if (call->arguments[i].kind == IR_ARGUMENT_VALUE) count++;
+    }
+    return count;
+}
+
 // Calls in one invocation take turns using the same outgoing area.
 static size_t outgoing_slots(const IrFunction *ir) {
     size_t largest = 0;
     for (size_t i = 0; i < ir->count; i++) {
         const IrInstruction *op = &ir->instructions[i];
-        if (op->opcode == IR_CALL && op->argument_count > largest) {
-            largest = op->argument_count;
-        }
+        if (op->opcode != IR_CALL) continue;
+
+        size_t count = physical_argument_count(op);
+        if (count > largest) largest = count;
     }
     if (largest <= REGISTER_ARGUMENTS) return 0;
     return largest - REGISTER_ARGUMENTS;
@@ -8340,9 +8350,13 @@ static MachineOperand argument_location(size_t index, OperandKind stack_kind) {
 }
 
 static bool emit_call(MachineProgram *machine, const IrInstruction *call) {
+    size_t physical = 0;
     for (size_t i = 0; i < call->argument_count; i++) {
-        MachineOperand destination = argument_location(i, OPERAND_OUTGOING);
-        MachineOperand value = stack_slot(call->arguments[i].index);
+        IrArgument argument = call->arguments[i];
+        if (argument.kind == IR_ARGUMENT_UNIT) continue;
+
+        MachineOperand destination = argument_location(physical++, OPERAND_OUTGOING);
+        MachineOperand value = stack_slot(argument.index);
         if (!transfer_argument(machine, destination, value)) return false;
     }
 
@@ -8398,13 +8412,14 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
     MachineOperand rax = reg(X64_RAX, WIDTH_64);
     MachineOperand rcx = reg(X64_RCX, WIDTH_64);
 
+    size_t physical = 0;
     for (size_t i = 0; i < ir->count; i++) {
         IrInstruction instruction = ir->instructions[i];
         TypeKind result_type = instruction.type;
         switch (instruction.opcode) {
         case IR_PARAM: {
-            MachineOperand input = argument_location(instruction.parameter_index,
-                                                    OPERAND_INCOMING);
+            if (instruction.type == TYPE_UNIT) continue;
+            MachineOperand input = argument_location(physical++, OPERAND_INCOMING);
             MachineOperand slot = stack_slot(instruction.result);
             if (!transfer_argument(machine, slot, input)) return false;
             continue;
@@ -8421,6 +8436,7 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
         case IR_CALL: {
             const IrFunction *callee = &ir->owner->functions[instruction.function_index];
             if (!emit_call(machine, &instruction)) return false;
+            if (instruction.type == TYPE_UNIT) continue;
 
             // A C Boolean occupies al. Zero-extend it before saving the slot.
             if (callee->abi == ABI_C && instruction.type == TYPE_BOOL) {
@@ -8535,10 +8551,11 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
             continue;
 
         case IR_RETURN:
-            if (!emit2(machine, X64_MOV, rax, stack_slot(instruction.operand)) ||
-                !emit_epilogue(machine)) {
+            if (instruction.type != TYPE_UNIT &&
+                !emit2(machine, X64_MOV, rax, stack_slot(instruction.operand))) {
                 return false;
             }
+            if (!emit_epilogue(machine)) return false;
             continue;
 
         default:
@@ -8804,14 +8821,14 @@ static bool valid_instruction(MachineInstruction instruction) {
 
 // valid_instruction has already checked the width and alignment of each move.
 static bool slot_in_frame(MachineOperand operand, const IrFunction *body,
-                          size_t outgoing) {
+                          size_t incoming, size_t outgoing) {
     size_t slot = operand.offset / SLOT_BYTES;
     switch (operand.kind) {
     case OPERAND_STACK:
         return slot <= body->value_count + body->local_count;
     case OPERAND_INCOMING: {
         size_t index = (operand.offset - FIRST_STACK_ARGUMENT) / SLOT_BYTES;
-        return REGISTER_ARGUMENTS + index < body->parameter_count;
+        return index < incoming;
     }
     case OPERAND_OUTGOING:
         return slot < outgoing;
@@ -8881,7 +8898,7 @@ static bool verify_call_arguments(const MachineProgram *program, const MachineFu
     const MachineInstruction *code = program->instructions;
     size_t cursor = i;
 
-    size_t count = call->argument_count;
+    size_t count = physical_argument_count(call);
     size_t stack = count > registers ? count - registers : 0;
     size_t available = i - fn->begin;
     if (count > available || stack > available - count) {
@@ -8890,8 +8907,12 @@ static bool verify_call_arguments(const MachineProgram *program, const MachineFu
     }
 
     // Work backwards from the call. Stack arguments need two moves.
-    for (size_t n = count; n > 0; n--) {
-        size_t j = n - 1;
+    size_t physical = count;
+    for (size_t n = call->argument_count; n > 0; n--) {
+        IrArgument argument = call->arguments[n - 1];
+        if (argument.kind == IR_ARGUMENT_UNIT) continue;
+
+        size_t j = --physical;
         MachineRegister dest;
         if (j < registers) {
             dest = expected[j];
@@ -8907,7 +8928,7 @@ static bool verify_call_arguments(const MachineProgram *program, const MachineFu
             }
             dest = X64_RAX;
         }
-        if (!moves_slot(code[--cursor], dest, call->arguments[j].index, true)) {
+        if (!moves_slot(code[--cursor], dest, argument.index, true)) {
             fprintf(stderr, "backend: wrong argument %zu load in %s at instruction %zu\n",
                     n, fn->symbol, cursor);
             return false;
@@ -8939,11 +8960,27 @@ static bool valid_result_extension(MachineInstruction move, TypeKind type) {
     }
 }
 
+static bool reads_return_register(MachineInstruction move) {
+    if (move.opcode != X64_MOV && move.opcode != X64_MOVSX &&
+        move.opcode != X64_MOVZX && move.opcode != X64_MOVSXD) return false;
+    return move.second.kind == OPERAND_REGISTER && move.second.reg == X64_RAX;
+}
+
 static bool verify_call_result(const MachineProgram *program, const MachineFunction *fn,
                                size_t i, const IrInstruction *call, FunctionAbi abi) {
     const MachineInstruction *code = program->instructions;
     size_t cursor = i + 1;
     TypeKind type = call->type;
+    if (type == TYPE_UNIT) {
+        // The selector places result moves immediately after the call.
+        if (cursor < fn->end && reads_return_register(code[cursor])) {
+            fprintf(stderr, "backend: unexpected result move in %s after unit call at instruction %zu\n",
+                    fn->symbol, i);
+            return false;
+        }
+        return true;
+    }
+
     bool full_slot = type == TYPE_I64 || type == TYPE_U64 || type == TYPE_USIZE ||
                      (type == TYPE_BOOL && abi == ABI_AVA);
     if (!full_slot) {
@@ -8968,6 +9005,11 @@ static bool verify_body(const MachineProgram *program, size_t index,
     const MachineFunction *function = &program->functions[index];
     size_t begin = function->begin;
     size_t end = function->end;
+    size_t inputs = 0;
+    for (size_t i = 0; i < body->parameter_count; i++) {
+        if (body->parameters[i].type_kind != TYPE_UNIT) inputs++;
+    }
+    size_t incoming = inputs > REGISTER_ARGUMENTS ? inputs - REGISTER_ARGUMENTS : 0;
     size_t outgoing = outgoing_slots(body);
     size_t slots = body->value_count + body->local_count + outgoing;
 
@@ -8991,8 +9033,8 @@ static bool verify_body(const MachineProgram *program, size_t index,
     for (size_t i = begin; i < end; i++) {
         MachineInstruction item = program->instructions[i];
         if (item.first.kind == OPERAND_INCOMING || item.second.kind == OPERAND_OUTGOING ||
-            !slot_in_frame(item.first, body, outgoing) ||
-            !slot_in_frame(item.second, body, outgoing)) {
+            !slot_in_frame(item.first, body, incoming, outgoing) ||
+            !slot_in_frame(item.second, body, incoming, outgoing)) {
             fprintf(stderr, "backend: invalid stack slot in %s at instruction %zu\n",
                     function->symbol, i);
             return false;
@@ -12033,40 +12075,6 @@ static bool prepare_module_constants(const Program *program, IrProgram *ir) {
     return true;
 }
 
-// Lesson 20 checkpoint: keep unit out of the native backend until it can
-// place arguments and handle calls with no result register.
-static bool check_native_support(const Sources *sources, const Function *scope) {
-    const Source *source = &sources->items[scope->name.source_id];
-    const char *message = "native unit calls are not supported yet. Use 'run' for the interpreter";
-    if (scope->result_kind == TYPE_UNIT)
-        return declaration_error(source, scope->name, message);
-
-    for (size_t i = 0; i < scope->bindings.count; i++) {
-        const Binding *binding = &scope->bindings.items[i];
-        if (binding->type == TYPE_UNIT)
-            return declaration_error(source, binding->name, message);
-    }
-    // A comparison can consume two empty blocks without naming either.
-    const Expressions *expressions = &scope->expressions;
-    for (size_t i = 0; i < expressions->count; i++) {
-        const Expression *node = &expressions->nodes[i];
-        if (node->kind == EXPR_UNIT ||
-            (node->kind == EXPR_BINARY && expressions->nodes[node->left].type == TYPE_UNIT))
-            return declaration_error(source, node->token, message);
-    }
-    return true;
-}
-
-static bool can_compile_native(const Sources *sources, const Program *program) {
-    for (size_t i = 0; i < program->count; i++) {
-        if (!check_native_support(sources, &program->functions[i])) return false;
-    }
-    for (size_t i = 0; i < program->constant_count; i++) {
-        if (!check_native_support(sources, &program->constants[i].scope)) return false;
-    }
-    return true;
-}
-
 // Prepare all signatures before lowering any body. A raw system call
 // belongs to its caller and has no function body of its own.
 static bool prepare_evaluation(const Sources *sources, const Program *program, IrProgram *ir) {
@@ -12306,8 +12314,7 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
         ok = process_ir(compilation, &evaluation, action, output_path);
     } else if (ok) {
         bool specialise = action == SHOW_TARGET_IR || needs_machine(action);
-        ok = (!needs_machine(action) || can_compile_native(sources, program))
-          && resolve_requests(sources, &evaluation)
+        ok = resolve_requests(sources, &evaluation)
           && prepare_runtime(compilation, &evaluation, &runtime, specialise);
         if (ok && action == CHECK_PROGRAM) {
             puts("check ok");

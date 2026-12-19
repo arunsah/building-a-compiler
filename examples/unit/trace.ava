@@ -1,0 +1,13 @@
+fn validate(n: i32) -> void {
+    100 / n;
+}
+
+fn inspect(n: i32) -> void {
+    validate(n)
+}
+
+fn main() -> i32 {
+    // Change 2 to 0 to follow the failure through both calls.
+    inspect(2)
+    42
+}

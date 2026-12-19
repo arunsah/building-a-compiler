@@ -1,0 +1,16 @@
+fn mark(value: i32) -> void {
+    100 / value;
+}
+
+fn answer(checked: void, value: i32) -> i32 {
+    value
+}
+
+fn main() -> i32 {
+    var n = 41
+    // The first argument changes n before the second argument reads it.
+    answer(mark({
+        n += 1
+        n
+    }), n)
+}

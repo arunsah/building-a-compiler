@@ -1,0 +1,21 @@
+fn many(
+    a: void, b: void, c: void, d: void, e: void,
+    f: void, g: void, h: void, var i: void, j: void
+) -> i32 {
+    i = j
+    9
+}
+
+fn sum(
+    a: i32, b: i32, c: i32, d: i32,
+    e: i32, f: i32, g: i32, h: i32
+) -> i32 {
+    g * 10 + h
+}
+
+fn main() -> i32 {
+    let x = 3
+    // Only the second call needs outgoing stack slots.
+    many((), (), (), (), (), (), (), (), (), ()) +
+        sum(x, x, x, x, x, x, x, x)
+}

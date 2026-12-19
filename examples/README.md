@@ -769,4 +769,4 @@ cd ..
 
 ## Unit · Lesson 20
 
-The [unit examples](unit/README.md) follow a call from the source to verified evaluation IR. In Section 8 use `./ava show calls examples/unit/answer.ava`. By Section 13, try `./ava show eval-ir examples/unit/select.ava --no-prelude` to see how four parameters define just two numbered inputs.
+The [unit examples](unit/README.md) follow a call from Ava source through the interpreter to native code. In Section 8 use `./ava show calls examples/unit/answer.ava`. By Section 13, try `./ava show eval-ir examples/unit/select.ava --no-prelude` to see how four parameters define just two numbered inputs. In Section 19, use `./ava show asm examples/unit/live.ava --no-prelude` to see how the caller preserves 42 across a call that returns unit.

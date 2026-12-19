@@ -1,0 +1,12 @@
+fn touch(n: i32) -> void {
+    if n == 0 { return () }
+    100 / n;
+}
+
+fn main() -> i32 {
+    let saved = 40
+    touch(0)
+    touch(5)
+    // Both paths through touch return unit. Only the second divides.
+    saved + 2
+}
