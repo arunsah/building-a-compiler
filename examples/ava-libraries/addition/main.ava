@@ -1,0 +1,12 @@
+unsafe extern "ava" module "acme.integers" {
+    fn add as sum(a: i32, b: i32) -> i32
+}
+
+unsafe extern "ava" module "acme.clock" {
+    fn add as advance(a: i32, b: i32) -> i32
+}
+
+fn main() -> i32 {
+    // Integer addition gives 33. Ten hours after 23:00 the clock shows 09:00.
+    sum(23, 10) + advance(23, 10)
+}

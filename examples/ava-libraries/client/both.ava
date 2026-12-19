@@ -1,0 +1,9 @@
+unsafe extern "ava" module "acme.math" {
+    // The provider must publish both names, even when they share a body.
+    fn times_two as first(x: i32) -> i32
+    fn twice_value as second(n: i32) -> i32
+}
+
+fn main() -> i32 {
+    first(10) + second(11)
+}

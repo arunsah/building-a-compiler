@@ -962,6 +962,7 @@ typedef struct {
     Token abi_name;
     Token external_module; // Quoted provider on an external Ava declaration.
     Token external_name;   // Original name before any local alias.
+    char *external_symbol; // Owned link name of an external Ava declaration.
     IntrinsicKind intrinsic_kind;
     Token intrinsic_name;
     Token ellipsis;
@@ -1170,6 +1171,7 @@ typedef struct {
     ModuleNameKind kind;
     size_t target;
     bool is_public;
+    char *export_symbol; // Owned by this public binding in a library root.
 } ModuleName;
 
 typedef struct {
@@ -1278,6 +1280,9 @@ static void free_module(Module *module) {
     }
     free_members(&module->members);
     free(module->imports);
+    for (size_t i = 0; i < module->name_count; i++) {
+        free(module->names[i].export_symbol);
+    }
     free(module->names);
 }
 
@@ -1332,6 +1337,7 @@ static void free_function(Function *function) {
         }
     }
 
+    free(function->external_symbol);
     free(function->parameters);
     free(function->bindings.items);
     free(function->body.statements);
@@ -5614,6 +5620,7 @@ typedef struct {
     Value *constants; // Resolved bindings for the runtime body, if needed.
     // Borrow the signature while the checked syntax tree is alive.
     Token name;
+    const Function *external_ava; // Borrowed declaration for provider diagnostics.
     ImplementationKind implementation;
     FunctionAbi abi;
     bool is_c_export; // Selected by the root module for this compilation.
@@ -6660,6 +6667,23 @@ static void write_diagnostic_name(const Sources *sources, Token name) {
     fwrite(file->bytes + name.start, 1, name.length, stderr);
 }
 
+// An import may rename the function again after the interface gave it an alias.
+static void note_ava_provider(const Sources *sources, Token used, const Function *decl) {
+    Token at = decl->external_name;
+    const Source *source = &sources->items[at.source_id];
+    fprintf(stderr, "%s:%zu:%zu: note: '", source->path, at.line, at.column);
+    write_diagnostic_name(sources, used);
+    if (same_spelling(sources, used, at)) {
+        fputs("' is declared in Ava module ", stderr);
+    } else {
+        fputs("' refers to '", stderr);
+        write_diagnostic_name(sources, at);
+        fputs("' in Ava module ", stderr);
+    }
+    write_diagnostic_name(sources, decl->external_module);
+    fputc('\n', stderr);
+}
+
 static void print_calculation_name(const Sources *sources, const IrCalculation *entry) {
     const IrFunction *body = &entry->calculation;
     write_diagnostic_name(sources, body->name);
@@ -6890,6 +6914,8 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, Value *result)
                 Token at = instruction.token;
                 fprintf(stderr, "%s:%zu:%zu: %s error: external call requires native execution\n",
                         source->path, at.line, at.column, phase);
+                if (callee->external_ava)
+                    note_ava_provider(sources, at, callee->external_ava);
                 return false;
             }
             if (vm->count >= FRAME_LIMIT) {
@@ -8070,7 +8096,7 @@ typedef struct {
     size_t count;
     size_t capacity;
     const Sources *sources; // Borrowed until machine code generation finishes.
-    const char *root_path; // Identifies the in-memory object to the linker.
+    const Module *root; // Borrow the public bindings until emission finishes.
     Diagnostic *diagnostics;
 } MachineProgram;
 
@@ -8369,7 +8395,7 @@ static bool emit_trace(MachineProgram *m) {
     MachineOperand rdx = reg(X64_RDX, WIDTH_64);
     MachineOperand ebx = reg(X64_RBX, WIDTH_32);
 
-    // A C caller may use rbp for something other than a frame pointer.
+    // Stop at a return address outside this object. A C caller may reuse rbp.
     return emit2(m, X64_MOV, ebx, imm(TRACE_LIMIT))
         && emit1(m, MACHINE_LABEL, label(".Lwalk"))
         && emit2(m, X64_MOV, rcx, trace_load(X64_RBP, 8))
@@ -8820,6 +8846,18 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
 // Keep the original spelling for C. Private names include the function index.
 static char *function_symbol(const IrProgram *ir, size_t index) {
     const IrFunction *fn = &ir->functions[index];
+    if (fn->external_ava) {
+        // Each machine function owns its symbol, even when two names agree.
+        const char *name = fn->external_ava->external_symbol;
+        if (!name) {
+            fputs("backend: missing external Ava symbol\n", stderr);
+            return NULL;
+        }
+        char *symbol = strdup(name);
+        if (!symbol) perror("strdup");
+        return symbol;
+    }
+
     Token name = fn->name;
     const Source *source = &ir->sources->items[name.source_id];
     char prefix[LABEL_CAPACITY] = {0};
@@ -8845,6 +8883,7 @@ static char *function_symbol(const IrProgram *ir, size_t index) {
     if (length != 0) {
         for (size_t i = 0; i < ir->function_count; i++) {
             const IrFunction *other = &ir->functions[i];
+            if (other->abi != ABI_C) continue;
             if (body_plan(other) != BODY_EXTERNAL && !other->is_c_export) continue;
             Token external = other->name;
             const Source *file = &ir->sources->items[external.source_id];
@@ -9440,6 +9479,36 @@ static bool verify_body(const MachineProgram *program, size_t index,
     return true;
 }
 
+static bool valid_external_symbol(const Sources *sources, const Function *decl,
+                                  const char *symbol) {
+    if (!symbol) return false;
+    if (is_external_ava(decl))
+        return decl->external_symbol && string_equals(decl->external_symbol, symbol);
+
+    const Source *source = &sources->items[decl->name.source_id];
+    return is_external_c(decl) && spelling_equals(source, &decl->name, symbol);
+}
+
+// A binding can publish a local function under more than one name.
+// No binding may publish the instruction range of an external declaration.
+static bool verify_ava_exports(const MachineProgram *program, const IrProgram *ir) {
+    const Module *root = program->root;
+    for (size_t i = 0; i < root->name_count; i++) {
+        const ModuleName *entry = &root->names[i];
+        if (entry->kind != NAME_FUNCTION) {
+            if (entry->export_symbol) return false;
+            continue;
+        }
+        if (entry->target >= ir->function_count) return false;
+        const IrFunction *body = &ir->functions[entry->target];
+        bool published = entry->is_public && body->is_ava_export;
+        if (published != (entry->export_symbol != NULL)) return false;
+        if (published && (body->abi != ABI_AVA || body_plan(body) != BODY_LOCAL ||
+                          !body->count)) return false;
+    }
+    return true;
+}
+
 static bool verify_machine(const Compilation *compilation,
                            const MachineProgram *program, const IrProgram *ir) {
     for (size_t i = 0; i < program->count; i++) {
@@ -9464,6 +9533,11 @@ static bool verify_machine(const Compilation *compilation,
         fputs("backend: invalid machine program layout\n", stderr);
         return false;
     }
+    if (!verify_ava_exports(program, ir)) {
+        fputs("backend: invalid Ava export\n", stderr);
+        return false;
+    }
+
     size_t expected_traces = 0;
     for (size_t i = 0; i < program->function_count; i++) {
         const MachineFunction *function = &program->functions[i];
@@ -9474,9 +9548,9 @@ static bool verify_machine(const Compilation *compilation,
             return false;
         }
         if (function->external) {
-            const Source *source = &ir->sources->items[body->name.source_id];
-            if (body->count || function->begin || function->end || !function->symbol ||
-                !spelling_equals(source, &body->name, function->symbol)) {
+            const Function *decl = &compilation->program.functions[i];
+            if (body->count || function->begin || function->end ||
+                !valid_external_symbol(ir->sources, decl, function->symbol)) {
                 fputs("backend: invalid external function\n", stderr);
                 return false;
             }
@@ -10444,6 +10518,22 @@ static bool print_trace_table(const MachineProgram *program) {
     return true;
 }
 
+// Public labels share the local entry. A body ends at the next entry,
+// the first fault handler, or the end of the instruction list.
+static void print_ava_labels(const MachineProgram *program, size_t index) {
+    const Module *root = program->root;
+    for (size_t i = 0; i < root->name_count; i++) {
+        const ModuleName *entry = &root->names[i];
+        const char *name = entry->export_symbol;
+        if (!name) continue;
+        const MachineFunction *fn = &program->functions[entry->target];
+        if (fn->begin == index)
+            printf(".global %s\n.type %s, @function\n%s:\n", name, name, name);
+        if (fn->end == index)
+            printf(".size %s, .-%s\n", name, name);
+    }
+}
+
 static bool print_machine(const MachineProgram *program, MachineView view) {
     if (view == MACHINE_ASSEMBLY) {
         puts(".intel_syntax noprefix");
@@ -10461,6 +10551,7 @@ static bool print_machine(const MachineProgram *program, MachineView view) {
         MachineOpcode opcode = instruction.opcode;
         if (opcode == MACHINE_LABEL) {
             if (i != 0) putchar('\n');
+            if (view == MACHINE_ASSEMBLY) print_ava_labels(program, i);
             print_operand(instruction.first);
             puts(":");
             if (view == MACHINE_ASSEMBLY && instruction.first.kind == OPERAND_LABEL) {
@@ -10484,6 +10575,7 @@ static bool print_machine(const MachineProgram *program, MachineView view) {
         if (program->trace_count && is_local_call(program, i))
             printf(".Lresume%zu:\n", i);
     }
+    if (view == MACHINE_ASSEMBLY) print_ava_labels(program, program->count);
     if (program->diagnostics) {
         puts(view == MACHINE_ASSEMBLY ? "\n.section .rodata" : "\ndata");
         for (const Diagnostic *m = program->diagnostics; m; m = m->next) {
@@ -10682,7 +10774,7 @@ typedef struct {
     ByteBuffer symbols;
     ByteBuffer relocations;
     uint32_t rodata_symbol;
-    uint32_t *function_symbols; // Function index to ELF symbol index. Zero means unassigned.
+    uint32_t *function_symbols; // External function to ELF index. Zero means unassigned.
 } ElfTables;
 
 static void free_elf_tables(ElfTables *tables) {
@@ -10747,6 +10839,19 @@ static uint32_t symbol_count(const ElfTables *tables) {
     return (uint32_t)(tables->symbols.count / ELF_SYMBOL_SIZE);
 }
 
+// Search all globals already written, including every alias of a definition.
+static uint32_t global_symbol_index(const ElfTables *tables, const char *name) {
+    uint32_t first = tables->sections[SECTION_SYMTAB].info;
+    for (uint32_t i = first; i < symbol_count(tables); i++) {
+        // The first field of Elf64_Sym is st_name, an offset into .strtab.
+        const uint8_t *record = tables->symbols.bytes + (size_t)i * ELF_SYMBOL_SIZE;
+        uint32_t offset = read_u32_le(record);
+        const char *other = (const char *)tables->symbol_names.bytes + offset;
+        if (string_equals(name, other)) return i;
+    }
+    return 0;
+}
+
 // Assign one symbol per external link name, in order of first emitted use.
 static bool build_external_symbols(const MachineProgram *program, ElfTables *tables) {
     uint32_t *indices = tables->function_symbols;
@@ -10755,14 +10860,8 @@ static bool build_external_symbols(const MachineProgram *program, ElfTables *tab
         size_t id = program->instructions[i].function_index;
         if (indices[id]) continue;
 
-        // Reuse a matching export or a previous import of the same C name.
         const char *name = program->functions[id].symbol;
-        for (size_t j = 0; j < program->function_count; j++) {
-            if (indices[j] && string_equals(name, program->functions[j].symbol)) {
-                indices[id] = indices[j];
-                break;
-            }
-        }
+        indices[id] = global_symbol_index(tables, name);
         if (indices[id]) continue;
 
         ElfSymbol symbol = {
@@ -10777,25 +10876,42 @@ static bool build_external_symbols(const MachineProgram *program, ElfTables *tab
     return true;
 }
 
+static bool write_function_symbol(ElfTables *tables, const EncodedProgram *encoded,
+                                  const MachineFunction *function, const char *name,
+                                  uint8_t binding) {
+    size_t begin = encoded->offsets[function->begin];
+    size_t end = encoded->offsets[function->end];
+    ElfSymbol symbol = {
+        .info = symbol_info(binding, STT_FUNC),
+        .section = SECTION_TEXT,
+        .value = begin,
+        .size = end - begin,
+    };
+    return append_name(&tables->symbol_names, name, &symbol.name) &&
+           write_symbol(&tables->symbols, &symbol);
+}
+
 static bool write_functions(const MachineProgram *program, const EncodedProgram *encoded,
                             ElfTables *tables, bool exports) {
-    ByteBuffer *names = &tables->symbol_names;
-    ByteBuffer *symbols = &tables->symbols;
     for (size_t i = 0; i < program->function_count; i++) {
-        const MachineFunction *function = &program->functions[i];
-        if (!function->symbol || function->external || function->is_c_export != exports)
-            continue;
-        size_t begin = encoded->offsets[function->begin];
-        size_t end = encoded->offsets[function->end];
-        ElfSymbol symbol = {
-            .info = symbol_info(exports ? STB_GLOBAL : STB_LOCAL, STT_FUNC),
-            .section = SECTION_TEXT,
-            .value = begin,
-            .size = end - begin,
-        };
-        if (!append_name(names, function->symbol, &symbol.name)) return false;
-        if (exports) tables->function_symbols[i] = symbol_count(tables);
-        if (!write_symbol(symbols, &symbol)) return false;
+        const MachineFunction *fn = &program->functions[i];
+        if (!fn->symbol || fn->external || fn->is_c_export != exports) continue;
+        uint8_t binding = exports ? STB_GLOBAL : STB_LOCAL;
+        if (!write_function_symbol(tables, encoded, fn, fn->symbol, binding)) return false;
+    }
+    return true;
+}
+
+// Two public bindings can share the same instruction range.
+static bool write_ava_exports(const MachineProgram *program, const EncodedProgram *encoded,
+                              ElfTables *tables) {
+    const Module *root = program->root;
+    for (size_t i = 0; i < root->name_count; i++) {
+        const ModuleName *entry = &root->names[i];
+        if (!entry->export_symbol) continue;
+        const MachineFunction *fn = &program->functions[entry->target];
+        if (!write_function_symbol(tables, encoded, fn, entry->export_symbol,
+                                   STB_GLOBAL)) return false;
     }
     return true;
 }
@@ -10841,6 +10957,7 @@ static bool build_symbols(const MachineProgram *program,
         if (!write_symbol(symbols, &start_symbol)) return false;
     }
     if (!write_functions(program, encoded, tables, true)) return false;
+    if (!write_ava_exports(program, encoded, tables)) return false;
     return build_external_symbols(program, tables);
 }
 
@@ -12311,6 +12428,128 @@ static bool link_files(const Source *generated, char **paths, size_t count,
     return ok;
 }
 
+// Ava link names =============================================================
+//
+// A public definition and an external declaration must produce the same
+// bytes even when they come from different files and use different aliases.
+
+static bool symbol_text(ByteBuffer *out, const char *text) {
+    for (size_t i = 0; text[i]; i++) {
+        if (!emit_byte(out, text[i])) return false;
+    }
+    return true;
+}
+
+static bool symbol_token(ByteBuffer *out, const Sources *sources, Token token) {
+    const Source *source = &sources->items[token.source_id];
+    for (size_t i = 0; i < token.length; i++) {
+        if (!emit_byte(out, source->bytes[token.start + i])) return false;
+    }
+    return true;
+}
+
+static bool symbol_count_field(ByteBuffer *out, char kind, size_t count) {
+    // The dot, the field letter, up to 20 decimal digits and a terminator.
+    char field[sizeof ".m" + 20];
+    int length = snprintf(field, sizeof field, ".%c%zu", kind, count);
+    if (length < 0 || (size_t)length >= sizeof field) return false;
+    return symbol_text(out, field);
+}
+
+static bool symbol_type(ByteBuffer *out, TypeKind type) {
+    return emit_byte(out, '.') && symbol_text(out, type_names[type]);
+}
+
+static bool encode_ava_symbol(ByteBuffer *out, const Sources *sources,
+                              const unsigned char *module, size_t length,
+                              Token name, const Function *fn) {
+    size_t components = 1;
+    for (size_t i = 0; i < length; i++) {
+        if (module[i] == '.') components++;
+    }
+
+    if (!symbol_text(out, "ava_v1") ||
+        !symbol_count_field(out, 'm', components) ||
+        !emit_byte(out, '.')) return false;
+    for (size_t i = 0; i < length; i++) {
+        if (!emit_byte(out, module[i])) return false;
+    }
+    if (!emit_byte(out, '.') || !symbol_token(out, sources, name) ||
+        !symbol_text(out, fn->is_unsafe ? ".unsafe" : ".safe")) return false;
+
+    size_t split = fn->ordinary_parameter_count;
+    if (!symbol_count_field(out, 'p', split)) return false;
+    for (size_t i = 0; i < split; i++) {
+        if (!symbol_type(out, fn->parameters[i].type_kind)) return false;
+    }
+
+    // Forwarding depends on the name of each contextual parameter.
+    if (!symbol_count_field(out, 'c', fn->parameter_count - split)) return false;
+    for (size_t i = split; i < fn->parameter_count; i++) {
+        const Parameter *parameter = &fn->parameters[i];
+        if (!emit_byte(out, '.') || !symbol_token(out, sources, parameter->name) ||
+            !symbol_type(out, parameter->type_kind)) return false;
+    }
+    return symbol_text(out, ".r") && symbol_type(out, fn->result_kind) &&
+           emit_byte(out, 0);
+}
+
+// Transfer the completed string to the declaration or public binding.
+static char *ava_link_name(const Sources *sources, const unsigned char *module,
+                           size_t length, Token name, const Function *fn) {
+    ByteBuffer out = {0};
+    if (!encode_ava_symbol(&out, sources, module, length, name, fn)) {
+        free(out.bytes);
+        return NULL;
+    }
+    return (char *)out.bytes;
+}
+
+// Finish binding imports before allocating names. Module entries are copied
+// during binding, and only the completed root entries own exported symbols.
+static bool prepare_ava_symbols(Compilation *compilation) {
+    const Sources *sources = &compilation->sources;
+    Program *program = &compilation->program;
+    for (size_t i = 0; i < program->count; i++) {
+        Function *fn = &program->functions[i];
+        if (!is_external_ava(fn)) continue;
+        Token module = fn->external_module;
+        const Source *source = &sources->items[module.source_id];
+        // Exclude the two quotes around the validated module name.
+        const unsigned char *text = source->bytes + module.start + 1;
+        fn->external_symbol = ava_link_name(sources, text, module.length - 2,
+                                             fn->external_name, fn);
+        if (!fn->external_symbol) return false;
+    }
+
+    if (!compilation->library_module) return true;
+    const char *module = compilation->library_module;
+    Module *root = &compilation->modules.items[0];
+    for (size_t i = 0; i < root->name_count; i++) {
+        ModuleName *entry = &root->names[i];
+        if (!entry->is_public || entry->kind != NAME_FUNCTION) continue;
+        const Function *fn = &program->functions[entry->target];
+        if (!fn->is_ava_export) continue;
+        entry->export_symbol = ava_link_name(sources, (const unsigned char *)module,
+                                              strlen(module), entry->name, fn);
+        if (!entry->export_symbol) return false;
+    }
+    return true;
+}
+
+static void print_link_names(const Compilation *compilation) {
+    const Module *root = &compilation->modules.items[0];
+    for (size_t i = 0; i < root->name_count; i++) {
+        const ModuleName *entry = &root->names[i];
+        if (entry->export_symbol) printf("export %s\n", entry->export_symbol);
+    }
+    const Program *program = &compilation->program;
+    for (size_t i = 0; i < program->count; i++) {
+        const Function *fn = &program->functions[i];
+        if (fn->external_symbol) printf("extern %s\n", fn->external_symbol);
+    }
+}
+
 // Compiler driver ============================================================
 //
 // The command selects how far to follow the pipeline. Linking a saved
@@ -12323,6 +12562,7 @@ typedef enum {
     SHOW_SIGNATURES,
     SHOW_NAMES,
     SHOW_CALLS,
+    SHOW_LINK_NAMES,
     SHOW_TYPED,
     CHECK_PROGRAM,
     SHOW_EVAL_IR,
@@ -12380,7 +12620,7 @@ static bool output_bytes(const MachineProgram *program, ParsedAction action,
     } else if (ok && action == BUILD_PROGRAM) {
         // Borrow the object bytes for the link. Free the image after linking.
         Source object = {
-            .path = program->root_path,
+            .path = program->sources->items[program->root->source_id].path,
             .bytes = image.bytes,
             .length = image.count
         };
@@ -12409,6 +12649,7 @@ static bool prepare_signatures(const Program *program, IrProgram *ir) {
         IrFunction *target = &ir->functions[i];
         target->owner = ir;
         target->name = function->name;
+        if (is_external_ava(function)) target->external_ava = function;
         target->implementation = function->implementation;
         target->abi = function->abi;
         target->is_c_export = function->is_c_export;
@@ -12705,7 +12946,7 @@ static bool process_ir(const Compilation *compilation, const IrProgram *ir,
 
     if (needs_machine(action)) {
         const Module *root = &compilation->modules.items[0];
-        MachineProgram machine = {.sources = sources, .root_path = sources->items[root->source_id].path};
+        MachineProgram machine = {.sources = sources, .root = root};
         bool ok = select_machine(ir, &machine) && verify_machine(compilation, &machine, ir);
         if (ok && needs_bytes(action)) {
             ok = output_bytes(&machine, action, compilation->objects, output_path);
@@ -12725,19 +12966,6 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
     Program *program = &compilation->program;
     IrProgram evaluation = {.sources = sources};
     IrProgram runtime = {.sources = sources};
-    // Temporary until native Ava names reach the backend.
-    if (compilation->library_module && needs_machine(action)) {
-        fputs("ava: native Ava library output is not implemented yet\n", stderr);
-        return false;
-    }
-    if (needs_machine(action)) {
-        for (size_t i = 0; i < program->count; i++) {
-            const Function *fn = &program->functions[i];
-            if (is_external_ava(fn))
-                return declaration_error(&sources->items[fn->name.source_id], fn->name,
-                                         "external Ava symbols are not implemented yet");
-        }
-    }
     bool ok = prepare_evaluation(sources, program, &evaluation);
     if (ok && action == SHOW_EVAL_IR) {
         ok = process_ir(compilation, &evaluation, action, output_path);
@@ -12816,7 +13044,12 @@ static int process_program(Compilation *compilation, ParsedAction action,
                 continue;
             if (!check_function(compilation, function)) return 1;
         }
-        if (action == SHOW_CALLS) {
+        if (action == SHOW_LINK_NAMES || needs_machine(action)) {
+            if (!prepare_ava_symbols(compilation)) return 1;
+        }
+        if (action == SHOW_LINK_NAMES) {
+            print_link_names(compilation);
+        } else if (action == SHOW_CALLS) {
             print_calls(compilation);
         } else {
             ok = process_bodies(compilation, action, output_path);
@@ -12872,7 +13105,7 @@ static int usage(void) {
           "       ava emit {bin|obj} SOURCE_FILE OUTPUT_FILE\n"
           "       ava build SOURCE_FILE [OBJECT_FILE ...] OUTPUT_FILE\n"
           "       ava link OBJECT_FILE [OBJECT_FILE ...] OUTPUT_FILE\n"
-          "       ava show {source|tokens|modules|syntax|ast|signatures|names|calls|typed|eval-ir|ir|target-ir|mir|asm|bytes} SOURCE_FILE\n"
+          "       ava show {source|tokens|modules|syntax|ast|signatures|names|calls|link-names|typed|eval-ir|ir|target-ir|mir|asm|bytes} SOURCE_FILE\n"
           "       ava show {target|config}\n"
           "Options: --target NAME, --arch ARCH, --os OS, --cpu-features LIST\n"
           "         --no-prelude, --enable NAME, --lib-root DIR, --library NAME=PATH\n"
@@ -12921,6 +13154,7 @@ static int show_file(Compilation *compilation, const char *view, const char *pat
         {"signatures", SHOW_SIGNATURES},
         {"names",  SHOW_NAMES},
         {"calls",  SHOW_CALLS},
+        {"link-names", SHOW_LINK_NAMES},
         {"typed",  SHOW_TYPED},
         {"eval-ir", SHOW_EVAL_IR},
         {"ir",     SHOW_IR},

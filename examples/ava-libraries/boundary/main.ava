@@ -1,0 +1,9 @@
+unsafe extern "ava" module "acme.probe" {
+    fn inspect(a: i8, marker: void, b: bool, c: i32,
+               d: i32, e: i32, f: i32, g: u8) -> i32
+}
+
+fn main() -> i32 {
+    // Unit takes no register. The seventh physical argument, 39, travels on the stack.
+    inspect(-7, (), true, 1, 2, 3, 4, 39)
+}

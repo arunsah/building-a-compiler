@@ -1,0 +1,4 @@
+unsafe extern "ava" module "acme.math" {
+    pub fn affine(value: i32, offset: i32 = 2) -> i32
+        with (scale: i32 = 1)
+}

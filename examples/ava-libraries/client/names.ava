@@ -1,0 +1,9 @@
+unsafe extern "ava" module "acme.math" {
+    // Both local names request the same exported function.
+    fn times_two as first(x: i32) -> i32
+    fn times_two as second(n: i32) -> i32
+}
+
+fn main() -> i32 {
+    first(10) + second(11)
+}

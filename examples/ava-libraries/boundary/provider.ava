@@ -1,0 +1,8 @@
+pub fn inspect(a: i8, marker: void, b: bool, c: i32,
+               d: i32, e: i32, f: i32, g: u8) -> i32 {
+    if b {
+        (a as i32) + c + d + e + f + (g as i32)
+    } else {
+        0
+    }
+}

@@ -786,3 +786,5 @@ Finish Lesson 21 by following [a trace across a C call](exports/trace/sample.ava
 ## Compiling Ava libraries · Lesson 22
 
 Start with [a call through the source](ava-libraries/distinct.ava). Then check [the same calculation through a handwritten interface](ava-libraries/client/main.ava). The [walkthrough](ava-libraries/README.md) shows how two public names share one implementation and where the caller finds the missing arguments.
+
+Link [an independent client](ava-libraries/independent/main.ava) with the compiled library. Compare [two calls to one export](ava-libraries/client/names.ava) with [two calls to different exports](ava-libraries/client/both.ava). Finally, try [two libraries that both define `add`](ava-libraries/addition/main.ava).

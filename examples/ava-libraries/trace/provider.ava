@@ -1,0 +1,7 @@
+fn divide(n: i32) -> i32 {
+    84 / n
+}
+
+pub fn calculate(n: i32) -> i32 {
+    divide(n)
+}

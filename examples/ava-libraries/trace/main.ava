@@ -1,0 +1,8 @@
+unsafe extern "ava" module "acme.trace" {
+    fn calculate(n: i32) -> i32
+}
+
+fn main() -> i32 {
+    // Deliberately fail in the library. The trace stops at the object boundary.
+    calculate(0)
+}
