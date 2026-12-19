@@ -127,3 +127,54 @@ echo $?
 ```
 
 The shell prints 42. The executable itself produces no output.
+
+## Calling C · Sections 20–22
+
+A C function can return `void`. Ava gives that call the value `()`. In C, `reset(void)` takes no arguments, so we declare it as `reset()` in Ava. A named unit parameter belongs on an Ava wrapper such as [clear](ffi/clear.ava).
+
+From the repository root, choose fresh output paths. Compile [records.c](ffi/records.c) and [reset.c](ffi/reset.c) for Linux x86-64.
+
+```sh
+dir=examples/unit/ffi
+clang --target=x86_64-linux-gnu -std=c17 -ffreestanding -O2 -c "$dir/records.c" -o records.o
+clang --target=x86_64-linux-gnu -std=c17 -ffreestanding -O2 -c "$dir/reset.c" -o reset.o
+./ava check "$dir/together.ava" --no-prelude
+./ava show eval-ir "$dir/together.ava" --no-prelude
+./ava show ir "$dir/together.ava" --no-prelude
+./ava build "$dir/together.ava" records.o together --no-prelude
+./ava build "$dir/cleared.ava" records.o reset.o cleared --no-prelude
+```
+
+Only the call to `validate(5)` survives in the runtime IR. Try `./ava run "$dir/together.ava" --no-prelude`. The interpreter stops at `record` with `external call requires native execution`. Run the executables on Linux x86-64 to observe both writes and reads.
+
+```sh
+chmod +x together cleared
+./together
+echo $?
+./cleared
+echo $?
+```
+
+The shell prints 42 and then 0. Each program starts with a fresh copy of the C variable `last`.
+
+| Example | C objects to link | What to observe | Exit status |
+|---|---|---|---:|
+| [clear.ava](ffi/clear.ava) | `records.o reset.o` | Pass one argument to the wrapper and none to C. | 42 |
+| [skip.ava](ffi/skip.ava) | None | The compile-time condition skips the external call. | 42 |
+| [direct.ava](ffi/direct.ava) | `records.o` | Read back the value saved by a call returning unit. | 42 |
+| [cleared.ava](ffi/cleared.ava) | `records.o reset.o` | Follow a call from one C object to another. | 0 |
+| [check-both.ava](ffi/check-both.ava) | `records.o` | Both operands of `==` run. The second reads 19 and adds 23. | 42 |
+| [reversed.ava](ffi/reversed.ava) | `records.o` | Reversing the operands changes the final write. | 19 |
+| [together.ava](ffi/together.ava) | `records.o` | Compare a compile-time unit value with the result of a runtime call. | 42 |
+| [unequal.ava](ffi/unequal.ava) | `records.o` | The write runs and the read is skipped. | 0 |
+
+Why does the last example still need a definition of `recorded`? Compare the branch in the runtime IR with the two call relocations in the object file.
+
+```sh
+./ava show ir "$dir/unequal.ava" --no-prelude
+./ava emit obj "$dir/unequal.ava" unequal.o --no-prelude
+llvm-readelf -r unequal.o
+./ava link unequal.o records.o unequal
+```
+
+The compiler keeps both branches. The linker resolves both calls before the program runs.

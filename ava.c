@@ -4465,6 +4465,11 @@ static bool is_c_scalar(TypeKind type) {
     }
 }
 
+// A C function can return no value. Its parameters still need C scalar types.
+static bool is_c_result(TypeKind type) {
+    return type == TYPE_UNIT || is_c_scalar(type);
+}
+
 static bool check_external(const Source *source, const Function *fn, const Target *target) {
     if (fn->abi != ABI_C || !string_equals(target->os, "linux") ||
         !string_equals(target->arch, "x86_64"))
@@ -4488,7 +4493,7 @@ static bool check_external(const Source *source, const Function *fn, const Targe
             return declaration_error(source, p->type.first, "unsupported C parameter type");
     }
 
-    if (!is_c_scalar(fn->result_kind))
+    if (!is_c_result(fn->result_kind))
         return declaration_error(source, fn->return_type.first, "unsupported C result type");
     return true;
 }

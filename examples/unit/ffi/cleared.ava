@@ -1,0 +1,12 @@
+// reset calls record in a different C object file.
+unsafe extern "c" fn record(value: u32) -> void
+unsafe extern "c" fn recorded() -> u32
+unsafe extern "c" fn reset() -> void
+
+fn main() -> i32 {
+    unsafe {
+        record(42)
+        reset()
+        recorded() as i32
+    }
+}

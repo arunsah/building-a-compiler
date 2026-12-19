@@ -1,0 +1,11 @@
+// clear accepts one unit argument. The C function reset takes no arguments.
+unsafe extern "c" fn reset() -> ()
+
+fn clear(checked: void) -> void {
+    unsafe { reset() }
+}
+
+fn main() -> i32 {
+    let done = clear(())
+    if done == () { 42 } else { 0 }
+}

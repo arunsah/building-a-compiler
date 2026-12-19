@@ -1,0 +1,10 @@
+// Read the stored number back through a separate call.
+unsafe extern "c" fn record(value: u32) -> void
+unsafe extern "c" fn recorded() -> u32
+
+fn main() -> i32 {
+    unsafe {
+        record(42)
+        recorded() as i32
+    }
+}

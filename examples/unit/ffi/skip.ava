@@ -1,0 +1,7 @@
+// The compiler can evaluate this branch without calling C.
+unsafe extern "c" fn reset() -> void
+
+fn main() -> i32 {
+    const done = if false { unsafe { reset() } } else { () }
+    if done == () { 42 } else { 0 }
+}

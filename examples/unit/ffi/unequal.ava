@@ -1,0 +1,20 @@
+unsafe extern "c" fn record(value: u32) -> void
+unsafe extern "c" fn recorded() -> u32
+
+fn validate(n: i32) -> void {
+    100 / n;
+}
+
+fn save(checked: void, value: u32) -> void {
+    unsafe { record(value) }
+}
+// The write still runs. The branch containing the read stays in the object file.
+fn main() -> i32 {
+    const ready = validate(2)
+    let done = save(ready, 42)
+    if ready != done {
+        unsafe { recorded() as i32 }
+    } else {
+        0
+    }
+}

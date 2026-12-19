@@ -770,3 +770,5 @@ cd ..
 ## Unit · Lesson 20
 
 The [unit examples](unit/README.md) follow a call from Ava source through the interpreter to native code. In Section 8 use `./ava show calls examples/unit/answer.ava`. By Section 13, try `./ava show eval-ir examples/unit/select.ava --no-prelude` to see how four parameters define just two numbered inputs. In Section 19, use `./ava show asm examples/unit/live.ava --no-prelude` to see how the caller preserves 42 across a call that returns unit.
+
+In Sections 20–22, try the [C examples](unit/README.md#calling-c--sections-2022). Compare the two writes in `check-both.ava` with the same operations in reverse order.

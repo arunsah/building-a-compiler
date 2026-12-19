@@ -1,0 +1,16 @@
+// The second call reads the 19 stored by the first call.
+unsafe extern "c" fn record(value: u32) -> void
+unsafe extern "c" fn recorded() -> u32
+
+fn save(n: u32) -> void {
+    unsafe { record(n) }
+}
+
+fn read() -> u32 {
+    unsafe { recorded() }
+}
+
+fn main() -> i32 {
+    let same = save(19) == save(read() + 23)
+    if same { read() as i32 } else { 0 }
+}

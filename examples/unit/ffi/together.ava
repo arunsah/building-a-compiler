@@ -1,0 +1,20 @@
+unsafe extern "c" fn record(value: u32) -> void
+unsafe extern "c" fn recorded() -> u32
+
+fn validate(n: i32) -> void {
+    100 / n;
+}
+
+fn save(checked: void, value: u32) -> void {
+    unsafe { record(value) }
+}
+// The first validation runs at compile time. The second runs before save.
+fn main() -> i32 {
+    const ready = validate(2)
+    let done = save(validate(5), 42)
+    if ready == done {
+        unsafe { recorded() as i32 }
+    } else {
+        0
+    }
+}

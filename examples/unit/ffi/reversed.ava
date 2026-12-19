@@ -1,0 +1,16 @@
+// The first read sees zero. The second write replaces 23 with 19.
+unsafe extern "c" fn record(value: u32) -> void
+unsafe extern "c" fn recorded() -> u32
+
+fn save(n: u32) -> void {
+    unsafe { record(n) }
+}
+
+fn read() -> u32 {
+    unsafe { recorded() }
+}
+
+fn main() -> i32 {
+    let same = save(read() + 23) == save(19)
+    if same { read() as i32 } else { 0 }
+}
