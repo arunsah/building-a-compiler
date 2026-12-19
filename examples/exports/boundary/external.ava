@@ -1,0 +1,4 @@
+unsafe extern "c" fn math_add(a: i32, b: i32) -> i32
+fn main() -> i32 {
+    unsafe { math_add(19, 23) } // The linker supplies the address.
+}

@@ -1,0 +1,6 @@
+unsafe extern "c" fn read_value() -> i64
+
+export "c" fn calculate() -> i64 {
+    let value = unsafe { read_value() }
+    84 / value
+}

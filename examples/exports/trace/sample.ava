@@ -1,0 +1,17 @@
+fn divide(n: i64) -> i64 {
+    84 / n
+}
+
+fn middle(n: i64) -> i64 {
+    divide(n)
+}
+
+export "c" fn calculate(n: i64) -> i64 {
+    middle(n)
+}
+
+unsafe extern "c" fn bridge(n: i64) -> i64
+
+export "c" fn again(n: i64) -> i64 {
+    unsafe { bridge(n) } // The trace stops at this C call.
+}

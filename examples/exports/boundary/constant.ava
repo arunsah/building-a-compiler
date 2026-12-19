@@ -1,0 +1,5 @@
+unsafe extern "c" fn math_add(a: i32, b: i32) -> i32
+fn main() -> i32 {
+    const answer = unsafe { math_add(19, 23) } // Intentional error. The evaluator has no body.
+    answer
+}

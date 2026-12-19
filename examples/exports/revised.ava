@@ -1,0 +1,4 @@
+// Relink the original caller.o with this implementation to change its exit status.
+export "c" fn answer() -> i32 {
+    43
+}

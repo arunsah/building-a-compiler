@@ -1,0 +1,6 @@
+import "./math.ava" {math_add}
+
+fn main() -> i32 {
+    const answer = math_add(19, 23) // The source import supplies the body.
+    answer
+}

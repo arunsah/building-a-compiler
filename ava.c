@@ -8015,7 +8015,11 @@ static bool emit2(MachineProgram *program, MachineOpcode opcode,
 // Offset zero in this object's text, even when the host supplies startup.
 static const char code_base[] = ".Lcode";
 
-enum { LINUX_X64_WRITE = 1, LINUX_X64_EXIT = 60 };
+enum {
+    LINUX_X64_WRITE = 1,
+    LINUX_X64_EXIT = 60,
+    LINUX_X64_EXIT_GROUP = 231
+};
 
 // Save main's result in edi before loading the Linux exit number into eax.
 static bool emit_start(MachineProgram *program, const char *entry) {
@@ -8225,13 +8229,10 @@ static bool emit_trace(MachineProgram *m) {
     MachineOperand rdx = reg(X64_RDX, WIDTH_64);
     MachineOperand ebx = reg(X64_RBX, WIDTH_32);
 
-    // Read this frame's return address before following its saved link.
+    // A C caller may use rbp for something other than a frame pointer.
     return emit2(m, X64_MOV, ebx, imm(TRACE_LIMIT))
         && emit1(m, MACHINE_LABEL, label(".Lwalk"))
         && emit2(m, X64_MOV, rcx, trace_load(X64_RBP, 8))
-        && emit2(m, X64_MOV, rbp, trace_load(X64_RBP, 0))
-        && emit2(m, X64_CMP, rbp, imm(0))
-        && emit1(m, X64_JE, label(".Lexit"))
         && emit2(m, X64_LEA, rax, label(code_base))
         && emit2(m, X64_SUB, rcx, rax)
 
@@ -8261,6 +8262,11 @@ static bool emit_trace(MachineProgram *m) {
         && emit0(m, X64_SYSCALL)
         && emit2(m, X64_MOV, eax, imm(1))
         && emit2(m, X64_SUB, ebx, eax)
+        && emit1(m, X64_JE, label(".Lexit"))
+
+        // Only a matching local call lets us continue into the caller.
+        && emit2(m, X64_MOV, rbp, trace_load(X64_RBP, 0))
+        && emit2(m, X64_CMP, rbp, imm(0))
         && emit1(m, X64_JNE, label(".Lwalk"))
         && emit1(m, MACHINE_LABEL, label(".Lexit"));
 }
@@ -8284,7 +8290,7 @@ static bool emit_diagnostics(MachineProgram *machine) {
         && emit2(machine, X64_MOV, edi, imm(STANDARD_ERROR))
         && emit0(machine, X64_SYSCALL)
         && emit_trace(machine)
-        && emit2(machine, X64_MOV, eax, imm(LINUX_X64_EXIT))
+        && emit2(machine, X64_MOV, eax, imm(LINUX_X64_EXIT_GROUP))
         && emit2(machine, X64_MOV, edi, imm(FAILURE_STATUS))
         && emit0(machine, X64_SYSCALL);
 }
@@ -8711,6 +8717,14 @@ static char *function_symbol(const IrProgram *ir, size_t index) {
     return symbol;
 }
 
+// A trace record describes a call to a body in this object, including exports.
+static bool is_local_call(const MachineProgram *program, size_t i) {
+    const MachineInstruction *call = &program->instructions[i];
+    return i >= program->startup_end && call->opcode == X64_CALL &&
+           call->function_index < program->function_count &&
+           !program->functions[call->function_index].external;
+}
+
 static bool select_machine(const IrProgram *ir, MachineProgram *machine) {
     machine->functions = calloc(ir->function_count, sizeof *machine->functions);
     if (!machine->functions) {
@@ -8742,7 +8756,7 @@ static bool select_machine(const IrProgram *ir, MachineProgram *machine) {
     }
     if (machine->diagnostics) {
         for (size_t i = machine->startup_end; i < machine->count; i++) {
-            if (machine->instructions[i].opcode == X64_CALL) machine->trace_count++;
+            if (is_local_call(machine, i)) machine->trace_count++;
         }
         if (machine->trace_count > INT32_MAX / CALL_RECORD_SIZE) {
             fputs("backend: too many call sites\n", stderr);
@@ -9349,10 +9363,13 @@ static bool verify_machine(const Compilation *compilation,
             return false;
         }
         if (!verify_body(program, i, body)) return false;
-        // Count IR calls in verified bodies, excluding startup and syscalls.
+        // Derive the expected count independently from the IR.
         if (program->diagnostics) {
             for (size_t pc = 0; pc < body->count; pc++) {
-                if (body->instructions[pc].opcode == IR_CALL) expected_traces++;
+                const IrInstruction *call = &body->instructions[pc];
+                if (call->opcode != IR_CALL) continue;
+                if (body_plan(&ir->functions[call->function_index]) == BODY_LOCAL)
+                    expected_traces++;
             }
         }
         next = function->end;
@@ -10061,7 +10078,7 @@ static bool collect_call_sites(const MachineProgram *program, EncodedProgram *re
     bool ok = true;
     for (size_t i = program->startup_end; ok && i < program->count; i++) {
         MachineInstruction call = program->instructions[i];
-        if (call.opcode != X64_CALL) continue;
+        if (!is_local_call(program, i)) continue;
 
         size_t next = result->offsets[i + 1];
         if (next > UINT32_MAX || notes.count > INT32_MAX - table_size) {
@@ -10270,13 +10287,13 @@ static bool print_trace_table(const MachineProgram *program) {
     if (!program->trace_count) return true;
     puts(".Ltable:");
     for (size_t i = program->startup_end; i < program->count; i++) {
-        if (program->instructions[i].opcode != X64_CALL) continue;
+        if (!is_local_call(program, i)) continue;
         printf("    .long .Lresume%zu - %s, .Lnote%zu - .Ltable, .Lend%zu - .Lnote%zu\n",
                i, code_base, i, i, i);
     }
     for (size_t i = program->startup_end; i < program->count; i++) {
         MachineInstruction item = program->instructions[i];
-        if (item.opcode != X64_CALL) continue;
+        if (!is_local_call(program, i)) continue;
         char *text = format_call_note(program, item);
         if (!text) return false;
         printf(".Lnote%zu:\n    .ascii ", i);
@@ -10324,7 +10341,7 @@ static bool print_machine(const MachineProgram *program, MachineView view) {
         } else {
             print_instruction(instruction, view);
         }
-        if (program->trace_count && i >= program->startup_end && opcode == X64_CALL)
+        if (program->trace_count && is_local_call(program, i))
             printf(".Lresume%zu:\n", i);
     }
     if (program->diagnostics) {

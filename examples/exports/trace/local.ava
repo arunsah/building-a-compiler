@@ -1,0 +1,7 @@
+export "c" fn calculate(n: i64) -> i64 {
+    84 / n
+}
+
+export "c" fn again(n: i64) -> i64 {
+    calculate(n) // This call stays in our trace even though calculate is exported.
+}

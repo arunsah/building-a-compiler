@@ -154,3 +154,90 @@ cc "$obs/preserve.c" preserve.o observer.o -o preserved
 ```text
 calls = 1, last value = 19, result = 42
 ```
+
+## Where does the trace stop? · Section 9
+
+In [sample.ava](trace/sample.ava), `again` calls the [C bridge](trace/caller.c), which calls back into `calculate`. Compile the same host twice on Linux x86-64.
+
+```sh
+t=examples/exports/trace
+./ava emit obj "$t/sample.ava" sample.o --as-library --no-prelude
+cc -O0 -fno-omit-frame-pointer "$t/caller.c" sample.o -o debug-host
+cc -O2 -fomit-frame-pointer "$t/caller.c" sample.o -o fast-host
+./debug-host again
+./fast-host again
+```
+
+Both invocations intentionally exit with status 1 and print the same trace.
+
+```text
+examples/exports/trace/sample.ava:2:8: runtime error: zero divisor
+examples/exports/trace/sample.ava:6:5: note: called 'divide' here
+examples/exports/trace/sample.ava:10:5: note: called 'middle' here
+```
+
+Compare `objdump -d --disassemble=bridge` on the two hosts. The compiler may turn the call to `calculate` into a jump. Either way, the trace table contains only the two local calls. The relocation for `bridge` remains.
+
+```sh
+./ava show bytes "$t/sample.ava" --as-library --no-prelude
+readelf -rW sample.o
+```
+
+Try [local.ava](trace/local.ava) with the same caller and the `again` argument. The call to the exported `calculate` now comes from a body in this object, so it earns a caller note. For the opposite case, link [read.ava](trace/read.ava) with [read.c](trace/read.c). The external call needs a relocation, but the division fails with no caller notes.
+
+## What happens to the other thread? · Section 10
+
+Use `sample.o` from Section 9. [The worker](trace/worker.c) deliberately calls `calculate(0)`. Run it in its own process. A fatal Ava error terminates the entire host and skips its normal C exit handlers.
+
+```sh
+cc -pthread "$t/worker.c" sample.o -o worker
+./worker
+echo $?
+```
+
+Expect the same three diagnostic lines and status `1`. Neither `host continued` nor `cleanup` appears. Change the argument to `2` in a scratch copy of the worker and rebuild the host. The worker returns normally and the host exits with status `0`.
+
+To exercise the other paths, substitute [overflow.ava](trace/overflow.ava), [shift.ava](trace/shift.ava) or [deep.ava](trace/deep.ava) for `sample.ava`. Emit each as a separate library and link it with the worker. The first two report signed quotient overflow and an invalid shift respectively. The recursive example stops after eight caller notes.
+
+## Who needs the source? · Section 11
+
+Reuse `caller.o` from the first example with [a revised provider](revised.ava). Run `./direct` from Section 5 again to compare the two exit statuses.
+
+```sh
+dir=examples/exports
+./ava emit obj "$dir/revised.ava" revised.o --as-library --no-prelude
+cc caller.o revised.o -o revised
+./revised
+echo $?
+./direct
+echo $?
+```
+
+The new program returns 43. The original still returns 42.
+
+Now give the same [math library](boundary/math.ava) to a [C caller](boundary/client.c) and an [Ava caller](boundary/external.ava). Both objects need the symbol `math_add`. Each executable returns 42.
+
+```sh
+b=examples/exports/boundary
+./ava emit obj "$b/math.ava" math.o --as-library --no-prelude
+cc -c "$b/client.c" -o client.o
+./ava emit obj "$b/external.ava" external.o --no-prelude
+nm -u client.o external.o
+nm math.o
+cc client.o math.o -o from-c
+./ava link external.o math.o from-ava
+chmod +x from-ava
+./from-c
+echo $?
+./from-ava
+echo $?
+```
+
+Compare [an import](boundary/source.ava) with [an external declaration used in a constant](boundary/constant.ava).
+
+```sh
+./ava show ir "$b/source.ava" --no-prelude
+./ava build "$b/constant.ava" math.o constant --no-prelude
+```
+
+The import supplies the body and leaves `const.i32 42` in the runtime IR. The last command intentionally fails with `external call requires native execution`. The compiler must evaluate the constant before the linker receives `math.o`.
