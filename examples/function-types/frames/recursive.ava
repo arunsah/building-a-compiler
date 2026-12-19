@@ -1,0 +1,9 @@
+fn countdown(n: i32) -> i32 {
+    if n == 0 { return 42 }
+    let again = countdown // Each invocation has its own n.
+    again(n - 1)
+}
+
+fn main() -> i32 {
+    countdown(32)
+}

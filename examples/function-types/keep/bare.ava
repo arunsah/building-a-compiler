@@ -1,0 +1,12 @@
+fn double(value: i32) -> i32 { value * 2 }
+fn add_ten(value: i32) -> i32 { value + 10 }
+
+fn choose(twice: bool) -> fn(i32) -> i32 {
+    if twice { double } else { add_ten }
+}
+
+fn main() -> i32 {
+    let op = double // Try choose(true) here and check the next line.
+    const answer = op(21)
+    answer
+}

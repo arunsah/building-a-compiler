@@ -1,0 +1,14 @@
+fn double(value: i32) -> i32 { value * 2 }
+fn add_ten(value: i32) -> i32 { value + 10 }
+
+fn choose(twice: bool) -> fn(i32) -> i32 {
+    if twice { double } else { add_ten }
+}
+
+fn main() -> i32 {
+    // Change let b to const b and compare the two runtime listings.
+    const op = choose(false)
+    const a = op(21)
+    let b = op(11)
+    a + b
+}

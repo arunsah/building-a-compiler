@@ -1,0 +1,16 @@
+import "./remote.ava"
+
+fn double(value: i32) -> i32 { value * 2 }
+
+fn choose(local: bool) -> fn(i32) -> i32 {
+    if local { double } else { remote.double }
+}
+
+fn relay(local: bool) -> fn(i32) -> i32 {
+    choose(local)
+}
+
+fn main() -> i32 {
+    let operation = relay(true) // Try false to select remote.double.
+    operation(21)
+}

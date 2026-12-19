@@ -1,0 +1,8 @@
+fn double(value: i32) -> i32 { value * 2 }
+
+fn try_it(stop: bool) -> i32 {
+    // Only the path through double reaches the argument.
+    (if stop { return 7 } else { double })(21)
+}
+
+fn main() -> i32 { try_it(true) }

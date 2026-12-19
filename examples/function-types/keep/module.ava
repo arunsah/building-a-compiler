@@ -1,0 +1,12 @@
+fn double(value: i32) -> i32 { value * 2 }
+
+// Choosing false would read OP while its own value was still pending.
+const OP: fn(i32) -> i32 = choose(true)
+
+fn choose(local: bool) -> fn(i32) -> i32 {
+    if local { double } else { OP }
+}
+
+fn main() -> i32 {
+    OP(21)
+}

@@ -1,0 +1,9 @@
+fn observe(ready: void, value: i32) -> void {
+    42 / value;
+}
+
+fn main() -> i32 {
+    let visit = observe
+    visit((), 2) // Try 0 to see why this void call must run.
+    42
+}

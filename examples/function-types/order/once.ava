@@ -1,0 +1,8 @@
+fn double(x: i32) -> i32 { x * 2 }
+
+fn main() -> i32 {
+    var calls = 0
+    // Choosing the destination increments calls exactly once.
+    let answer = ({ calls += 1; double })(21)
+    answer + calls
+}

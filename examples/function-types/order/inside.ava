@@ -1,0 +1,11 @@
+fn double(value: i32) -> i32 { value * 2 }
+fn add_ten(value: i32) -> i32 { value + 10 }
+
+fn main() -> i32 {
+    var operation = double
+
+    operation({ // The outer call has already saved double.
+        operation = add_ten
+        operation(11)
+    })
+}

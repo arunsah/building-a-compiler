@@ -1,0 +1,13 @@
+fn double(value: i32) -> i32 { value * 2 }
+fn add_ten(value: i32) -> i32 { value + 10 }
+
+fn apply(operation: fn(i32) -> i32, value: i32) -> i32 {
+    const answer = operation(value)
+    answer
+}
+
+fn main() -> i32 {
+    const a = apply(double, 21) // Both arguments are known inside apply.
+    const b = apply(add_ten, 21)
+    a + b
+}

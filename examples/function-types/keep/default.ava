@@ -1,0 +1,12 @@
+fn double(value: i32) -> i32 { value * 2 }
+
+// Passing double lets OP finish before pick needs its default.
+const OP: fn(i32) -> i32 = pick(double)
+
+fn pick(operation: fn(i32) -> i32 = OP) -> fn(i32) -> i32 {
+    operation
+}
+
+fn main() -> i32 {
+    pick()(21)
+}

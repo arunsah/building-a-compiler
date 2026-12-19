@@ -1,0 +1,3 @@
+unsafe extern "ava" module "acme.math" {
+    pub fn double(value: i32) -> i32
+}

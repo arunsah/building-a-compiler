@@ -1,0 +1,6 @@
+import "std/bits"
+
+fn main() -> i32 {
+    // Compare the target IR with count.ava, which also saves the function.
+    bits.pop_count(0b1010_1010u8) as i32
+}

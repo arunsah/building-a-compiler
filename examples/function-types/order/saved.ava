@@ -1,0 +1,14 @@
+fn double(value: i32) -> i32 { value * 2 }
+fn add_ten(value: i32) -> i32 { value + 10 }
+
+fn main() -> i32 {
+    var operation = double
+
+    let a = operation({ // Save double before changing operation.
+        operation = add_ten
+        21
+    })
+
+    let b = operation(21)
+    a + b
+}

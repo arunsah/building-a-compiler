@@ -229,6 +229,11 @@ static Value make_value(TypeId type, uint64_t bits) {
     return (Value){.type = type, .bits = bits & value_mask(type)};
 }
 
+// An index belongs to this program's function table. Zero is a valid entry.
+static Value function_value(TypeId signature, size_t index) {
+    return (Value){.type = signature, .bits = index};
+}
+
 static uint64_t sign_bit(TypeId type) {
     return (value_mask(type) >> 1) + 1;
 }
@@ -1376,7 +1381,7 @@ typedef struct {
     size_t core_id;
     Program program;
     Signatures signatures;
-    Token first_function_value; // Temporary guard until IR supports function values.
+    Token first_function_value; // Temporary guard for later compiler stages.
     LibraryRoots libraries;
     const Target *target;
     FeatureSetting features[FEATURE_COUNT];
@@ -6209,7 +6214,9 @@ typedef enum {
     IR_UNSUPPORTED,
     IR_UNAVAILABLE,
     IR_PARAM,
+    IR_FUNCTION_REF,
     IR_CALL,
+    IR_CALL_INDIRECT,
     IR_LINUX_SYSCALL,
     IR_DEFAULT,
     IR_MODULE_CONST,
@@ -6261,7 +6268,8 @@ static IrArgument value_argument(size_t index) {
 
 typedef struct {
     IrOpcode opcode;
-    size_t function_index;
+    TypeId callee_type; // IR_CALL_INDIRECT expects this signature in operand.
+    size_t function_index; // Named target for a reference, direct call or default.
     IrArgument *arguments; // Owned by a call or request. The request number is in operand.
     size_t argument_count;
     size_t parameter_index;
@@ -6288,6 +6296,7 @@ typedef struct {
     const Statement *module_constant;   // Borrow the checked declaration.
     Value *constants; // Resolved bindings for the runtime body, if needed.
     // Borrow the signature while the checked syntax tree is alive.
+    TypeId signature_id;
     Token name;
     const Function *external_ava; // Borrowed declaration for provider diagnostics.
     ImplementationKind implementation;
@@ -6313,6 +6322,7 @@ static BodyPlan body_plan(const IrFunction *fn) {
 
 typedef struct IrProgram {
     const Sources *sources; // Borrowed for checking source locations.
+    const Signatures *signatures; // The checker's table outlives both IR programs.
     IrFunction *functions;
     size_t function_count;
     size_t main_index;
@@ -6320,6 +6330,11 @@ typedef struct IrProgram {
     struct IrCalculation *module_constants;
     size_t module_constant_count;
 } IrProgram;
+
+static const Signature *ir_signature(const IrProgram *ir, TypeId id) {
+    if (!ir || !ir->signatures) return NULL;
+    return signature_for(ir->signatures, id);
+}
 
 typedef enum {
     CALC_UNEVALUATED,
@@ -6384,7 +6399,8 @@ static void print_function(const Source *source, const TypeNodes *types, const F
 static void free_ir_function(IrFunction *function) {
     for (size_t i = 0; i < function->count; i++) {
         IrInstruction *instruction = &function->instructions[i];
-        if (instruction->opcode == IR_CALL || instruction->opcode == IR_LINUX_SYSCALL)
+        if (instruction->opcode == IR_CALL || instruction->opcode == IR_CALL_INDIRECT ||
+            instruction->opcode == IR_LINUX_SYSCALL)
             free(instruction->arguments);
     }
     if (function->defaults) {
@@ -6438,8 +6454,8 @@ static void print_ir_arguments(const IrInstruction *instruction) {
     puts(")");
 }
 
-static void print_ir(const Sources *sources, size_t index,
-                     const IrFunction *program) {
+static void print_ir(const Compilation *c, size_t index, const IrFunction *program) {
+    const Sources *sources = &c->sources;
     static const char *names[] = {
         [IR_ADD] = "add", [IR_SUB] = "sub", [IR_MUL] = "mul",
         [IR_DIV] = "div", [IR_REM] = "rem",
@@ -6472,25 +6488,33 @@ static void print_ir(const Sources *sources, size_t index,
     putchar('(');
     for (size_t i = 0; i < program->parameter_count; i++) {
         if (i != 0) fputs(", ", stdout);
-        fputs(type_names[program->parameters[i].type_kind], stdout);
+        write_checked_type(stdout, c, program->parameters[i].type_kind);
     }
-    printf(") -> %s", type_names[program->result_kind]);
+    fputs(") -> ", stdout);
+    write_checked_type(stdout, c, program->result_kind);
     if (program->implementation == IMPL_EXTERNAL) {
         putchar('\n');
         return;
     }
     puts(" {");
     for (size_t i = 0; i < program->local_count; i++) {
-        printf("    local.%zu: %s\n", i, type_names[program->local_types[i]]);
+        printf("    local.%zu: ", i);
+        write_checked_type(stdout, c, program->local_types[i]);
+        putchar('\n');
     }
     puts("entry:");
     for (size_t i = 0; i < program->count; i++) {
         IrInstruction instruction = program->instructions[i];
-        const char *type = type_names[instruction.type];
+        // Only scalar-only instructions use the short spelling below.
+        const char *type = instruction.type < FIRST_FUNCTION ? type_names[instruction.type] : NULL;
         switch (instruction.opcode) {
         case IR_BLOCK:
             printf("\nblock%zu", i);
-            if (instruction.type != TYPE_UNKNOWN) printf("(%%%zu: %s)", instruction.result, type);
+            if (instruction.type != TYPE_UNKNOWN) {
+                printf("(%%%zu: ", instruction.result);
+                write_checked_type(stdout, c, instruction.type);
+                putchar(')');
+            }
             puts(":");
             break;
         case IR_BRANCH:
@@ -6506,17 +6530,23 @@ static void print_ir(const Sources *sources, size_t index,
         case IR_UNSUPPORTED:
             abort();
         case IR_LOAD:
-            printf("    %%%zu = load.%s local.%zu\n", instruction.result, type, instruction.slot);
+            printf("    %%%zu = load.", instruction.result);
+            write_checked_type(stdout, c, instruction.type);
+            printf(" local.%zu\n", instruction.slot);
             break;
         case IR_STORE:
-            printf("    store.%s local.%zu, %%%zu\n", type, instruction.slot, instruction.operand);
+            fputs("    store.", stdout);
+            write_checked_type(stdout, c, instruction.type);
+            printf(" local.%zu, %%%zu\n", instruction.slot, instruction.operand);
             break;
         case IR_MODULE_CONST: {
             size_t id = instruction.constant_index;
             const IrCalculation *entry = &program->owner->module_constants[id];
             fputs("    ", stdout);
             if (instruction.type != TYPE_UNIT) printf("%%%zu = ", instruction.result);
-            printf("module_const.%s ", type);
+            fputs("module_const.", stdout);
+            write_checked_type(stdout, c, instruction.type);
+            putchar(' ');
             print_constant_name(sources, id, entry->calculation.name);
             putchar('\n');
             break;
@@ -6524,6 +6554,21 @@ static void print_ir(const Sources *sources, size_t index,
         case IR_LINUX_SYSCALL:
             printf("    %%%zu = linux_syscall.%s %%%zu", instruction.result,
                    type, instruction.operand);
+            print_ir_arguments(&instruction);
+            break;
+        case IR_FUNCTION_REF: {
+            size_t id = instruction.function_index;
+            printf("    %%%zu = function @", instruction.result);
+            print_ir_name(sources, id, program->owner->functions[id].name);
+            putchar('\n');
+            break;
+        }
+        case IR_CALL_INDIRECT:
+            fputs("    ", stdout);
+            if (instruction.type != TYPE_UNIT) printf("%%%zu = ", instruction.result);
+            fputs("call_indirect.", stdout);
+            write_checked_type(stdout, c, instruction.type);
+            printf(" %%%zu", instruction.operand);
             print_ir_arguments(&instruction);
             break;
         case IR_CALL:
@@ -6535,7 +6580,9 @@ static void print_ir(const Sources *sources, size_t index,
             }
             fputs("    ", stdout);
             if (instruction.type != TYPE_UNIT) printf("%%%zu = ", instruction.result);
-            printf("%s.%s @", op, type);
+            printf("%s.", op);
+            write_checked_type(stdout, c, instruction.type);
+            fputs(" @", stdout);
             print_ir_name(sources, instruction.function_index, callee->name);
             if (instruction.opcode == IR_DEFAULT) {
                 printf(", %zu\n", instruction.parameter_index);
@@ -6547,7 +6594,9 @@ static void print_ir(const Sources *sources, size_t index,
         case IR_PARAM:
             fputs("    ", stdout);
             if (instruction.type != TYPE_UNIT) printf("%%%zu = ", instruction.result);
-            printf("param.%s %zu\n", type, instruction.parameter_index);
+            fputs("param.", stdout);
+            write_checked_type(stdout, c, instruction.type);
+            printf(" %zu\n", instruction.parameter_index);
             break;
         case IR_CONST:
             printf("    %%%zu = const.%s ", instruction.result, type);
@@ -6591,7 +6640,11 @@ static void print_ir(const Sources *sources, size_t index,
             break;
         case IR_RETURN:
             if (instruction.type == TYPE_UNIT) puts("    return.void");
-            else printf("    return.%s %%%zu\n", type, instruction.operand);
+            else {
+                fputs("    return.", stdout);
+                write_checked_type(stdout, c, instruction.type);
+                printf(" %%%zu\n", instruction.operand);
+            }
             break;
         }
     }
@@ -6643,6 +6696,7 @@ static bool verify_unit_form(const IrInstruction *instruction, size_t pc) {
     switch (instruction->opcode) {
     case IR_PARAM:
     case IR_CALL:
+    case IR_CALL_INDIRECT:
     case IR_MODULE_CONST:
     case IR_DEFAULT:
     case IR_UNAVAILABLE:
@@ -6709,7 +6763,17 @@ static bool build_flow(const IrFunction *program, ControlFlow *flow) {
             }
             continue;
         }
-        if (instruction.type < TYPE_BOOL || instruction.type > TYPE_USIZE) {
+        if (ir_signature(program->owner, instruction.type)) {
+            // Function values can be moved and called. Arithmetic, comparisons
+            // and integer literals cannot manufacture a function value.
+            if (op != IR_FUNCTION_REF && op != IR_PARAM && op != IR_CALL &&
+                op != IR_CALL_INDIRECT && op != IR_LOAD && op != IR_STORE &&
+                op != IR_BLOCK && op != IR_JUMP && op != IR_RETURN &&
+                op != IR_DEFAULT && op != IR_MODULE_CONST && op != IR_UNAVAILABLE) {
+                fprintf(stderr, "IR error at instruction %zu: invalid function operation\n", pc);
+                return false;
+            }
+        } else if (instruction.type < TYPE_BOOL || instruction.type > TYPE_USIZE) {
             fprintf(stderr, "IR error at instruction %zu: invalid type\n", pc);
             return false;
         }
@@ -6842,8 +6906,13 @@ static bool verify_operand(const ControlFlow *flow, size_t pc, size_t operand, T
     if (!value_available(flow, pc, operand)) return false;
     TypeId actual = flow->definitions[operand].type;
     if (actual != expected) {
-        fprintf(stderr, "IR error at instruction %zu: expected %s, got %s for %%%zu\n",
-                pc, type_names[expected], type_names[actual], operand);
+        if (expected >= FIRST_FUNCTION || actual >= FIRST_FUNCTION) {
+            fprintf(stderr, "IR error at instruction %zu: expected type %u, got type %u for %%%zu\n",
+                    pc, (unsigned)expected, (unsigned)actual, operand);
+        } else {
+            fprintf(stderr, "IR error at instruction %zu: expected %s, got %s for %%%zu\n",
+                    pc, type_names[expected], type_names[actual], operand);
+        }
         return false;
     }
     return true;
@@ -6855,10 +6924,64 @@ typedef enum {
     IR_TARGET
 } IrStage;
 
+static bool verify_function_ref(const IrFunction *caller, size_t pc) {
+    const IrInstruction *op = &caller->instructions[pc];
+    const IrProgram *owner = caller->owner;
+    if (!owner || op->function_index >= owner->function_count) {
+        fprintf(stderr, "IR error at instruction %zu: unknown function reference\n", pc);
+        return false;
+    }
+    const IrFunction *target = &owner->functions[op->function_index];
+    BodyPlan plan = body_plan(target);
+    if (plan != BODY_LOCAL && plan != BODY_EXTERNAL) {
+        fprintf(stderr, "IR error at instruction %zu: function has no callable entry\n", pc);
+        return false;
+    }
+    if (op->type != target->signature_id || !ir_signature(owner, op->type)) {
+        fprintf(stderr, "IR error at instruction %zu: incorrect function reference type\n", pc);
+        return false;
+    }
+    return true;
+}
+
+// Both call forms supply one logical argument per parameter, including unit.
+static bool verify_arguments(const IrInstruction *op, const Signature *sig,
+                             const ControlFlow *flow, size_t pc) {
+    if (!sig || op->type != sig->result || op->argument_count != sig->count ||
+        (op->argument_count && !op->arguments)) {
+        fprintf(stderr, "IR error at instruction %zu: call does not match signature\n", pc);
+        return false;
+    }
+    for (size_t i = 0; i < op->argument_count; i++) {
+        TypeId expected = sig->parameters[i];
+        IrArgument argument = op->arguments[i];
+        if (argument.kind == IR_ARGUMENT_MISSING) {
+            fprintf(stderr, "IR error at instruction %zu: missing argument %zu\n", pc, i + 1);
+            return false;
+        }
+        if (expected == TYPE_UNIT && argument.kind == IR_ARGUMENT_UNIT) continue;
+        if (expected == TYPE_UNIT || argument.kind != IR_ARGUMENT_VALUE) {
+            fprintf(stderr, "IR error at instruction %zu: wrong kind for argument %zu\n", pc, i + 1);
+            return false;
+        }
+        if (!verify_operand(flow, pc, argument.index, expected)) return false;
+    }
+    return true;
+}
+
 static bool verify_call_site(const IrFunction *caller, const ControlFlow *flow,
                              size_t pc, IrStage stage) {
     const IrInstruction *op = &caller->instructions[pc];
     const IrProgram *owner = caller->owner;
+    if (op->opcode == IR_CALL_INDIRECT) {
+        const Signature *sig = ir_signature(owner, op->callee_type);
+        if (!sig) {
+            fprintf(stderr, "IR error at instruction %zu: expected a function type\n", pc);
+            return false;
+        }
+        if (!verify_operand(flow, pc, op->operand, op->callee_type)) return false;
+        return verify_arguments(op, sig, flow, pc);
+    }
     if (!owner || op->function_index >= owner->function_count) {
         fprintf(stderr, "IR error at instruction %zu: unknown function\n", pc);
         return false;
@@ -6878,30 +7001,11 @@ static bool verify_call_site(const IrFunction *caller, const ControlFlow *flow,
         return true;
     }
 
-    if (callee->intrinsic_kind == INTRINSIC_LINUX_SYSCALL) {
+    if (body_plan(callee) == BODY_AT_CALL) {
         fprintf(stderr, "IR error at instruction %zu: cannot call linux.syscall as a function\n", pc);
         return false;
     }
-    if (op->type != callee->result_kind || op->argument_count != callee->parameter_count ||
-        (op->argument_count && !op->arguments)) {
-        fprintf(stderr, "IR error at instruction %zu: call does not match signature\n", pc);
-        return false;
-    }
-    for (size_t i = 0; i < op->argument_count; i++) {
-        TypeId expected = callee->parameters[i].type_kind;
-        IrArgument argument = op->arguments[i];
-        if (argument.kind == IR_ARGUMENT_MISSING) {
-            fprintf(stderr, "IR error at instruction %zu: missing argument %zu\n", pc, i + 1);
-            return false;
-        }
-        if (expected == TYPE_UNIT && argument.kind == IR_ARGUMENT_UNIT) continue;
-        if (expected == TYPE_UNIT || argument.kind != IR_ARGUMENT_VALUE) {
-            fprintf(stderr, "IR error at instruction %zu: wrong kind for argument %zu\n", pc, i + 1);
-            return false;
-        }
-        if (!verify_operand(flow, pc, argument.index, expected)) return false;
-    }
-    return true;
+    return verify_arguments(op, ir_signature(owner, callee->signature_id), flow, pc);
 }
 
 static bool verify_linux_syscall(const IrFunction *body, const ControlFlow *flow, size_t pc) {
@@ -6976,7 +7080,11 @@ static bool verify_instructions(const IrFunction *program, const ControlFlow *fl
             if (!verify_linux_syscall(program, flow, pc)) return false;
             continue;
         }
-        if (op == IR_CALL || op == IR_DEFAULT) {
+        if (op == IR_FUNCTION_REF) {
+            if (!verify_function_ref(program, pc)) return false;
+            continue;
+        }
+        if (op == IR_CALL || op == IR_CALL_INDIRECT || op == IR_DEFAULT) {
             if (!verify_call_site(program, flow, pc, stage)) return false;
             continue;
         }
@@ -7026,7 +7134,7 @@ static bool verify_instructions(const IrFunction *program, const ControlFlow *fl
             break;
         case IR_CAST:
             if (!value_available(flow, pc, instruction.operand)) return false;
-            if (flow->definitions[instruction.operand].type == TYPE_BOOL) {
+            if (!is_integer(flow->definitions[instruction.operand].type)) {
                 fprintf(stderr, "IR error at instruction %zu: expected an integer operand\n", pc);
                 return false;
             }
@@ -7556,15 +7664,36 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, Value *result)
         case IR_DEFAULT:
             if (!request_calculation(sources, vm, &instruction)) return false;
             continue;
-        case IR_CALL: {
-            const IrFunction *callee = &program->owner->functions[instruction.function_index];
+        case IR_FUNCTION_REF:
+            values[instruction.result] = function_value(type, instruction.function_index);
+            continue;
+
+        case IR_CALL:
+        case IR_CALL_INDIRECT: {
+            const IrProgram *owner = program->owner;
+            size_t index = instruction.function_index;
+            if (instruction.opcode == IR_CALL_INDIRECT) {
+                Value target = values[instruction.operand];
+                if (target.type != instruction.callee_type ||
+                    target.bits >= owner->function_count ||
+                    owner->functions[target.bits].signature_id != target.type) {
+                    fputs("IR error: invalid indirect call destination\n", stderr);
+                    return false;
+                }
+                index = (size_t)target.bits;
+            }
+
+            const IrFunction *callee = &owner->functions[index];
             if (callee->implementation == IMPL_EXTERNAL) {
                 if (!phase) return false;
                 Token at = instruction.token;
                 fprintf(stderr, "%s:%zu:%zu: %s error: external call requires native execution\n",
                         source->path, at.line, at.column, phase);
-                if (callee->external_ava)
-                    note_ava_provider(sources, at, callee->external_ava);
+                if (callee->external_ava) {
+                    // An indirect call can be written as an expression such as relay()(21).
+                    Token name = instruction.opcode == IR_CALL_INDIRECT ? callee->name : at;
+                    note_ava_provider(sources, name, callee->external_ava);
+                }
                 return false;
             }
             if (vm->count >= FRAME_LIMIT) {
@@ -7572,6 +7701,10 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, Value *result)
                 Token at = instruction.token;
                 fprintf(stderr, "%s:%zu:%zu: %s error: call depth limit exceeded (%d frames)\n",
                         source->path, at.line, at.column, phase, FRAME_LIMIT);
+                return false;
+            }
+            if (callee->count == 0) {
+                fputs("IR error: missing body for interpreter call\n", stderr);
                 return false;
             }
             if (!push_frame(vm, callee, &instruction, NULL)) return false;
@@ -7829,6 +7962,18 @@ static bool lower_logical(Lowering *lowering, const Expression *node, size_t *re
     return start_block(lowering, TYPE_BOOL, result);
 }
 
+// Preserve the identity of a known function when it reappears in IR.
+// Unit is handled by the caller and has no numbered value.
+static void materialise_value(IrInstruction *op, Value value) {
+    if (value.type >= FIRST_FUNCTION) {
+        op->opcode = IR_FUNCTION_REF;
+        op->function_index = (size_t)value.bits;
+    } else {
+        op->opcode = IR_CONST;
+        op->literal = value.bits;
+    }
+}
+
 static bool lower_binding_read(Lowering *lowering, size_t index, Token at, size_t *result) {
     const Binding *binding = &lowering->function->bindings.items[index];
     IrInstruction instruction = {.type = binding->type, .token = at};
@@ -7839,8 +7984,7 @@ static bool lower_binding_read(Lowering *lowering, size_t index, Token at, size_
             *result = LOWERED_UNIT;
             return true;
         }
-        instruction.opcode = IR_CONST;
-        instruction.literal = lowering->constants[index].bits;
+        materialise_value(&instruction, lowering->constants[index]);
         return emit_result(lowering->program, instruction, result);
     }
     if (location == SIZE_MAX) {
@@ -7918,18 +8062,24 @@ static bool lower_call(Lowering *lowering, const Expression *node, size_t *resul
                                  .token = node->token};
         return emit_result(caller, unknown, result);
     }
-    const IrFunction *callee = &caller->owner->functions[node->function_index];
-    if (callee->intrinsic_kind == INTRINSIC_LINUX_SYSCALL) {
-        return lower_linux_syscall(lowering, node, result);
+    IrInstruction call = {.type = node->type, .token = node->token};
+    if (node->is_indirect) {
+        // Save the destination before an argument can change its binding.
+        call.opcode = IR_CALL_INDIRECT;
+        if (!lower_expression(lowering, node->callee_index, &call.operand)) return false;
+        if (lowering->terminated) return true;
+        call.callee_type = lowering->function->expressions.nodes[node->callee_index].type;
+        const Signature *sig = ir_signature(caller->owner, call.callee_type);
+        if (!sig) return false;
+        call.argument_count = sig->count;
+    } else {
+        const IrFunction *callee = &caller->owner->functions[node->function_index];
+        if (callee->intrinsic_kind == INTRINSIC_LINUX_SYSCALL)
+            return lower_linux_syscall(lowering, node, result);
+        call.opcode = IR_CALL;
+        call.function_index = node->function_index;
+        call.argument_count = callee->parameter_count;
     }
-
-    IrInstruction call = {
-        .opcode = IR_CALL,
-        .function_index = node->function_index,
-        .argument_count = callee->parameter_count,
-        .type = callee->result_kind,
-        .token = node->token
-    };
     if (call.argument_count > 0) {
         call.arguments = calloc(call.argument_count, sizeof *call.arguments);
         if (!call.arguments) {
@@ -7963,14 +8113,15 @@ static bool lower_call(Lowering *lowering, const Expression *node, size_t *resul
         call.arguments[pair.parameter_index] = lowered_argument(value);
     }
 
-    size_t next_forward = 0;
-    for (size_t i = 0; i < callee->parameter_count; i++) {
-        if (supplied(node, node->argument_count, i)) continue;
-        if (next_forward < node->forwarded_count &&
-            node->forwarded[next_forward].parameter_index == i) {
-            next_forward++;
-            continue;
+    // Only a direct call can request a default from a declaration.
+    for (size_t i = 0; i < call.argument_count; i++) {
+        if (call.arguments[i].kind != IR_ARGUMENT_MISSING) continue;
+        if (node->is_indirect) {
+            free(call.arguments);
+            fputs("IR error: missing argument in checked indirect call\n", stderr);
+            return false;
         }
+        const IrFunction *callee = &caller->owner->functions[node->function_index];
         IrInstruction request = {
             .opcode = IR_DEFAULT,
             .function_index = node->function_index,
@@ -8001,6 +8152,13 @@ static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
     if (node->kind == EXPR_UNIT) {
         *result = LOWERED_UNIT;
         return true;
+    }
+
+    // A reference produces a value. A direct call bypasses this path.
+    if (node->is_function_ref) {
+        instruction.opcode = IR_FUNCTION_REF;
+        instruction.function_index = node->function_index;
+        return emit_result(lowering->program, instruction, result);
     }
 
     // Both a bare name and a qualified member can refer to this declaration.
@@ -8534,8 +8692,7 @@ static bool materialise_requests(IrFunction *body, const IrProgram *evaluation) 
             has_unit_requests = true;
             continue;
         }
-        op->opcode = IR_CONST;
-        op->literal = entry->value.bits;
+        materialise_value(op, entry->value);
     }
     if (has_unit_requests && !remove_unit_requests(body)) return false;
     return verify_ir(body, IR_RESOLVED);
@@ -13714,6 +13871,7 @@ static bool prepare_signatures(const Program *program, IrProgram *ir) {
         const Function *function = &program->functions[i];
         IrFunction *target = &ir->functions[i];
         target->owner = ir;
+        target->signature_id = function->signature_id;
         target->name = function->name;
         if (is_external_ava(function)) target->external_ava = function;
         target->implementation = function->implementation;
@@ -13835,6 +13993,7 @@ static bool prepare_runtime_body(const Sources *sources, const Function *functio
 typedef struct {
     size_t index;
     Token site;
+    bool from_reference;
 } RuntimeRequest;
 
 static bool can_use_x64_popcnt(const Compilation *compilation,
@@ -13874,7 +14033,12 @@ static bool is_runtime_root(const IrProgram *ir, size_t index) {
     return index == ir->main_index || fn->is_c_export || fn->is_ava_export;
 }
 
-// A forward call may precede its callee. Check bodies after the queue drains.
+// Only these two instructions name a specific function in runtime IR.
+static bool names_function(IrOpcode op) {
+    return op == IR_CALL || op == IR_FUNCTION_REF;
+}
+
+// A reference may precede its target. Check bodies after the queue drains.
 static bool verify_runtime_bodies(const IrProgram *ir) {
     if (ir->main_index != NO_MAIN && ir->main_index >= ir->function_count) {
         fputs("IR error: invalid main index\n", stderr);
@@ -13897,14 +14061,15 @@ static bool verify_runtime_bodies(const IrProgram *ir) {
 
         for (size_t pc = 0; pc < caller->count; pc++) {
             const IrInstruction *op = &caller->instructions[pc];
-            if (op->opcode != IR_CALL) continue;
+            if (!names_function(op->opcode)) continue;
 
-            // verify_call_site has already checked the index and signature.
+            // The instruction verifier has checked the index and signature.
             const IrFunction *callee = &ir->functions[op->function_index];
             if (body_plan(callee) == BODY_EXTERNAL) continue;
             if (callee->count == 0) {
-                fprintf(stderr, "IR error: call in function %zu at instruction %zu "
-                        "requires a runtime body for '", i, pc);
+                const char *kind = op->opcode == IR_CALL ? "call" : "reference";
+                fprintf(stderr, "IR error: %s in function %zu at instruction %zu "
+                        "requires a runtime body for '", kind, i, pc);
                 write_diagnostic_name(ir->sources, callee->name);
                 fputs("'\n", stderr);
                 return false;
@@ -13946,8 +14111,9 @@ static bool prepare_runtime(const Compilation *compilation,
                 Token at = queue[next].site;
                 const Source *source = &sources->items[at.source_id];
                 Token name = function->name;
-                fprintf(stderr, "%s:%zu:%zu: note: runtime call to '",
-                        source->path, at.line, at.column);
+                const char *kind = queue[next].from_reference ? "reference" : "call";
+                fprintf(stderr, "%s:%zu:%zu: note: runtime %s to '",
+                        source->path, at.line, at.column, kind);
                 write_diagnostic_name(sources, name);
                 fputs("' requires this body\n", stderr);
             }
@@ -13963,10 +14129,14 @@ static bool prepare_runtime(const Compilation *compilation,
         // Calls already executed in a const are absent from the runtime instructions.
         for (size_t pc = 0; pc < body->count; pc++) {
             const IrInstruction *op = &body->instructions[pc];
-            if (op->opcode != IR_CALL || queued[op->function_index]) continue;
+            if (!names_function(op->opcode) || queued[op->function_index]) continue;
             if (body_plan(&ir->functions[op->function_index]) != BODY_LOCAL) continue;
             queued[op->function_index] = true;
-            queue[count++] = (RuntimeRequest){op->function_index, op->token};
+            queue[count++] = (RuntimeRequest){
+                .index = op->function_index,
+                .site = op->token,
+                .from_reference = op->opcode == IR_FUNCTION_REF
+            };
         }
     }
     free(queue);
@@ -13985,18 +14155,18 @@ static bool process_ir(const Compilation *compilation, const IrProgram *ir,
             bool declaration = action == SHOW_EVAL_IR && body->implementation == IMPL_EXTERNAL;
             if (!declaration && body->count == 0) continue;
             if (!first) putchar('\n');
-            print_ir(sources, i, body);
+            print_ir(compilation, i, body);
             if (!body->defaults) continue;
             for (size_t j = 0; j < body->parameter_count; j++) {
                 if (!body->parameters[j].has_default) continue;
                 putchar('\n');
-                print_ir(sources, i, &body->defaults[j].calculation);
+                print_ir(compilation, i, &body->defaults[j].calculation);
             }
             first = false;
         }
         for (size_t i = 0; i < ir->module_constant_count; i++) {
             if (!first) putchar('\n');
-            print_ir(sources, i, &ir->module_constants[i].calculation);
+            print_ir(compilation, i, &ir->module_constants[i].calculation);
             first = false;
         }
         return true;
@@ -14031,8 +14201,8 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
                            const char *output_path) {
     const Sources *sources = &compilation->sources;
     Program *program = &compilation->program;
-    IrProgram evaluation = {.sources = sources};
-    IrProgram runtime = {.sources = sources};
+    IrProgram evaluation = {.sources = sources, .signatures = &compilation->signatures};
+    IrProgram runtime = {.sources = sources, .signatures = &compilation->signatures};
     bool ok = prepare_evaluation(sources, program, &evaluation);
     if (ok && action == SHOW_EVAL_IR) {
         ok = process_ir(compilation, &evaluation, NULL, action, output_path);
@@ -14114,11 +14284,13 @@ static int process_program(Compilation *compilation, ParsedAction action,
                 continue;
             if (!check_function(compilation, function)) return 1;
         }
-        // Inferred function values also need IR support, even without a written type.
+        // Only send function values to stages that understand their representation.
         Token pending = compilation->first_function_value;
-        if (action != SHOW_CALLS && pending.length) {
+        if (pending.length && action != SHOW_CALLS && action != SHOW_EVAL_IR &&
+            action != SHOW_IR && action != SHOW_TARGET_IR &&
+            action != CHECK_PROGRAM && action != RUN_PROGRAM) {
             declaration_error(&sources->items[pending.source_id], pending,
-                              "function value lowering is not implemented yet");
+                              "function values are not implemented for this command yet");
             return 1;
         }
         if (action == SHOW_LINK_NAMES || needs_machine(action)) {

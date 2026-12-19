@@ -798,3 +798,5 @@ Compare [forwarding a declaration](ava-libraries/forwarding/math.ava) with [writ
 ## Passing a function to another function · Lesson 23
 
 Start with [the type of an operation](function-types/apply.ava). Use [the call listings](function-types/README.md#what-determines-the-destination) to follow shadowing, a returned function, reassignment and defaults. Compare [two selectors](function-types/README.md#who-receives-scale) and [a mutable provider](function-types/context.ava) to see which call supplies the context and when it is read. Then [follow a parameter across files](function-types/roles/main.ava) and [compare unsafe and builtin functions](function-types/README.md#which-operations-can-we-pass).
+
+Run the [evaluation order examples](function-types/README.md#when-is-the-destination-chosen) and [follow the interpreter frames](function-types/README.md#which-frame-receives-the-result). Compare [calculating a result with selecting a function](function-types/README.md#which-bodies-survive-compilation), then [inspect the target IR with POPCNT enabled](function-types/README.md#does-popcnt-remove-the-function).

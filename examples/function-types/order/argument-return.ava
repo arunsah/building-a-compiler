@@ -1,0 +1,7 @@
+fn double(value: i32) -> i32 { value * 2 }
+
+fn main() -> i32 {
+    var operation = double
+    // We already read operation, but the argument returns from main.
+    operation({ return 7 })
+}

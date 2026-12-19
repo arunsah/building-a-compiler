@@ -1,0 +1,12 @@
+fn double(x: i32) -> i32 { x * 2 }
+fn add_ten(x: i32) -> i32 { x + 10 }
+
+fn calculate(flag: bool) -> i32 {
+    // Each branch supplies a function to the same call site.
+    let operation = if flag { double } else { add_ten }
+    operation(21)
+}
+
+fn main() -> i32 {
+    calculate(true) + calculate(false)
+}

@@ -1,8 +1,8 @@
 # Function types · Lesson 23
 
-Run these commands from the repository root after Section 5. Use `show calls` to check function bodies and inspect each call. The examples use `--no-prelude` to keep the listings short. Calls from explicitly imported modules still appear.
+Run these commands from the repository root after Section 8. Use `show calls` to see how the checker resolved a call, then `show ir` to see which operations remain for the interpreter. The examples use `--no-prelude` to keep the listings short. Calls from explicitly imported modules still appear.
 
-At this checkpoint `check` and `run` also need IR support for function values. They report `function value lowering is not implemented yet` on those programs. The results below are predictions you can follow by hand until the interpreter supports indirect calls.
+You can now check and interpret calls through function values. Native code generation for these calls comes later. The [system call example](unsafe.ava) checks successfully and stops at the system call if you try to interpret it.
 
 ## What does the caller know?
 
@@ -13,18 +13,20 @@ dir=examples/function-types
 ./ava run "$dir/signatures.ava" --no-prelude
 ./ava show ast "$dir/apply.ava" --no-prelude
 ./ava show calls "$dir/apply.ava" --no-prelude
+./ava show ir "$dir/apply.ava" --no-prelude
+./ava run "$dir/apply.ava" --no-prelude
 ```
 
 In [signatures.ava](signatures.ava), `double` and `add_ten` both have type `fn(i32) -> i32`. Each direct call uses its own default, so the program prints `57`. The Boolean result of `is_even` gives it a different type.
 
-In [apply.ava](apply.ava), find the type of `operation` in the tree. Then compare the two calls in the last listing.
+In [apply.ava](apply.ava), find the type of `operation` in the tree. Then compare the two entries in `show calls`.
 
 ```text
 module 0  4:5  operation -> indirect fn(i32) -> i32
 module 0  9:5  apply -> function 1
 ```
 
-The caller names `apply` directly. Inside `apply` the parameter `operation` supplies the destination. Passing `double` as an argument adds no call of its own.
+The caller names `apply` directly. Inside `apply` the parameter `operation` supplies the destination. Find `function @double` in `main` and `call_indirect.i32` in `apply`. Passing `double` as an argument adds no call of its own. The program prints 42.
 
 ## What determines the destination?
 
@@ -64,7 +66,7 @@ Compare the closing parenthesis in the two results of `select`.
 | [outer.ava](outer.ava) | `(fn(i32) -> i32)` | `select(true) with (scale = 2)` |
 | [inner.ava](inner.ava) | `(fn(i32) -> i32 with (scale: i32))` | `operation(21) with (scale = 2)` |
 
-Trace each program by hand with `scale = 3` in `main`. The first selector chooses `identity`, which returns 21. The second chooses `multiply`, which receives 3 when called and returns 63.
+Both programs print 42 as written. Change `scale = 2` to `scale = 3` in each copy of `main`. The first selector chooses `identity`, which returns 21. The second chooses `multiply`, which receives 3 when called and returns 63.
 
 ```sh
 ./ava show calls "$dir/context.ava" --no-prelude
@@ -119,3 +121,64 @@ sed 's/scale/bias/' "$dir/roles/main.ava" > "$trial/main.ava"
 ```
 
 This last command should fail at `f` in `support.accept(f)`. The diagnostic shows the expected role `scale` and the supplied role `bias`.
+
+## When is the destination chosen?
+
+```sh
+./ava show eval-ir "$dir/order/saved.ava" --no-prelude
+./ava run "$dir/order/saved.ava" --no-prelude
+./ava run "$dir/order/inside.ava" --no-prelude
+```
+
+In [saved.ava](order/saved.ava), the first load saves `double` in `%1`. Evaluating the argument overwrites `local.0` with `add_ten`. The first call still uses `%1` and returns 42. The next load reads `add_ten`, giving 31 and a total of 73. In [inside.ava](order/inside.ava), the inner call returns 21 before the outer call doubles it.
+
+| Try | What to look for | Result |
+|---|---|---:|
+| [An expression as the callee](order/once.ava) | Choosing the function increments the counter once. | 43 |
+| [Two branches](order/join.ava) | Both paths feed one call through a block parameter. | 73 |
+| [Return from the callee expression](order/callee-return.ava) | Only one branch reaches the call. | 7 |
+| [Return from the argument](order/argument-return.ava) | The load remains, but the call disappears. | 7 |
+| [Unit argument and result](order/unit.ava) | Find `call_indirect.void %0((), %1)`. Change the divisor to zero to see why the call must execute. | 42 |
+
+## Which frame receives the result?
+
+```sh
+./ava show ir "$dir/frames/twice.ava" --no-prelude
+./ava run "$dir/frames/twice.ava" --no-prelude
+./ava run "$dir/frames/repeat.ava" --no-prelude
+./ava run "$dir/frames/recursive.ava" --no-prelude
+./ava run "$dir/frames/relay.ava" --no-prelude
+```
+
+[Two invocations of apply](frames/twice.ava) use the same indirect call instruction. The first returns 42 to `main`'s `%2`, the second returns 31 to `%5`. The sum is 73. In [repeat.ava](frames/repeat.ava), the first `add_ten` returns 32 before the next invocation starts. Compare that with [recursion](frames/recursive.ava), where each caller waits for the next one to return. Both programs print 42.
+
+[relay.ava](frames/relay.ava) returns a local function through two helpers and prints 42. Change `relay(true)` to `relay(false)` to select the [external declaration](frames/remote.ava). Checking still succeeds. The interpreter stops at `operation(21)` after both helpers have returned. Try making `operation` a `const` and see which part of the calculation can finish during compilation.
+
+## Which bodies survive compilation?
+
+```sh
+./ava show eval-ir "$dir/keep/answer.ava" --no-prelude
+./ava show ir "$dir/keep/answer.ava" --no-prelude
+./ava show ir "$dir/keep/selected.ava" --no-prelude
+./ava show ir "$dir/keep/exercise.ava" --no-prelude
+```
+
+| Example | What survives in runtime IR? | Result |
+|---|---|---:|
+| [Calculate an answer](keep/answer.ava) | Only `main` returning 42. | 42 |
+| [Select a function](keep/selected.ava) | `main` obtains a reference to `double` and calls it. Change `const` to `let` to keep both choices and the selector. | 42 |
+| [A known let binding](keep/bare.ava) | An unused reference to `double` remains. Try initialising `op` with `choose(true)`. | 42 |
+| [Parameter-dependent constants](keep/dependent.ava) | An addition of 42 and 31. Change `const b` to `let b` to see why a runtime body for `apply` cannot calculate its local constant. | 73 |
+| [Module constant](keep/module.ava) | The chosen function. Selecting the other branch would request the unfinished constant. | 42 |
+| [A callback as a default](keep/default.ava) | A reference to `double` passed to `pick`. Try replacing `pick(double)` with `pick()` to introduce a cycle. | 42 |
+| [One callback, two phases](keep/exercise.ava) | One indirect call to `add_ten`. Change `let b` to `const b` and look for the remaining addition. | 52 |
+
+## Does POPCNT remove the function?
+
+```sh
+./ava show target-ir "$dir/keep/direct.ava" --no-prelude --cpu-features +popcnt
+./ava show target-ir "$dir/count.ava" --no-prelude --cpu-features +popcnt
+./ava show target-ir "$dir/count.ava" --no-prelude --cpu-features +popcnt --enable sparse
+```
+
+In [direct.ava](keep/direct.ava), `pop_count.u8` replaces the only call. In [count.ava](count.ava), a saved reference keeps the portable body available for the indirect call. With `--enable sparse`, the library supplies an ordinary Ava function and both call instructions remain. The interpreter prints 4 for the first program and 8 for the second.

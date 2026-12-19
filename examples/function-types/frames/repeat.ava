@@ -1,0 +1,10 @@
+fn add_ten(value: i32) -> i32 { value + 10 }
+
+fn apply_twice(operation: fn(i32) -> i32, value: i32) -> i32 {
+    // The inner call returns before the outer call starts.
+    operation(operation(value))
+}
+
+fn main() -> i32 {
+    apply_twice(add_ten, 22)
+}
