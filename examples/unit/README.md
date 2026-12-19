@@ -94,6 +94,7 @@ In `main`, the compiler removes two completed unit requests and replaces the int
 | [forwarded-constant.ava](forwarded-constant.ava) | Change only the `const` in `main` to `let`. Why does the compiler need `audit` even though `leaf` ignores it? |
 | [cached.ava](cached.ava) | Find both requests for `DONE` in `show eval-ir`. The compiler evaluates its initialiser once. |
 | [default-dependency.ava](default-dependency.ava) | Replace `mark(())` with `mark()` in the declaration of `READY`. The compiler reports the cycle `READY -> mark.x -> READY`. |
+| [overridden-default.ava](overridden-default.ava) | Run the program to get 42. Change `validate(2)` to `validate(0)`. Why does `check` report a zero divisor even though `f(())` supplies its own argument? |
 
 ## Native calls · Sections 17–19
 
@@ -111,6 +112,7 @@ The interpreter prints 67. The caller evaluates `g` first, calls `mark` third an
 |---|---|---:|
 | [pick.ava](pick.ava) | Move `checked` after `f` in the signature. Which argument gets the last register? | 67 |
 | [padding.ava](padding.ava) | Change `checked: void` to `checked: i32` and pass `x` in place of `()`. Both versions reserve 32 bytes in `main`. Only the second writes to `[rsp + 8]`. | 33 |
+| [nested-arguments.ava](nested-arguments.ava) | Compare `main` with [padding.ava](padding.ava). Both reserve 32 bytes. Only the nested call needs two outgoing slots. Change the last argument of `validate` to 0 and see where execution stops. | 33 |
 | [shared-frame.ava](shared-frame.ava) | Count the outgoing stack slots for each call. The shorter parameter list determines the space required. | 42 |
 | [live.ava](live.ava) | Find the store of 42 before `touch` and the reload after it. | 42 |
 | [return-unit.ava](return-unit.ava) | Find both `return.void` instructions in `touch`. Follow each path in the assembly. | 42 |

@@ -1,0 +1,17 @@
+fn pick(
+    a: i32, b: i32, c: i32, d: i32,
+    e: i32, f: i32, checked: void, g: i32
+) -> i32 {
+    f * 10 + g
+}
+
+fn validate(a: i32, b: i32, c: i32, d: i32,
+            e: i32, f: i32, g: i32, h: i32) -> void {
+    100 / h;
+}
+
+fn main() -> i32 {
+    let x = 3
+    // validate uses two outgoing stack slots. Once it returns, pick reuses the first.
+    pick(x, x, x, x, x, x, validate(x, x, x, x, x, x, x, x), x)
+}

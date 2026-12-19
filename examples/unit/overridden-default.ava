@@ -1,0 +1,12 @@
+fn validate(n: i32) -> void {
+    100 / n;
+}
+
+// Change 2 to 0. The compiler checks the default even when every call supplies x.
+fn f(x: void = validate(2)) -> i32 {
+    42
+}
+
+fn main() -> i32 {
+    f(())
+}

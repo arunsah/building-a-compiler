@@ -767,8 +767,10 @@ done
 cd ..
 ```
 
-## Unit · Lesson 20
+## Returning unit · Lesson 20
 
 The [unit examples](unit/README.md) follow a call from Ava source through the interpreter to native code. In Section 8 use `./ava show calls examples/unit/answer.ava`. By Section 13, try `./ava show eval-ir examples/unit/select.ava --no-prelude` to see how four parameters define just two numbered inputs. In Section 19, use `./ava show asm examples/unit/live.ava --no-prelude` to see how the caller preserves 42 across a call that returns unit.
+
+In Section 16, try [overridden-default.ava](unit/overridden-default.ava) to see when the compiler evaluates a default. For the stack experiment in Appendix M, compare [padding.ava](unit/padding.ava) and [nested-arguments.ava](unit/nested-arguments.ava).
 
 In Sections 20–22, try the [C examples](unit/README.md#calling-c--sections-2022). Compare the two writes in `check-both.ava` with the same operations in reverse order.
