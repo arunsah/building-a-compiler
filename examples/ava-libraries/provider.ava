@@ -1,0 +1,14 @@
+// Private helpers stay in the library when a public function calls them.
+fn twice(x: i32) -> i32 {
+    x * 2
+}
+
+pub fn affine(value: i32, offset: i32 = 2) -> i32
+    with (scale: i32 = 1)
+{
+    value * scale + offset
+}
+
+pub fn double(x: i32) -> i32 {
+    twice(x)
+}

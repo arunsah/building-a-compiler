@@ -958,7 +958,10 @@ typedef struct {
     ImplementationKind implementation;
     FunctionAbi abi;
     bool is_c_export; // Selected by the root module for this compilation.
+    bool is_ava_export; // Several public names can share this body.
     Token abi_name;
+    Token external_module; // Quoted provider on an external Ava declaration.
+    Token external_name;   // Original name before any local alias.
     IntrinsicKind intrinsic_kind;
     Token intrinsic_name;
     Token ellipsis;
@@ -1251,6 +1254,7 @@ typedef struct {
     Sources sources;
     Modules modules;
     CompilationKind kind;
+    const char *library_module; // Borrowed from argv for a native Ava library.
     bool no_prelude;
     bool has_core;
     size_t core_id;
@@ -2412,7 +2416,24 @@ static bool parse_import_header(const Compilation *c, Parser *parser,
     }
 }
 
-static bool parse_function(Parser *parser, Function *function) {
+// Both a quoted module name and an option value supply a bounded range.
+static bool valid_module_name(const unsigned char *name, size_t length) {
+    size_t i = 0;
+    for (;;) {
+        if (i == length || !is_word_start(name[i])) return false;
+        i++;
+        while (i < length && is_word_continue(name[i])) i++;
+        if (i == length) return true;
+        if (name[i] != '.') return false;
+        i++;
+    }
+}
+
+static bool is_external_ava(const Function *fn) {
+    return fn->implementation == IMPL_EXTERNAL && fn->abi == ABI_AVA;
+}
+
+static bool parse_function_prefix(Parser *parser, Function *function) {
     const Source *source = parser->lexer.source;
 
     Token first = parser->current;
@@ -2444,13 +2465,17 @@ static bool parse_function(Parser *parser, Function *function) {
                         &function->abi_name)) return false;
 
         Token abi = function->abi_name;
-        if (!spelling_equals(source, &abi, "\"c\"")) {
-            fprintf(stderr, "%s:%zu:%zu: unsupported ABI, expected \"c\"\n",
-                    source->path, abi.line, abi.column);
+        if (imports && spelling_equals(source, &abi, "\"ava\"")) {
+            function->implementation = IMPL_EXTERNAL;
+            function->abi = ABI_AVA;
+        } else if (spelling_equals(source, &abi, "\"c\"")) {
+            function->implementation = imports ? IMPL_EXTERNAL : IMPL_SOURCE;
+            function->abi = ABI_C;
+        } else {
+            fprintf(stderr, "%s:%zu:%zu: unsupported ABI for %s\n",
+                    source->path, abi.line, abi.column, imports ? "extern" : "export");
             return false;
         }
-        function->implementation = imports ? IMPL_EXTERNAL : IMPL_SOURCE;
-        function->abi = ABI_C;
     } else if (first.kind == TOKEN_IDENTIFIER &&
                (spelling_equals(source, &first, "builtin") ||
                 spelling_equals(source, &first, "intrinsic"))) {
@@ -2467,9 +2492,26 @@ static bool parse_function(Parser *parser, Function *function) {
         }
     }
 
+    return true;
+}
+
+static bool parse_function(Parser *parser, Function *function) {
+    const Source *source = parser->lexer.source;
+    parser->expressions = &function->expressions;
     if (!expect_token(parser, TOKEN_FN, "expected 'fn'") ||
-        !take_token(parser, TOKEN_IDENTIFIER, "expected a function name", &function->name) ||
-        !parse_parameters(parser, function, &function->ellipsis) ||
+        !take_token(parser, TOKEN_IDENTIFIER, "expected a function name", &function->name))
+        return false;
+
+    if (is_external_ava(function)) {
+        function->external_name = function->name;
+        if (parser->current.kind == TOKEN_AS) {
+            if (!advance_token(parser) ||
+                !take_token(parser, TOKEN_IDENTIFIER, "expected a local name after 'as'",
+                            &function->name)) return false;
+        }
+    }
+
+    if (!parse_parameters(parser, function, &function->ellipsis) ||
         !expect_token(parser, TOKEN_ARROW, "expected '->' before return type") ||
         !parse_type(parser, "expected a return type", &function->return_type) ||
         !parse_context_parameters(parser, function)) return false;
@@ -2485,12 +2527,62 @@ static bool parse_function(Parser *parser, Function *function) {
                 source->path, next.line, next.column, kind);
         return false;
     }
+    if (is_external_ava(function) && next.kind == TOKEN_RIGHT_BRACE) return true;
     if (next.kind != TOKEN_EOF && !parser->line_break_before) {
         fprintf(stderr, "%s:%zu:%zu: expected a newline after %s declaration\n",
                 source->path, next.line, next.column, kind);
         return false;
     }
     return true;
+}
+
+static bool declaration_error(const Source *source, Token at, const char *message) {
+    fprintf(stderr, "%s:%zu:%zu: error: %s\n",
+            source->path, at.line, at.column, message);
+    return false;
+}
+
+static bool parse_ava_group(Parser *parser, Program *program, const Function *header) {
+    const Source *source = parser->lexer.source;
+    if (header->is_public)
+        return declaration_error(source, header->abi_name, "put 'pub' on each public function");
+
+    Token word = parser->current;
+    if (word.kind != TOKEN_IDENTIFIER || !spelling_equals(source, &word, "module"))
+        return declaration_error(source, word, "expected 'module' after extern \"ava\"");
+
+    Token module;
+    if (!advance_token(parser) ||
+        !take_token(parser, TOKEN_STRING, "expected a quoted module name", &module))
+        return false;
+    if (!valid_module_name(source->bytes + module.start + 1, module.length - 2))
+        return declaration_error(source, module, "invalid module name");
+    if (!expect_token(parser, TOKEN_LEFT_BRACE, "expected '{' after module name"))
+        return false;
+
+    while (parser->current.kind != TOKEN_RIGHT_BRACE) {
+        if (parser->current.kind == TOKEN_EOF)
+            return declaration_error(source, parser->current, "expected '}' after declarations");
+
+        // Each member has its own visibility, safety and expression storage.
+        Function member = {
+            .module_id = header->module_id,
+            .implementation = IMPL_EXTERNAL,
+            .abi = ABI_AVA,
+            .abi_name = header->abi_name,
+            .external_module = module
+        };
+        member.is_public = parser->current.kind == TOKEN_PUB;
+        if (member.is_public && !advance_token(parser)) return false;
+        member.is_unsafe = parser->current.kind == TOKEN_UNSAFE;
+        if (member.is_unsafe && !advance_token(parser)) return false;
+
+        if (!parse_function(parser, &member) || !append_function(program, &member)) {
+            free_function(&member);
+            return false;
+        }
+    }
+    return advance_token(parser);
 }
 
 // Module discovery ===========================================================
@@ -3048,7 +3140,11 @@ static bool parse_declarations(Compilation *compilation, size_t module_id) {
         }
 
         Function function = {.module_id = module_id, .is_public = is_public};
-        parser.expressions = &function.expressions;
+        if (!parse_function_prefix(&parser, &function)) return false;
+        if (is_external_ava(&function)) {
+            if (!parse_ava_group(&parser, program, &function)) return false;
+            continue;
+        }
 
         if (!parse_function(&parser, &function) ||
             !append_function(program, &function)) {
@@ -4372,12 +4468,6 @@ static bool duplicate_name(const Source *source, const char *kind,
     return false;
 }
 
-static bool declaration_error(const Source *source, Token at, const char *message) {
-    fprintf(stderr, "%s:%zu:%zu: error: %s\n",
-            source->path, at.line, at.column, message);
-    return false;
-}
-
 static bool check_intrinsic(const Source *source, Function *function, const Target *target) {
     static const char *const names[] = {
         [INTRINSIC_POP_COUNT] = "bits.pop_count",
@@ -4573,6 +4663,8 @@ static bool select_entry(Compilation *compilation) {
     }
 
     const Function *entry = &program->functions[program->main_index];
+    if (is_external_ava(entry))
+        return declaration_error(entry_source, entry->name, "main needs an Ava body");
     if (entry->is_unsafe) {
         Token name = entry->name;
         fprintf(stderr, "%s:%zu:%zu: error: main must be safe\n",
@@ -4889,12 +4981,42 @@ static bool select_c_exports(Compilation *compilation) {
         found = true;
     }
 
-    if (!found && compilation->kind == COMPILE_LIBRARY) {
+    if (!found && compilation->kind == COMPILE_LIBRARY && !compilation->library_module) {
         fprintf(stderr, "%s: error: library has no C exports\n",
                 sources->items[root->source_id].path);
         return false;
     }
     return true;
+}
+
+static bool select_ava_exports(Compilation *compilation) {
+    if (!compilation->library_module) return true;
+
+    const Module *root = &compilation->modules.items[0];
+    const Sources *sources = &compilation->sources;
+    bool found = false;
+    for (size_t i = 0; i < root->name_count; i++) {
+        const ModuleName *entry = &root->names[i];
+        if (!entry->is_public) continue;
+        if (entry->kind != NAME_FUNCTION) {
+            name_error(sources, entry->site, "error: expected a public function, found", entry->name);
+            return false;
+        }
+        Function *fn = &compilation->program.functions[entry->target];
+        // Forwarded declarations have no body to retain in this object.
+        if (is_external_ava(fn)) continue;
+        if (fn->implementation != IMPL_SOURCE || fn->abi != ABI_AVA) {
+            name_error(sources, entry->site, "error: unsupported Ava export", entry->name);
+            return false;
+        }
+        fn->is_ava_export = true;
+        found = true;
+    }
+    if (!found) {
+        fprintf(stderr, "%s: error: library has no public Ava definitions\n",
+                sources->items[root->source_id].path);
+    }
+    return found;
 }
 
 // A constant block can declare locals just as a function body can.
@@ -5013,20 +5135,21 @@ static bool check_defaults(const Source *source, Function *function,
     return true;
 }
 
-// Resolve uses and check types in one walk, then check that every path
-// reaching the end of the function supplies a result.
-static bool check_function_body(const Compilation *compilation, Function *function) {
+// Parameter defaults belong to the declaration, even without a body.
+static bool check_function(const Compilation *compilation, Function *function) {
     const Source *source = &compilation->sources.items[function->name.source_id];
     ActiveBindings active = {.compilation = compilation};
     if (!prepare_bindings(function, &active)) return false;
 
     bind_parameters(function, &active);
     bool ok = check_defaults(source, function, &active);
-    if (ok) ok = visit_block(source, function, &active, &function->body);
+    if (ok && function->implementation == IMPL_SOURCE)
+        ok = visit_block(source, function, &active, &function->body);
     free(active.indices);
+    if (!ok || function->implementation != IMPL_SOURCE) return ok;
 
     // Explicit returns and the final expression were checked in visit_block.
-    if (ok && function->result_kind != TYPE_UNIT &&
+    if (function->result_kind != TYPE_UNIT &&
         block_result(&function->body) == NULL &&
         block_flow(function, &function->body) == FLOW_VALUE) {
         Token at = function->return_type.first;
@@ -5052,6 +5175,14 @@ static void print_spelling(const Source *source, Token token) {
     fwrite(&source->bytes[token.start], 1, token.length, stdout);
 }
 
+static void print_external_ava(const Source *source, const Function *fn) {
+    fputs(" (Ava module ", stdout);
+    print_spelling(source, fn->external_module);
+    fputs(", function ", stdout);
+    print_spelling(source, fn->external_name);
+    putchar(')');
+}
+
 static void print_scope_calls(const Compilation *compilation, const Function *caller) {
     const Expressions *expressions = &caller->expressions;
     for (size_t j = 0; j < expressions->count; j++) {
@@ -5067,6 +5198,8 @@ static void print_scope_calls(const Compilation *compilation, const Function *ca
             fputs(" (C symbol ", stdout);
             print_spelling(&compilation->sources.items[callee->name.source_id], callee->name);
             putchar(')');
+        } else if (is_external_ava(callee)) {
+            print_external_ava(&compilation->sources.items[callee->name.source_id], callee);
         }
         putchar('\n');
     }
@@ -5144,6 +5277,7 @@ static void print_signatures(const Compilation *compilation) {
             fputs(" with ", stdout);
             print_parameters(source, function, split, function->parameter_count);
         }
+        if (is_external_ava(function)) print_external_ava(source, function);
         putchar('\n');
     }
 }
@@ -5483,6 +5617,7 @@ typedef struct {
     ImplementationKind implementation;
     FunctionAbi abi;
     bool is_c_export; // Selected by the root module for this compilation.
+    bool is_ava_export; // Several public names can share this body.
     IntrinsicKind intrinsic_kind;
     const Parameter *parameters;
     size_t parameter_count;
@@ -5575,6 +5710,10 @@ static void print_function(const Source *source, const Function *function,
     print_named_type(source, 1, "return type", function->return_type);
     if (function->implementation == IMPL_EXTERNAL) {
         print_named_token(source, 1, "extern", function->abi_name);
+        if (is_external_ava(function)) {
+            print_named_token(source, 1, "module", function->external_module);
+            print_named_token(source, 1, "external name", function->external_name);
+        }
         return;
     }
     if (function->implementation == IMPL_INTRINSIC) {
@@ -7754,7 +7893,7 @@ static bool evaluate_required(const Sources *sources, IrProgram *evaluation) {
     }
     for (size_t i = 0; ok && i < evaluation->function_count; i++) {
         IrFunction *function = &evaluation->functions[i];
-        if (body_plan(function) != BODY_LOCAL) continue;
+        if (!function->defaults) continue;
         for (size_t j = 0; ok && j < function->parameter_count; j++) {
             if (!function->parameters[j].has_default) continue;
             ok = evaluate_root(sources, &vm, &function->defaults[j]);
@@ -7773,8 +7912,9 @@ static bool resolve_requests(const Sources *sources, IrProgram *evaluation) {
     }
     for (size_t i = 0; i < evaluation->function_count; i++) {
         IrFunction *function = &evaluation->functions[i];
-        if (body_plan(function) != BODY_LOCAL) continue;
-        if (!materialise_requests(function, evaluation)) return false;
+        if (body_plan(function) == BODY_LOCAL &&
+            !materialise_requests(function, evaluation)) return false;
+        if (!function->defaults) continue;
         for (size_t j = 0; j < function->parameter_count; j++) {
             if (!function->parameters[j].has_default) continue;
             IrCalculation *entry = &function->defaults[j];
@@ -12272,6 +12412,7 @@ static bool prepare_signatures(const Program *program, IrProgram *ir) {
         target->implementation = function->implementation;
         target->abi = function->abi;
         target->is_c_export = function->is_c_export;
+        target->is_ava_export = function->is_ava_export;
         target->intrinsic_kind = function->intrinsic_kind;
         target->parameters = function->parameters;
         target->parameter_count = function->parameter_count;
@@ -12342,13 +12483,13 @@ static bool prepare_evaluation(const Sources *sources, const Program *program, I
     if (!prepare_module_constants(program, ir)) return false;
     for (size_t i = 0; i < ir->function_count; i++) {
         IrFunction *body = &ir->functions[i];
-        if (body_plan(body) != BODY_LOCAL) continue;
-
         const Function *function = &program->functions[i];
         const Source *source = &sources->items[function->name.source_id];
-        if (!lower_function(source, function, LOWER_EVALUATION, NULL, body) ||
-            !verify_ir(body, IR_UNRESOLVED) ||
-            !prepare_defaults(source, function, body)) return false;
+        if (body_plan(body) == BODY_LOCAL) {
+            if (!lower_function(source, function, LOWER_EVALUATION, NULL, body) ||
+                !verify_ir(body, IR_UNRESOLVED)) return false;
+        }
+        if (!prepare_defaults(source, function, body)) return false;
     }
     for (size_t i = 0; i < ir->module_constant_count; i++) {
         const Function *scope = &program->constants[i].scope;
@@ -12422,7 +12563,8 @@ static bool specialise_calls(const Compilation *compilation, IrFunction *body) {
 }
 
 static bool is_runtime_root(const IrProgram *ir, size_t index) {
-    return index == ir->main_index || ir->functions[index].is_c_export;
+    const IrFunction *fn = &ir->functions[index];
+    return index == ir->main_index || fn->is_c_export || fn->is_ava_export;
 }
 
 // A forward call may precede its callee. Check bodies after the queue drains.
@@ -12583,6 +12725,19 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
     Program *program = &compilation->program;
     IrProgram evaluation = {.sources = sources};
     IrProgram runtime = {.sources = sources};
+    // Temporary until native Ava names reach the backend.
+    if (compilation->library_module && needs_machine(action)) {
+        fputs("ava: native Ava library output is not implemented yet\n", stderr);
+        return false;
+    }
+    if (needs_machine(action)) {
+        for (size_t i = 0; i < program->count; i++) {
+            const Function *fn = &program->functions[i];
+            if (is_external_ava(fn))
+                return declaration_error(&sources->items[fn->name.source_id], fn->name,
+                                         "external Ava symbols are not implemented yet");
+        }
+    }
     bool ok = prepare_evaluation(sources, program, &evaluation);
     if (ok && action == SHOW_EVAL_IR) {
         ok = process_ir(compilation, &evaluation, action, output_path);
@@ -12653,11 +12808,13 @@ static int process_program(Compilation *compilation, ParsedAction action,
             return 0;
         }
         if (!select_c_exports(compilation)) return 1;
+        if (!select_ava_exports(compilation)) return 1;
         if (!check_module_constants(compilation)) return 1;
         for (size_t i = 0; i < program->count; i++) {
             Function *function = &program->functions[i];
-            if (function->implementation != IMPL_SOURCE) continue;
-            if (!check_function_body(compilation, function)) return 1;
+            if (function->implementation != IMPL_SOURCE && !is_external_ava(function))
+                continue;
+            if (!check_function(compilation, function)) return 1;
         }
         if (action == SHOW_CALLS) {
             print_calls(compilation);
@@ -12719,7 +12876,7 @@ static int usage(void) {
           "       ava show {target|config}\n"
           "Options: --target NAME, --arch ARCH, --os OS, --cpu-features LIST\n"
           "         --no-prelude, --enable NAME, --lib-root DIR, --library NAME=PATH\n"
-          "         --as-library (check, show and emit obj only)\n",
+          "         --as-library [--module NAME] (check, show and emit obj only)\n",
           stderr);
     return 1;
 }
@@ -13113,6 +13270,8 @@ static bool read_options(Compilation *compilation, int *argc, char **argv) {
             compilation->no_prelude = true;
         } else if (options && string_equals(argv[i], "--as-library")) {
             compilation->kind = COMPILE_LIBRARY;
+        } else if (options && string_equals(argv[i], "--module")) {
+            if (!take_option(*argc, argv, &i, &compilation->library_module)) return false;
         } else if (options && string_equals(argv[i], "--enable")) {
             const char *name = NULL;
             if (!take_option(*argc, argv, &i, &name)) return false;
@@ -13157,6 +13316,17 @@ static bool read_options(Compilation *compilation, int *argc, char **argv) {
             return false;
         } else {
             argv[count++] = argv[i];
+        }
+    }
+    if (compilation->library_module) {
+        if (compilation->kind != COMPILE_LIBRARY) {
+            fputs("ava: --module requires --as-library\n", stderr);
+            return false;
+        }
+        const char *name = compilation->library_module;
+        if (!valid_module_name((const unsigned char *)name, strlen(name))) {
+            fprintf(stderr, "ava: invalid module name '%s'\n", compilation->library_module);
+            return false;
         }
     }
     if (requested && !string_equals(requested, x86_64_linux.name)) {

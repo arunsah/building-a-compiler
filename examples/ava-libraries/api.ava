@@ -1,0 +1,5 @@
+// Both public names refer to the same definition of double.
+pub import "./provider.ava" {
+    double as times_two,
+    double as twice_value
+}

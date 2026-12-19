@@ -1,0 +1,15 @@
+import "./math.ava" as math
+
+fn choose(local: bool) -> i32 {
+    if local {
+        42
+    } else {
+        math.score(10) with (scale = 4)
+    }
+}
+
+fn main() -> i32 {
+    // Compare true and false, then repeat with let in place of const.
+    const result = choose(true)
+    result
+}

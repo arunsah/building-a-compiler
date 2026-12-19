@@ -782,3 +782,7 @@ The [C export examples](exports/README.md) start with a C caller looking for `an
 Link the same C caller with two different libraries. Then try [passing narrow arguments](exports/parameters/narrow.ava) and [calling back into C from a loop](exports/observer/loop.ava). The observer shows how often a call ran even when it returned no value.
 
 Finish Lesson 21 by following [a trace across a C call](exports/trace/sample.ava), [a failure on a worker thread](exports/trace/worker.c) and [one library shared by C and Ava](exports/boundary/math.ava). The [walkthrough](exports/README.md) includes the expected diagnostics and exit statuses.
+
+## Compiling Ava libraries · Lesson 22
+
+Start with [a call through the source](ava-libraries/distinct.ava). Then check [the same calculation through a handwritten interface](ava-libraries/client/main.ava). The [walkthrough](ava-libraries/README.md) shows how two public names share one implementation and where the caller finds the missing arguments.

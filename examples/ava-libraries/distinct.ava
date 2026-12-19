@@ -1,0 +1,6 @@
+import "./provider.ava" as math
+
+fn main() -> i32 {
+    // Distinct arguments make a swap visible. 10 * 4 + 2 gives 42.
+    math.affine(10) with (scale = 4)
+}

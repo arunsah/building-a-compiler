@@ -1,0 +1,7 @@
+import "./math.ava" as math
+
+fn main() -> i32 {
+    with (let scale = 4) {
+        return math.score(10)
+    }
+}
