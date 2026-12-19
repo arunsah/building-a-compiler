@@ -246,3 +246,7 @@ The result is still `42`. This time the client calls `acme.math.sum`, which call
 ## Protect the source file
 
 For a named Ava library, the compiler replaces the final `.o` with `.ava` or appends `.ava` if the output has no `.o` suffix. Try emitting the forwarding library to `$out/lib/math.o`. Its companion path would be `$out/lib/math.ava`, the source we just copied. Ava refuses to overwrite it and leaves no `math.o` there.
+
+## What changes when we replace a library?
+
+Continue with [Sections 12 and 13](versions/README.md). Diagnose a change in contextual parameter order, link two versions into one program, and find the byte that changes when a client picks up a new default. The final example distributes an Ava source file alongside a compiled function.

@@ -1,0 +1,6 @@
+// The defaults are unchanged. The second client must supply (19, 4, 2).
+pub fn affine(value: i32) -> i32
+    with (bias: i32 = 4, scale: i32 = 2)
+{
+    value * scale + bias
+}

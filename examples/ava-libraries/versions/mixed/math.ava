@@ -1,0 +1,10 @@
+// Forward the compiled function and supply the source needed to evaluate square.
+pub import "./binary.ava" {adjust}
+
+fn multiply(a: i32, b: i32) -> i32 {
+    a * b
+}
+
+pub fn square(value: i32) -> i32 {
+    multiply(value, value)
+}

@@ -1,0 +1,7 @@
+import "./math.ava" as math
+
+fn main() -> i32 {
+    // The compiler evaluates square. The linker resolves the call to adjust.
+    const area = math.square(6)
+    math.adjust(area)
+}

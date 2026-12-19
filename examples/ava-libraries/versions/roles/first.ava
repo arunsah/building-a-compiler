@@ -1,0 +1,6 @@
+// The first client will supply (19, 2, 4).
+pub fn affine(value: i32) -> i32
+    with (scale: i32 = 2, bias: i32 = 4)
+{
+    value * scale + bias
+}

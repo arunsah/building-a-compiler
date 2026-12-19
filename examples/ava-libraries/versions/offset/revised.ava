@@ -1,0 +1,6 @@
+// Only the default changes. Compare the two generated interfaces and objects.
+pub fn affine(value: i32, offset: i32 = 3) -> i32
+    with (scale: i32 = 1)
+{
+    value * scale + offset
+}

@@ -11713,6 +11713,160 @@ static bool relocation_error(const LinkObject *object, const LinkSection *target
     return false;
 }
 
+// Borrow a range of bytes from the object's string table. The range can
+// end at a dot, so we need the length as well as the starting address.
+typedef struct {
+    const char *start;
+    size_t length;
+} LinkField;
+
+static LinkField next_link_field(const char **cursor) {
+    const char *p = *cursor;
+    if (*p != '.' || !is_word_start(p[1])) return (LinkField){0};
+    p++;
+    const char *start = p;
+    while (is_word_continue(*p)) p++;
+    *cursor = p;
+    return (LinkField){start, (size_t)(p - start)};
+}
+
+static bool field_equals(LinkField field, const char *word) {
+    return field.start && field.length == strlen(word) &&
+           memcmp(field.start, word, field.length) == 0;
+}
+
+static bool link_count(const char **cursor, char tag, size_t *count) {
+    LinkField field = next_link_field(cursor);
+    if (field.length < 2 || field.start[0] != tag) return false;
+    if (field.length > 2 && field.start[1] == '0') return false;
+
+    size_t value = 0;
+    for (size_t i = 1; i < field.length; i++) {
+        if (!is_ascii_digit(field.start[i])) return false;
+        size_t digit = field.start[i] - '0';
+        if (value > (SIZE_MAX - digit) / 10) return false;
+        value = value * 10 + digit;
+    }
+    *count = value;
+    return true;
+}
+
+static bool link_type(const char **cursor) {
+    LinkField field = next_link_field(cursor);
+    size_t count = sizeof type_names / sizeof type_names[0];
+    for (size_t i = 0; i < count; i++) {
+        if (type_names[i] && field_equals(field, type_names[i])) return true;
+    }
+    return false;
+}
+
+// Save the beginning of each list. We can walk the fields again when
+// printing a diagnostic without allocating an array of parameters.
+typedef struct {
+    LinkField qualified_name;
+    bool is_unsafe;
+    const char *ordinary;
+    size_t ordinary_count;
+    const char *context;
+    size_t context_count;
+    const char *result;
+} LinkSignature;
+
+static bool decode_ava_symbol(const char *name, LinkSignature *sig) {
+    size_t prefix = sizeof AVA_ABI_NAME - 1;
+    if (strncmp(name, AVA_ABI_NAME, prefix) != 0) return false;
+    const char *p = name + prefix;
+    size_t modules;
+    if (!link_count(&p, 'm', &modules) || modules == 0) return false;
+
+    // Following the module components is exactly one function name.
+    const char *start = p + 1;
+    for (size_t i = 0; i < modules; i++) {
+        if (!next_link_field(&p).start) return false;
+    }
+    if (!next_link_field(&p).start) return false;
+    sig->qualified_name = (LinkField){start, (size_t)(p - start)};
+
+    LinkField safety = next_link_field(&p);
+    sig->is_unsafe = field_equals(safety, "unsafe");
+    if (!sig->is_unsafe && !field_equals(safety, "safe")) return false;
+
+    if (!link_count(&p, 'p', &sig->ordinary_count)) return false;
+    sig->ordinary = p;
+    for (size_t i = 0; i < sig->ordinary_count; i++) {
+        if (!link_type(&p)) return false;
+    }
+
+    if (!link_count(&p, 'c', &sig->context_count)) return false;
+    sig->context = p;
+    for (size_t i = 0; i < sig->context_count; i++) {
+        if (!next_link_field(&p).start || !link_type(&p)) return false;
+    }
+
+    if (!field_equals(next_link_field(&p), "r")) return false;
+    sig->result = p + 1;
+    return link_type(&p) && *p == '\0';
+}
+
+static void print_link_field(LinkField field) {
+    fwrite(field.start, 1, field.length, stderr);
+}
+
+static void print_link_signature(const LinkSignature *sig) {
+    if (sig->is_unsafe) fputs("unsafe ", stderr);
+    fputs("fn ", stderr);
+    print_link_field(sig->qualified_name);
+    fputc('(', stderr);
+    const char *p = sig->ordinary;
+    for (size_t i = 0; i < sig->ordinary_count; i++) {
+        if (i) fputs(", ", stderr);
+        print_link_field(next_link_field(&p));
+    }
+    fprintf(stderr, ") -> %s", sig->result);
+    if (!sig->context_count) return;
+
+    fputs(" with (", stderr);
+    p = sig->context;
+    for (size_t i = 0; i < sig->context_count; i++) {
+        if (i) fputs(", ", stderr);
+        print_link_field(next_link_field(&p));
+        fputs(": ", stderr);
+        print_link_field(next_link_field(&p));
+    }
+    fputc(')', stderr);
+}
+
+// Called only after exact lookup fails. No candidate can satisfy the reference.
+static void explain_undefined(const LinkObject *objects, const GlobalSymbols *globals,
+                              const char *name) {
+    LinkSignature expected;
+    if (!decode_ava_symbol(name, &expected)) return;
+    fputs("  expected: ", stderr);
+    print_link_signature(&expected);
+    fputc('\n', stderr);
+
+    bool found = false;
+    LinkField key = expected.qualified_name;
+    for (size_t i = 0; i < globals->count; i++) {
+        const GlobalSymbol *symbol = &globals->items[i];
+        LinkSignature available;
+        if (!decode_ava_symbol(symbol->name, &available)) continue;
+        LinkField other = available.qualified_name;
+        if (other.length != key.length) continue;
+        if (memcmp(other.start, key.start, key.length) != 0) continue;
+
+        fputs("  provided: ", stderr);
+        print_link_signature(&available);
+        fprintf(stderr, " [%s]\n", objects[symbol->definition.object_index].file->path);
+        found = true;
+    }
+    if (!found) {
+        fputs("  note: no " AVA_ABI_NAME " definition of ", stderr);
+        print_link_field(key);
+        fputs(" in the input objects\n", stderr);
+    }
+}
+
 // A defined reference stays in its own object. Only an undefined reference
 // needs a name lookup. Check the index before reading a symbol from the file.
 static bool resolve_symbol(const LinkObject *objects, const GlobalSymbols *globals,
@@ -11729,7 +11883,11 @@ static bool resolve_symbol(const LinkObject *objects, const GlobalSymbols *globa
     if (symbol.section == SHN_UNDEF) {
         const char *name = symbol_name(object, symbol);
         const GlobalSymbol *global = find_global(globals, name);
-        if (!global) return relocation_error(object, target, ref, "undefined symbol");
+        if (!global) {
+            relocation_error(object, target, ref, "undefined symbol");
+            explain_undefined(objects, globals, name);
+            return false;
+        }
         *definition = global->definition;
         object = &objects[definition->object_index];
         symbol = read_symbol(object->file, symbol_table(object), definition->symbol_index);

@@ -1,0 +1,7 @@
+import "./left.ava" as left
+import "./right.ava" as right
+
+fn main() -> i32 {
+    // Each client requests its own version of affine. Both return 42.
+    left.first() + right.second()
+}

@@ -1,0 +1,6 @@
+import "./math.ava" as math
+
+fn main() -> i32 {
+    // The interface beside this file determines the argument order.
+    math.affine(19)
+}

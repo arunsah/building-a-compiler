@@ -1,0 +1,6 @@
+import "./math.ava" as math
+
+// Compile beside the first interface.
+pub fn first() -> i32 {
+    math.affine(19)
+}

@@ -1,0 +1,4 @@
+// Distribute the generated binary.o and binary.ava with math.ava.
+pub fn adjust(value: i32) -> i32 {
+    value + 6
+}
