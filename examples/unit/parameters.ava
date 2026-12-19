@@ -1,0 +1,20 @@
+const DONE: () = ()
+
+fn accept(var value: void = DONE) -> i32 with (var audit: ()) {
+    value = ()
+    audit = value
+    14
+}
+
+fn main() -> i32 {
+    let a = accept() with (audit = ())
+    let b = with (let audit = DONE) {
+        accept(value = ())
+    }
+    let c = with (let audit = 7) {
+        with (const audit: void = ()) {
+            accept(())
+        }
+    }
+    a + b + c
+}

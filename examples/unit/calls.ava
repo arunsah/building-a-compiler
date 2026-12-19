@@ -1,0 +1,16 @@
+// Both void and () name the unit type.
+fn mark() -> void {
+    ()
+}
+
+fn accept(value: ()) -> () {
+    value
+}
+
+fn main() -> i32 {
+    mark()          // No arguments.
+    accept(())      // One argument, the unit value.
+    accept((()))    // Grouping the value does not add an argument.
+    accept(mark())  // The result of mark is also unit.
+    (42)
+}

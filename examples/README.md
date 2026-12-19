@@ -766,3 +766,7 @@ for name in pic-table pic-mixed via-slot twice0 twice2 shared-slot built counter
 done
 cd ..
 ```
+
+## Unit · Lesson 20
+
+The [unit examples](unit/README.md) follow a call from its source spelling to the checked arguments. At the end of Section 8 use `./ava show calls examples/unit/answer.ava`. Later sections add IR and execution for unit values.

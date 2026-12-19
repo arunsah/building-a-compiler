@@ -1,0 +1,13 @@
+fn choose(stop: bool) -> i32 {
+    // Only the else branch reaches the addition.
+    let value = if stop {
+        return 7
+    } else {
+        40
+    }
+    value + 2
+}
+
+fn main() -> i32 {
+    choose(false)
+}

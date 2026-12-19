@@ -1,0 +1,12 @@
+fn validate(n: i32) -> void {
+    100 / n;
+}
+
+fn answer(x: i32, checked: void, y: i32) -> i32 {
+    x + y
+}
+
+fn main() -> i32 {
+    // Even though answer ignores checked, validate must still run.
+    answer(40, validate(2), 2)
+}

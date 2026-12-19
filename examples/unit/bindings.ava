@@ -1,0 +1,11 @@
+fn validate(n: i32) -> void {
+    100 / n;
+}
+
+fn main() -> i32 {
+    let saved = validate(2)
+    var current: () = saved
+    current = validate(5)
+
+    if saved == current { 42 } else { 0 }
+}

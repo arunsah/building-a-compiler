@@ -1,0 +1,14 @@
+fn validate(n: i32) -> void {
+    100 / n;
+}
+
+fn check(ready: bool) -> void {
+    if ready {
+        validate(2)
+    }
+}
+
+fn main() -> i32 {
+    check(true)
+    42
+}

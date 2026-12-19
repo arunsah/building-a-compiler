@@ -1,0 +1,13 @@
+fn validate(n: i32) -> void {
+    100 / n;
+}
+
+fn main() -> i32 {
+    var n = 2
+    // Both calls produce unit. Evaluating the second argument changes n.
+    let same = validate(n) == validate({
+        n += 1
+        n
+    })
+    if same { n + 39 } else { 0 }
+}
