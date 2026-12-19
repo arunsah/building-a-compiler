@@ -1,6 +1,6 @@
 # Function types · Lesson 23
 
-Run these commands from the repository root with the Lesson 23 compiler. Use `show calls` to see how the checker resolved a call, then `show ir` to see which operations remain for the interpreter. The examples use `--no-prelude` to keep the listings short. Calls from explicitly imported modules still appear.
+Run the commands in order from the repository root with the Lesson 23 compiler. Keep the same shell open. A few examples deliberately fail, so leave `set -e` off while following along. Use `show calls` to see how the checker resolved a call, then `show ir` to see which operations remain for the interpreter. The examples use `--no-prelude` to keep the listings short. Calls from explicitly imported modules still appear.
 
 You can check, interpret and compile calls through function values. The native examples target Linux x86-64. The [system call example](unsafe.ava) checks successfully and stops at the system call if you try to interpret it.
 
@@ -152,7 +152,9 @@ In [saved.ava](order/saved.ava), the first load saves `double` in `%1`. Evaluati
 
 [Two invocations of apply](frames/twice.ava) use the same indirect call instruction. The first returns 42 to `main`'s `%2`, the second returns 31 to `%5`. The sum is 73. In [repeat.ava](frames/repeat.ava), the first `add_ten` returns 32 before the next invocation starts. Compare that with [recursion](frames/recursive.ava), where each caller waits for the next one to return. Both programs print 42.
 
-[relay.ava](frames/relay.ava) returns a local function through two helpers and prints 42. Change `relay(true)` to `relay(false)` to select the [external declaration](frames/remote.ava). Checking still succeeds. The interpreter stops at `operation(21)` after both helpers have returned. Try making `operation` a `const` and see which part of the calculation can finish during compilation.
+[relay.ava](frames/relay.ava) returns a local function through two helpers and prints 42. Change `relay(true)` to `relay(false)` to select the [external declaration](frames/remote.ava). Checking still succeeds. The interpreter stops at `operation(21)` after both helpers have returned. Why does the linker still need [the external provider](outside/provider.ava) when `relay(true)` returns the local function? Run `./ava show ir "$dir/frames/relay.ava" --no-prelude`. With `let`, both branches of `choose` survive, including the load of `remote.double`. The interpreter follows only the selected branch. The linker has to fill in the address in the other branch too.
+
+In a copy alongside [remote.ava](frames/remote.ava), change `let operation` to `const operation` and leave `relay(true)` unchanged. The runtime IR now contains only `main` and the local `double`. The indirect call remains, and this version builds without the provider.
 
 ## Which bodies survive compilation?
 
@@ -205,6 +207,8 @@ In [compose.ava](address/compose.ava), find `ff 55 f8` and `ff 55 f0`. The first
 
 ## Which instruction needs a relocation?
 
+Use the same `$out` directory that holds `compose`. The commands use LLVM tools on macOS. On Linux x86-64 with GNU tools, substitute `readelf` for `llvm-readelf` and `cc` for `clang --target=x86_64-linux-gnu`.
+
 Build the [provider](outside/provider.ava) separately. Compare its generated interface with the [copy used by the clients](outside/math.ava). The two files should match.
 
 ```sh
@@ -219,9 +223,10 @@ done
 ./ava link "$out/math.o" "$out/address.o" "$out/reversed"
 llvm-readelf -x .got "$out/address" "$out/reversed"
 ./ava build "$src/unused.ava" "$out/unused" --no-prelude
+./ava build "$dir/frames/relay.ava" "$out/math.o" "$out/relay" --no-prelude
 ```
 
-GNU `readelf` also works. Each address load needs a `GOTPCREL` relocation. Each direct external call needs a `PLT32` relocation. An indirect call reads a stack slot.
+Each external address load needs a `GOTPCREL` relocation. Each direct external call needs a `PLT32` relocation. An indirect call reads a stack slot.
 
 | Client | GOTPCREL | PLT32 | Indirect calls |
 |---|---:|---:|---:|
@@ -230,7 +235,7 @@ GNU `readelf` also works. Each address load needs a `GOTPCREL` relocation. Each 
 | [Save once with let](outside/saved.ava) | 1 | 0 | 2 |
 | [Use a constant twice](outside/constant.ava) | 2 | 0 | 2 |
 
-All four executables need a single GOT slot for `double`. Reversing the object order changes the address in that slot. In [unused.ava](outside/unused.ava), no address survives in runtime IR. Change `const` to `let` and try building again without `math.o`.
+The four clients in the table each need one GOT slot for `double`. Reversing the object order changes the address in that slot. In [unused.ava](outside/unused.ava), no address survives in runtime IR. Change `const` to `let` and try building again without `math.o`.
 
 For a C provider, compile [c-double.c](outside/c-double.c) as an x86-64 Linux object. Compare [c-both.ava](outside/c-both.ava) with [both.ava](outside/both.ava). Both make one direct call and one indirect call.
 
@@ -239,14 +244,14 @@ clang --target=x86_64-linux-gnu -O2 -ffreestanding -fno-asynchronous-unwind-tabl
 ./ava build "$src/c-both.ava" "$out/c-double.o" "$out/c-both" --no-prelude
 ```
 
-On Linux x86-64 each program below should exit with 42. The loop prints the status even under `set -e`.
+On Linux x86-64 each program below should exit with 42. The loop records the exit status immediately after each run.
 
 ```sh
-for name in compose address both saved constant reversed unused c-both; do
+for name in compose address both saved constant reversed unused relay c-both; do
     chmod +x "$out/$name"
-    status=0
-    "$out/$name" || status=$?
-    printf '%s returned %s\n' "$name" "$status"
+    exit_code=0
+    "$out/$name" || exit_code=$?
+    printf '%s returned %s\n' "$name" "$exit_code"
 done
 ```
 

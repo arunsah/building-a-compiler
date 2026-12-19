@@ -2,7 +2,7 @@
 
 Who chooses the callback? In [apply](apply/main.ava) the client supplies a private function. In [defaults](defaults/main.ava) the client obtains a function from the library. In [score](score/main.ava) both objects make a choice.
 
-Run the examples from the repository root. Each directory is a separate experiment. Its `math.ava` is the generated interface for `provider.ava` or `first.ava`. The compiler writes fresh files under `$out`. Start with a new temporary directory each time.
+Run the commands in order from the repository root in one shell. Leave `set -e` off for the two deliberate link failures. Each directory is a separate experiment. Its `math.ava` is the generated interface for `provider.ava` or `first.ava`. The compiler writes fresh files under `$out`. Start with a new temporary directory each time.
 
 ```sh
 cc -std=c17 -Wall -Wextra ava.c -o ava
@@ -79,9 +79,9 @@ Run these binaries on Linux x86-64. They communicate their result through the ex
 ```sh
 for app in "$out"/*/app "$out"/*/original "$out"/*/relinked "$out"/*/rebuilt; do
     chmod +x "$app"
-    status=0
-    "$app" || status=$?
-    printf '%s returned %s\n' "$app" "$status"
+    exit_code=0
+    "$app" || exit_code=$?
+    printf '%s returned %s\n' "$app" "$exit_code"
 done
 ```
 
@@ -118,8 +118,8 @@ To run these last two successful builds on Linux x86-64, set the execute bit as 
 ```sh
 for app in "$out/forwarded" "$out/explicit"; do
     chmod +x "$app"
-    status=0
-    "$app" || status=$?
-    printf '%s returned %s\n' "$app" "$status"
+    exit_code=0
+    "$app" || exit_code=$?
+    printf '%s returned %s\n' "$app" "$exit_code"
 done
 ```

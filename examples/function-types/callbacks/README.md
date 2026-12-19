@@ -45,7 +45,7 @@ done
 | [adapt](pass/adapt.ava) | The wrapper supplies the context the C signature lacks. | 42 |
 | [local](pass/local.ava) | Both bodies are available during compilation. Inspect `show ir` for the constant 42. | 42 |
 
-On Linux, inspect the names and compare the relocations. A direct call to `apply` uses `PLT32`. Taking its address uses `GOTPCREL`. On macOS use `llvm-nm` and `llvm-readelf` for these ELF files.
+On Linux, inspect the names and compare the relocations. In `address` only C makes an indirect call. In `dispatch` Ava also calls through a saved address. A direct call to `apply` uses `PLT32`. Taking its address uses `GOTPCREL`. On macOS use `llvm-nm` and `llvm-readelf` for these ELF files.
 
 ```sh
 ./ava emit obj "$dir/pass/dispatch.ava" "$out/dispatch.o" --no-prelude
@@ -116,7 +116,7 @@ done
 ./ava show asm "$dir/required/registers.ava" --no-prelude
 ```
 
-The present providers give 42. The missing providers exit with status 1 at the parameter declaration. [registers](required/registers.ava) returns 42. Locate the checks on `r8` and `r9`. Try replacing one of the two occurrences of `identity` in the call in [registers.c](required/registers.c) with `0` and rebuilding in a fresh directory.
+The present providers give 42. The missing providers exit with status 1 at the parameter declaration. [registers](required/registers.ava) returns 42. Locate the checks on `r8` and `r9`. Try replacing one of the two occurrences of `identity` in the call in [registers.c](required/registers.c) with `0` and rebuilding in a fresh directory. Replacing the first should point to `first` at 5:5. Replacing the second should point to `second` at 6:5.
 
 ## One calculation, three arrangements
 
@@ -133,21 +133,50 @@ cmp "$dir/../libraries/apply/math.ava" "$out/math.ava"
 ./ava run "$dir/compare/source.ava" --no-prelude
 ```
 
-All four executables return 42. Change only the first argument of `apply` from `double` to `add_ten` in each client and rebuild with fresh output names. Each now returns 31 with the same provider objects. The interpreter can enter the local and source implementations. It stops at the external call in the other two clients.
+All four executables return 42. Why can the interpreter run [source.ava](compare/source.ava) without `math.o`? Follow the implementation of `apply` into the runtime IR, then check the undefined symbols of each client. On macOS substitute `llvm-nm` for `nm`.
+
+```sh
+for name in source library; do
+    ./ava show ir "$dir/compare/$name.ava" --no-prelude
+    ./ava emit obj "$dir/compare/$name.ava" "$out/$name.o" --no-prelude
+    nm -u "$out/$name.o"
+done
+```
+
+The source import gives the interpreter the body of `apply`. Look for `call_indirect.i32` inside it. Only `library.o` needs an external definition of `apply`. The interpreter stops at the external call in the Ava library and C clients.
+
+Try a different operation without changing the original clients. The two imports are relative to each client, so keep the same directory layout in the temporary copy.
+
+```sh
+mkdir -p "$out/callbacks/compare" "$out/libraries/apply"
+cp "$dir/../libraries/apply/provider.ava" "$out/math.ava" "$out/libraries/apply/"
+for name in local library c source; do
+    sed 's/apply(double, 21)/apply(add_ten, 21)/' "$dir/compare/$name.ava" > "$out/callbacks/compare/$name.ava"
+done
+changed="$out/callbacks/compare"
+./ava build "$changed/local.ava" "$out/local-add" --no-prelude
+./ava build "$changed/library.ava" "$out/math.o" "$out/library-add" --no-prelude
+./ava build "$changed/c.ava" "$out/apply.o" "$out/c-add" --no-prelude
+./ava build "$changed/source.ava" "$out/source-add" --no-prelude
+./ava run "$changed/source.ava" --no-prelude
+```
+
+Each new client returns 31. We reused both provider objects.
 
 ## Run the linked examples on Linux x86-64
 
-The loop prints each status. The five intentional failures also print diagnostics on standard error.
+The loop prints each status, including the four `-add` clients from the previous step. The five intentional failures also print diagnostics on standard error.
 
 ```sh
 for name in address name dispatch public adapt relay result predicate narrow visitor visit-zero \
     present missing skipped skipped-null indirect indirect-null exercise second use adapter \
-    private-present private-missing stack-present stack-missing registers local library c source
+    private-present private-missing stack-present stack-missing registers local library c source \
+    local-add library-add c-add source-add
 do
     chmod +x "$out/$name"
-    status=0
-    "$out/$name" || status=$?
-    printf '%s returned %s\n' "$name" "$status"
+    exit_code=0
+    "$out/$name" || exit_code=$?
+    printf '%s returned %s\n' "$name" "$exit_code"
 done
 ```
 
