@@ -1,0 +1,7 @@
+import "./math.ava"
+
+fn main() -> i32 {
+    let a = math.apply(21) // main.o chooses this callback.
+    let b = math.score(21) // math.o chooses the callback inside score.
+    a + b
+}

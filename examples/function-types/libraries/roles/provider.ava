@@ -1,0 +1,7 @@
+// Both roles carry i32, but the callback expects scale first.
+pub fn apply(
+    operation: fn(i32) -> i32 with (scale: i32, bias: i32),
+    value: i32
+) -> i32 {
+    operation(value) with (scale = 2, bias = 4)
+}

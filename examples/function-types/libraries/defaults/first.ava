@@ -1,0 +1,7 @@
+// The caller supplies operation when the argument is omitted.
+pub fn double(x: i32) -> i32 { x * 2 }
+pub fn add_ten(x: i32) -> i32 { x + 10 }
+
+pub fn apply(value: i32, operation: fn(i32) -> i32 = double) -> i32 {
+    operation(value)
+}

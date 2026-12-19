@@ -1,0 +1,13 @@
+import "./math.ava"
+
+fn identity(x: i32) -> i32 { x }
+fn add_ten(x: i32) -> i32 { x + 10 }
+
+fn main() -> i32 {
+    let a = math.apply(21) // The library publishes double.
+    with (let operation = add_ten) {
+        let b = math.apply(21) // The provider supplies add_ten.
+        let c = math.apply(21) with (operation = identity)
+        a + b + c // 42 + 31 + 21 = 94
+    }
+}

@@ -1,0 +1,6 @@
+// Link with the original acme.math object. The relay only changes the public spellings.
+import "./math.ava"
+
+fn main() -> i32 {
+    math.invoke(21)
+}

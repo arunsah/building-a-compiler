@@ -1,0 +1,12 @@
+// Read the parentheses to find which function needs scale.
+fn multiply(x: i32) -> i32 with (scale: i32) { x * scale }
+fn double(x: i32) -> i32 { x * 2 }
+fn identity(x: i32) -> i32 { x }
+
+pub fn inside() -> (fn(i32) -> i32 with (scale: i32)) {
+    multiply
+}
+
+pub fn outside() -> (fn(i32) -> i32) with (scale: i32) {
+    if scale == 2 { double } else { identity }
+}

@@ -1,0 +1,9 @@
+// ava-interface format=2 abi=ava_v1 target=x86_64-linux
+unsafe extern "ava" module "acme.relay" {
+    pub fn answer() -> i32
+}
+
+unsafe extern "ava" module "acme.math" {
+    pub fn apply as invoke(value: i32, operation: fn(i32) -> i32 = twice) -> i32
+    pub fn double as twice(x: i32) -> i32
+}

@@ -1,0 +1,8 @@
+// This local double cannot change the default declared in math.ava.
+import "./math.ava" { apply }
+
+fn double(x: i32) -> i32 { x + 100 }
+
+fn main() -> i32 {
+    apply(21)
+}

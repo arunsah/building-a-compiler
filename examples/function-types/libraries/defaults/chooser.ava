@@ -1,0 +1,11 @@
+// Only the public result of choose(true) appears as the default in math.ava.
+pub fn double(x: i32) -> i32 { x * 2 }
+pub fn add_ten(x: i32) -> i32 { x + 10 }
+
+fn choose(twice: bool) -> fn(i32) -> i32 {
+    if twice { double } else { add_ten }
+}
+
+pub fn apply(value: i32, operation: fn(i32) -> i32 = choose(true)) -> i32 {
+    operation(value)
+}

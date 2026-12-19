@@ -972,6 +972,7 @@ typedef struct {
     bool is_mutable;
     bool has_default;
     size_t default_index;
+    const Token *public_default; // Borrowed from the completed root module.
 } Parameter;
 
 typedef enum {
@@ -1381,7 +1382,7 @@ typedef struct {
     size_t core_id;
     Program program;
     Signatures signatures;
-    Token first_function_value; // Temporary guard for later compiler stages.
+    bool interface_has_callbacks;
     LibraryRoots libraries;
     const Target *target;
     FeatureSetting features[FEATURE_COUNT];
@@ -3096,7 +3097,12 @@ static bool read_header(Compilation *c, Module *module) {
 // A generated interface is ordinary Ava source with a versioned first line.
 #define AVA_ABI_NAME "ava_v1"
 #define INTERFACE_MARKER "// ava-interface"
-#define INTERFACE_PREFIX INTERFACE_MARKER " format=1 abi=" AVA_ABI_NAME " target="
+#define INTERFACE_PREFIX(version) INTERFACE_MARKER " format=" version " abi=" AVA_ABI_NAME " target="
+
+// Both versions use the same target and scalar calling convention.
+static const char *const interface_prefixes[] = {
+    INTERFACE_PREFIX("1"), INTERFACE_PREFIX("2")
+};
 
 static bool check_interface_header(const Source *file, const Target *target) {
     const unsigned char *bytes = file->bytes;
@@ -3109,15 +3115,18 @@ static bool check_interface_header(const Source *file, const Target *target) {
     size_t end = marker;
     while (end < file->length && bytes[end] != '\n' && bytes[end] != '\r') end++;
 
-    size_t prefix = sizeof INTERFACE_PREFIX - 1;
     size_t length = strlen(target->name);
-    if (end == prefix + length &&
-        memcmp(bytes, INTERFACE_PREFIX, prefix) == 0 &&
-        memcmp(bytes + prefix, target->name, length) == 0) return true;
+    for (size_t i = 0; i < sizeof interface_prefixes / sizeof interface_prefixes[0]; i++) {
+        const char *prefix = interface_prefixes[i];
+        size_t n = strlen(prefix);
+        if (end == n + length && memcmp(bytes, prefix, n) == 0 &&
+            memcmp(bytes + n, target->name, length) == 0) return true;
+    }
 
     fprintf(stderr, "%s:1:1: error: incompatible or malformed Ava interface header\n",
             file->path);
-    fprintf(stderr, "expected: %s%s\n", INTERFACE_PREFIX, target->name);
+    fprintf(stderr, "expected: %s%s\n", interface_prefixes[0], target->name);
+    fprintf(stderr, "      or: %s%s\n", interface_prefixes[1], target->name);
     return false;
 }
 
@@ -4511,7 +4520,6 @@ static bool check_named_expression(const Source *source, Function *scope,
         if (plan != BODY_LOCAL && plan != BODY_EXTERNAL)
             return call_error(&c->sources, node->token,
                               "no callable implementation for", node->token);
-        if (!c->first_function_value.length) c->first_function_value = node->token;
     }
     if (node->is_module_constant) {
         ModuleConstant *constant = &c->program.constants[node->constant_index];
@@ -5109,7 +5117,6 @@ static bool resolve_type(Compilation *c, TypeSyntaxIndex index, TypeId *id) {
         return false;
     }
 
-    if (!c->first_function_value.length) c->first_function_value = node->first;
     Signature s = {.abi = node->abi, .is_unsafe = node->is_unsafe};
     if (!allocate_inputs(&s, node->ordinary_count, node->input_count)) return false;
     for (size_t i = 0; i < s.count; i++) {
@@ -5977,10 +5984,25 @@ static void print_named_token(const Source *source, int depth, const char *label
     putchar('\n');
 }
 
+// The index identifies the function. The token identifies its spelling.
+static void print_ir_name(const Sources *sources, size_t index, Token name) {
+    if (sources->count > 1) printf("f%zu.", index);
+    print_spelling(&sources->items[name.source_id], name);
+}
+
+static void print_checked_value(const Compilation *c, Value value) {
+    if (value.type >= FIRST_FUNCTION) {
+        putchar('@');
+        print_ir_name(&c->sources, value.bits, c->program.functions[value.bits].name);
+    } else {
+        print_value(value);
+    }
+}
+
 typedef struct {
     const Source *source;
     const Function *function;
-    bool typed;
+    const Compilation *checked; // NULL for the syntax tree before checking.
     const TypeNodes *types;
     const Value *constants;
 } TreePrinter;
@@ -5997,8 +6019,8 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
         label = "member";
         break;
     case EXPR_CALL:
-        label = "call";
-        if (!printer->typed) spelling = NULL;
+        label = node->is_indirect ? "indirect call" : "call";
+        if (!printer->checked || node->is_indirect) spelling = NULL;
         break;
     case EXPR_IF:
         label = "if";
@@ -6046,17 +6068,20 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
         putchar(' ');
         print_spelling(printer->source, *spelling);
     }
-    if (printer->typed) {
-        if (node->kind == EXPR_LEAF && node->token.kind == TOKEN_IDENTIFIER) {
-            printf(" [binding %zu]", node->binding_index);
-        } else if (node->kind == EXPR_CALL) {
+    if (printer->checked) {
+        if (node->is_function_ref || (node->kind == EXPR_CALL && !node->is_indirect)) {
             printf(" [function %zu]", node->function_index);
+        } else if (node->is_module_constant) {
+            printf(" [module constant %zu]", node->constant_index);
+        } else if (node->kind == EXPR_LEAF && node->token.kind == TOKEN_IDENTIFIER) {
+            printf(" [binding %zu]", node->binding_index);
         }
         ValueFlow flow = expression_flow(printer->function, index);
         if (flow == FLOW_EXITS) {
             fputs(" [exits]", stdout);
         } else if (node->type != TYPE_UNKNOWN) {
-            printf(" : %s", type_names[node->type]);
+            fputs(" : ", stdout);
+            write_checked_type(stdout, printer->checked, node->type);
         } else {
             fputs(" [type unknown]", stdout);
         }
@@ -6064,12 +6089,16 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
     putchar('\n');
 
     switch (node->kind) {
-    case EXPR_MEMBER:
-        print_expression(printer, node->base_index, depth + 1);
+    case EXPR_MEMBER: {
+        // A namespace prefix is syntax, not a local binding.
+        TreePrinter prefix = *printer;
+        prefix.checked = NULL;
+        print_expression(&prefix, node->base_index, depth + 1);
         break;
+    }
     case EXPR_CALL:
-        // The typed view already prints the resolved function on the call.
-        if (!printer->typed) {
+        // A direct call already identifies its declaration in the typed view.
+        if (!printer->checked || node->is_indirect) {
             print_expression(printer, node->callee_index, depth + 1);
         }
         for (size_t i = 0; i < node->argument_count; i++) {
@@ -6081,7 +6110,7 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
                 putchar(' ');
                 print_spelling(printer->source, argument->label);
             }
-            if (printer->typed) {
+            if (printer->checked) {
                 if (argument->parameter_index != SIZE_MAX) {
                     printf(" [parameter %zu]", argument->parameter_index);
                 } else if (argument->word_type != TYPE_UNKNOWN) {
@@ -6093,7 +6122,7 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
             putchar('\n');
             print_expression(printer, argument->value_index, depth + 2);
         }
-        if (printer->typed) {
+        if (printer->checked) {
             for (size_t i = 0; i < node->forwarded_count; i++) {
                 ForwardedArgument pair = node->forwarded[i];
                 print_indent(depth + 1);
@@ -6170,12 +6199,13 @@ static void print_statement(const TreePrinter *printer, const Statement *stateme
         print_spelling(source, statement->keyword);
         putchar(' ');
         print_spelling(source, statement->name);
-        if (printer->typed) {
+        if (printer->checked) {
             size_t index = statement->binding_index;
             TypeId type = printer->function->bindings.items[index].type;
             printf(" [binding %zu]", index);
             if (type != TYPE_UNKNOWN) {
-                printf(" : %s", type_names[type]);
+                fputs(" : ", stdout);
+                write_checked_type(stdout, printer->checked, type);
             } else {
                 fputs(" [type unknown]", stdout);
             }
@@ -6186,12 +6216,12 @@ static void print_statement(const TreePrinter *printer, const Statement *stateme
                     fputs(" [evaluated per visit]", stdout);
                 } else {
                     fputs(" = ", stdout);
-                    print_value(printer->constants[index]);
+                    print_checked_value(printer->checked, printer->constants[index]);
                 }
             }
         }
         putchar('\n');
-        if (!printer->typed && statement->has_type) {
+        if (!printer->checked && statement->has_type) {
             print_named_type(source, printer->types, depth + 1, "type", statement->type);
         }
         break;
@@ -6349,9 +6379,11 @@ typedef struct IrCalculation {
 } IrCalculation;
 
 static void print_function(const Source *source, const TypeNodes *types, const Function *function,
-                           bool typed, const Value *constants, const IrCalculation *defaults) {
+                           const Compilation *checked, const Value *constants,
+                           const IrCalculation *defaults) {
     TreePrinter printer = {
-        .source = source, .types = types, .function = function, .typed = typed, .constants = constants
+        .source = source, .types = types, .function = function,
+        .checked = checked, .constants = constants
     };
     print_named_token(source, 0, function->is_unsafe ? "unsafe function" : "function",
                       function->name);
@@ -6365,9 +6397,9 @@ static void print_function(const Source *source, const TypeNodes *types, const F
         print_named_type(source, types, 2, "type", parameter->type);
         if (parameter->has_default) {
             print_indent(2);
-            if (typed) {
+            if (checked) {
                 fputs("default = ", stdout);
-                print_value(defaults[i].value);
+                print_checked_value(checked, defaults[i].value);
                 putchar('\n');
             } else {
                 puts("default");
@@ -6427,12 +6459,6 @@ static void free_ir_program(IrProgram *program) {
 
 static bool is_comparison(IrOpcode opcode) {
     return opcode >= IR_EQ && opcode <= IR_GE;
-}
-
-// The index identifies the function. The token identifies its spelling.
-static void print_ir_name(const Sources *sources, size_t index, Token name) {
-    if (sources->count > 1) printf("f%zu.", index);
-    print_spelling(&sources->items[name.source_id], name);
 }
 
 static void print_constant_name(const Sources *sources, size_t index, Token name) {
@@ -12653,19 +12679,14 @@ static bool link_count(const char **cursor, char tag, size_t *count) {
     return true;
 }
 
-static bool link_type(const char **cursor) {
-    LinkField field = next_link_field(cursor);
-    size_t count = sizeof type_names / sizeof type_names[0];
-    for (size_t i = 0; i < count; i++) {
-        if (type_names[i] && field_equals(field, type_names[i])) return true;
-    }
-    return false;
-}
+// The symbol writer and diagnostic reader share this recursion limit.
+enum { MAX_LINK_NESTING = 64 };
 
-// Save the beginning of each list. We can walk the fields again when
-// printing a diagnostic without allocating an array of parameters.
+// Save where each group begins. The role list comes before the result in
+// the symbol, but we print it after the result in Ava source order.
 typedef struct {
-    LinkField qualified_name;
+    LinkField qualified_name; // Empty for a function used as a type.
+    bool is_c;
     bool is_unsafe;
     const char *ordinary;
     size_t ordinary_count;
@@ -12673,6 +12694,52 @@ typedef struct {
     size_t context_count;
     const char *result;
 } LinkSignature;
+
+static bool read_link_signature(const char **p, LinkSignature *sig, size_t depth);
+static void print_link_signature(const LinkSignature *sig);
+
+// Consume exactly one type. Only print after validating the entire symbol.
+static bool read_link_type(const char **p, size_t depth, bool print) {
+    LinkField tag = next_link_field(p);
+    if (field_equals(tag, "fn")) {
+        if (depth >= MAX_LINK_NESTING) return false;
+        LinkField abi = next_link_field(p);
+        LinkSignature nested = {.is_c = field_equals(abi, "c")};
+        if (!nested.is_c && !field_equals(abi, "ava")) return false;
+        if (!read_link_signature(p, &nested, depth + 1)) return false;
+        if (print) print_link_signature(&nested);
+        return true;
+    }
+    for (size_t i = TYPE_UNIT; i < FIRST_FUNCTION; i++) {
+        if (field_equals(tag, type_names[i])) {
+            if (print) fputs(type_names[i], stderr);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool read_link_signature(const char **p, LinkSignature *sig, size_t depth) {
+    LinkField safety = next_link_field(p);
+    sig->is_unsafe = field_equals(safety, "unsafe");
+    if (!sig->is_unsafe && !field_equals(safety, "safe")) return false;
+
+    if (!link_count(p, 'p', &sig->ordinary_count)) return false;
+    sig->ordinary = *p;
+    for (size_t i = 0; i < sig->ordinary_count; i++) {
+        if (!read_link_type(p, depth, false)) return false;
+    }
+
+    if (!link_count(p, 'c', &sig->context_count)) return false;
+    sig->context = *p;
+    for (size_t i = 0; i < sig->context_count; i++) {
+        if (!next_link_field(p).start || !read_link_type(p, depth, false)) return false;
+    }
+
+    if (!field_equals(next_link_field(p), "r")) return false;
+    sig->result = *p;
+    return read_link_type(p, depth, false);
+}
 
 static bool decode_ava_symbol(const char *name, LinkSignature *sig) {
     size_t prefix = sizeof AVA_ABI_NAME - 1;
@@ -12687,27 +12754,8 @@ static bool decode_ava_symbol(const char *name, LinkSignature *sig) {
         if (!next_link_field(&p).start) return false;
     }
     if (!next_link_field(&p).start) return false;
-    sig->qualified_name = (LinkField){start, (size_t)(p - start)};
-
-    LinkField safety = next_link_field(&p);
-    sig->is_unsafe = field_equals(safety, "unsafe");
-    if (!sig->is_unsafe && !field_equals(safety, "safe")) return false;
-
-    if (!link_count(&p, 'p', &sig->ordinary_count)) return false;
-    sig->ordinary = p;
-    for (size_t i = 0; i < sig->ordinary_count; i++) {
-        if (!link_type(&p)) return false;
-    }
-
-    if (!link_count(&p, 'c', &sig->context_count)) return false;
-    sig->context = p;
-    for (size_t i = 0; i < sig->context_count; i++) {
-        if (!next_link_field(&p).start || !link_type(&p)) return false;
-    }
-
-    if (!field_equals(next_link_field(&p), "r")) return false;
-    sig->result = p + 1;
-    return link_type(&p) && *p == '\0';
+    *sig = (LinkSignature){.qualified_name = {start, (size_t)(p - start)}};
+    return read_link_signature(&p, sig, 0) && *p == '\0';
 }
 
 static void print_link_field(LinkField field) {
@@ -12716,15 +12764,24 @@ static void print_link_field(LinkField field) {
 
 static void print_link_signature(const LinkSignature *sig) {
     if (sig->is_unsafe) fputs("unsafe ", stderr);
-    fputs("fn ", stderr);
-    print_link_field(sig->qualified_name);
+    if (sig->is_c) fputs("abi \"c\" ", stderr);
+    fputs("fn", stderr);
+    if (sig->qualified_name.start) {
+        fputc(' ', stderr);
+        print_link_field(sig->qualified_name);
+    }
     fputc('(', stderr);
     const char *p = sig->ordinary;
     for (size_t i = 0; i < sig->ordinary_count; i++) {
         if (i) fputs(", ", stderr);
-        print_link_field(next_link_field(&p));
+        (void)read_link_type(&p, 0, true);
     }
-    fprintf(stderr, ") -> %s", sig->result);
+    fputs(") -> ", stderr);
+    p = sig->result;
+    bool group = strncmp(p, ".fn.", 4) == 0;
+    if (group) fputc('(', stderr);
+    (void)read_link_type(&p, 0, true);
+    if (group) fputc(')', stderr);
     if (!sig->context_count) return;
 
     fputs(" with (", stderr);
@@ -12733,7 +12790,7 @@ static void print_link_signature(const LinkSignature *sig) {
         if (i) fputs(", ", stderr);
         print_link_field(next_link_field(&p));
         fputs(": ", stderr);
-        print_link_field(next_link_field(&p));
+        (void)read_link_type(&p, 0, true);
     }
     fputc(')', stderr);
 }
@@ -13551,15 +13608,41 @@ static bool symbol_count_field(ByteBuffer *out, char kind, size_t count) {
     return symbol_text(out, field);
 }
 
-static bool symbol_type(ByteBuffer *out, TypeId type) {
-    if (type >= FIRST_FUNCTION) {
-        fputs("function types in Ava link names are not implemented yet\n", stderr);
+static bool symbol_signature(ByteBuffer *out, const Compilation *c,
+                             const Signature *sig, size_t depth);
+
+static bool symbol_type(ByteBuffer *out, const Compilation *c, TypeId type, size_t depth) {
+    if (type < FIRST_FUNCTION)
+        return emit_byte(out, '.') && symbol_text(out, type_names[type]);
+
+    if (depth >= MAX_LINK_NESTING) {
+        fputs("ava: function type nested too deeply in link name\n", stderr);
         return false;
     }
-    return emit_byte(out, '.') && symbol_text(out, type_names[type]);
+    const Signature *sig = signature_for(&c->signatures, type);
+    return sig && symbol_text(out, sig->abi == ABI_C ? ".fn.c" : ".fn.ava") &&
+           symbol_signature(out, c, sig, depth + 1);
 }
 
-static bool encode_ava_symbol(ByteBuffer *out, const Sources *sources,
+// Named functions and nested function types share this part of the spelling.
+static bool symbol_signature(ByteBuffer *out, const Compilation *c,
+                             const Signature *sig, size_t depth) {
+    size_t split = sig->ordinary_count;
+    if (!symbol_text(out, sig->is_unsafe ? ".unsafe" : ".safe") ||
+        !symbol_count_field(out, 'p', split)) return false;
+    for (size_t i = 0; i < split; i++) {
+        if (!symbol_type(out, c, sig->parameters[i], depth)) return false;
+    }
+
+    if (!symbol_count_field(out, 'c', sig->count - split)) return false;
+    for (size_t i = split; i < sig->count; i++) {
+        if (!emit_byte(out, '.') || !symbol_token(out, &c->sources, sig->roles[i - split]) ||
+            !symbol_type(out, c, sig->parameters[i], depth)) return false;
+    }
+    return symbol_text(out, ".r") && symbol_type(out, c, sig->result, depth);
+}
+
+static bool encode_ava_symbol(ByteBuffer *out, const Compilation *c,
                               const unsigned char *module, size_t length,
                               Token name, const Function *fn) {
     size_t components = 1;
@@ -13573,31 +13656,16 @@ static bool encode_ava_symbol(ByteBuffer *out, const Sources *sources,
     for (size_t i = 0; i < length; i++) {
         if (!emit_byte(out, module[i])) return false;
     }
-    if (!emit_byte(out, '.') || !symbol_token(out, sources, name) ||
-        !symbol_text(out, fn->is_unsafe ? ".unsafe" : ".safe")) return false;
-
-    size_t split = fn->ordinary_parameter_count;
-    if (!symbol_count_field(out, 'p', split)) return false;
-    for (size_t i = 0; i < split; i++) {
-        if (!symbol_type(out, fn->parameters[i].type_kind)) return false;
-    }
-
-    // Forwarding depends on the name of each contextual parameter.
-    if (!symbol_count_field(out, 'c', fn->parameter_count - split)) return false;
-    for (size_t i = split; i < fn->parameter_count; i++) {
-        const Parameter *parameter = &fn->parameters[i];
-        if (!emit_byte(out, '.') || !symbol_token(out, sources, parameter->name) ||
-            !symbol_type(out, parameter->type_kind)) return false;
-    }
-    return symbol_text(out, ".r") && symbol_type(out, fn->result_kind) &&
-           emit_byte(out, 0);
+    const Signature *sig = signature_for(&c->signatures, fn->signature_id);
+    return sig && emit_byte(out, '.') && symbol_token(out, &c->sources, name) &&
+           symbol_signature(out, c, sig, 0) && emit_byte(out, 0);
 }
 
 // Transfer the completed string to the declaration or public binding.
-static char *ava_link_name(const Sources *sources, const unsigned char *module,
+static char *ava_link_name(const Compilation *c, const unsigned char *module,
                            size_t length, Token name, const Function *fn) {
     ByteBuffer out = {0};
-    if (!encode_ava_symbol(&out, sources, module, length, name, fn)) {
+    if (!encode_ava_symbol(&out, c, module, length, name, fn)) {
         free(out.bytes);
         return NULL;
     }
@@ -13616,7 +13684,7 @@ static bool prepare_ava_symbols(Compilation *compilation) {
         const Source *source = &sources->items[module.source_id];
         // Exclude the two quotes around the validated module name.
         const unsigned char *text = source->bytes + module.start + 1;
-        fn->external_symbol = ava_link_name(sources, text, module.length - 2,
+        fn->external_symbol = ava_link_name(compilation, text, module.length - 2,
                                              fn->external_name, fn);
         if (!fn->external_symbol) return false;
     }
@@ -13629,7 +13697,7 @@ static bool prepare_ava_symbols(Compilation *compilation) {
         if (!entry->is_public || entry->kind != NAME_FUNCTION) continue;
         const Function *fn = &program->functions[entry->target];
         if (!fn->is_ava_export) continue;
-        entry->export_symbol = ava_link_name(sources, (const unsigned char *)module,
+        entry->export_symbol = ava_link_name(compilation, (const unsigned char *)module,
                                               strlen(module), entry->name, fn);
         if (!entry->export_symbol) return false;
     }
@@ -13656,15 +13724,80 @@ static void write_interface_name(FILE *out, const Sources *sources, Token name) 
     fwrite(source->bytes + name.start, 1, name.length, out);
 }
 
+// A calculated function index identifies a declaration in this compilation.
+// A client needs a name visible in the interface we are about to publish.
+static const Token *public_callback(const Compilation *c, const Function *fn,
+                                    const Parameter *p, const IrCalculation *entry) {
+    const Sources *sources = &c->sources;
+    const Module *root = &c->modules.items[0];
+    Value value = entry->value;
+    if (entry->state != CALC_EVALUATED || value.type != p->type_kind ||
+        value.bits >= c->program.count ||
+        c->program.functions[value.bits].signature_id != value.type) {
+        fputs("ava: invalid callback default\n", stderr);
+        return NULL;
+    }
+
+    const Expression *expr = &fn->expressions.nodes[p->default_index];
+    const Token *choice = NULL;
+    bool ambiguous = false;
+    for (size_t i = 0; i < root->name_count; i++) {
+        const ModuleName *name = &root->names[i];
+        if (!name->is_public || name->kind != NAME_FUNCTION ||
+            name->target != value.bits) continue;
+
+        // A direct reference can distinguish two aliases for the same body.
+        if (expr->is_function_ref && same_spelling(sources, expr->token, name->name))
+            return &name->name;
+        if (choice) ambiguous = true;
+        choice = &name->name;
+    }
+    if (choice && !ambiguous) return choice;
+
+    if (ambiguous) {
+        name_error(sources, expr->token,
+                   "error: multiple public names for the default of", p->name);
+        fputs("help: use the intended public name directly in the default\n", stderr);
+    } else {
+        name_error(sources, expr->token,
+                   "error: no public name for the default of", p->name);
+        fputs("help: export the callback or supply it inside a public wrapper\n", stderr);
+    }
+    return NULL;
+}
+
+// Validate the selected exports, including forwarded declarations, before
+// writing either output. Only this public surface determines the format.
+static bool prepare_interface(Compilation *c, const IrProgram *evaluation) {
+    const Module *root = &c->modules.items[0];
+    for (size_t i = 0; i < root->name_count; i++) {
+        const ModuleName *name = &root->names[i];
+        if (!name->is_public) continue;
+        Function *fn = &c->program.functions[name->target];
+        if (fn->result_kind >= FIRST_FUNCTION) c->interface_has_callbacks = true;
+        for (size_t j = 0; j < fn->parameter_count; j++) {
+            Parameter *p = &fn->parameters[j];
+            if (p->type_kind < FIRST_FUNCTION) continue;
+            c->interface_has_callbacks = true;
+            if (!p->has_default) continue;
+            const IrCalculation *entry = &evaluation->functions[name->target].defaults[j];
+            p->public_default = public_callback(c, fn, p, entry);
+            if (!p->public_default) return false;
+        }
+    }
+    return true;
+}
+
 // Both parameter lists use the same indices as the evaluation IR.
-static bool write_interface_parameters(FILE *out, const Sources *sources,
+static bool write_interface_parameters(FILE *out, const Compilation *c,
                                        const IrFunction *fn, size_t first, size_t end) {
     fputc('(', out);
     for (size_t i = first; i < end; i++) {
         const Parameter *p = &fn->parameters[i];
         if (i != first) fputs(", ", out);
-        write_interface_name(out, sources, p->name);
-        fprintf(out, ": %s", type_names[p->type_kind]);
+        write_interface_name(out, &c->sources, p->name);
+        fputs(": ", out);
+        write_checked_type(out, c, p->type_kind);
         if (!p->has_default) continue;
 
         const IrCalculation *entry = &fn->defaults[i];
@@ -13673,21 +13806,26 @@ static bool write_interface_parameters(FILE *out, const Sources *sources,
             return false;
         }
         fputs(" = ", out);
-        write_value(out, entry->value);
-        if (is_integer(p->type_kind)) fputs(type_names[p->type_kind], out);
+        if (p->type_kind >= FIRST_FUNCTION) {
+            write_interface_name(out, &c->sources, *p->public_default);
+        } else {
+            write_value(out, entry->value);
+            if (is_integer(p->type_kind)) fputs(type_names[p->type_kind], out);
+        }
     }
     fputc(')', out);
     return true;
 }
 
-static bool write_interface_signature(FILE *out, const Sources *sources,
+static bool write_interface_signature(FILE *out, const Compilation *c,
                                       const Function *decl, const IrFunction *fn) {
     size_t split = decl->ordinary_parameter_count;
-    if (!write_interface_parameters(out, sources, fn, 0, split)) return false;
-    fprintf(out, " -> %s", type_names[decl->result_kind]);
+    if (!write_interface_parameters(out, c, fn, 0, split)) return false;
+    fputs(" -> ", out);
+    write_result_type(out, c, decl->result_kind, split < decl->parameter_count);
     if (split < decl->parameter_count) {
         fputs(" with ", out);
-        if (!write_interface_parameters(out, sources, fn, split, decl->parameter_count))
+        if (!write_interface_parameters(out, c, fn, split, decl->parameter_count))
             return false;
     }
     fputc('\n', out);
@@ -13727,7 +13865,7 @@ static bool write_interface_member(FILE *out, const Compilation *c,
         fputs(" as ", out);
     }
     write_interface_name(out, sources, entry->name);
-    return write_interface_signature(out, sources, decl, fn);
+    return write_interface_signature(out, c, decl, fn);
 }
 
 static bool write_interface(FILE *out, const Compilation *c,
@@ -13736,7 +13874,8 @@ static bool write_interface(FILE *out, const Compilation *c,
     const Function *functions = c->program.functions;
     bool first = true;
 
-    fprintf(out, "%s%s\n", INTERFACE_PREFIX, c->target->name);
+    fprintf(out, "%s%s\n", interface_prefixes[c->interface_has_callbacks ? 1 : 0],
+            c->target->name);
 
     // The first public binding for a provider opens its group.
     for (size_t i = 0; i < root->name_count; i++) {
@@ -14345,8 +14484,12 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
         ok = process_ir(compilation, &evaluation, NULL, action, output_path);
     } else if (ok) {
         bool specialise = action == SHOW_TARGET_IR || needs_machine(action);
-        ok = resolve_requests(sources, &evaluation)
-          && prepare_runtime(compilation, &evaluation, &runtime, specialise);
+        ok = resolve_requests(sources, &evaluation);
+        if (ok && compilation->library_module &&
+            (action == CHECK_PROGRAM || action == SHOW_INTERFACE || action == EMIT_OBJ)) {
+            ok = prepare_interface(compilation, &evaluation);
+        }
+        if (ok) ok = prepare_runtime(compilation, &evaluation, &runtime, specialise);
         if (ok && action == CHECK_PROGRAM) {
             puts("check ok");
         } else if (ok && action == SHOW_INTERFACE) {
@@ -14355,7 +14498,8 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
             for (size_t i = 0; i < program->count; i++) {
                 const Function *function = &program->functions[i];
                 const Source *source = &sources->items[function->name.source_id];
-                print_function(source, &program->types, function, true, runtime.functions[i].constants,
+                print_function(source, &program->types, function, compilation,
+                               runtime.functions[i].constants,
                                evaluation.functions[i].defaults);
             }
         } else if (ok) {
@@ -14386,7 +14530,7 @@ static int process_program(Compilation *compilation, ParsedAction action,
         for (size_t i = 0; i < program->count; i++) {
             const Function *function = &program->functions[i];
             const Source *file = &sources->items[function->name.source_id];
-            print_function(file, &program->types, function, false, NULL, NULL);
+            print_function(file, &program->types, function, NULL, NULL, NULL);
         }
         for (size_t i = 0; i < program->constant_count; i++) {
             const ModuleConstant *constant = &program->constants[i];
@@ -14421,16 +14565,7 @@ static int process_program(Compilation *compilation, ParsedAction action,
                 continue;
             if (!check_function(compilation, function)) return 1;
         }
-        // Only send function values to stages that understand their representation.
-        Token pending = compilation->first_function_value;
-        if (pending.length && action != SHOW_CALLS && action != SHOW_EVAL_IR &&
-            action != SHOW_IR && action != SHOW_TARGET_IR &&
-            action != CHECK_PROGRAM && action != RUN_PROGRAM && !needs_machine(action)) {
-            declaration_error(&sources->items[pending.source_id], pending,
-                              "function values are not implemented for this command yet");
-            return 1;
-        }
-        if (action == SHOW_LINK_NAMES || needs_machine(action)) {
+        if (action == SHOW_LINK_NAMES || action == SHOW_INTERFACE || needs_machine(action)) {
             if (!prepare_ava_symbols(compilation)) return 1;
         }
         if (action == SHOW_LINK_NAMES) {

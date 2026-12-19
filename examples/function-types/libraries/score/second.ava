@@ -1,0 +1,9 @@
+// The call inside score also uses the default, so rebuilding the library matters.
+pub fn double(x: i32) -> i32 { x * 2 }
+pub fn add_ten(x: i32) -> i32 { x + 10 }
+
+pub fn apply(value: i32, operation: fn(i32) -> i32 = add_ten) -> i32 {
+    operation(value)
+}
+
+pub fn score(value: i32) -> i32 { apply(value) }

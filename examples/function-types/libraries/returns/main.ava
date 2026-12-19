@@ -1,0 +1,8 @@
+import "./math.ava"
+
+fn main() -> i32 {
+    let a = math.inside() // Supply scale when calling a.
+    let b = math.outside() with (scale = 2) // Select double now.
+    let first = a(7) with (scale = 3)
+    first + b(10) // 21 + 20 = 41
+}

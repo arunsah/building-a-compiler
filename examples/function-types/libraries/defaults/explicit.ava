@@ -1,0 +1,8 @@
+// The client supplies identity, so it can still link after double is removed.
+import "./math.ava"
+
+fn identity(x: i32) -> i32 { x }
+
+fn main() -> i32 {
+    math.apply(21, identity)
+}

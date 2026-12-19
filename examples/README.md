@@ -802,3 +802,5 @@ Start with [the type of an operation](function-types/apply.ava). Use [the call l
 Run the [evaluation order examples](function-types/README.md#when-is-the-destination-chosen) and [follow the interpreter frames](function-types/README.md#which-frame-receives-the-result). Compare [calculating a result with selecting a function](function-types/README.md#which-bodies-survive-compilation), then [inspect the target IR with POPCNT enabled](function-types/README.md#does-popcnt-remove-the-function).
 
 [Call two saved addresses](function-types/address/compose.ava), [compare the relocations for a saved value and a constant](function-types/README.md#which-instruction-needs-a-relocation), then [follow a failing callback across an object boundary](function-types/README.md#how-far-can-the-trace-go).
+
+[Pass a private callback into a library](function-types/libraries/apply/main.ava), [return a function that needs a context](function-types/libraries/returns/main.ava) and [relink an existing client after changing a default](function-types/libraries/README.md#which-object-supplies-the-default).

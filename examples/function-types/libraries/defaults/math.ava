@@ -1,0 +1,6 @@
+// ava-interface format=2 abi=ava_v1 target=x86_64-linux
+unsafe extern "ava" module "acme.math" {
+    pub fn double(x: i32) -> i32
+    pub fn add_ten(x: i32) -> i32
+    pub fn apply(value: i32, operation: fn(i32) -> i32 = double) -> i32
+}

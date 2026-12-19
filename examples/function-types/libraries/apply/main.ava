@@ -1,0 +1,9 @@
+import "./math.ava"
+
+fn double(value: i32) -> i32 {
+    value * 2
+}
+
+fn main() -> i32 {
+    math.apply(double, 21) // Only apply needs an external symbol.
+}

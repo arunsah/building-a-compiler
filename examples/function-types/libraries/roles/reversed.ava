@@ -1,0 +1,7 @@
+// Changing the order inside the callback type changes the symbol for apply.
+pub fn apply(
+    operation: fn(i32) -> i32 with (bias: i32, scale: i32),
+    value: i32
+) -> i32 {
+    operation(value) with (scale = 2, bias = 4)
+}

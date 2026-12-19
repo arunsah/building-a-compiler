@@ -1,0 +1,6 @@
+// An old object that takes the address of double now fails to link.
+pub fn add_ten(x: i32) -> i32 { x + 10 }
+
+pub fn apply(value: i32, operation: fn(i32) -> i32 = add_ten) -> i32 {
+    operation(value)
+}

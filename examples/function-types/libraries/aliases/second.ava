@@ -1,0 +1,6 @@
+// Keep the public name default_operation when changing the implementation.
+pub import "./ops.ava" { add_ten as default_operation }
+
+pub fn apply(value: i32, operation: fn(i32) -> i32 = default_operation) -> i32 {
+    operation(value)
+}

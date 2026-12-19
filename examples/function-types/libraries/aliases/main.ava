@@ -1,0 +1,5 @@
+import "./math.ava"
+
+fn main() -> i32 {
+    math.apply(21) // Both libraries export default_operation.
+}

@@ -1,0 +1,5 @@
+// ava-interface format=2 abi=ava_v1 target=x86_64-linux
+unsafe extern "ava" module "acme.math" {
+    pub fn inside() -> (fn(i32) -> i32 with (scale: i32))
+    pub fn outside() -> (fn(i32) -> i32) with (scale: i32)
+}

@@ -1,0 +1,4 @@
+// Forward both public names, including the one needed for the default.
+pub import "../defaults/math.ava" { apply as invoke, double as twice }
+
+pub fn answer() -> i32 { 42 }
