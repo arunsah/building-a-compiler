@@ -1,0 +1,13 @@
+fn multiply(x: i32) -> i32 with (scale: i32) {
+    x * scale
+}
+
+fn main() -> i32 {
+    let f = with (const scale = 5) {
+        fn(x: i32) with (scale: i32) { multiply(x) }
+    }
+
+    with (let scale = 2) {
+        f(21) // The caller supplies 2. The anonymous function forwards it to multiply.
+    }
+}

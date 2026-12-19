@@ -1,0 +1,16 @@
+// One call, three executions of the same const declaration.
+fn sum_squares(n: i32) -> i32 {
+    var i = 1
+    var total = 0
+    while i <= n {
+        const term = i * i
+        total += term // Try total = 10 * total + term to see the digits 1, 4 and 9.
+        i += 1
+    }
+    total
+}
+
+fn main() -> i32 {
+    const answer = sum_squares(3)
+    answer
+}

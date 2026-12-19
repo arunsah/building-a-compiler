@@ -1,0 +1,9 @@
+// This arithmetic needs no extra checks. Mark it unsafe to illustrate both call sites.
+unsafe fn twice(x: i32) -> i32 { x * 2 }
+
+fn main() -> i32 {
+    let f = unsafe fn(x: i32) {
+        unsafe { twice(x) } // Calls the unsafe helper.
+    }
+    unsafe { f(21) } // Calls the unsafe function value.
+}

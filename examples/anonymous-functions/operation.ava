@@ -1,0 +1,9 @@
+fn make_double() -> fn(i32) -> i32 {
+    fn(x) { x * 2 }
+}
+
+fn main() -> i32 {
+    // Compute the operation now. Call it at runtime.
+    const op = make_double()
+    op(21)
+}

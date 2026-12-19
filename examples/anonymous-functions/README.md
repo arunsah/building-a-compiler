@@ -88,3 +88,57 @@ In [order.ava](order.ava), each function returns a byte on one path and `250 + 1
 | [locals.ava](locals.ava) | Compare the shift count of type `usize` with the instruction `shl.u8`. | 4 |
 | [exits.ava](exits.ava) | Inspect the result types of a function where both branches return and one where a semicolon discards the product. | 42 |
 | [factory.ava](factory.ava) | Use `show typed` to find the inner result `i32` and the outer result `fn(i32) -> i32`. | 42 |
+
+## Which constants can a function use?
+
+In [places.ava](places.ava) one function reads a module constant and the other declares its own local constant. They return 42 and 63, giving 105. Try moving `const factor = 3` just outside the anonymous body, into `make_triple`. The checker now reports a capture and points to the enclosing declaration.
+
+[visits.ava](visits.ava) shows why a local constant can have several values. One declaration produces 1, 4 and 9 during compilation. The sum is 14. Try the alternative update in the comment to see all three digits.
+
+In [select.ava](select.ava) only `choose` reads the local constant. It selects one of two bodies. Look for both function references in `main` and check that `choose` has disappeared from the runtime IR. The program returns 105.
+
+```sh
+./ava show eval-ir "$dir/select.ava" --no-prelude
+./ava show ir "$dir/select.ava" --no-prelude
+./ava run "$dir/select.ava" --no-prelude
+```
+
+## Who supplies the argument?
+
+| Program | What to look for | Result |
+| --- | --- | ---: |
+| [scale.ava](scale.ava) | Change the provider of 5 where the function is created. Then change the provider of 2 at the call. Only the latter affects the answer. | 42 |
+| [next.ava](next.ava) | The ordinary `var` parameter changes. The caller still owns 41. | 42 |
+| [copies.ava](copies.ava) | Each invocation increments its own copy of `scale`. Both products are 42 and the provider remains 1. | 85 |
+| [forwarding.ava](forwarding.ava) | The second call changes the provider while evaluating its ordinary argument. The three calls receive 1, 2 and 4. | 102 |
+| [unsafe.ava](unsafe.ava) | Form the function value outside an unsafe block. The call through the value and the call inside its body each need their own block. | 42 |
+
+```sh
+./ava show typed "$dir/scale.ava" --no-prelude
+./ava show ir "$dir/forwarding.ava" --no-prelude
+```
+
+Find the two `forward` entries in the checked tree of `scale.ava`. In `forwarding.ava`, follow the store and subsequent load of `local.0` in `main` just before the second indirect call.
+
+## When does the multiplication run?
+
+All three programs below return 42. Compare the evaluation listings first, then count the function bodies in the runtime listings.
+
+| Program | Required during compilation | Bodies in runtime IR |
+| --- | --- | --- |
+| [runtime.ava](runtime.ava) | Neither call | `main`, `make_double`, `lambda.0` |
+| [operation.ava](operation.ava) | Obtain the function | `main`, `lambda.0` |
+| [answer.ava](answer.ava) | Obtain the function and call it | `main` |
+
+```sh
+for name in runtime operation answer
+do
+    ./ava show eval-ir "$dir/$name.ava" --no-prelude
+    ./ava show ir "$dir/$name.ava" --no-prelude
+    ./ava run "$dir/$name.ava" --no-prelude
+done
+```
+
+- [mixed.ava](mixed.ava) calls the same function once in each phase. Change `let b` to `const b`. The final addition of 12 and 30 remains until you also require the sum at compile time.
+- [module.ava](module.ava) moves the function value into a module constant. Its runtime IR matches [operation.ava](operation.ava).
+- [divider.ava](divider.ava) returns 42. In a scratch copy, change `divide(1)` to `divide(0)`. Compare `check` and `run`. Then bind `const answer = divide(0)` and return `answer` to see when the diagnostic moves to compilation.

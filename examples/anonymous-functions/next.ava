@@ -1,0 +1,10 @@
+fn main() -> i32 {
+    let next: fn(i32) -> i32 = fn(var x) {
+        x += 1
+        x
+    }
+
+    let n = 41
+    let answer = next(n) // Only the parameter x changes.
+    if n == 41 { answer } else { 0 }
+}

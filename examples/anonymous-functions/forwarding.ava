@@ -1,0 +1,18 @@
+fn main() -> i32 {
+    let f = with (let scale = 5) {
+        fn(x: i32) with (var scale: i32) {
+            scale += 1 // Changes the parameter.
+            x * scale
+        }
+    }
+
+    with (var scale = 1) {
+        let a = f(10)
+        let b = f({
+            scale += 1 // Changes the provider before its value is forwarded.
+            10
+        })
+        let c = f(10) with (scale = 4)
+        a + b + c + scale
+    }
+}

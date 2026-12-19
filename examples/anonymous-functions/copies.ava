@@ -1,0 +1,13 @@
+fn main() -> i32 {
+    let scale_by: fn(i32) -> i32 with (scale: i32) =
+        fn(x) with (var scale) {
+            scale += 1 // Each call increments its own copy.
+            x * scale
+        }
+
+    with (var scale = 1) {
+        let a = scale_by(21)
+        let b = scale_by(14) with (scale = 2)
+        a + b + scale // Both products are 42. The provider is still 1.
+    }
+}

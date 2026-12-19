@@ -1,0 +1,10 @@
+fn make_double() -> fn(i32) -> i32 {
+    fn(x) { x * 2 }
+}
+
+fn main() -> i32 {
+    const op = make_double()
+    const a = op(6)
+    let b = op(15) // Change let to const, then inspect the final addition.
+    a + b
+}

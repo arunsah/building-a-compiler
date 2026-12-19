@@ -1,0 +1,18 @@
+const SCALE = 2
+
+fn make_double() -> fn(i32) -> i32 {
+    fn(x) { x * SCALE } // SCALE belongs to the module.
+}
+
+fn make_triple() -> fn(i32) -> i32 {
+    fn(x) {
+        const factor = 3 // This declaration belongs to the anonymous function.
+        x * factor
+    }
+}
+
+fn main() -> i32 {
+    let twice = make_double()
+    let thrice = make_triple()
+    twice(21) + thrice(21)
+}

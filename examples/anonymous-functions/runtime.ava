@@ -1,0 +1,9 @@
+fn make_double() -> fn(i32) -> i32 {
+    fn(x) { x * 2 }
+}
+
+fn main() -> i32 {
+    // Both calls run when main executes.
+    let op = make_double()
+    op(21)
+}

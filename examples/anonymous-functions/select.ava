@@ -1,0 +1,15 @@
+fn choose(triple: bool) -> fn(i32) -> i32 {
+    const factor = if triple { 3 } else { 2 }
+    // Only choose reads factor. Each returned body needs just x.
+    if factor == 2 {
+        fn(x) { x * 2 }
+    } else {
+        fn(x) { x * 3 }
+    }
+}
+
+fn main() -> i32 {
+    const twice = choose(false)
+    const thrice = choose(true)
+    twice(21) + thrice(21)
+}

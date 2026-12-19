@@ -1,0 +1,9 @@
+fn make_divider() -> fn(i32) -> i32 {
+    fn(x) { 42 / x }
+}
+
+fn main() -> i32 {
+    const divide = make_divider()
+    // Compare divide(0) here with a required call in a const initialiser.
+    divide(1)
+}

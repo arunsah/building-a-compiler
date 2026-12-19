@@ -1,0 +1,10 @@
+fn make_double() -> fn(i32) -> i32 {
+    fn(x) { x * 2 }
+}
+
+// Compare the runtime IR with operation.ava, where the constant is local.
+const DOUBLE = make_double()
+
+fn main() -> i32 {
+    DOUBLE(21)
+}
