@@ -1,0 +1,9 @@
+import "./math.ava"
+
+fn apply(operation: fn(i32) -> i32, value: i32) -> i32 {
+    operation(value)
+}
+
+fn main() -> i32 {
+    apply(math.double, 21) // Load the address here. The indirect call is in apply.
+}

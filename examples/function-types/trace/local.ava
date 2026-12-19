@@ -1,0 +1,9 @@
+fn divide(value: i32) -> i32 { 42 / value }
+
+fn apply(operation: fn(i32) -> i32, value: i32) -> i32 {
+    operation(value)
+}
+
+fn main() -> i32 {
+    apply(divide, 0) // Trigger both an indirect and a direct caller note.
+}

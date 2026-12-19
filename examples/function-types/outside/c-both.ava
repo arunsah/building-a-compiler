@@ -1,0 +1,7 @@
+unsafe extern "c" fn c_double(x: i32) -> i32
+
+fn main() -> i32 {
+    let op = c_double
+    // SAFETY: Both arguments and their doubles fit in a signed int.
+    unsafe { c_double(10) + op(11) }
+}

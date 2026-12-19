@@ -1,0 +1,8 @@
+fn double(value: i32) -> i32 { value * 2 }
+fn add_ten(value: i32) -> i32 { value + 10 }
+
+fn compose(first: fn(i32) -> i32, second: fn(i32) -> i32, value: i32) -> i32 {
+    second(first(value)) // Call first with 11, then pass its result, 21, to second.
+}
+
+fn main() -> i32 { compose(add_ten, double, 11) }

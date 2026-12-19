@@ -1,0 +1,6 @@
+fn next(x: i8) -> i8 { x + 1 }
+
+fn main() -> i32 {
+    let op = next
+    (op(127) as i32) + 170 // Extend the signed byte -128 before adding 170.
+}

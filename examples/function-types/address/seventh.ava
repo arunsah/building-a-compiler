@@ -1,0 +1,9 @@
+fn combine(a: i32, ready: void, b: i32, c: i32, d: i32,
+           e: i32, f: i32, g: i32) -> i32 {
+    a + g
+}
+
+fn main() -> i32 {
+    let op = combine
+    op(2, (), 3, 4, 5, 6, 7, 40) // Unit takes no register. The caller puts 40 on the stack.
+}

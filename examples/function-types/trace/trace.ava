@@ -1,0 +1,4 @@
+// ava-interface format=1 abi=ava_v1 target=x86_64-linux
+unsafe extern "ava" module "acme.trace" {
+    pub fn calculate(n: i32) -> i32
+}

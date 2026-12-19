@@ -1,0 +1,6 @@
+import "./math.ava"
+
+fn main() -> i32 {
+    let op = math.double
+    math.double(10) + op(11) // One named call and one call through the saved address.
+}

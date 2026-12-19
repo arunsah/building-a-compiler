@@ -1,8 +1,8 @@
 # Function types · Lesson 23
 
-Run these commands from the repository root after Section 8. Use `show calls` to see how the checker resolved a call, then `show ir` to see which operations remain for the interpreter. The examples use `--no-prelude` to keep the listings short. Calls from explicitly imported modules still appear.
+Run these commands from the repository root after Section 10. Use `show calls` to see how the checker resolved a call, then `show ir` to see which operations remain for the interpreter. The examples use `--no-prelude` to keep the listings short. Calls from explicitly imported modules still appear.
 
-You can now check and interpret calls through function values. Native code generation for these calls comes later. The [system call example](unsafe.ava) checks successfully and stops at the system call if you try to interpret it.
+You can check, interpret and compile calls through function values. The native examples target Linux x86-64. The [system call example](unsafe.ava) checks successfully and stops at the system call if you try to interpret it.
 
 ## What does the caller know?
 
@@ -182,3 +182,89 @@ In [saved.ava](order/saved.ava), the first load saves `double` in `%1`. Evaluati
 ```
 
 In [direct.ava](keep/direct.ava), `pop_count.u8` replaces the only call. In [count.ava](count.ava), a saved reference keeps the portable body available for the indirect call. With `--enable sparse`, the library supplies an ordinary Ava function and both call instructions remain. The interpreter prints 4 for the first program and 8 for the second.
+
+## Where does the processor find the destination?
+
+Run the commands from the repository root. Use a fresh output directory each time. Ava leaves existing output files alone.
+
+```sh
+dir=examples/function-types
+out=$(mktemp -d)
+./ava show bytes "$dir/address/compose.ava" --no-prelude
+./ava build "$dir/address/compose.ava" "$out/compose" --no-prelude
+```
+
+In [compose.ava](address/compose.ava), find `ff 55 f8` and `ff 55 f0`. The first call reads the address of `add_ten` from `[rbp - 8]`. The second reads the address of `double` from `[rbp - 16]`. Try swapping the functions in `main`. The instructions in `compose` stay the same, but the result changes from 42 to 32.
+
+| Try with `show bytes` | What to look for |
+|---|---|
+| [Short displacement](address/short.ava) and [long displacement](address/long.ava) | Moving one binding puts the address at −136 instead of −128. The call grows from three bytes to six. |
+| [Returning a function](address/returned.ava) | The first call returns a full address in `rax`. The second uses the saved address. |
+| [Seventh integer](address/seventh.ava) | The unit argument takes no register. Look for 40 on the stack. |
+| [Signed result](address/narrow.ava) | Adding 1 to 127 in `i8` gives −128. Sign extension preserves that value before the caller adds 170. |
+
+## Which instruction needs a relocation?
+
+Build the [provider](outside/provider.ava) separately. Compare its generated interface with the [copy used by the clients](outside/math.ava). The two files should match.
+
+```sh
+src="$dir/outside"
+./ava emit obj "$src/provider.ava" "$out/math.o" --as-library --module acme.math --no-prelude
+cmp "$out/math.ava" "$src/math.ava"
+for client in address both saved constant; do
+    ./ava emit obj "$src/$client.ava" "$out/$client.o" --no-prelude
+    llvm-readelf -Wr "$out/$client.o"
+    ./ava link "$out/$client.o" "$out/math.o" "$out/$client"
+done
+./ava link "$out/math.o" "$out/address.o" "$out/reversed"
+llvm-readelf -x .got "$out/address" "$out/reversed"
+./ava build "$src/unused.ava" "$out/unused" --no-prelude
+```
+
+GNU `readelf` also works. Each address load needs a `GOTPCREL` relocation. Each direct external call needs a `PLT32` relocation. An indirect call reads a stack slot.
+
+| Client | GOTPCREL | PLT32 | Indirect calls |
+|---|---:|---:|---:|
+| [Pass the address to apply](outside/address.ava) | 1 | 0 | 1 |
+| [Use the name and the saved value](outside/both.ava) | 1 | 1 | 1 |
+| [Save once with let](outside/saved.ava) | 1 | 0 | 2 |
+| [Use a constant twice](outside/constant.ava) | 2 | 0 | 2 |
+
+All four executables need a single GOT slot for `double`. Reversing the object order changes the address in that slot. In [unused.ava](outside/unused.ava), no address survives in runtime IR. Change `const` to `let` and try building again without `math.o`.
+
+For a C provider, compile [c-double.c](outside/c-double.c) as an x86-64 Linux object. Compare [c-both.ava](outside/c-both.ava) with [both.ava](outside/both.ava). Both make one direct call and one indirect call.
+
+```sh
+clang --target=x86_64-linux-gnu -O2 -ffreestanding -fno-asynchronous-unwind-tables -c "$src/c-double.c" -o "$out/c-double.o"
+./ava build "$src/c-both.ava" "$out/c-double.o" "$out/c-both" --no-prelude
+```
+
+On Linux x86-64 each program below should exit with 42. The loop prints the status even under `set -e`.
+
+```sh
+for name in compose address both saved constant reversed unused c-both; do
+    chmod +x "$out/$name"
+    status=0
+    "$out/$name" || status=$?
+    printf '%s returned %s\n' "$name" "$status"
+done
+```
+
+## How far can the trace go?
+
+Both examples deliberately divide by zero. [The local callback](trace/local.ava) gives two caller notes. [The external callback](trace/external.ava) uses the [Lesson 22 provider](../ava-libraries/trace/provider.ava). Its trace ends after the call to `divide` inside the library.
+
+```sh
+./ava build "$dir/trace/local.ava" "$out/local" --no-prelude
+./ava emit obj examples/ava-libraries/trace/provider.ava "$out/trace.o" --as-library --module acme.trace --no-prelude
+cmp "$out/trace.ava" "$dir/trace/trace.ava"
+./ava build "$dir/trace/external.ava" "$out/trace.o" "$out/external" --no-prelude
+```
+
+Run these executables on Linux x86-64. Each exits with status 1. Compare the first trace with `./ava run "$dir/trace/local.ava" --no-prelude`. The interpreter can identify `divide` at the indirect call site.
+
+```sh
+chmod +x "$out/local" "$out/external"
+"$out/local"
+"$out/external"
+```

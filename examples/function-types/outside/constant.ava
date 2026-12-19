@@ -1,0 +1,6 @@
+import "./math.ava"
+
+fn main() -> i32 {
+    const op = math.double // Each use loads the address from the same GOT slot.
+    op(10) + op(11)
+}

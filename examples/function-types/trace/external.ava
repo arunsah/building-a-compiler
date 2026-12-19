@@ -1,0 +1,9 @@
+import "./trace.ava"
+
+fn apply(operation: fn(i32) -> i32, value: i32) -> i32 {
+    operation(value)
+}
+
+fn main() -> i32 {
+    apply(trace.calculate, 0) // The trace stops when it reaches this object.
+}

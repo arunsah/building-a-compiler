@@ -1,0 +1,7 @@
+fn double(x: i32) -> i32 { x * 2 }
+fn pick() -> fn(i32) -> i32 { double }
+
+fn main() -> i32 {
+    let selector = pick
+    selector()(21) // The first call returns the address used by the second.
+}

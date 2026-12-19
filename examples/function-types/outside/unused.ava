@@ -1,0 +1,6 @@
+import "./math.ava"
+
+fn main() -> i32 {
+    const op = math.double // Change const to let and try linking without math.o.
+    42
+}

@@ -1,0 +1,6 @@
+import "./math.ava"
+
+fn main() -> i32 {
+    let op = math.double // Load once and call through the same stack slot twice.
+    op(10) + op(11)
+}

@@ -8839,6 +8839,9 @@ typedef enum {
     MACHINE_LABEL,
     X64_MOV,
     X64_CALL,
+    X64_CALL_INDIRECT,
+    X64_FUNCTION_ADDRESS,
+    X64_GOT_LOAD,
     X64_RET,
     X64_SYSCALL,
     X64_PUSH, X64_POP, X64_ADD, X64_SUB, X64_IMUL, X64_MOVSXD,
@@ -8855,7 +8858,7 @@ typedef struct {
     MachineOperand first;
     MachineOperand second;
     Token token;
-    size_t function_index; // Direct call target after the startup stub.
+    size_t function_index; // Named call or address, unused for a call through a slot.
 } MachineInstruction;
 
 typedef enum {
@@ -9040,7 +9043,7 @@ static size_t outgoing_slots(const IrFunction *ir) {
     size_t largest = 0;
     for (size_t i = 0; i < ir->count; i++) {
         const IrInstruction *op = &ir->instructions[i];
-        if (op->opcode != IR_CALL) continue;
+        if (op->opcode != IR_CALL && op->opcode != IR_CALL_INDIRECT) continue;
 
         size_t count = physical_argument_count(op);
         if (count > largest) largest = count;
@@ -9100,6 +9103,7 @@ static bool emit_epilogue(MachineProgram *machine) {
 // Narrow the result after each operation, then extend it to fill a stack slot.
 // For example, 255u8 + 1 must become zero before a later cast to i32.
 static bool normalise_result(MachineProgram *machine, TypeId type) {
+    if (type >= FIRST_FUNCTION) return true; // Preserve the full code address.
     MachineOperand rax = reg(X64_RAX, WIDTH_64);
     MachineOperand eax = reg(X64_RAX, WIDTH_32);
     MachineOperand ax = reg(X64_RAX, WIDTH_16);
@@ -9432,6 +9436,15 @@ static bool emit_call(MachineProgram *machine, const IrInstruction *call) {
         if (!transfer_argument(machine, destination, value)) return false;
     }
 
+    // The saved callee is separate from the arguments just transferred.
+    if (call->opcode == IR_CALL_INDIRECT) {
+        return emit_machine(machine, (MachineInstruction){
+            .opcode = X64_CALL_INDIRECT,
+            .first = stack_slot(call->operand),
+            .token = call->token
+        });
+    }
+
     const MachineFunction *callee = &machine->functions[call->function_index];
     return emit_machine(machine, (MachineInstruction){
         .opcode = X64_CALL,
@@ -9474,6 +9487,13 @@ static bool emit_popcnt(MachineProgram *machine, IrInstruction instruction) {
     return emit2(machine, X64_POPCNT, value, value);
 }
 
+// Both call forms have a verified signature, even when the destination varies.
+static FunctionAbi call_abi(const IrProgram *owner, const IrInstruction *call) {
+    if (call->opcode == IR_CALL_INDIRECT)
+        return ir_signature(owner, call->callee_type)->abi;
+    return owner->functions[call->function_index].abi;
+}
+
 static bool select_function(const IrFunction *ir, MachineProgram *machine) {
     MachineFunction *function = &machine->functions[machine->current_function];
     function->begin = machine->count;
@@ -9508,13 +9528,26 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
             if (!emit_linux_syscall(machine, &instruction)) return false;
             break;
 
-        case IR_CALL: {
-            const IrFunction *callee = &ir->owner->functions[instruction.function_index];
+        case IR_FUNCTION_REF: {
+            size_t index = instruction.function_index;
+            const MachineFunction *target = &machine->functions[index];
+            if (!emit_machine(machine, (MachineInstruction){
+                    .opcode = target->external ? X64_GOT_LOAD : X64_FUNCTION_ADDRESS,
+                    .first = rax,
+                    .second = label(target->symbol),
+                    .token = instruction.token,
+                    .function_index = index
+                })) return false;
+            break;
+        }
+
+        case IR_CALL:
+        case IR_CALL_INDIRECT: {
             if (!emit_call(machine, &instruction)) return false;
             if (instruction.type == TYPE_UNIT) continue;
 
             // A C Boolean occupies al. Zero-extend it before saving the slot.
-            if (callee->abi == ABI_C && instruction.type == TYPE_BOOL) {
+            if (instruction.type == TYPE_BOOL && call_abi(ir->owner, &instruction) == ABI_C) {
                 result_type = TYPE_U8;
             }
             break;
@@ -9702,10 +9735,12 @@ static char *function_symbol(const IrProgram *ir, size_t index) {
     return symbol;
 }
 
-// A trace record describes a call to a body in this object, including exports.
-static bool is_local_call(const MachineProgram *program, size_t i) {
+// An indirect call can re-enter this object. Its site needs no target name.
+static bool has_trace_site(const MachineProgram *program, size_t i) {
+    if (i < program->startup_end) return false;
     const MachineInstruction *call = &program->instructions[i];
-    return i >= program->startup_end && call->opcode == X64_CALL &&
+    if (call->opcode == X64_CALL_INDIRECT) return true;
+    return call->opcode == X64_CALL &&
            call->function_index < program->function_count &&
            !program->functions[call->function_index].external;
 }
@@ -9741,7 +9776,7 @@ static bool select_machine(const IrProgram *ir, MachineProgram *machine) {
     }
     if (machine->diagnostics) {
         for (size_t i = machine->startup_end; i < machine->count; i++) {
-            if (is_local_call(machine, i)) machine->trace_count++;
+            if (has_trace_site(machine, i)) machine->trace_count++;
         }
         if (machine->trace_count > INT32_MAX / CALL_RECORD_SIZE) {
             fputs("backend: too many call sites\n", stderr);
@@ -9823,6 +9858,11 @@ static bool valid_instruction(MachineInstruction instruction) {
         if (first.kind == OPERAND_DIVISION_LABEL) return second.kind == OPERAND_NONE;
         return first.kind == OPERAND_LABEL && first.label && first.label[0]
             && second.kind == OPERAND_NONE;
+    case X64_CALL_INDIRECT:
+        return first.kind == OPERAND_STACK && valid_slot(first)
+            && second.kind == OPERAND_NONE;
+    case X64_GOT_LOAD:
+    case X64_FUNCTION_ADDRESS:
     case X64_LEA:
         return register_name(first) && first.width == WIDTH_64
             && second.kind == OPERAND_LABEL && second.label && second.label[0];
@@ -9939,8 +9979,15 @@ static bool slot_in_frame(MachineOperand operand, const IrFunction *body,
     }
 }
 
-static bool is_call_or_request(IrOpcode op) {
-    return op == IR_CALL || op == IR_LINUX_SYSCALL;
+// Match address producers as well as calls in program order.
+static const char *site_name(IrOpcode op) {
+    switch (op) {
+    case IR_FUNCTION_REF:  return "function address";
+    case IR_CALL:          return "call";
+    case IR_CALL_INDIRECT: return "indirect call";
+    case IR_LINUX_SYSCALL: return "syscall";
+    default:               return NULL;
+    }
 }
 
 static bool same_location(Token a, Token b) {
@@ -10088,7 +10135,8 @@ static bool verify_call_result(const MachineProgram *program, const MachineFunct
         return true;
     }
 
-    bool full_slot = type == TYPE_I64 || type == TYPE_U64 || type == TYPE_USIZE ||
+    bool full_slot = type >= FIRST_FUNCTION || type == TYPE_I64 ||
+                     type == TYPE_U64 || type == TYPE_USIZE ||
                      (type == TYPE_BOOL && abi == ABI_AVA);
     if (!full_slot) {
         if (cursor >= fn->end || !valid_result_extension(code[cursor], type)) {
@@ -10183,7 +10231,24 @@ static bool verify_parameters(const MachineProgram *program, const MachineFuncti
     return true;
 }
 
-// Match ordinary calls and system calls in the order they appear in this body.
+// The address source, destination register and saved result must all agree.
+static bool verify_function_address(const MachineProgram *program,
+                                    const MachineFunction *fn, size_t i,
+                                    const IrInstruction *op) {
+    MachineInstruction item = program->instructions[i];
+    const MachineFunction *target = &program->functions[op->function_index];
+    if (item.function_index != op->function_index ||
+        (item.opcode == X64_GOT_LOAD) != target->external ||
+        !target->symbol || !string_equals(item.second.label, target->symbol) ||
+        !is_register64(item.first, X64_RAX) || i + 1 >= fn->end ||
+        !moves_slot(program->instructions[i + 1], X64_RAX, op->result, false)) {
+        fprintf(stderr, "backend: wrong function address in %s at instruction %zu\n",
+                fn->symbol, i);
+        return false;
+    }
+    return true;
+}
+
 static bool verify_body(const MachineProgram *program, size_t index,
                         const IrFunction *body) {
     const MachineFunction *function = &program->functions[index];
@@ -10233,18 +10298,25 @@ static bool verify_body(const MachineProgram *program, size_t index,
                     function->symbol, i);
             return false;
         }
-        if (item.opcode != X64_CALL && item.opcode != X64_SYSCALL) continue;
+        IrOpcode expected;
+        switch (item.opcode) {
+        case X64_GOT_LOAD:
+        case X64_FUNCTION_ADDRESS: expected = IR_FUNCTION_REF; break;
+        case X64_CALL:             expected = IR_CALL; break;
+        case X64_CALL_INDIRECT:    expected = IR_CALL_INDIRECT; break;
+        case X64_SYSCALL:          expected = IR_LINUX_SYSCALL; break;
+        default: continue;
+        }
 
-        while (pc < body->count && !is_call_or_request(body->instructions[pc].opcode)) pc++;
-        bool syscall = item.opcode == X64_SYSCALL;
-        const char *kind = syscall ? "syscall" : "call";
+        while (pc < body->count && !site_name(body->instructions[pc].opcode)) pc++;
+        const char *kind = site_name(expected);
         if (pc == body->count) {
             fprintf(stderr, "backend: unexpected %s in %s\n", kind, function->symbol);
             return false;
         }
 
         const IrInstruction *op = &body->instructions[pc++];
-        if (op->opcode != (syscall ? IR_LINUX_SYSCALL : IR_CALL)) {
+        if (op->opcode != expected) {
             fprintf(stderr, "backend: wrong call order in %s at instruction %zu\n",
                     function->symbol, i);
             return false;
@@ -10254,20 +10326,32 @@ static bool verify_body(const MachineProgram *program, size_t index,
                     kind, function->symbol, i);
             return false;
         }
-        if (syscall) {
+        if (expected == IR_LINUX_SYSCALL) {
             if (!verify_syscall(program, function, i, op)) return false;
             continue;
         }
-
-        size_t target = op->function_index;
-        const char *expected = program->functions[target].symbol;
-        if (item.function_index != target || !expected ||
-            !string_equals(item.first.label, expected)) {
-            fprintf(stderr, "backend: wrong call target in %s at instruction %zu\n",
-                    function->symbol, i);
-            return false;
+        if (expected == IR_FUNCTION_REF) {
+            if (!verify_function_address(program, function, i, op)) return false;
+            continue;
         }
-        FunctionAbi abi = body->owner->functions[target].abi;
+
+        if (expected == IR_CALL_INDIRECT) {
+            if (item.first.offset != stack_slot(op->operand).offset) {
+                fprintf(stderr, "backend: wrong callee slot in %s at instruction %zu\n",
+                        function->symbol, i);
+                return false;
+            }
+        } else {
+            size_t target = op->function_index;
+            const char *symbol = program->functions[target].symbol;
+            if (item.function_index != target || !symbol ||
+                !string_equals(item.first.label, symbol)) {
+                fprintf(stderr, "backend: wrong call target in %s at instruction %zu\n",
+                        function->symbol, i);
+                return false;
+            }
+        }
+        FunctionAbi abi = call_abi(body->owner, op);
         if (!verify_call_arguments(program, function, i, op) ||
             !verify_call_result(program, function, i, op, abi)) {
             return false;
@@ -10275,9 +10359,8 @@ static bool verify_body(const MachineProgram *program, size_t index,
     }
 
     for (; pc < body->count; pc++) {
-        IrOpcode op = body->instructions[pc].opcode;
-        if (is_call_or_request(op)) {
-            const char *kind = op == IR_CALL ? "call" : "syscall";
+        const char *kind = site_name(body->instructions[pc].opcode);
+        if (kind) {
             fprintf(stderr, "backend: missing %s in %s\n", kind, function->symbol);
             return false;
         }
@@ -10387,8 +10470,9 @@ static bool verify_machine(const Compilation *compilation,
         if (program->diagnostics) {
             for (size_t pc = 0; pc < body->count; pc++) {
                 const IrInstruction *call = &body->instructions[pc];
-                if (call->opcode != IR_CALL) continue;
-                if (body_plan(&ir->functions[call->function_index]) == BODY_LOCAL)
+                if (call->opcode == IR_CALL_INDIRECT ||
+                    (call->opcode == IR_CALL &&
+                     body_plan(&ir->functions[call->function_index]) == BODY_LOCAL))
                     expected_traces++;
             }
         }
@@ -10424,7 +10508,9 @@ static bool verify_machine(const Compilation *compilation,
     }
     for (size_t i = 0; i < program->count; i++) {
         if (i >= program->startup_end && i < next) continue;
-        if ((library || i != 2) && program->instructions[i].opcode == X64_CALL) {
+        MachineOpcode op = program->instructions[i].opcode;
+        if (op == X64_CALL_INDIRECT || op == X64_FUNCTION_ADDRESS || op == X64_GOT_LOAD ||
+            ((library || i != 2) && op == X64_CALL)) {
             fputs("backend: unexpected call outside a function\n", stderr);
             return false;
         }
@@ -10815,11 +10901,23 @@ static bool encode_instruction(ByteBuffer *buffer, MachineInstruction instructio
     case X64_DIV:
     case X64_IDIV:
         return encode_division(buffer, instruction);
+    case X64_CALL_INDIRECT: {
+        // FF /2 with an rbp-relative memory operand. The slot holds 64 bits.
+        int32_t displacement = -(int32_t)first.offset;
+        uint8_t mode = fits_signed_8(displacement) ? 1 : 2;
+        return emit_byte(buffer, 0xff)
+            && emit_byte(buffer, modrm(mode, 2, register_code(X64_RBP)))
+            && emit_displacement(buffer, displacement);
+    }
+    case X64_GOT_LOAD:
+    case X64_FUNCTION_ADDRESS:
     case X64_LEA: {
+        // MOV reads the address in a GOT slot. LEA computes a local address.
+        uint8_t opcode = instruction.opcode == X64_GOT_LOAD ? 0x8b : 0x8d;
         uint8_t dst = register_code(first.reg);
         const uint8_t rip_relative = 5;
         return emit_byte(buffer, REX_W)
-            && emit_byte(buffer, 0x8d)
+            && emit_byte(buffer, opcode)
             && emit_byte(buffer, modrm(0, dst, rip_relative))
             && emit_u32_le(buffer, 0);
     }
@@ -10947,8 +11045,13 @@ static bool is_external_call(const MachineProgram *program, size_t i) {
            program->functions[item->function_index].external;
 }
 
+// Both uses name an external function. Calling a saved value names no symbol.
+static bool needs_external_symbol(const MachineProgram *program, size_t i) {
+    return program->instructions[i].opcode == X64_GOT_LOAD || is_external_call(program, i);
+}
+
 // Record byte boundaries while encoding. In the second pass even a forward
-// local label has a known offset. External calls need the linker.
+// local label has a known offset. External references need the linker.
 static bool encode_code(const MachineProgram *program, ByteBuffer *buffer,
                         size_t *offsets) {
     for (size_t i = 0; i < program->count; i++) {
@@ -10960,6 +11063,12 @@ static bool encode_code(const MachineProgram *program, ByteBuffer *buffer,
 
     for (size_t i = 0; i < program->count; i++) {
         MachineInstruction item = program->instructions[i];
+        if (item.opcode == X64_FUNCTION_ADDRESS) {
+            // Every entry has an offset now, including later definitions.
+            size_t entry = program->functions[item.function_index].begin;
+            if (!patch_rel32(buffer, offsets[i + 1], offsets[entry])) return false;
+            continue;
+        }
         if (item.opcode == X64_LEA && string_equals(item.second.label, code_base)) {
             if (!patch_rel32(buffer, offsets[i + 1], 0)) return false;
             continue;
@@ -11048,16 +11157,20 @@ static bool collect_messages(const MachineProgram *program, EncodedProgram *resu
 
 static char *format_call_note(const MachineProgram *program, MachineInstruction call) {
     Token at = call.token;
-    Token name = program->functions[call.function_index].name;
     const char *path = program->sources->items[at.source_id].path;
-    const Source *file = &program->sources->items[name.source_id];
-    const char *spelling = (const char *)file->bytes + name.start;
-    if (name.length > INT_MAX) {
-        fputs("encoder: function name too long\n", stderr);
-        return NULL;
+    const char *format = "%s:%zu:%zu: note: indirect call here\n";
+    Token name = {0};
+    const char *spelling = "";
+    if (call.opcode == X64_CALL) {
+        name = program->functions[call.function_index].name;
+        const Source *file = &program->sources->items[name.source_id];
+        spelling = (const char *)file->bytes + name.start;
+        if (name.length > INT_MAX) {
+            fputs("encoder: function name too long\n", stderr);
+            return NULL;
+        }
+        format = "%s:%zu:%zu: note: called '%.*s' here\n";
     }
-
-    const char *format = "%s:%zu:%zu: note: called '%.*s' here\n";
     int n = snprintf(NULL, 0, format, path, at.line, at.column, (int)name.length, spelling);
     if (n < 0) {
         perror("snprintf");
@@ -11098,7 +11211,7 @@ static bool collect_call_sites(const MachineProgram *program, EncodedProgram *re
     bool ok = true;
     for (size_t i = program->startup_end; ok && i < program->count; i++) {
         MachineInstruction call = program->instructions[i];
-        if (!is_local_call(program, i)) continue;
+        if (!has_trace_site(program, i)) continue;
 
         size_t next = result->offsets[i + 1];
         if (next > UINT32_MAX || notes.count > INT32_MAX - table_size) {
@@ -11221,6 +11334,7 @@ static const char *machine_name(MachineOpcode opcode) {
     case X64_JE: return "je";
     case X64_JNE: return "jne";
     case X64_JMP: return "jmp";
+    case X64_FUNCTION_ADDRESS:
     case X64_LEA: return "lea";
     case X64_CDQ: return "cdq";
     case X64_CQO: return "cqo";
@@ -11228,6 +11342,7 @@ static const char *machine_name(MachineOpcode opcode) {
     case X64_IDIV: return "idiv";
     case X64_PUSH: return "push";
     case X64_POP: return "pop";
+    case X64_GOT_LOAD:
     case X64_MOV: return "mov";
     case X64_MOVSX: return "movsx";
     case X64_MOVZX: return "movzx";
@@ -11235,6 +11350,7 @@ static const char *machine_name(MachineOpcode opcode) {
     case X64_ADD: return "add";
     case X64_SUB: return "sub";
     case X64_IMUL: return "imul";
+    case X64_CALL_INDIRECT:
     case X64_CALL: return "call";
     case X64_RET: return "ret";
     case X64_SYSCALL: return "syscall";
@@ -11266,7 +11382,14 @@ static void print_instruction(MachineInstruction instruction, MachineView view) 
     const char *name = machine_name(opcode);
     bool two_operands = instruction.second.kind != OPERAND_NONE;
     fputs("    ", stdout);
-    if (opcode == X64_LEA) {
+    if (opcode == X64_GOT_LOAD) {
+        if (view == MACHINE_ASSEMBLY) {
+            printf("mov %s, QWORD PTR [rip + %s@GOTPCREL]",
+                   register_name(instruction.first), instruction.second.label);
+        } else {
+            printf("%s = load GOT[%s]", register_name(instruction.first), instruction.second.label);
+        }
+    } else if (opcode == X64_LEA || opcode == X64_FUNCTION_ADDRESS) {
         if (view == MACHINE_ASSEMBLY) {
             printf("lea %s, [rip + %s]", register_name(instruction.first), instruction.second.label);
         } else {
@@ -11307,13 +11430,13 @@ static bool print_trace_table(const MachineProgram *program) {
     if (!program->trace_count) return true;
     puts(".Ltable:");
     for (size_t i = program->startup_end; i < program->count; i++) {
-        if (!is_local_call(program, i)) continue;
+        if (!has_trace_site(program, i)) continue;
         printf("    .long .Lresume%zu - %s, .Lnote%zu - .Ltable, .Lend%zu - .Lnote%zu\n",
                i, code_base, i, i, i);
     }
     for (size_t i = program->startup_end; i < program->count; i++) {
         MachineInstruction item = program->instructions[i];
-        if (!is_local_call(program, i)) continue;
+        if (!has_trace_site(program, i)) continue;
         char *text = format_call_note(program, item);
         if (!text) return false;
         printf(".Lnote%zu:\n    .ascii ", i);
@@ -11372,13 +11495,16 @@ static bool print_machine(const MachineProgram *program, MachineView view) {
         // In Intel syntax "call rax" would call a register, not the symbol rax.
         if (view == MACHINE_ASSEMBLY && is_external_call(program, i)) {
             printf("    call %s@PLT\n", instruction.first.label);
+        } else if (view == MACHINE_ASSEMBLY && opcode == X64_FUNCTION_ADDRESS &&
+                   program->functions[instruction.function_index].is_c_export) {
+            printf("    lea rax, [rip + .Lbody%zu]\n", instruction.function_index);
         } else if (view == MACHINE_ASSEMBLY && opcode == X64_CALL &&
                    i >= program->startup_end && program->functions[instruction.function_index].is_c_export) {
             printf("    call .Lbody%zu\n", instruction.function_index);
         } else {
             print_instruction(instruction, view);
         }
-        if (program->trace_count && is_local_call(program, i))
+        if (program->trace_count && has_trace_site(program, i))
             printf(".Lresume%zu:\n", i);
     }
     if (view == MACHINE_ASSEMBLY) print_ava_labels(program, program->count);
@@ -11425,6 +11551,9 @@ static void print_listing(const MachineProgram *program,
         if (is_external_call(program, i)) {
             printf("    call %s@PLT  # unresolved, rel32 at 0x%zx\n",
                    item.first.label, end - REL32_BYTES);
+        } else if (item.opcode == X64_GOT_LOAD) {
+            printf("    mov rax, QWORD PTR [rip + %s@GOTPCREL]  # unresolved, rel32 at 0x%zx\n",
+                   item.second.label, end - REL32_BYTES);
         } else {
             print_instruction(item, MACHINE_ASSEMBLY);
         }
@@ -11662,7 +11791,7 @@ static uint32_t global_symbol_index(const ElfTables *tables, const char *name) {
 static bool build_external_symbols(const MachineProgram *program, ElfTables *tables) {
     uint32_t *indices = tables->function_symbols;
     for (size_t i = program->startup_end; i < program->count; i++) {
-        if (!is_external_call(program, i)) continue;
+        if (!needs_external_symbol(program, i)) continue;
         size_t id = program->instructions[i].function_index;
         if (indices[id]) continue;
 
@@ -11803,20 +11932,22 @@ static bool build_relocations(const MachineProgram *program,
         if (!write_relocation(&tables->relocations, &relocation)) return false;
     }
 
-    // Calls share symbols, but each displacement needs its own relocation.
+    // Calls and address loads share symbols. Each displacement has its own relocation.
     for (size_t i = program->startup_end; i < program->count; i++) {
-        if (!is_external_call(program, i)) continue;
+        if (!needs_external_symbol(program, i)) continue;
 
         size_t id = program->instructions[i].function_index;
         uint32_t index = tables->function_symbols[id];
         if (index == 0) {
-            fputs("ELF: missing external call symbol\n", stderr);
+            fputs("ELF: missing external function symbol\n", stderr);
             return false;
         }
 
+        uint32_t type = program->instructions[i].opcode == X64_GOT_LOAD
+                      ? R_X86_64_GOTPCREL : R_X86_64_PLT32;
         ElfRela relocation = {
             .offset = encoded->offsets[i + 1] - REL32_BYTES,
-            .info = relocation_info(index, R_X86_64_PLT32),
+            .info = relocation_info(index, type),
             .addend = -REL32_BYTES,
         };
         if (!write_relocation(&tables->relocations, &relocation)) return false;
@@ -13421,6 +13552,10 @@ static bool symbol_count_field(ByteBuffer *out, char kind, size_t count) {
 }
 
 static bool symbol_type(ByteBuffer *out, TypeId type) {
+    if (type >= FIRST_FUNCTION) {
+        fputs("function types in Ava link names are not implemented yet\n", stderr);
+        return false;
+    }
     return emit_byte(out, '.') && symbol_text(out, type_names[type]);
 }
 
@@ -13811,11 +13946,13 @@ static bool output_bytes(const Compilation *c, const IrProgram *evaluation,
                          const char *output_path) {
     if (action == EMIT_BIN) {
         for (size_t i = program->startup_end; i < program->count; i++) {
-            if (!is_external_call(program, i)) continue;
+            if (!needs_external_symbol(program, i)) continue;
             Token at = program->instructions[i].token;
             const Source *source = &program->sources->items[at.source_id];
-            return declaration_error(source, at,
-                "cannot emit a flat binary with an unresolved external call");
+            const char *message = program->instructions[i].opcode == X64_GOT_LOAD
+                ? "cannot emit a flat binary with an unresolved external function address"
+                : "cannot emit a flat binary with an unresolved external call";
+            return declaration_error(source, at, message);
         }
     }
     EncodedProgram result = {0};
@@ -14288,7 +14425,7 @@ static int process_program(Compilation *compilation, ParsedAction action,
         Token pending = compilation->first_function_value;
         if (pending.length && action != SHOW_CALLS && action != SHOW_EVAL_IR &&
             action != SHOW_IR && action != SHOW_TARGET_IR &&
-            action != CHECK_PROGRAM && action != RUN_PROGRAM) {
+            action != CHECK_PROGRAM && action != RUN_PROGRAM && !needs_machine(action)) {
             declaration_error(&sources->items[pending.source_id], pending,
                               "function values are not implemented for this command yet");
             return 1;
