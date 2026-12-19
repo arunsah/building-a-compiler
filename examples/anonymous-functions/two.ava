@@ -1,0 +1,11 @@
+fn apply(operation: fn(i32) -> i32, value: i32) -> i32 {
+    operation(value)
+}
+
+fn main() -> i32 {
+    let a = apply(fn(x: i32) -> i32 { x * 2 }, 21)
+    let b = apply(fn(x: i32) -> i32 { x + 10 }, 21)
+
+    // One signature, two bodies. The same call inside apply returns 42 and 31.
+    a + b
+}

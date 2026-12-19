@@ -1,0 +1,7 @@
+fn main() -> i32 {
+    let add = fn(a: i32, checked: void, b: i32) -> i32 { a + b }
+    var x = 40
+
+    // Save 40, run the unit argument, then read 41 to compute the final 2.
+    add(x, { x = x + 1 }, x - 39)
+}

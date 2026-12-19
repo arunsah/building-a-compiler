@@ -1,0 +1,7 @@
+const scale = 2
+
+fn main() -> i32 {
+    let multiply = fn(x: i32) -> i32 { x * scale }
+    let scale = 3 // The earlier function body still uses 2.
+    multiply(21)
+}

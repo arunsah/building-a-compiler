@@ -1,0 +1,9 @@
+fn main() -> i32 {
+    var operation = fn(x: i32) -> i32 { x * 2 }
+    let first = operation({
+        operation = fn(x: i32) -> i32 { x + 10 } // Changes the next call.
+        15
+    })
+    let second = operation(2)
+    first + second
+}

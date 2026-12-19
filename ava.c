@@ -817,6 +817,7 @@ typedef enum {
 } FunctionAbi;
 
 typedef size_t TypeSyntaxIndex;
+static const TypeSyntaxIndex NO_TYPE_SYNTAX = SIZE_MAX;
 
 typedef struct {
     Token role; // Only a contextual input has a name.
@@ -890,6 +891,7 @@ typedef struct {
 
 typedef enum {
     EXPR_LEAF,
+    EXPR_ANONYMOUS_FUNCTION,
     EXPR_UNIT,
     EXPR_MEMBER,
     EXPR_CALL,
@@ -1018,9 +1020,10 @@ enum {
 };
 
 typedef struct {
-    Token name;
+    Token name; // The fn token for an anonymous function.
     size_t module_id;
     bool is_public;
+    bool is_anonymous;
     bool is_unsafe;
     ImplementationKind implementation;
     FunctionAbi abi;
@@ -1539,7 +1542,8 @@ typedef struct {
     bool ignore_line_breaks;
     bool in_condition;
     Expressions *expressions;
-    TypeNodes *types;
+    Program *program;
+    size_t module_id;
 } Parser;
 
 // Skipping whitespace and comments may cross a line. Preserve that fact
@@ -1626,6 +1630,10 @@ static bool append_type_input(TypeSyntax *node, size_t *capacity, TypeInput inpu
     return true;
 }
 
+static bool is_abi_word(const Source *source, Token token) {
+    return token.kind == TOKEN_IDENTIFIER && spelling_equals(source, &token, "abi");
+}
+
 static bool at_with(const Parser *parser) {
     return parser->current.kind == TOKEN_IDENTIFIER &&
            spelling_equals(parser->lexer.source, &parser->current, "with");
@@ -1671,8 +1679,7 @@ static bool parse_function_type(Parser *parser, TypePosition position, TypeSynta
         node->is_unsafe = true;
         if (!advance_token(parser)) return false;
     }
-    if (parser->current.kind == TOKEN_IDENTIFIER &&
-        spelling_equals(source, &parser->current, "abi")) {
+    if (is_abi_word(source, parser->current)) {
         Token abi;
         if (!advance_token(parser) ||
             !take_token(parser, TOKEN_STRING, "expected a quoted ABI name", &abi))
@@ -1690,7 +1697,7 @@ static bool parse_function_type(Parser *parser, TypePosition position, TypeSynta
     if (!expect_token(parser, TOKEN_ARROW, "expected '->' after input types") ||
         !parse_type(parser, TYPE_AFTER_ARROW, "expected a result type", &node->child))
         return false;
-    node->last = type_node(parser->types, node->child)->last;
+    node->last = type_node(&parser->program->types, node->child)->last;
 
     if (!at_with(parser)) return true;
     // Both the returned function and the enclosing function could own this list.
@@ -1718,8 +1725,7 @@ static bool parse_type(Parser *parser, TypePosition position,
         if (!take_token(parser, TOKEN_RIGHT_PAREN, "expected ')' after type", &node.last))
             return false;
     } else if (first.kind == TOKEN_FN || first.kind == TOKEN_UNSAFE ||
-               (first.kind == TOKEN_IDENTIFIER &&
-                spelling_equals(parser->lexer.source, &first, "abi"))) {
+               is_abi_word(parser->lexer.source, first)) {
         if (!parse_function_type(parser, position, &node)) {
             free(node.inputs);
             return false;
@@ -1730,7 +1736,7 @@ static bool parse_type(Parser *parser, TypePosition position,
     }
 
     // Completed children belong to the collection even if the parent fails.
-    if (append_type(parser->types, node, index)) return true;
+    if (append_type(&parser->program->types, node, index)) return true;
     free(node.inputs);
     return false;
 }
@@ -1998,7 +2004,26 @@ static bool starts_provider(TokenKind kind) {
     return kind == TOKEN_LET || kind == TOKEN_VAR || kind == TOKEN_CONST;
 }
 
+static bool parse_anonymous_function(Parser *parser, size_t *index);
+
 static bool parse_primary(Parser *parser, size_t *index, const char *expected) {
+    const Source *source = parser->lexer.source;
+    Token token = parser->current;
+    if (token.kind == TOKEN_FN) return parse_anonymous_function(parser, index);
+
+    // Preserve unsafe blocks and ordinary uses of the identifier abi.
+    if (token.kind == TOKEN_UNSAFE || is_abi_word(source, token)) {
+        Lexer lookahead = parser->lexer;
+        Token next;
+        if (!next_token(&lookahead, &next)) return false;
+        if (token.kind == TOKEN_UNSAFE) {
+            if (next.kind == TOKEN_FN || is_abi_word(source, next))
+                return parse_anonymous_function(parser, index);
+        } else if (next.kind == TOKEN_STRING) {
+            return parse_anonymous_function(parser, index);
+        }
+    }
+
     // Keep with(6) available as an ordinary function call.
     if (!parser->in_condition && at_with(parser)) {
         Lexer lookahead = parser->lexer;
@@ -2009,7 +2034,6 @@ static bool parse_primary(Parser *parser, size_t *index, const char *expected) {
             if (starts_provider(next.kind)) return parse_provider_block(parser, index);
         }
     }
-    Token token = parser->current;
     if (parser->in_condition && token.kind == TOKEN_DOT) {
         Token key;
         if (!advance_token(parser) ||
@@ -2519,13 +2543,20 @@ static bool parse_parameter(Parser *parser, Function *function) {
         if (!advance_token(parser)) return false;
     }
 
-    if (!take_token(parser, TOKEN_IDENTIFIER, "expected a parameter name", &parameter.name) ||
-        !expect_token(parser, TOKEN_COLON, "expected ':' after parameter name") ||
-        !parse_type(parser, TYPE_INDEPENDENT, "expected a parameter type", &parameter.type)) {
+    if (!take_token(parser, TOKEN_IDENTIFIER, "expected a parameter name", &parameter.name))
+        return false;
+
+    if (function->is_anonymous && parser->current.kind != TOKEN_COLON) {
+        parameter.type = NO_TYPE_SYNTAX;
+    } else if (!expect_token(parser, TOKEN_COLON, "expected ':' after parameter name") ||
+               !parse_type(parser, TYPE_INDEPENDENT, "expected a parameter type", &parameter.type)) {
         return false;
     }
 
     if (parser->current.kind == TOKEN_ASSIGN) {
+        if (function->is_anonymous)
+            return declaration_error(parser->lexer.source, parser->current,
+                                     "anonymous functions cannot declare parameter defaults");
         parameter.has_default = true;
         if (!advance_token(parser) ||
             !parse_expression(parser, PREC_LOWEST, &parameter.default_index,
@@ -2726,8 +2757,7 @@ static bool parse_function_prefix(Parser *parser, Function *function) {
                    spelling_equals(source, &first, "extern");
     bool exports = first.kind == TOKEN_IDENTIFIER &&
                    spelling_equals(source, &first, "export");
-    bool specifies_abi = first.kind == TOKEN_IDENTIFIER &&
-                         spelling_equals(source, &first, "abi");
+    bool specifies_abi = is_abi_word(source, first);
 
     if (imports || exports || specifies_abi) {
         if (imports && !function->is_unsafe) {
@@ -2776,9 +2806,13 @@ static bool parse_function_prefix(Parser *parser, Function *function) {
 static bool parse_function(Parser *parser, Function *function) {
     const Source *source = parser->lexer.source;
     parser->expressions = &function->expressions;
-    if (!expect_token(parser, TOKEN_FN, "expected 'fn'") ||
-        !take_token(parser, TOKEN_IDENTIFIER, "expected a function name", &function->name))
+    Token keyword = parser->current;
+    if (!expect_token(parser, TOKEN_FN, "expected 'fn'")) return false;
+    if (function->is_anonymous) {
+        function->name = keyword;
+    } else if (!take_token(parser, TOKEN_IDENTIFIER, "expected a function name", &function->name)) {
         return false;
+    }
 
     if (is_external_ava(function)) {
         function->external_name = function->name;
@@ -2789,10 +2823,15 @@ static bool parse_function(Parser *parser, Function *function) {
         }
     }
 
-    if (!parse_parameters(parser, function, &function->ellipsis) ||
-        !expect_token(parser, TOKEN_ARROW, "expected '->' before return type") ||
-        !parse_type(parser, TYPE_AFTER_ARROW, "expected a return type", &function->return_type) ||
-        !parse_context_parameters(parser, function)) return false;
+    Token *ellipsis = function->is_anonymous ? NULL : &function->ellipsis;
+    if (!parse_parameters(parser, function, ellipsis)) return false;
+    if (function->is_anonymous && parser->current.kind != TOKEN_ARROW) {
+        function->return_type = NO_TYPE_SYNTAX;
+    } else if (!expect_token(parser, TOKEN_ARROW, "expected '->' before return type") ||
+               !parse_type(parser, TYPE_AFTER_ARROW, "expected a return type", &function->return_type)) {
+        return false;
+    }
+    if (!parse_context_parameters(parser, function)) return false;
 
     if (function->implementation == IMPL_SOURCE)
         return parse_block(parser, &function->body);
@@ -2812,6 +2851,33 @@ static bool parse_function(Parser *parser, Function *function) {
         return false;
     }
     return true;
+}
+
+static bool parse_anonymous_function(Parser *parser, size_t *index) {
+    if (parser->in_condition)
+        return declaration_error(parser->lexer.source, parser->current,
+                                 "anonymous functions are not allowed in import conditions");
+
+    Function function = {.module_id = parser->module_id, .is_anonymous = true};
+    Expressions *outer = parser->expressions;
+    bool saved = parser->ignore_line_breaks;
+    parser->ignore_line_breaks = false;
+    bool ok = parse_function_prefix(parser, &function) && parse_function(parser, &function);
+    parser->expressions = outer;
+    parser->ignore_line_breaks = saved;
+
+    // Nested functions may have claimed earlier indices while we parsed this body.
+    Expression node = {
+        .kind = EXPR_ANONYMOUS_FUNCTION,
+        .token = function.name,
+        .function_index = parser->program->count,
+    };
+    if (!ok || !append_function(parser->program, &function)) {
+        free_function(&function);
+        return false;
+    }
+    // The program owns the body even if appending the expression fails.
+    return append_expression(outer, node, index);
 }
 
 static bool parse_ava_group(Parser *parser, Program *program, const Function *header) {
@@ -3080,7 +3146,7 @@ static bool push_module_id(ModuleIds *ids, size_t id) {
 static bool read_header(Compilation *c, Module *module) {
     const Sources *sources = &c->sources;
     Parser parser = {
-        .types = &c->program.types,
+        .program = &c->program,
         .lexer = {
             .source = &sources->items[module->source_id],
             .source_id = module->source_id,
@@ -3419,7 +3485,8 @@ static bool parse_declarations(Compilation *compilation, size_t module_id) {
     Program *program = &compilation->program;
     const ResumePoint *resume = &module->resume;
     Parser parser = {
-        .types = &program->types,
+        .program = program,
+        .module_id = module_id,
         .lexer = {
             .source = &sources->items[module->source_id],
             .source_id = module->source_id,
@@ -3476,6 +3543,8 @@ static bool parse_declarations(Compilation *compilation, size_t module_id) {
 // The function keeps all declarations. ActiveBindings tracks the names and
 // permissions in scope, enclosing loops and required constant calculations.
 
+typedef struct ScopeLink ScopeLink;
+
 typedef struct {
     size_t *indices;
     size_t count;
@@ -3485,7 +3554,15 @@ typedef struct {
     bool allow_unsafe;
     const Function *default_owner;
     Compilation *compilation;
+    const ScopeLink *outer;
 } ActiveBindings;
+
+// Borrow the enclosing scope only while its checker is paused.
+struct ScopeLink {
+    const Bindings *bindings;
+    const ActiveBindings *active;
+    const ScopeLink *outer;
+};
 
 static bool in_required_initialiser(const ActiveBindings *active) {
     return active->constant != NULL || active->default_owner != NULL;
@@ -3906,6 +3983,7 @@ static ValueFlow expression_flow(const Function *function, size_t index) {
         return FLOW_VALUE;
     }
 
+    case EXPR_ANONYMOUS_FUNCTION:
     case EXPR_UNIT:
     case EXPR_LEAF:
         return FLOW_VALUE;
@@ -4193,6 +4271,22 @@ static bool call_error(const Sources *sources, Token at, const char *message, To
     return false;
 }
 
+// An enclosing local hides the module name even when we cannot capture it.
+static bool check_capture(const ActiveBindings *active, Token name) {
+    const Sources *sources = &active->compilation->sources;
+    const Source *source = &sources->items[name.source_id];
+    for (const ScopeLink *scope = active->outer; scope; scope = scope->outer) {
+        size_t index;
+        if (find_binding(source, scope->bindings, scope->active, name, &index)) {
+            call_error(sources, name, "anonymous function cannot capture", name);
+            name_location(sources, scope->bindings->items[index].name,
+                          "note: enclosing binding declared here\n");
+            return false;
+        }
+    }
+    return true;
+}
+
 // Start in the enclosing module. Each dot crosses a public interface.
 static bool resolve_module_name(const Function *scope, const ActiveBindings *active,
                                 const Expression *node, NameUse use,
@@ -4225,6 +4319,8 @@ static bool resolve_module_name(const Function *scope, const ActiveBindings *act
                           "note: local binding declared here\n");
             return false;
         }
+        if (!check_capture(active, name)) return false;
+
         entry = find_module_name(sources, &modules[scope->module_id], name);
         if (!entry && c->has_core) {
             entry = find_module_name(sources, &modules[c->core_id], name);
@@ -4620,11 +4716,16 @@ static TypeId type_from_syntax(const Source *source, const TypeSyntax *node) {
     return TYPE_UNKNOWN;
 }
 
+static bool check_anonymous_function(const Function *parent, const ActiveBindings *active,
+                                     Expression *node);
+
 static bool visit_expression(const Source *source, Function *function,
                              ActiveBindings *active, size_t index) {
     Expression *node = &function->expressions.nodes[index];
 
     switch (node->kind) {
+    case EXPR_ANONYMOUS_FUNCTION:
+        return check_anonymous_function(function, active, node);
     case EXPR_UNIT:
         node->type = TYPE_UNIT;
         return true;
@@ -5199,6 +5300,9 @@ static bool check_signature(Compilation *c, Function *function) {
             }
         }
 
+        if (parameter->type == NO_TYPE_SYNTAX)
+            return declaration_error(source, name, "expected an explicit parameter type");
+
         if (!resolve_type(c, parameter->type, &parameter->type_kind)) {
             return false;
         }
@@ -5212,6 +5316,9 @@ static bool check_signature(Compilation *c, Function *function) {
             return false;
         }
     }
+
+    if (function->return_type == NO_TYPE_SYNTAX)
+        return declaration_error(source, function->name, "expected an explicit result type");
 
     return resolve_type(c, function->return_type, &function->result_kind);
 }
@@ -5262,12 +5369,13 @@ static bool collect_signatures(Compilation *compilation) {
     Program *program = &compilation->program;
     for (size_t i = 0; i < program->count; i++) {
         Function *function = &program->functions[i];
+        if (function->is_anonymous) continue;
         Token name = function->name;
         const Source *source = &sources->items[name.source_id];
 
         for (size_t j = 0; j < i; j++) {
             const Function *earlier = &program->functions[j];
-            if (earlier->module_id != function->module_id) continue;
+            if (earlier->is_anonymous || earlier->module_id != function->module_id) continue;
 
             Token previous = earlier->name;
             if (same_name(source, name, previous)) {
@@ -5304,6 +5412,7 @@ static bool select_entry(Compilation *compilation) {
     const Source *entry_source = &compilation->sources.items[root->source_id];
     for (size_t i = 0; i < program->count; i++) {
         const Function *fn = &program->functions[i];
+        if (fn->is_anonymous) continue;
         if (fn->module_id == 0 && spelling_equals(entry_source, &fn->name, "main")) {
             program->main_index = i;
             break;
@@ -5605,6 +5714,7 @@ static bool bind_module_names(Compilation *compilation) {
     // Every function already has a program-wide index.
     for (size_t i = 0; i < program->count; i++) {
         const Function *function = &program->functions[i];
+        if (function->is_anonymous) continue;
         Module *module = &modules->items[function->module_id];
         ModuleName entry = {
             .name = function->name, .site = function->name, .kind = NAME_FUNCTION,
@@ -5826,9 +5936,14 @@ static bool check_defaults(const Source *source, Function *function,
 }
 
 // Parameter defaults belong to the declaration, even without a body.
-static bool check_function(Compilation *compilation, Function *function) {
+static bool check_function(Compilation *compilation, Function *function,
+                           const ScopeLink *outer) {
     const Source *source = &compilation->sources.items[function->name.source_id];
-    ActiveBindings active = {.compilation = compilation};
+    ActiveBindings active = {
+        .compilation = compilation,
+        .outer = outer,
+        .constant_depth = outer ? outer->active->constant_depth : 0,
+    };
     if (!prepare_bindings(function, &active)) return false;
 
     bind_parameters(function, &active);
@@ -5850,6 +5965,24 @@ static bool check_function(Compilation *compilation, Function *function) {
         return false;
     }
     return ok;
+}
+
+static bool check_anonymous_function(const Function *parent, const ActiveBindings *active,
+                                     Expression *node) {
+    Compilation *c = active->compilation;
+    Function *child = &c->program.functions[node->function_index];
+    if (!check_signature(c, child)) return false;
+    if (child->abi == ABI_C && !check_c_signature(c, child)) return false;
+    if (!record_signature(c, child)) return false;
+
+    ScopeLink link = {
+        .bindings = &parent->bindings,
+        .active = active,
+        .outer = active->outer,
+    };
+    if (!check_function(c, child, &link)) return false;
+    node->type = child->signature_id;
+    return true;
 }
 
 // Syntax tree printer ========================================================
@@ -5954,6 +6087,7 @@ static void print_signatures(const Compilation *compilation) {
     const Program *program = &compilation->program;
     for (size_t i = 0; i < program->count; i++) {
         const Function *function = &program->functions[i];
+        if (function->is_anonymous) continue;
         const Source *source = &compilation->sources.items[function->name.source_id];
         printf("[%zu] ", i);
         if (compilation->modules.count > 1) {
@@ -6006,6 +6140,11 @@ static void print_named_token(const Source *source, int depth, const char *label
 
 // The index identifies the function. The token identifies its spelling.
 static void print_ir_name(const Sources *sources, size_t index, Token name) {
+    // The parser kept the fn token in place of an anonymous function's name.
+    if (name.kind == TOKEN_FN) {
+        printf("lambda.%zu", index);
+        return;
+    }
     if (sources->count > 1) printf("f%zu.", index);
     print_spelling(&sources->items[name.source_id], name);
 }
@@ -6023,9 +6162,13 @@ typedef struct {
     const Source *source;
     const Function *function;
     const Compilation *checked; // NULL for the syntax tree before checking.
-    const TypeNodes *types;
+    const Program *program;
+    const struct IrProgram *evaluation;
+    const struct IrProgram *runtime;
     const Value *constants;
 } TreePrinter;
+
+static void print_function(const TreePrinter *parent, size_t index, int depth);
 
 static void print_statements(const TreePrinter *printer, const Block *block, int depth);
 
@@ -6035,6 +6178,9 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
     const Token *spelling = &node->token;
 
     switch (node->kind) {
+    case EXPR_ANONYMOUS_FUNCTION:
+        print_function(printer, node->function_index, depth);
+        return;
     case EXPR_MEMBER:
         label = "member";
         break;
@@ -6083,7 +6229,7 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
     fputs(label, stdout);
     if (node->kind == EXPR_CAST) {
         putchar(' ');
-        write_type(stdout, printer->source, printer->types, node->target_type);
+        write_type(stdout, printer->source, &printer->program->types, node->target_type);
     } else if (spelling != NULL) {
         putchar(' ');
         print_spelling(printer->source, *spelling);
@@ -6171,6 +6317,7 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
         print_expression(printer, node->left, depth + 1);
         print_expression(printer, node->right, depth + 1);
         break;
+    case EXPR_ANONYMOUS_FUNCTION:
     case EXPR_UNIT:
     case EXPR_LEAF:
         break;
@@ -6242,7 +6389,7 @@ static void print_statement(const TreePrinter *printer, const Statement *stateme
         }
         putchar('\n');
         if (!printer->checked && statement->has_type) {
-            print_named_type(source, printer->types, depth + 1, "type", statement->type);
+            print_named_type(source, &printer->program->types, depth + 1, "type", statement->type);
         }
         break;
     }
@@ -6398,54 +6545,85 @@ typedef struct IrCalculation {
     Value value;
 } IrCalculation;
 
-static void print_function(const Source *source, const TypeNodes *types, const Function *function,
-                           const Compilation *checked, const Value *constants,
-                           const IrCalculation *defaults) {
-    TreePrinter printer = {
-        .source = source, .types = types, .function = function,
-        .checked = checked, .constants = constants
-    };
-    print_named_token(source, 0, function->is_unsafe ? "unsafe function" : "function",
-                      function->name);
+// Print a literal at its use, switching to its own expression and binding indices.
+static void print_function(const TreePrinter *parent, size_t index, int depth) {
+    TreePrinter printer = *parent;
+    const Function *function = &printer.program->functions[index];
+    printer.function = function;
+    if (printer.runtime) printer.constants = printer.runtime->functions[index].constants;
+    const Source *source = printer.source;
+    const TypeNodes *types = &printer.program->types;
+
+    if (function->is_anonymous) {
+        print_indent(depth);
+        if (function->is_unsafe) fputs("unsafe ", stdout);
+        if (function->abi == ABI_C) fputs("abi \"c\" ", stdout);
+        printf("anonymous function [%zu]", index);
+        if (printer.checked) {
+            fputs(" : ", stdout);
+            write_checked_type(stdout, printer.checked, function->signature_id);
+        }
+        putchar('\n');
+    } else {
+        print_named_token(source, depth, function->is_unsafe ? "unsafe function" : "function",
+                          function->name);
+    }
     for (size_t i = 0; i < function->parameter_count; i++) {
         const Parameter *parameter = &function->parameters[i];
         const char *label = parameter->is_mutable ? "var parameter" : "parameter";
         if (i >= function->ordinary_parameter_count) {
             label = parameter->is_mutable ? "contextual var parameter" : "contextual parameter";
         }
-        print_named_token(source, 1, label, parameter->name);
-        print_named_type(source, types, 2, "type", parameter->type);
+        print_named_token(source, depth + 1, label, parameter->name);
+        if (parameter->type != NO_TYPE_SYNTAX)
+            print_named_type(source, types, depth + 2, "type", parameter->type);
         if (parameter->has_default) {
-            print_indent(2);
-            if (checked) {
+            print_indent(depth + 2);
+            if (printer.checked) {
+                const IrCalculation *defaults = printer.evaluation->functions[index].defaults;
                 fputs("default = ", stdout);
-                print_checked_value(checked, defaults[i].value);
+                print_checked_value(printer.checked, defaults[i].value);
                 putchar('\n');
             } else {
                 puts("default");
             }
-            print_expression(&printer, parameter->default_index, 3);
+            print_expression(&printer, parameter->default_index, depth + 3);
         }
     }
     if (function->ellipsis.kind == TOKEN_ELLIPSIS) {
-        print_named_token(source, 1, "variadic tail", function->ellipsis);
+        print_named_token(source, depth + 1, "variadic tail", function->ellipsis);
     }
-    print_named_type(source, types, 1, "return type", function->return_type);
+    if (function->return_type != NO_TYPE_SYNTAX)
+        print_named_type(source, types, depth + 1, "return type", function->return_type);
     if (function->implementation == IMPL_EXTERNAL) {
-        print_named_token(source, 1, "extern", function->abi_name);
+        print_named_token(source, depth + 1, "extern", function->abi_name);
         if (is_external_ava(function)) {
-            print_named_token(source, 1, "module", function->external_module);
-            print_named_token(source, 1, "external name", function->external_name);
+            print_named_token(source, depth + 1, "module", function->external_module);
+            print_named_token(source, depth + 1, "external name", function->external_name);
         }
         return;
     }
     if (function->implementation == IMPL_INTRINSIC) {
-        print_named_token(source, 1, "builtin", function->intrinsic_name);
+        print_named_token(source, depth + 1, "builtin", function->intrinsic_name);
         return;
     }
-    print_indent(1);
+    print_indent(depth + 1);
     puts("block");
-    print_statements(&printer, &function->body, 2);
+    print_statements(&printer, &function->body, depth + 2);
+}
+
+static void print_function_trees(const Compilation *c, const IrProgram *evaluation,
+                                 const IrProgram *runtime) {
+    TreePrinter printer = {
+        .program = &c->program, .checked = runtime ? c : NULL,
+        .evaluation = evaluation, .runtime = runtime,
+    };
+    for (size_t i = 0; i < c->program.count; i++) {
+        const Function *function = &c->program.functions[i];
+        if (function->is_anonymous) continue;
+        printer.source = &c->sources.items[function->name.source_id];
+        print_function(&printer, i, 0);
+    }
 }
 
 static void free_ir_function(IrFunction *function) {
@@ -7573,6 +7751,11 @@ static void print_call_trace(const Sources *sources, const Interpreter *vm) {
             continue;
         }
         Token name = frame->function->name;
+        if (name.kind == TOKEN_FN) {
+            name_location(sources, at, "note: called anonymous function here\n");
+            shown++;
+            continue;
+        }
         fprintf(stderr, "%s:%zu:%zu: note: called '", source->path, at.line, at.column);
         write_diagnostic_name(sources, name);
         fputs("' here\n", stderr);
@@ -8200,8 +8383,8 @@ static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
         return true;
     }
 
-    // A reference produces a value. A direct call bypasses this path.
-    if (node->is_function_ref) {
+    // Named and anonymous functions use the same reference instruction.
+    if (node->is_function_ref || node->kind == EXPR_ANONYMOUS_FUNCTION) {
         instruction.opcode = IR_FUNCTION_REF;
         instruction.function_index = node->function_index;
         return emit_result(lowering->program, instruction, result);
@@ -14594,13 +14777,7 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
         } else if (ok && action == SHOW_INTERFACE) {
             ok = write_interface(stdout, compilation, &evaluation);
         } else if (ok && action == SHOW_TYPED) {
-            for (size_t i = 0; i < program->count; i++) {
-                const Function *function = &program->functions[i];
-                const Source *source = &sources->items[function->name.source_id];
-                print_function(source, &program->types, function, compilation,
-                               runtime.functions[i].constants,
-                               evaluation.functions[i].defaults);
-            }
+            print_function_trees(compilation, &evaluation, &runtime);
         } else if (ok) {
             ok = process_ir(compilation, &runtime, &evaluation, action, output_path);
         }
@@ -14626,17 +14803,13 @@ static int process_program(Compilation *compilation, ParsedAction action,
     if (action == SHOW_SYNTAX) {
         puts("syntax ok");
     } else if (action == SHOW_AST) {
-        for (size_t i = 0; i < program->count; i++) {
-            const Function *function = &program->functions[i];
-            const Source *file = &sources->items[function->name.source_id];
-            print_function(file, &program->types, function, NULL, NULL, NULL);
-        }
+        print_function_trees(compilation, NULL, NULL);
         for (size_t i = 0; i < program->constant_count; i++) {
             const ModuleConstant *constant = &program->constants[i];
             const Statement *decl = &constant->declaration;
             TreePrinter printer = {
                 .source = &sources->items[decl->name.source_id],
-                .types = &program->types,
+                .program = program,
                 .function = &constant->scope
             };
             if (constant->is_public) fputs("pub ", stdout);
@@ -14660,9 +14833,10 @@ static int process_program(Compilation *compilation, ParsedAction action,
         if (!check_module_constants(compilation)) return 1;
         for (size_t i = 0; i < program->count; i++) {
             Function *function = &program->functions[i];
+            if (function->is_anonymous) continue;
             if (function->implementation != IMPL_SOURCE && !is_external_ava(function))
                 continue;
-            if (!check_function(compilation, function)) return 1;
+            if (!check_function(compilation, function, NULL)) return 1;
         }
         if (action == SHOW_LINK_NAMES || action == SHOW_INTERFACE || needs_machine(action)) {
             if (!prepare_ava_symbols(compilation)) return 1;

@@ -1,0 +1,7 @@
+fn main() -> i32 {
+    let make_double = fn() -> fn(i32) -> i32 {
+        fn(x: i32) -> i32 { x * 2 }
+    }
+    // make_double returns before the inner function receives 21.
+    make_double()(21)
+}

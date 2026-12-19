@@ -806,3 +806,7 @@ Run the [evaluation order examples](function-types/README.md#when-is-the-destina
 [Pass a private callback into a library](function-types/libraries/apply/main.ava), [return a function that needs a context](function-types/libraries/returns/main.ava) and [relink an existing client after changing a default](function-types/libraries/README.md#which-object-supplies-the-default).
 
 [Pass a private Ava function to C](function-types/callbacks/README.md), [trace a missing callback](function-types/callbacks/required/exercise.ava) and [compare local, library and C calls](function-types/callbacks/README.md#one-calculation-three-arrangements).
+
+## Writing a function where we need it · Lesson 24
+
+Replace [a named function](function-types/apply.ava) with [a function literal](anonymous-functions/literal.ava), then [pass two different operations](anonymous-functions/two.ava) through the same call site. The [walkthrough](anonymous-functions/README.md) follows a returned function, explains which declarations its body can use and shows how an argument can change the next call.

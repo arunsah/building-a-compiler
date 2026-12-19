@@ -1,0 +1,4 @@
+fn main() -> i32 {
+    let twice = fn(x: i32) -> i32 { x * 2 }
+    twice(21)
+}
