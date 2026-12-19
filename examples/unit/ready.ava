@@ -1,0 +1,10 @@
+const READY: void = ()
+
+fn answer(checked: void = READY, n: i32 = 42) -> i32 {
+    n
+}
+
+fn main() -> i32 {
+    // Removing the two unit requests changes the branch and jump targets.
+    if READY == () { answer() } else { 0 }
+}

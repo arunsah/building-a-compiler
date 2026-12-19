@@ -1,0 +1,13 @@
+fn validate(n: i32) -> void {
+    100 / n;
+}
+
+fn main() -> i32 {
+    const saved = {
+        // This mutable binding belongs to the compile-time calculation.
+        var checked = ()
+        checked = validate(2)
+        checked
+    }
+    42
+}

@@ -1,0 +1,11 @@
+// Supplying x explicitly lets READY finish before we evaluate the default.
+const READY: void = mark(())
+
+fn mark(x: void = READY) -> void {
+    x
+}
+
+fn main() -> i32 {
+    mark()
+    42
+}

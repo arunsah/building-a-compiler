@@ -1,0 +1,10 @@
+fn mark() -> void {}
+
+fn difference(first: void, x: i32, second: void, y: i32) -> i32 {
+    x - y
+}
+
+fn main() -> i32 {
+    // We evaluate y first. Inside difference, x is %0 and y is %1.
+    difference(y = 8, first = mark(), x = 50, second = mark())
+}

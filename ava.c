@@ -248,7 +248,9 @@ static Value cast_integer(Value value, TypeKind target) {
 }
 
 static void print_value(Value value) {
-    if (value.type == TYPE_BOOL) {
+    if (value.type == TYPE_UNIT) {
+        fputs("()", stdout);
+    } else if (value.type == TYPE_BOOL) {
         fputs(value.bits ? "true" : "false", stdout);
     } else if (is_signed_integer(value.type)) {
         printf("%" PRId64, signed_value(value));
@@ -6389,7 +6391,7 @@ static void pop_frame(Interpreter *vm) {
     vm->count--;
 }
 
-// A calculation request has a return destination but no incoming arguments.
+// A calculation request has no incoming arguments and may have no destination.
 static bool push_frame(Interpreter *vm, const IrFunction *function,
                        const IrInstruction *call, IrCalculation *pending) {
     if (vm->count == vm->capacity) {
@@ -6425,10 +6427,13 @@ static bool push_frame(Interpreter *vm, const IrFunction *function,
         // Obtain the caller after realloc, while it is still the top frame.
         const Frame *caller = current_frame(vm);
         for (size_t i = 0; i < function->parameter_count; i++) {
+            const IrInstruction *parameter = &function->instructions[i];
+            if (parameter->type == TYPE_UNIT) continue;
+
             size_t operand = call->arguments[i].index;
-            frame.values[i] = caller->values[operand];
+            frame.values[parameter->result] = caller->values[operand];
         }
-        // We just performed the verified param prefix. Run the stores next.
+        // Each parameter occupies one instruction, including unit parameters.
         frame.pc = function->parameter_count;
         frame.return_destination = call->result;
         frame.call_site = call->token;
@@ -6473,7 +6478,9 @@ static bool request_calculation(const Sources *sources, Interpreter *vm,
     Frame *caller = current_frame(vm);
     IrCalculation *entry = requested_calculation(caller->function->owner, request);
     if (entry->state == CALC_EVALUATED) {
-        caller->values[request->result] = entry->value;
+        if (request->result != IR_NO_VALUE) {
+            caller->values[request->result] = entry->value;
+        }
         return true;
     }
 
@@ -6683,7 +6690,8 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, Value *result)
             continue;
         }
         case IR_RETURN: {
-            Value returned = values[instruction.operand];
+            Value returned = {.type = TYPE_UNIT, .bits = 0};
+            if (type != TYPE_UNIT) returned = values[instruction.operand];
             size_t destination = frame->return_destination;
             if (frame->pending) {
                 frame->pending->value = returned;
@@ -6694,8 +6702,10 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, Value *result)
                 *result = returned;
                 return true;
             }
-            Frame *caller = current_frame(vm);
-            caller->values[destination] = returned;
+            if (destination != IR_NO_VALUE) {
+                Frame *caller = current_frame(vm);
+                caller->values[destination] = returned;
+            }
             continue;
         }
         default:
@@ -7589,8 +7599,40 @@ static bool lower_function(const Source *source, const Function *function,
 // Each outer const gets its own IR and temporary storage. Nested constants
 // share that calculation, so they can read its current local values.
 
-// Replace a request in place. Its result number, type and source token survive.
+// The unresolved verifier has already checked that each target names a block.
+static bool remove_unit_requests(IrFunction *body) {
+    size_t *position = calloc(body->count, sizeof *position);
+    if (!position) {
+        perror("calloc");
+        return false;
+    }
+
+    size_t kept = 0;
+    for (size_t pc = 0; pc < body->count; pc++) {
+        IrInstruction op = body->instructions[pc];
+        // All remaining requests are completed unit calculations.
+        if (op.opcode == IR_DEFAULT || op.opcode == IR_MODULE_CONST) continue;
+        position[pc] = kept;
+        body->instructions[kept++] = op;
+    }
+    body->count = kept;
+
+    // A branch can point forward, so finish the map before using it.
+    for (size_t pc = 0; pc < body->count; pc++) {
+        IrInstruction *op = &body->instructions[pc];
+        if (op->opcode == IR_BRANCH || op->opcode == IR_JUMP) {
+            op->target = position[op->target];
+        }
+        if (op->opcode == IR_BRANCH) {
+            op->otherwise = position[op->otherwise];
+        }
+    }
+    free(position);
+    return true;
+}
+
 static bool materialise_requests(IrFunction *body, const IrProgram *evaluation) {
+    bool has_unit_requests = false;
     for (size_t pc = 0; pc < body->count; pc++) {
         IrInstruction *op = &body->instructions[pc];
         if (op->opcode != IR_DEFAULT && op->opcode != IR_MODULE_CONST) continue;
@@ -7600,9 +7642,14 @@ static bool materialise_requests(IrFunction *body, const IrProgram *evaluation) 
             fprintf(stderr, "IR error at instruction %zu: missing or mistyped result\n", pc);
             return false;
         }
+        if (op->type == TYPE_UNIT) {
+            has_unit_requests = true;
+            continue;
+        }
         op->opcode = IR_CONST;
         op->literal = entry->value.bits;
     }
+    if (has_unit_requests && !remove_unit_requests(body)) return false;
     return verify_ir(body, IR_RESOLVED);
 }
 
@@ -11986,11 +12033,11 @@ static bool prepare_module_constants(const Program *program, IrProgram *ir) {
     return true;
 }
 
-// Lesson 20 checkpoint: evaluation IR is ready for inspection. Keep unit
-// out of the interpreter and machine backend until they can handle it.
-static bool check_execution_support(const Sources *sources, const Function *scope) {
+// Lesson 20 checkpoint: keep unit out of the native backend until it can
+// place arguments and handle calls with no result register.
+static bool check_native_support(const Sources *sources, const Function *scope) {
     const Source *source = &sources->items[scope->name.source_id];
-    const char *message = "unit execution is not supported yet. Use 'show eval-ir' to inspect this program";
+    const char *message = "native unit calls are not supported yet. Use 'run' for the interpreter";
     if (scope->result_kind == TYPE_UNIT)
         return declaration_error(source, scope->name, message);
 
@@ -12010,12 +12057,12 @@ static bool check_execution_support(const Sources *sources, const Function *scop
     return true;
 }
 
-static bool can_execute_program(const Sources *sources, const Program *program) {
+static bool can_compile_native(const Sources *sources, const Program *program) {
     for (size_t i = 0; i < program->count; i++) {
-        if (!check_execution_support(sources, &program->functions[i])) return false;
+        if (!check_native_support(sources, &program->functions[i])) return false;
     }
     for (size_t i = 0; i < program->constant_count; i++) {
-        if (!check_execution_support(sources, &program->constants[i].scope)) return false;
+        if (!check_native_support(sources, &program->constants[i].scope)) return false;
     }
     return true;
 }
@@ -12259,7 +12306,7 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
         ok = process_ir(compilation, &evaluation, action, output_path);
     } else if (ok) {
         bool specialise = action == SHOW_TARGET_IR || needs_machine(action);
-        ok = can_execute_program(sources, program)
+        ok = (!needs_machine(action) || can_compile_native(sources, program))
           && resolve_requests(sources, &evaluation)
           && prepare_runtime(compilation, &evaluation, &runtime, specialise);
         if (ok && action == CHECK_PROGRAM) {

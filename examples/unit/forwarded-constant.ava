@@ -1,0 +1,14 @@
+fn leaf() -> i32 with (audit: void) {
+    42
+}
+
+fn middle() -> i32 with (audit: void) {
+    // Calling leaf implicitly reads audit from this invocation of middle.
+    const result = leaf()
+    result
+}
+
+fn main() -> i32 {
+    const result = middle() with (audit = ())
+    result
+}

@@ -1,0 +1,10 @@
+fn validate(n: i32) -> void {
+    100 / n;
+}
+
+fn main() -> i32 {
+    // The compiler can obtain () without executing the ordinary call.
+    let checked = if false { validate(0) } else { () }
+    const saved = checked
+    42
+}

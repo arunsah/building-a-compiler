@@ -66,4 +66,33 @@ Try the same command with each of these files.
 | [short-circuit.ava](short-circuit.ava) | Follow the false branch. The call to `validate(0)` is in the skipped block. |
 | [join.ava](join.ava) | Both branches jump to a common block without passing it a value. |
 
-At this checkpoint, `show eval-ir` verifies and prints the instructions without executing them. For programs using unit, `check`, `show typed`, `show ir` and `run` still need the interpreter changes in the next sections.
+## Interpreting calls and evaluating constants · Sections 14–16
+
+Try the named arguments in [difference.ava](difference.ava). Which value does `%0` hold in each function?
+
+```sh
+./ava show ir examples/unit/difference.ava --no-prelude
+./ava run examples/unit/difference.ava
+```
+
+In `main`, `%0` holds 8. The call passes `((), %1, (), %0)`. Inside `difference`, `%0` holds 50. The interpreter prints 42.
+
+Now compare the two views of [ready.ava](ready.ava).
+
+```sh
+./ava show eval-ir examples/unit/ready.ava --no-prelude
+./ava show ir examples/unit/ready.ava --no-prelude
+./ava run examples/unit/ready.ava
+```
+
+In `main`, the compiler removes two completed unit requests and replaces the integer default with `const.i32 42`. The branch destinations move from blocks 3 and 8 to blocks 2 and 6. Both jumps now lead to block 9. The call still supplies two arguments and the program returns 42.
+
+| Example | What to try |
+|---|---|
+| [availability.ava](availability.ava) | Change `false` to `true`. The compiler cannot read `checked` during compilation. Now change `let` to `const` to execute the call and see the zero divisor error. |
+| [local-constant.ava](local-constant.ava) | Inspect `saved` with `show typed`. Move the declaration of `checked` above `const saved` and try the assignment again. |
+| [forwarded-constant.ava](forwarded-constant.ava) | Change only the `const` in `main` to `let`. Why does the compiler need `audit` even though `leaf` ignores it? |
+| [cached.ava](cached.ava) | Find both requests for `DONE` in `show eval-ir`. The compiler evaluates its initialiser once. |
+| [default-dependency.ava](default-dependency.ava) | Replace `mark(())` with `mark()` in the declaration of `READY`. The compiler reports the cycle `READY -> mark.x -> READY`. |
+
+At this checkpoint, use `run` to execute these programs in the interpreter. Native calls involving unit come next.

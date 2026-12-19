@@ -1,0 +1,15 @@
+const PAIR: void = {
+    DONE;
+    // The second request reuses the completed calculation.
+    DONE
+}
+
+const DONE: void = ()
+
+fn main() -> i32 {
+    const outer = {
+        const inner = PAIR
+        inner
+    }
+    42
+}
