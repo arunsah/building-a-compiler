@@ -1,0 +1,19 @@
+// Both declarations have type fn(i32) -> i32.
+fn double(n: i32 = 21) -> i32 {
+    n * 2
+}
+
+fn add_ten(var value: i32 = 5) -> i32 {
+    value += 10
+    value
+}
+
+// The Boolean result gives this function a different type.
+fn is_even(x: i32) -> bool {
+    x % 2 == 0
+}
+
+fn main() -> i32 {
+    // Direct calls can still use the defaults. The result is 42 + 15.
+    double() + add_ten()
+}

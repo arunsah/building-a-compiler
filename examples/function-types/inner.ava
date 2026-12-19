@@ -1,0 +1,17 @@
+fn multiply(x: i32) -> i32 with (scale: i32) {
+    x * scale
+}
+
+fn add(x: i32) -> i32 with (scale: i32) {
+    x + scale
+}
+
+fn select(flag: bool) -> (fn(i32) -> i32 with (scale: i32)) {
+    if flag { multiply } else { add }
+}
+
+fn main() -> i32 {
+    // The selected function uses scale when we call it.
+    let operation = select(true)
+    operation(21) with (scale = 2)
+}

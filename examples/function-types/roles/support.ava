@@ -1,0 +1,4 @@
+pub fn accept(operation: fn(i32) -> i32 with (scale: i32)) -> i32 {
+    // This experiment checks the type of the argument without invoking it.
+    42
+}

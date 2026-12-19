@@ -1,0 +1,11 @@
+fn receive(
+    a: fn() -> void,
+    b: fn() -> (),
+    c: fn(()) -> void,
+    d: fn(void) -> ()
+) -> i32 {
+    // a and b take no arguments. c and d each take one unit argument.
+    42
+}
+
+fn main() -> i32 { 0 }

@@ -794,3 +794,7 @@ Generate a library interface with [private expressions as defaults](ava-librarie
 Compare [forwarding a declaration](ava-libraries/forwarding/math.ava) with [writing a wrapper](ava-libraries/forwarding/wrapper.ava). The [distribution walkthrough](ava-libraries/README.md#which-library-supplies-a-re-export) shows which files the client needs and how to identify the requested function in each object.
 
 [Replace a library](ava-libraries/versions/README.md) while keeping the original client object. Compare [a change in argument order](ava-libraries/versions/roles/second.ava) with [a change in a default](ava-libraries/versions/offset/revised.ava), then [evaluate one function from source and link another](ava-libraries/versions/mixed/main.ava).
+
+## Passing a function to another function · Lesson 23
+
+Start with [the type of an operation](function-types/apply.ava). Compare [two selectors](function-types/README.md#who-receives-scale) to see how parentheses determine which call supplies the context. Then [follow a function parameter across files](function-types/roles/main.ava). The [walkthrough](function-types/README.md) shows what the parser and checker can tell us before we implement indirect calls.

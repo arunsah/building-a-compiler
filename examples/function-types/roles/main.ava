@@ -1,0 +1,8 @@
+import "./support.ava"
+
+fn forward(f: fn(i32) -> i32 with (scale: i32)) -> i32 {
+    support.accept(f)
+}
+
+// The checker examines forward even though main never calls it.
+fn main() -> i32 { 0 }

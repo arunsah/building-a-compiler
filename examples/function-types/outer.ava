@@ -1,0 +1,12 @@
+fn double(x: i32) -> i32 { x * 2 }
+fn identity(x: i32) -> i32 { x }
+
+fn select(flag: bool) -> (fn(i32) -> i32) with (scale: i32) {
+    if flag and scale == 2 { double } else { identity }
+}
+
+fn main() -> i32 {
+    // The selector uses scale to choose the function.
+    let operation = select(true) with (scale = 2)
+    operation(21)
+}

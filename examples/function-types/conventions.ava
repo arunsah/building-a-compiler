@@ -1,0 +1,12 @@
+// Each input accepts and returns an i32. The calling convention and the
+// obligation to call from an unsafe block are independent parts of its type.
+fn inspect(
+    a: fn(i32) -> i32,
+    b: unsafe fn(i32) -> i32,
+    c: abi "c" fn(i32) -> i32,
+    d: unsafe abi "c" fn(i32) -> i32
+) -> i32 {
+    42
+}
+
+fn main() -> i32 { 0 }
