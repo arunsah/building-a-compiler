@@ -1,0 +1,8 @@
+unsafe extern "c" fn get_operation() -> (unsafe abi "c" fn(i32) -> i32)
+
+fn main() -> i32 {
+    // The provider returns its static plus_two function.
+    let op = unsafe { get_operation() }
+    // The signed C addition 40 + 2 is representable.
+    unsafe { op(40) }
+}

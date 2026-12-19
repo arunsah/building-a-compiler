@@ -1,0 +1,8 @@
+unsafe extern "c" fn check_both(test: abi "c" fn(i32) -> bool) -> i32
+
+abi "c" fn positive(x: i32) -> bool { x > 0 }
+
+fn main() -> i32 {
+    // C tests the predicate with 21 and -21.
+    unsafe { check_both(positive) }
+}

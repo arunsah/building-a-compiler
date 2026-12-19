@@ -1024,6 +1024,7 @@ typedef struct {
     bool is_unsafe;
     ImplementationKind implementation;
     FunctionAbi abi;
+    bool requests_c_export; // The declaration says export "c".
     bool is_c_export; // Selected by the root module for this compilation.
     bool is_ava_export; // Several public names can share this body.
     Token abi_name;
@@ -2725,8 +2726,10 @@ static bool parse_function_prefix(Parser *parser, Function *function) {
                    spelling_equals(source, &first, "extern");
     bool exports = first.kind == TOKEN_IDENTIFIER &&
                    spelling_equals(source, &first, "export");
+    bool specifies_abi = first.kind == TOKEN_IDENTIFIER &&
+                         spelling_equals(source, &first, "abi");
 
-    if (imports || exports) {
+    if (imports || exports || specifies_abi) {
         if (imports && !function->is_unsafe) {
             fprintf(stderr, "%s:%zu:%zu: expected 'unsafe' before 'extern'\n",
                     source->path, first.line, first.column);
@@ -2743,7 +2746,10 @@ static bool parse_function_prefix(Parser *parser, Function *function) {
         } else if (spelling_equals(source, &abi, "\"c\"")) {
             function->implementation = imports ? IMPL_EXTERNAL : IMPL_SOURCE;
             function->abi = ABI_C;
+            function->requests_c_export = exports;
         } else {
+            if (specifies_abi)
+                return declaration_error(source, abi, "expected \"c\" after 'abi'");
             fprintf(stderr, "%s:%zu:%zu: unsupported ABI for %s\n",
                     source->path, abi.line, abi.column, imports ? "extern" : "export");
             return false;
@@ -5094,9 +5100,17 @@ static bool is_c_scalar(TypeId type) {
     }
 }
 
-// A C function can return no value. Its parameters still need C scalar types.
-static bool is_c_result(TypeId type) {
-    return type == TYPE_UNIT || is_c_scalar(type);
+// resolve_type checks the inputs and result before interning a callback.
+// By the time we see its ID here, only its calling convention remains to check.
+static bool is_c_value(const Compilation *c, TypeId type) {
+    if (is_c_scalar(type)) return true;
+    const Signature *sig = signature_for(&c->signatures, type);
+    return sig && sig->abi == ABI_C;
+}
+
+// C permits void as a result, but never as a parameter value.
+static bool is_c_result(const Compilation *c, TypeId type) {
+    return type == TYPE_UNIT || is_c_value(c, type);
 }
 
 // Resolve the children first. A syntax node belongs to the program and stays
@@ -5141,7 +5155,7 @@ static bool resolve_type(Compilation *c, TypeSyntaxIndex index, TypeId *id) {
             free_signature(&s);
             return false;
         }
-        if (s.abi == ABI_C && !is_c_scalar(s.parameters[i])) {
+        if (s.abi == ABI_C && !is_c_value(c, s.parameters[i])) {
             free_signature(&s);
             return declaration_error(source, type_node(types, input.type)->first,
                                      "unsupported C parameter type");
@@ -5151,7 +5165,7 @@ static bool resolve_type(Compilation *c, TypeSyntaxIndex index, TypeId *id) {
         free_signature(&s);
         return false;
     }
-    if (s.abi == ABI_C && !is_c_result(s.result)) {
+    if (s.abi == ABI_C && !is_c_result(c, s.result)) {
         free_signature(&s);
         return declaration_error(source, type_node(types, node->child)->first,
                                  "unsupported C result type");
@@ -5202,8 +5216,10 @@ static bool check_signature(Compilation *c, Function *function) {
     return resolve_type(c, function->return_type, &function->result_kind);
 }
 
-static bool check_c_signature(const Source *source, const TypeNodes *types,
-                              const Function *fn, const Target *target) {
+static bool check_c_signature(const Compilation *c, const Function *fn) {
+    const Source *source = &c->sources.items[fn->name.source_id];
+    const TypeNodes *types = &c->program.types;
+    const Target *target = c->target;
     if (fn->abi != ABI_C || !string_equals(target->os, "linux") ||
         !string_equals(target->arch, "x86_64"))
         return declaration_error(source, fn->abi_name, "only the Linux x86-64 C ABI is supported");
@@ -5211,7 +5227,9 @@ static bool check_c_signature(const Source *source, const TypeNodes *types,
     if (fn->implementation == IMPL_SOURCE &&
         (spelling_equals(source, &fn->name, "main") ||
          spelling_equals(source, &fn->name, "_start"))) {
-        return declaration_error(source, fn->name, "cannot export a C name reserved for startup");
+        return declaration_error(source, fn->name, fn->requests_c_export
+            ? "cannot export a C name reserved for startup"
+            : "cannot use a reserved startup name for a C ABI definition");
     }
 
     if (fn->ellipsis.kind == TOKEN_ELLIPSIS)
@@ -5228,12 +5246,12 @@ static bool check_c_signature(const Source *source, const TypeNodes *types,
             return declaration_error(source, p->name, "a C parameter cannot be var");
         if (p->has_default)
             return declaration_error(source, p->name, "a C parameter cannot have a default");
-        if (!is_c_scalar(p->type_kind))
+        if (!is_c_value(c, p->type_kind))
             return declaration_error(source, type_node(types, p->type)->first,
                                      "unsupported C parameter type");
     }
 
-    if (!is_c_result(fn->result_kind))
+    if (!is_c_result(c, fn->result_kind))
         return declaration_error(source, type_node(types, fn->return_type)->first,
                                  "unsupported C result type");
     return true;
@@ -5259,7 +5277,7 @@ static bool collect_signatures(Compilation *compilation) {
 
         if (!check_signature(compilation, function)) return false;
         if (function->abi == ABI_C &&
-            !check_c_signature(source, &program->types, function, compilation->target))
+            !check_c_signature(compilation, function))
             return false;
         if (function->implementation == IMPL_INTRINSIC &&
             !check_intrinsic(source, &program->types, function, compilation->target))
@@ -5633,7 +5651,7 @@ static bool select_c_exports(Compilation *compilation) {
         const ModuleName *entry = &root->names[i];
         if (entry->kind != NAME_FUNCTION) continue;
         Function *fn = &program->functions[entry->target];
-        if (fn->implementation != IMPL_SOURCE || fn->abi != ABI_C) continue;
+        if (!fn->requests_c_export) continue;
         if (fn->module_id != 0 && !entry->is_public) continue;
         if (fn->is_c_export) continue;
 
@@ -5944,7 +5962,9 @@ static void print_signatures(const Compilation *compilation) {
         if (function->is_public) fputs("pub ", stdout);
         if (function->is_unsafe) fputs("unsafe ", stdout);
         if (function->abi == ABI_C) {
-            fputs(function->implementation == IMPL_EXTERNAL ? "extern " : "export ", stdout);
+            if (function->implementation == IMPL_EXTERNAL) fputs("extern ", stdout);
+            else if (function->requests_c_export) fputs("export ", stdout);
+            else fputs("abi ", stdout);
             print_spelling(source, function->abi_name);
             putchar(' ');
         } else if (function->implementation == IMPL_INTRINSIC) {
@@ -8891,18 +8911,24 @@ typedef enum {
     BAD_SHIFT,
     ZERO_DIVISOR,
     QUOTIENT_OVERFLOW,
+    NULL_CALLBACK_ARGUMENT,
+    NULL_CALLBACK_RESULT,
     FAULT_COUNT
 } RuntimeFault;
 
 static const char *const fault_text[FAULT_COUNT] = {
     [BAD_SHIFT] = "shift count out of range",
     [ZERO_DIVISOR] = "zero divisor",
-    [QUOTIENT_OVERFLOW] = "signed quotient overflow"
+    [QUOTIENT_OVERFLOW] = "signed quotient overflow",
+    [NULL_CALLBACK_ARGUMENT] = "null callback argument from C",
+    [NULL_CALLBACK_RESULT] = "null callback result from C"
 };
 
 enum { LABEL_CAPACITY = sizeof ".Lfault_" + 20 }; // At most 20 decimal digits for a 64-bit index.
 
 typedef struct Diagnostic {
+    size_t branch; // Instruction that owns this diagnostic.
+    RuntimeFault fault;
     char handler[LABEL_CAPACITY];
     char data[LABEL_CAPACITY];
     char *text;
@@ -9198,6 +9224,8 @@ static bool emit_fault_branch(MachineProgram *machine, MachineOpcode jump,
 
     // The branch index is unique even when one operator has two failure paths.
     size_t id = machine->count;
+    message->branch = id;
+    message->fault = fault;
     snprintf(message->handler, sizeof message->handler, ".Lfault_%zu", id);
     snprintf(message->data, sizeof message->data, ".Ltext_%zu", id);
     message->next = machine->diagnostics;
@@ -9428,14 +9456,33 @@ static bool transfer_argument(MachineProgram *machine, MachineOperand destinatio
         && emit2(machine, X64_MOV, destination, scratch);
 }
 
+// A required callback must be present even if the body never calls it.
+static bool require_callback(MachineProgram *machine, MachineOperand address,
+                             RuntimeFault fault, Token at) {
+    return emit2(machine, X64_CMP, address, imm(0))
+        && emit_fault_branch(machine, X64_JE, fault, at);
+}
+
 // A C caller supplies the declared bits. Establish Ava's full-slot invariant
 // before the body can use the parameter, even when it came from the stack.
-static bool receive_argument(MachineProgram *machine, FunctionAbi abi, TypeId type,
-                             MachineOperand slot, MachineOperand input) {
-    if (abi == ABI_AVA || value_width(type) == 64)
-        return transfer_argument(machine, slot, input);
-
+static bool receive_argument(MachineProgram *machine, FunctionAbi abi,
+                             const IrInstruction *param, MachineOperand input) {
+    MachineOperand slot = stack_slot(param->result);
     MachineOperand rax = reg(X64_RAX, WIDTH_64);
+    TypeId type = param->type;
+    if (abi == ABI_AVA) return transfer_argument(machine, slot, input);
+
+    if (type >= FIRST_FUNCTION) {
+        // Load a stack argument once. Check and save the same register.
+        if (input.kind == OPERAND_INCOMING) {
+            if (!emit2(machine, X64_MOV, rax, input)) return false;
+            input = rax;
+        }
+        return require_callback(machine, input, NULL_CALLBACK_ARGUMENT, param->token)
+            && emit2(machine, X64_MOV, slot, input);
+    }
+    if (value_width(type) == 64) return transfer_argument(machine, slot, input);
+
     // A valid C Boolean has a low byte of 0 or 1.
     TypeId extension = type == TYPE_BOOL ? TYPE_U8 : type;
     return emit2(machine, X64_MOV, rax, input)
@@ -9539,8 +9586,7 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
         case IR_PARAM: {
             if (instruction.type == TYPE_UNIT) continue;
             MachineOperand input = argument_location(physical++, OPERAND_INCOMING);
-            MachineOperand slot = stack_slot(instruction.result);
-            if (!receive_argument(machine, ir->abi, instruction.type, slot, input))
+            if (!receive_argument(machine, ir->abi, &instruction, input))
                 return false;
             function->params_end = machine->count;
             continue;
@@ -9572,9 +9618,16 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
             if (!emit_call(machine, &instruction)) return false;
             if (instruction.type == TYPE_UNIT) continue;
 
-            // A C Boolean occupies al. Zero-extend it before saving the slot.
-            if (instruction.type == TYPE_BOOL && call_abi(ir->owner, &instruction) == ABI_C) {
-                result_type = TYPE_U8;
+            if (call_abi(ir->owner, &instruction) == ABI_C) {
+                // A direct call to an Ava body already guarantees its result.
+                bool foreign = instruction.opcode == IR_CALL_INDIRECT ||
+                    ir->owner->functions[instruction.function_index].implementation == IMPL_EXTERNAL;
+                if (foreign && instruction.type >= FIRST_FUNCTION &&
+                    !require_callback(machine, rax, NULL_CALLBACK_RESULT, instruction.token))
+                    return false;
+
+                // A C Boolean occupies al. Zero-extend it before saving the slot.
+                if (instruction.type == TYPE_BOOL) result_type = TYPE_U8;
             }
             break;
         }
@@ -9865,8 +9918,11 @@ static bool valid_instruction(MachineInstruction instruction) {
     MachineOperand first = instruction.first;
     MachineOperand second = instruction.second;
 
-    // In addition to frame moves, r8 and r9 can supply a C argument to rax.
+    // The fifth and sixth incoming arguments can be callback addresses.
     if (extended_register(first)) {
+        if (instruction.opcode == X64_CMP)
+            return first.width == WIDTH_64 && first.reg != X64_R10 &&
+                   second.kind == OPERAND_IMMEDIATE && second.immediate == 0;
         return instruction.opcode == X64_MOV && first.width == WIDTH_64 && valid_slot(second);
     }
     if (extended_register(second)) {
@@ -10146,6 +10202,29 @@ static bool reads_return_register(MachineInstruction move) {
     return move.second.kind == OPERAND_REGISTER && move.second.reg == X64_RAX;
 }
 
+static bool is_register64(MachineOperand operand, MachineRegister id) {
+    return operand.kind == OPERAND_REGISTER && operand.reg == id && operand.width == WIDTH_64;
+}
+
+// The branch must reach this site's diagnostic, even when several checks
+// in the same function compare the same register against zero.
+static bool verify_callback_check(const MachineProgram *program, size_t cursor, size_t end,
+                                  MachineRegister reg_id, RuntimeFault fault, Token at) {
+    if (cursor >= end || end - cursor < 2) return false;
+    const MachineInstruction *cmp = &program->instructions[cursor];
+    const MachineInstruction *jump = cmp + 1;
+    if (cmp->opcode != X64_CMP || !is_register64(cmp->first, reg_id) ||
+        cmp->second.kind != OPERAND_IMMEDIATE || cmp->second.immediate != 0 ||
+        jump->opcode != X64_JE || !same_location(jump->token, at)) return false;
+
+    // valid_instruction has already checked the jump's label operand.
+    for (const Diagnostic *d = program->diagnostics; d; d = d->next) {
+        if (d->branch == cursor + 1)
+            return d->fault == fault && string_equals(d->handler, jump->first.label);
+    }
+    return false;
+}
+
 static bool verify_call_result(const MachineProgram *program, const MachineFunction *fn,
                                size_t i, const IrInstruction *call, FunctionAbi abi) {
     const MachineInstruction *code = program->instructions;
@@ -10159,6 +10238,17 @@ static bool verify_call_result(const MachineProgram *program, const MachineFunct
             return false;
         }
         return true;
+    }
+
+    if (type >= FIRST_FUNCTION && abi == ABI_C &&
+        (call->opcode == IR_CALL_INDIRECT || program->functions[call->function_index].external)) {
+        if (!verify_callback_check(program, cursor, fn->end, X64_RAX,
+                                   NULL_CALLBACK_RESULT, call->token)) {
+            fprintf(stderr, "backend: invalid callback result check in %s after call at instruction %zu\n",
+                    fn->symbol, i);
+            return false;
+        }
+        cursor += 2;
     }
 
     bool full_slot = type >= FIRST_FUNCTION || type == TYPE_I64 ||
@@ -10178,10 +10268,6 @@ static bool verify_call_result(const MachineProgram *program, const MachineFunct
         return false;
     }
     return true;
-}
-
-static bool is_register64(MachineOperand operand, MachineRegister id) {
-    return operand.kind == OPERAND_REGISTER && operand.reg == id && operand.width == WIDTH_64;
 }
 
 // Skip the saved rbp and the return address before the stack arguments.
@@ -10213,8 +10299,8 @@ static bool verify_parameters(const MachineProgram *program, const MachineFuncti
         TypeId type = param->type;
         if (type == TYPE_UNIT) continue;
 
-        bool extend = body->abi == ABI_C && type != TYPE_I64 &&
-                      type != TYPE_U64 && type != TYPE_USIZE;
+        bool extend = body->abi == ABI_C && type < FIRST_FUNCTION &&
+                      type != TYPE_I64 && type != TYPE_U64 && type != TYPE_USIZE;
         MachineRegister source;
         if (extend || physical >= EXPECTED_REGISTERS) {
             if (cursor >= end || !loads_input(code[cursor], physical)) {
@@ -10239,6 +10325,15 @@ static bool verify_parameters(const MachineProgram *program, const MachineFuncti
                 return false;
             }
             cursor++;
+        }
+        if (body->abi == ABI_C && type >= FIRST_FUNCTION) {
+            if (!verify_callback_check(program, cursor, end, source,
+                                       NULL_CALLBACK_ARGUMENT, param->token)) {
+                fprintf(stderr, "backend: invalid callback check for parameter %zu of %s\n",
+                        i + 1, fn->symbol);
+                return false;
+            }
+            cursor += 2;
         }
         if (cursor >= end || !moves_slot(code[cursor], source, param->result, false)) {
             fprintf(stderr, "backend: parameter %zu of %s: expected mov [rbp - %zu], %s\n",
@@ -10641,7 +10736,7 @@ static uint8_t modrm(uint8_t mode, uint8_t reg_field, uint8_t rm_field) {
     return (mode << 6) | (reg_field << 3) | rm_field;
 }
 
-enum { REX_W = 0x48, REX_R_BIT = 0x04, REGISTER_MODE = 3 };
+enum { REX_W = 0x48, REX_R_BIT = 0x04, REX_B_BIT = 0x01, REGISTER_MODE = 3 };
 
 // A 32-bit immediate works here only if sign extension restores all 64 bits.
 static bool fits_signed_32(uint64_t bits) {
@@ -10812,8 +10907,12 @@ static bool encode_extension(ByteBuffer *buffer, MachineInstruction item) {
 }
 
 static bool encode_compare(ByteBuffer *buffer, MachineInstruction item) {
+    // The compared register occupies the r/m field. Its high bit goes in REX.B.
     uint8_t left = register_code(item.first.reg);
-    if (!emit_byte(buffer, REX_W)) return false;
+    uint8_t prefix = REX_W;
+    if (left >= 8) prefix |= REX_B_BIT;
+    if (!emit_byte(buffer, prefix)) return false;
+    left &= 7;
 
     if (item.second.kind == OPERAND_REGISTER) {
         uint8_t right = register_code(item.second.reg);

@@ -1,6 +1,6 @@
 # Function types · Lesson 23
 
-Run these commands from the repository root after Section 12. Use `show calls` to see how the checker resolved a call, then `show ir` to see which operations remain for the interpreter. The examples use `--no-prelude` to keep the listings short. Calls from explicitly imported modules still appear.
+Run these commands from the repository root with the Lesson 23 compiler. Use `show calls` to see how the checker resolved a call, then `show ir` to see which operations remain for the interpreter. The examples use `--no-prelude` to keep the listings short. Calls from explicitly imported modules still appear.
 
 You can check, interpret and compile calls through function values. The native examples target Linux x86-64. The [system call example](unsafe.ava) checks successfully and stops at the system call if you try to interpret it.
 
@@ -272,3 +272,7 @@ chmod +x "$out/local" "$out/external"
 ## What does a separately compiled client remember?
 
 Follow [a private callback across two objects](libraries/README.md#what-has-to-agree-at-link-time). Change the order of two context parameters inside its type and inspect the linker's diagnostic. Then [relink an unchanged client](libraries/README.md#which-object-supplies-the-default) after changing a default, a call inside the library or the implementation of a public alias. [Forwarding the default](libraries/README.md#which-public-name-can-the-client-use) shows which names must travel together.
+
+## What crosses the C boundary?
+
+[Follow a private callback into C](callbacks/README.md#does-c-need-the-name), then [check a returned function before using it](callbacks/README.md#when-is-a-missing-callback-detected). Compare [the same calculation in Ava and C](callbacks/README.md#one-calculation-three-arrangements) and [see what the C host observes](callbacks/README.md#what-happens-to-a-c-host).

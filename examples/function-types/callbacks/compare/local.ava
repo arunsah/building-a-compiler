@@ -1,0 +1,10 @@
+fn double(value: i32) -> i32 { value * 2 }
+fn add_ten(value: i32) -> i32 { value + 10 }
+
+fn apply(operation: fn(i32) -> i32, value: i32) -> i32 {
+    operation(value)
+}
+
+fn main() -> i32 {
+    apply(double, 21) // Try add_ten in place of double.
+}

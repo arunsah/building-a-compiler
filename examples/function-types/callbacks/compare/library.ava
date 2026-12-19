@@ -1,0 +1,8 @@
+import "../../libraries/apply/math.ava"
+
+fn double(value: i32) -> i32 { value * 2 }
+fn add_ten(value: i32) -> i32 { value + 10 }
+
+fn main() -> i32 {
+    math.apply(double, 21) // Link the separately compiled provider.
+}

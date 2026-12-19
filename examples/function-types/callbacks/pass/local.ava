@@ -1,0 +1,11 @@
+abi "c" fn twice(x: i32) -> i32 { x * 2 }
+
+fn abi(op: abi "c" fn(i32) -> i32) -> i32 {
+    op(21)
+}
+
+fn main() -> i32 {
+    // Both bodies are in Ava, so the interpreter can evaluate this call.
+    const result = abi(twice)
+    result
+}

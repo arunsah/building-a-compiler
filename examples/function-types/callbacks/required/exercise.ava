@@ -1,0 +1,9 @@
+unsafe extern "c" fn get_operation() -> (abi "c" fn(i32) -> i32)
+
+fn main() -> i32 {
+    let first = unsafe { get_operation() }
+    let saved = first
+    let a = saved(21)
+    unsafe { get_operation(); } // A fresh result needs its own check.
+    a + first(21)
+}

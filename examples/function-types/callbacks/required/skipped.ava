@@ -1,0 +1,14 @@
+unsafe extern "c" fn get_operation() -> (abi "c" fn(i32) -> i32)
+
+fn run(use_it: bool) -> i32 {
+    if use_it {
+        let op = unsafe { get_operation() } // Skipped on the false path.
+        op(21) + op(21)
+    } else {
+        7
+    }
+}
+
+fn main() -> i32 {
+    run(false)
+}

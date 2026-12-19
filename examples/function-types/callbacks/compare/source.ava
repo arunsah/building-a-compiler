@@ -1,0 +1,8 @@
+import "../../libraries/apply/provider.ava" as math
+
+fn double(value: i32) -> i32 { value * 2 }
+fn add_ten(value: i32) -> i32 { value + 10 }
+
+fn main() -> i32 {
+    math.apply(double, 21) // Both bodies are available to ava run.
+}

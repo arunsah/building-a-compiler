@@ -1,0 +1,9 @@
+unsafe extern "c" fn visit_once(op: abi "c" fn() -> void) -> i32
+unsafe extern "c" fn record_one() -> void
+
+abi "c" fn mark() -> void { unsafe { record_one() } }
+
+fn main() -> i32 {
+    // The callback takes no arguments and returns void.
+    unsafe { visit_once(mark) }
+}

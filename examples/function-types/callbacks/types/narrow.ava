@@ -1,0 +1,8 @@
+unsafe extern "c" fn adjust(op: abi "c" fn(i8) -> i8) -> i32
+
+abi "c" fn subtract_two(x: i8) -> i8 { x - 2 }
+
+fn main() -> i32 {
+    // C passes -40, receives -42 as an int8_t and negates the result.
+    unsafe { adjust(subtract_two) }
+}

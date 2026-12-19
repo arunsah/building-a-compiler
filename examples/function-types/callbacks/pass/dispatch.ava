@@ -1,0 +1,9 @@
+unsafe extern "c" fn apply(op: abi "c" fn(i32) -> i32, value: i32) -> i32
+
+abi "c" fn twice(x: i32) -> i32 { x * 2 }
+
+fn main() -> i32 {
+    // This call and the call inside apply.c both go through addresses.
+    let invoke: unsafe abi "c" fn(abi "c" fn(i32) -> i32, i32) -> i32 = apply
+    unsafe { invoke(twice, 21) }
+}

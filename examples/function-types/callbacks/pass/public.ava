@@ -1,0 +1,7 @@
+pub import "./ops.ava" { twice as scale }
+
+unsafe extern "c" fn apply(op: abi "c" fn(i32) -> i32, value: i32) -> i32
+
+fn main() -> i32 {
+    unsafe { apply(scale, 21) }
+}

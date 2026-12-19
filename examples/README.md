@@ -804,3 +804,5 @@ Run the [evaluation order examples](function-types/README.md#when-is-the-destina
 [Call two saved addresses](function-types/address/compose.ava), [compare the relocations for a saved value and a constant](function-types/README.md#which-instruction-needs-a-relocation), then [follow a failing callback across an object boundary](function-types/README.md#how-far-can-the-trace-go).
 
 [Pass a private callback into a library](function-types/libraries/apply/main.ava), [return a function that needs a context](function-types/libraries/returns/main.ava) and [relink an existing client after changing a default](function-types/libraries/README.md#which-object-supplies-the-default).
+
+[Pass a private Ava function to C](function-types/callbacks/README.md), [trace a missing callback](function-types/callbacks/required/exercise.ava) and [compare local, library and C calls](function-types/callbacks/README.md#one-calculation-three-arrangements).

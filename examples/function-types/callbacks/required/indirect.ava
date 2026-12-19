@@ -1,0 +1,8 @@
+unsafe extern "c" fn get_operation() -> (abi "c" fn(i32) -> i32)
+
+fn main() -> i32 {
+    // The return must be checked even when the provider is called indirectly.
+    let obtain = get_operation
+    let op = unsafe { obtain() }
+    op(42)
+}

@@ -1,0 +1,7 @@
+unsafe extern "c" fn get_operation() -> (abi "c" fn(i32) -> i32)
+
+fn main() -> i32 {
+    let op = unsafe { get_operation() }
+    // Both calls reuse the same checked address.
+    op(21) + op(21)
+}

@@ -1,0 +1,2 @@
+// Ava modules can import this function. C receives its address.
+pub abi "c" fn twice(x: i32) -> i32 { x * 2 }

@@ -1,0 +1,14 @@
+unsafe extern "c" fn get_operation() -> (abi "c" fn(i32) -> i32)
+
+fn run(use_it: bool) -> i32 {
+    let op = unsafe { get_operation() } // Checked before the branch.
+    if use_it {
+        op(21) + op(21)
+    } else {
+        7
+    }
+}
+
+fn main() -> i32 {
+    run(false)
+}

@@ -1,0 +1,9 @@
+unsafe extern "c" fn apply(op: abi "c" fn(i32) -> i32, value: i32) -> i32
+
+abi "c" fn double(value: i32) -> i32 { value * 2 }
+abi "c" fn add_ten(value: i32) -> i32 { value + 10 }
+
+fn main() -> i32 {
+    // apply invokes the supplied operation during this call.
+    unsafe { apply(double, 21) }
+}

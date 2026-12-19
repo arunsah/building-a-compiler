@@ -1,0 +1,12 @@
+unsafe extern "c" fn apply(op: abi "c" fn(i32) -> i32, value: i32) -> i32
+
+fn multiply(x: i32) -> i32 with (scale: i32) { x * scale }
+
+abi "c" fn twice(x: i32) -> i32 {
+    // The wrapper supplies the context that the C signature cannot carry.
+    multiply(x) with (scale = 2)
+}
+
+fn main() -> i32 {
+    unsafe { apply(twice, 21) }
+}

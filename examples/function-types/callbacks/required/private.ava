@@ -1,0 +1,9 @@
+unsafe extern "c" fn drive(accept: abi "c" fn(abi "c" fn(i32) -> i32) -> i32) -> i32
+
+abi "c" fn accept(op: abi "c" fn(i32) -> i32) -> i32 {
+    op(42)
+}
+
+fn main() -> i32 {
+    unsafe { drive(accept) }
+}
