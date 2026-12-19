@@ -1,0 +1,9 @@
+// This is a private Ava call. Each unit parameter takes no physical position.
+fn pick(first: void, a: i32, b: i32, c: i32, d: i32,
+        second: void, e: i32, f: i32, g: i32) -> i32 {
+    g
+}
+
+fn main() -> i32 {
+    pick((), 1, 2, 3, 4, (), 5, 6, 42)
+}

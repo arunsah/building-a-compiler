@@ -1,0 +1,12 @@
+unsafe extern "c" fn record(value: i32) -> void
+
+export "c" fn notify() -> void {
+    var n = 1
+    // One call site executes three times, recording 14, 28 and 42.
+    while n <= 3 {
+        unsafe {
+            record(n * 14)
+        }
+        n += 1
+    }
+}

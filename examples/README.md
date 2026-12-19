@@ -778,3 +778,5 @@ In Sections 20–22, try the [C examples](unit/README.md#calling-c--sections-202
 ## Calling Ava from C · Lesson 21
 
 The [C export examples](exports/README.md) start with a C caller looking for `answer`. Compare the runtime IR of the same Ava file with and without `--as-library`, then follow a public alias and a private helper through a folder import.
+
+Link the same C caller with two different libraries. Then try [passing narrow arguments](exports/parameters/narrow.ava) and [calling back into C from a loop](exports/observer/loop.ava). The observer shows how often a call ran even when it returned no value.

@@ -7912,8 +7912,10 @@ typedef struct Diagnostic {
 typedef struct {
     char *symbol;
     bool external;
+    bool is_c_export;
     Token name; // Original declaration, before name mangling.
-    size_t begin; // First instruction, including the entry label.
+    size_t begin;      // First instruction, including the entry label.
+    size_t params_end; // First instruction after the incoming parameter moves.
     size_t end;   // First instruction after the body.
     size_t frame_size;
 } MachineFunction;
@@ -7923,7 +7925,7 @@ typedef struct {
     size_t function_count;
     size_t current_function;
     size_t trace_count; // Zero when no fault handler can use the table.
-    size_t startup_end;
+    size_t startup_end; // First body instruction. Zero for a library.
     MachineInstruction *instructions;
     size_t count;
     size_t capacity;
@@ -8009,6 +8011,9 @@ static bool emit2(MachineProgram *program, MachineOpcode opcode,
 //
 // Emit startup once, then each runtime body. Arithmetic uses scratch
 // registers and saves intermediate results in the stack frame.
+
+// Offset zero in this object's text, even when the host supplies startup.
+static const char code_base[] = ".Lcode";
 
 enum { LINUX_X64_WRITE = 1, LINUX_X64_EXIT = 60 };
 
@@ -8227,7 +8232,7 @@ static bool emit_trace(MachineProgram *m) {
         && emit2(m, X64_MOV, rbp, trace_load(X64_RBP, 0))
         && emit2(m, X64_CMP, rbp, imm(0))
         && emit1(m, X64_JE, label(".Lexit"))
-        && emit2(m, X64_LEA, rax, label("_start"))
+        && emit2(m, X64_LEA, rax, label(code_base))
         && emit2(m, X64_SUB, rcx, rax)
 
         // Keep the table base in rsi while rdx advances by one record.
@@ -8415,6 +8420,21 @@ static bool transfer_argument(MachineProgram *machine, MachineOperand destinatio
         && emit2(machine, X64_MOV, destination, scratch);
 }
 
+// A C caller supplies the declared bits. Establish Ava's full-slot invariant
+// before the body can use the parameter, even when it came from the stack.
+static bool receive_argument(MachineProgram *machine, FunctionAbi abi, TypeKind type,
+                             MachineOperand slot, MachineOperand input) {
+    if (abi == ABI_AVA || value_width(type) == 64)
+        return transfer_argument(machine, slot, input);
+
+    MachineOperand rax = reg(X64_RAX, WIDTH_64);
+    // A valid C Boolean has a low byte of 0 or 1.
+    TypeKind extension = type == TYPE_BOOL ? TYPE_U8 : type;
+    return emit2(machine, X64_MOV, rax, input)
+        && normalise_result(machine, extension)
+        && emit2(machine, X64_MOV, slot, rax);
+}
+
 static MachineOperand argument_location(size_t index, OperandKind stack_kind) {
     if (index < REGISTER_ARGUMENTS) return reg(argument_registers[index], WIDTH_64);
 
@@ -8486,6 +8506,7 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
     MachineOperand rax = reg(X64_RAX, WIDTH_64);
     MachineOperand rcx = reg(X64_RCX, WIDTH_64);
 
+    function->params_end = machine->count;
     size_t physical = 0;
     for (size_t i = 0; i < ir->count; i++) {
         IrInstruction instruction = ir->instructions[i];
@@ -8495,7 +8516,9 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
             if (instruction.type == TYPE_UNIT) continue;
             MachineOperand input = argument_location(physical++, OPERAND_INCOMING);
             MachineOperand slot = stack_slot(instruction.result);
-            if (!transfer_argument(machine, slot, input)) return false;
+            if (!receive_argument(machine, ir->abi, instruction.type, slot, input))
+                return false;
+            function->params_end = machine->count;
             continue;
         }
 
@@ -8655,7 +8678,7 @@ static char *function_symbol(const IrProgram *ir, size_t index) {
     const Source *source = &ir->sources->items[name.source_id];
     char prefix[LABEL_CAPACITY] = {0};
     size_t length = 0;
-    if (body_plan(fn) == BODY_LOCAL) {
+    if (body_plan(fn) == BODY_LOCAL && !fn->is_c_export) {
         length = snprintf(prefix, sizeof prefix, "__ava_%zu_", index);
     }
     if (length >= sizeof prefix || name.length > SIZE_MAX - length - 1) {
@@ -8676,7 +8699,7 @@ static char *function_symbol(const IrProgram *ir, size_t index) {
     if (length != 0) {
         for (size_t i = 0; i < ir->function_count; i++) {
             const IrFunction *other = &ir->functions[i];
-            if (body_plan(other) != BODY_EXTERNAL) continue;
+            if (body_plan(other) != BODY_EXTERNAL && !other->is_c_export) continue;
             Token external = other->name;
             const Source *file = &ir->sources->items[external.source_id];
             if (spelling_equals(file, &external, symbol)) {
@@ -8701,13 +8724,16 @@ static bool select_machine(const IrProgram *ir, MachineProgram *machine) {
         const IrFunction *body = &ir->functions[i];
         MachineFunction *fn = &machine->functions[i];
         fn->external = body_plan(body) == BODY_EXTERNAL;
+        fn->is_c_export = body->is_c_export;
         if (!body->count && !fn->external) continue;
         fn->name = body->name;
         fn->symbol = function_symbol(ir, i);
         if (!fn->symbol) return false;
     }
 
-    if (!emit_start(machine, machine->functions[ir->main_index].symbol)) return false;
+    if (ir->main_index != NO_MAIN) {
+        if (!emit_start(machine, machine->functions[ir->main_index].symbol)) return false;
+    }
     machine->startup_end = machine->count;
     for (size_t i = 0; i < ir->function_count; i++) {
         if (!ir->functions[i].count) continue;
@@ -8779,12 +8805,15 @@ static bool valid_instruction(MachineInstruction instruction) {
     MachineOperand first = instruction.first;
     MachineOperand second = instruction.second;
 
-    // Only frame loads and stores encode extended registers so far.
+    // In addition to frame moves, r8 and r9 can supply a C argument to rax.
     if (extended_register(first)) {
         return instruction.opcode == X64_MOV && first.width == WIDTH_64 && valid_slot(second);
     }
     if (extended_register(second)) {
-        return instruction.opcode == X64_MOV && second.width == WIDTH_64 && valid_slot(first);
+        if (instruction.opcode != X64_MOV || second.width != WIDTH_64) return false;
+        if (valid_slot(first)) return true;
+        return first.kind == OPERAND_REGISTER && first.reg == X64_RAX &&
+               first.width == WIDTH_64 && (second.reg == X64_R8 || second.reg == X64_R9);
     }
 
     switch (instruction.opcode) {
@@ -8961,19 +8990,24 @@ static bool verify_syscall(const MachineProgram *program, const MachineFunction 
     return true;
 }
 
+// Both sides of the verifier use the ABI order independently of the selector.
+static const MachineRegister expected_registers[] = {
+    X64_RDI, X64_RSI, X64_RDX, X64_RCX, X64_R8, X64_R9
+};
+
+enum {
+    EXPECTED_REGISTERS = sizeof expected_registers / sizeof expected_registers[0]
+};
+
 // The selector emits a contiguous sequence of argument moves before each call.
 // Derive the destinations from the ABI independently of argument_location.
 static bool verify_call_arguments(const MachineProgram *program, const MachineFunction *fn,
                                   size_t i, const IrInstruction *call) {
-    static const MachineRegister expected[] = {
-        X64_RDI, X64_RSI, X64_RDX, X64_RCX, X64_R8, X64_R9
-    };
-    const size_t registers = sizeof expected / sizeof expected[0];
     const MachineInstruction *code = program->instructions;
     size_t cursor = i;
 
     size_t count = physical_argument_count(call);
-    size_t stack = count > registers ? count - registers : 0;
+    size_t stack = count > EXPECTED_REGISTERS ? count - EXPECTED_REGISTERS : 0;
     size_t available = i - fn->begin;
     if (count > available || stack > available - count) {
         fprintf(stderr, "backend: incomplete arguments in %s at instruction %zu\n", fn->symbol, i);
@@ -8988,12 +9022,12 @@ static bool verify_call_arguments(const MachineProgram *program, const MachineFu
 
         size_t j = --physical;
         MachineRegister dest;
-        if (j < registers) {
-            dest = expected[j];
+        if (j < EXPECTED_REGISTERS) {
+            dest = expected_registers[j];
         } else {
             MachineInstruction store = code[--cursor];
             if (store.opcode != X64_MOV || store.first.kind != OPERAND_OUTGOING ||
-                store.first.offset != (j - registers) * SLOT_BYTES ||
+                store.first.offset != (j - EXPECTED_REGISTERS) * SLOT_BYTES ||
                 store.second.kind != OPERAND_REGISTER || store.second.reg != X64_RAX ||
                 store.second.width != WIDTH_64) {
                 fprintf(stderr, "backend: wrong outgoing argument %zu in %s at instruction %zu\n",
@@ -9073,6 +9107,83 @@ static bool verify_call_result(const MachineProgram *program, const MachineFunct
     return true;
 }
 
+static bool is_register64(MachineOperand operand, MachineRegister id) {
+    return operand.kind == OPERAND_REGISTER && operand.reg == id && operand.width == WIDTH_64;
+}
+
+// Skip the saved rbp and the return address before the stack arguments.
+static size_t incoming_offset(size_t position) {
+    return (2 + position - EXPECTED_REGISTERS) * SLOT_BYTES;
+}
+
+static bool loads_input(MachineInstruction move, size_t position) {
+    if (move.opcode != X64_MOV || !is_register64(move.first, X64_RAX)) return false;
+    if (position < EXPECTED_REGISTERS)
+        return is_register64(move.second, expected_registers[position]);
+
+    return move.second.kind == OPERAND_INCOMING && move.second.offset == incoming_offset(position);
+}
+
+// The IR verifier has checked the parameter prefix and its result numbers.
+static bool verify_parameters(const MachineProgram *program, const MachineFunction *fn,
+                              const IrFunction *body, size_t cursor) {
+    const MachineInstruction *code = program->instructions;
+    size_t end = fn->params_end;
+    if (end < cursor || end > fn->end) {
+        fprintf(stderr, "backend: invalid parameter range in %s\n", fn->symbol);
+        return false;
+    }
+
+    size_t physical = 0;
+    for (size_t i = 0; i < body->parameter_count; i++) {
+        const IrInstruction *param = &body->instructions[i];
+        TypeKind type = param->type;
+        if (type == TYPE_UNIT) continue;
+
+        bool extend = body->abi == ABI_C && type != TYPE_I64 &&
+                      type != TYPE_U64 && type != TYPE_USIZE;
+        MachineRegister source;
+        if (extend || physical >= EXPECTED_REGISTERS) {
+            if (cursor >= end || !loads_input(code[cursor], physical)) {
+                fprintf(stderr, "backend: parameter %zu of %s: expected mov rax, ",
+                        i + 1, fn->symbol);
+                if (physical < EXPECTED_REGISTERS)
+                    fprintf(stderr, "%s\n", register_name(reg(expected_registers[physical], WIDTH_64)));
+                else
+                    fprintf(stderr, "[rbp + %zu]\n", incoming_offset(physical));
+                return false;
+            }
+            cursor++;
+            source = X64_RAX;
+        } else {
+            source = expected_registers[physical];
+        }
+
+        if (extend) {
+            if (cursor >= end || !valid_result_extension(code[cursor], type)) {
+                fprintf(stderr, "backend: parameter %zu of %s: expected extension for %s\n",
+                        i + 1, fn->symbol, type_names[type]);
+                return false;
+            }
+            cursor++;
+        }
+        if (cursor >= end || !moves_slot(code[cursor], source, param->result, false)) {
+            fprintf(stderr, "backend: parameter %zu of %s: expected mov [rbp - %zu], %s\n",
+                    i + 1, fn->symbol, stack_slot(param->result).offset,
+                    register_name(reg(source, WIDTH_64)));
+            return false;
+        }
+        cursor++;
+        physical++;
+    }
+
+    if (cursor != end) {
+        fprintf(stderr, "backend: extra parameter instructions in %s\n", fn->symbol);
+        return false;
+    }
+    return true;
+}
+
 // Match ordinary calls and system calls in the order they appear in this body.
 static bool verify_body(const MachineProgram *program, size_t index,
                         const IrFunction *body) {
@@ -9083,13 +9194,21 @@ static bool verify_body(const MachineProgram *program, size_t index,
     for (size_t i = 0; i < body->parameter_count; i++) {
         if (body->parameters[i].type_kind != TYPE_UNIT) inputs++;
     }
-    size_t incoming = inputs > REGISTER_ARGUMENTS ? inputs - REGISTER_ARGUMENTS : 0;
+    size_t incoming = inputs > EXPECTED_REGISTERS ? inputs - EXPECTED_REGISTERS : 0;
     size_t outgoing = outgoing_slots(body);
     size_t slots = body->value_count + body->local_count + outgoing;
 
     // The entry label, push rbp and mov rbp, rsp precede the reservation.
     if (end - begin < 4) {
         fprintf(stderr, "backend: incomplete prologue in %s\n", function->symbol);
+        return false;
+    }
+    MachineInstruction push = program->instructions[begin + 1];
+    MachineInstruction frame = program->instructions[begin + 2];
+    if (push.opcode != X64_PUSH || !is_register64(push.first, X64_RBP) ||
+        frame.opcode != X64_MOV || !is_register64(frame.first, X64_RBP) ||
+        !is_register64(frame.second, X64_RSP)) {
+        fprintf(stderr, "backend: invalid frame setup in %s\n", function->symbol);
         return false;
     }
     MachineInstruction reserve = program->instructions[begin + 3];
@@ -9102,6 +9221,8 @@ static bool verify_body(const MachineProgram *program, size_t index,
         fprintf(stderr, "backend: invalid stack reservation in %s\n", function->symbol);
         return false;
     }
+
+    if (!verify_parameters(program, function, body, begin + 4)) return false;
 
     size_t pc = 0;
     for (size_t i = begin; i < end; i++) {
@@ -9182,8 +9303,10 @@ static bool verify_machine(const Compilation *compilation,
     }
 
     size_t next = program->startup_end;
-    if (next < 3 || next > program->count || program->function_count != ir->function_count ||
-        ir->main_index >= program->function_count) {
+    bool library = compilation->kind == COMPILE_LIBRARY;
+    if (next > program->count || program->function_count != ir->function_count ||
+        (library && (next != 0 || ir->main_index != NO_MAIN)) ||
+        (!library && (next < 3 || ir->main_index >= program->function_count))) {
         fputs("backend: invalid machine program layout\n", stderr);
         return false;
     }
@@ -9191,7 +9314,8 @@ static bool verify_machine(const Compilation *compilation,
     for (size_t i = 0; i < program->function_count; i++) {
         const MachineFunction *function = &program->functions[i];
         const IrFunction *body = &ir->functions[i];
-        if (function->external != (body_plan(body) == BODY_EXTERNAL)) {
+        if (function->external != (body_plan(body) == BODY_EXTERNAL) ||
+            function->is_c_export != body->is_c_export) {
             fputs("backend: wrong machine function kind\n", stderr);
             return false;
         }
@@ -9203,6 +9327,14 @@ static bool verify_machine(const Compilation *compilation,
                 return false;
             }
             continue;
+        }
+        if (function->is_c_export) {
+            const Source *source = &ir->sources->items[body->name.source_id];
+            if (body->abi != ABI_C || !function->symbol ||
+                !spelling_equals(source, &body->name, function->symbol)) {
+                fputs("backend: invalid C export\n", stderr);
+                return false;
+            }
         }
         if (!body->count && !function->symbol) continue;
         if (!body->count || !function->symbol || function->begin != next ||
@@ -9232,22 +9364,30 @@ static bool verify_machine(const Compilation *compilation,
     }
 
     // Only the startup stub calls main outside the generated bodies.
-    const char *main_symbol = program->functions[ir->main_index].symbol;
-    MachineInstruction clear = program->instructions[1];
-    if (clear.opcode != X64_XOR || clear.first.reg != X64_RBP || clear.second.reg != X64_RBP ||
-        clear.first.width != WIDTH_32 || clear.second.width != WIDTH_32) {
-        fputs("backend: missing frame sentinel\n", stderr);
-        return false;
-    }
-    MachineInstruction start = program->instructions[2];
-    if (!main_symbol || start.opcode != X64_CALL ||
-        !string_equals(start.first.label, main_symbol)) {
-        fputs("backend: startup must call main\n", stderr);
-        return false;
+    if (!library) {
+        MachineInstruction entry = program->instructions[0];
+        if (entry.opcode != MACHINE_LABEL || entry.first.kind != OPERAND_LABEL ||
+            !string_equals(entry.first.label, "_start")) {
+            fputs("backend: missing startup label\n", stderr);
+            return false;
+        }
+        const char *main_symbol = program->functions[ir->main_index].symbol;
+        MachineInstruction clear = program->instructions[1];
+        if (clear.opcode != X64_XOR || clear.first.reg != X64_RBP || clear.second.reg != X64_RBP ||
+            clear.first.width != WIDTH_32 || clear.second.width != WIDTH_32) {
+            fputs("backend: missing frame sentinel\n", stderr);
+            return false;
+        }
+        MachineInstruction start = program->instructions[2];
+        if (!main_symbol || start.opcode != X64_CALL ||
+            !string_equals(start.first.label, main_symbol)) {
+            fputs("backend: startup must call main\n", stderr);
+            return false;
+        }
     }
     for (size_t i = 0; i < program->count; i++) {
         if (i >= program->startup_end && i < next) continue;
-        if (i != 2 && program->instructions[i].opcode == X64_CALL) {
+        if ((library || i != 2) && program->instructions[i].opcode == X64_CALL) {
             fputs("backend: unexpected call outside a function\n", stderr);
             return false;
         }
@@ -9369,11 +9509,15 @@ static bool encode_mov(ByteBuffer *buffer, MachineOperand destination,
 
     uint8_t dst = register_code(destination.reg);
     bool wide = destination.width == WIDTH_64;
-    if (wide && !emit_byte(buffer, REX_W)) return false;
+    if (wide) {
+        uint8_t prefix = REX_W;
+        if (extended_register(source)) prefix |= REX_R_BIT;
+        if (!emit_byte(buffer, prefix)) return false;
+    }
 
     if (source.kind == OPERAND_REGISTER) {
         uint8_t src = register_code(source.reg);
-        uint8_t operands = modrm(REGISTER_MODE, src, dst);
+        uint8_t operands = modrm(REGISTER_MODE, src & 7, dst);
         return emit_byte(buffer, 0x89) && emit_byte(buffer, operands);
     }
 
@@ -9779,7 +9923,7 @@ static bool encode_code(const MachineProgram *program, ByteBuffer *buffer,
 
     for (size_t i = 0; i < program->count; i++) {
         MachineInstruction item = program->instructions[i];
-        if (item.opcode == X64_LEA && string_equals(item.second.label, "_start")) {
+        if (item.opcode == X64_LEA && string_equals(item.second.label, code_base)) {
             if (!patch_rel32(buffer, offsets[i + 1], 0)) return false;
             continue;
         }
@@ -9833,7 +9977,7 @@ static bool collect_messages(const MachineProgram *program, EncodedProgram *resu
 
     for (size_t i = 0; i < program->count; i++) {
         MachineInstruction item = program->instructions[i];
-        if (item.opcode != X64_LEA || string_equals(item.second.label, "_start")) continue;
+        if (item.opcode != X64_LEA || string_equals(item.second.label, code_base)) continue;
         // The walker follows all fault stubs, so every message is in place.
         if (string_equals(item.second.label, ".Ltable")) {
             result->references[result->reference_count++] = (DataReference){
@@ -10127,8 +10271,8 @@ static bool print_trace_table(const MachineProgram *program) {
     puts(".Ltable:");
     for (size_t i = program->startup_end; i < program->count; i++) {
         if (program->instructions[i].opcode != X64_CALL) continue;
-        printf("    .long .Lresume%zu - _start, .Lnote%zu - .Ltable, .Lend%zu - .Lnote%zu\n",
-               i, i, i, i);
+        printf("    .long .Lresume%zu - %s, .Lnote%zu - .Ltable, .Lend%zu - .Lnote%zu\n",
+               i, code_base, i, i, i);
     }
     for (size_t i = program->startup_end; i < program->count; i++) {
         MachineInstruction item = program->instructions[i];
@@ -10147,8 +10291,13 @@ static bool print_machine(const MachineProgram *program, MachineView view) {
     if (view == MACHINE_ASSEMBLY) {
         puts(".intel_syntax noprefix");
         puts(".text");
-        puts(".global _start");
+        if (program->startup_end) puts(".global _start");
+        for (size_t i = 0; i < program->function_count; i++) {
+            const MachineFunction *fn = &program->functions[i];
+            if (fn->is_c_export) printf(".global %s\n", fn->symbol);
+        }
     }
+    printf("%s:\n", code_base);
 
     for (size_t i = 0; i < program->count; i++) {
         MachineInstruction instruction = program->instructions[i];
@@ -10157,12 +10306,21 @@ static bool print_machine(const MachineProgram *program, MachineView view) {
             if (i != 0) putchar('\n');
             print_operand(instruction.first);
             puts(":");
+            if (view == MACHINE_ASSEMBLY && instruction.first.kind == OPERAND_LABEL) {
+                for (size_t j = 0; j < program->function_count; j++) {
+                    const MachineFunction *fn = &program->functions[j];
+                    if (fn->is_c_export && fn->begin == i) printf(".Lbody%zu:\n", j);
+                }
+            }
             continue;
         }
 
         // In Intel syntax "call rax" would call a register, not the symbol rax.
         if (view == MACHINE_ASSEMBLY && is_external_call(program, i)) {
             printf("    call %s@PLT\n", instruction.first.label);
+        } else if (view == MACHINE_ASSEMBLY && opcode == X64_CALL &&
+                   i >= program->startup_end && program->functions[instruction.function_index].is_c_export) {
+            printf("    call .Lbody%zu\n", instruction.function_index);
         } else {
             print_instruction(instruction, view);
         }
@@ -10189,7 +10347,7 @@ static void print_listing(const MachineProgram *program,
                           const EncodedProgram *result,
                           const ByteBuffer *image) {
     enum { BYTE_COLUMNS = 10 };
-    printf("code (%zu bytes)\n", result->code.count);
+    printf("code (%zu bytes)\n%s:\n", result->code.count, code_base);
 
     for (size_t i = 0; i < program->count; i++) {
         MachineInstruction item = program->instructions[i];
@@ -10367,7 +10525,7 @@ typedef struct {
     ByteBuffer symbols;
     ByteBuffer relocations;
     uint32_t rodata_symbol;
-    uint32_t *external_symbols; // Function index to ELF symbol index. Zero means unassigned.
+    uint32_t *function_symbols; // Function index to ELF symbol index. Zero means unassigned.
 } ElfTables;
 
 static void free_elf_tables(ElfTables *tables) {
@@ -10375,7 +10533,7 @@ static void free_elf_tables(ElfTables *tables) {
     free(tables->symbol_names.bytes);
     free(tables->symbols.bytes);
     free(tables->relocations.bytes);
-    free(tables->external_symbols);
+    free(tables->function_symbols);
 }
 
 static bool append_name(ByteBuffer *strings, const char *name, uint32_t *offset) {
@@ -10434,19 +10592,13 @@ static uint32_t symbol_count(const ElfTables *tables) {
 
 // Assign one symbol per external link name, in order of first emitted use.
 static bool build_external_symbols(const MachineProgram *program, ElfTables *tables) {
-    uint32_t *indices = calloc(program->function_count, sizeof *indices);
-    if (!indices) {
-        perror("calloc");
-        return false;
-    }
-    tables->external_symbols = indices;
-
+    uint32_t *indices = tables->function_symbols;
     for (size_t i = program->startup_end; i < program->count; i++) {
         if (!is_external_call(program, i)) continue;
         size_t id = program->instructions[i].function_index;
         if (indices[id]) continue;
 
-        // Another module may have declared the same C function.
+        // Reuse a matching export or a previous import of the same C name.
         const char *name = program->functions[id].symbol;
         for (size_t j = 0; j < program->function_count; j++) {
             if (indices[j] && string_equals(name, program->functions[j].symbol)) {
@@ -10468,12 +10620,38 @@ static bool build_external_symbols(const MachineProgram *program, ElfTables *tab
     return true;
 }
 
+static bool write_functions(const MachineProgram *program, const EncodedProgram *encoded,
+                            ElfTables *tables, bool exports) {
+    ByteBuffer *names = &tables->symbol_names;
+    ByteBuffer *symbols = &tables->symbols;
+    for (size_t i = 0; i < program->function_count; i++) {
+        const MachineFunction *function = &program->functions[i];
+        if (!function->symbol || function->external || function->is_c_export != exports)
+            continue;
+        size_t begin = encoded->offsets[function->begin];
+        size_t end = encoded->offsets[function->end];
+        ElfSymbol symbol = {
+            .info = symbol_info(exports ? STB_GLOBAL : STB_LOCAL, STT_FUNC),
+            .section = SECTION_TEXT,
+            .value = begin,
+            .size = end - begin,
+        };
+        if (!append_name(names, function->symbol, &symbol.name)) return false;
+        if (exports) tables->function_symbols[i] = symbol_count(tables);
+        if (!write_symbol(symbols, &symbol)) return false;
+    }
+    return true;
+}
+
 // Write local symbols before globals. Assign indices before building relocations.
 static bool build_symbols(const MachineProgram *program,
                           const EncodedProgram *encoded,
                           ElfTables *tables) {
-    size_t start_offset;
-    if (!find_label(program, encoded->offsets, label("_start"), &start_offset)) return false;
+    tables->function_symbols = calloc(program->function_count, sizeof *tables->function_symbols);
+    if (!tables->function_symbols) {
+        perror("calloc");
+        return false;
+    }
 
     ByteBuffer *names = &tables->symbol_names;
     ByteBuffer *symbols = &tables->symbols;
@@ -10490,32 +10668,22 @@ static bool build_symbols(const MachineProgram *program,
         if (!write_symbol(symbols, &data)) return false;
     }
 
-    for (size_t i = 0; i < program->function_count; i++) {
-        const MachineFunction *function = &program->functions[i];
-        if (!function->symbol || function->external) continue;
-        size_t begin = encoded->offsets[function->begin];
-        size_t end = encoded->offsets[function->end];
-        ElfSymbol symbol = {
-            .info = symbol_info(STB_LOCAL, STT_FUNC),
-            .section = SECTION_TEXT,
-            .value = begin,
-            .size = end - begin,
-        };
-        if (!append_name(names, function->symbol, &symbol.name)) return false;
-        if (!write_symbol(symbols, &symbol)) return false;
-    }
+    if (!write_functions(program, encoded, tables, false)) return false;
 
     // The symbol table's sh_info is the index of the first non-local symbol.
     tables->sections[SECTION_SYMTAB].info = symbol_count(tables);
 
-    ElfSymbol start_symbol = {
-        .info = symbol_info(STB_GLOBAL, STT_FUNC),
-        .section = SECTION_TEXT,
-        .value = start_offset,
-        .size = encoded->offsets[program->startup_end] - start_offset,
-    };
-    if (!append_name(names, "_start", &start_symbol.name)) return false;
-    if (!write_symbol(symbols, &start_symbol)) return false;
+    if (program->startup_end) {
+        ElfSymbol start_symbol = {
+            .info = symbol_info(STB_GLOBAL, STT_FUNC),
+            .section = SECTION_TEXT,
+            .value = 0,
+            .size = encoded->offsets[program->startup_end],
+        };
+        if (!append_name(names, "_start", &start_symbol.name)) return false;
+        if (!write_symbol(symbols, &start_symbol)) return false;
+    }
+    if (!write_functions(program, encoded, tables, true)) return false;
     return build_external_symbols(program, tables);
 }
 
@@ -10560,7 +10728,7 @@ static bool build_relocations(const MachineProgram *program,
         if (!is_external_call(program, i)) continue;
 
         size_t id = program->instructions[i].function_index;
-        uint32_t index = tables->external_symbols[id];
+        uint32_t index = tables->function_symbols[id];
         if (index == 0) {
             fputs("ELF: missing external call symbol\n", stderr);
             return false;
@@ -12367,14 +12535,8 @@ static bool process_ir(const Compilation *compilation, const IrProgram *ir,
         return true;
     }
 
-    // Native startup still assumes that the object supplies an entry.
-    if (ir->main_index == NO_MAIN) {
-        fputs("ava: native library output is not available yet\n", stderr);
-        return false;
-    }
-    const IrFunction *entry = &ir->functions[ir->main_index];
-    const Source *source = &sources->items[entry->name.source_id];
     if (action == RUN_PROGRAM) {
+        const IrFunction *entry = &ir->functions[ir->main_index];
         Value result;
         if (!execute_program(sources, entry, &result)) return false;
         print_value(result);
@@ -12383,7 +12545,8 @@ static bool process_ir(const Compilation *compilation, const IrProgram *ir,
     }
 
     if (needs_machine(action)) {
-        MachineProgram machine = {.sources = sources, .root_path = source->path};
+        const Module *root = &compilation->modules.items[0];
+        MachineProgram machine = {.sources = sources, .root_path = sources->items[root->source_id].path};
         bool ok = select_machine(ir, &machine) && verify_machine(compilation, &machine, ir);
         if (ok && needs_bytes(action)) {
             ok = output_bytes(&machine, action, compilation->objects, output_path);

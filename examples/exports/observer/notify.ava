@@ -1,0 +1,8 @@
+unsafe extern "c" fn record(value: i32) -> void
+
+export "c" fn notify() -> void {
+    // The C host supplies record and accepts any i32.
+    unsafe {
+        record(42)
+    }
+}

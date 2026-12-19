@@ -1,0 +1,10 @@
+unsafe extern "c" fn record(value: i32) -> void
+
+export "c" fn calculate(x: i32) -> i32 {
+    // Keep this value across the C call. It occupies [rbp - 24].
+    let doubled = x * 2
+    unsafe {
+        record(x)
+    }
+    doubled + 4
+}

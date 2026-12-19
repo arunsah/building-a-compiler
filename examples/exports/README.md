@@ -1,22 +1,24 @@
 # Calling Ava from C · Lesson 21
 
-Run these commands from the repository root. At the end of Section 4 we can check a library and inspect its runtime IR. Native library output comes next.
+Run these commands from the repository root. Use fresh output names because Ava refuses to overwrite an existing object. Run the linking and execution examples on Linux x86-64 with a C compiler.
 
 ## Who supplies the definition?
 
-[caller.c](caller.c) supplies the C entry function and expects another object to supply `answer`. Compile just the caller for Linux x86-64.
+[caller.c](caller.c) supplies the C entry function and expects another object to supply `answer`. On Linux x86-64, compile just the caller.
 
 ```sh
 cc -std=c17 -Wall -Wextra ava.c -o ava
 dir=examples/exports
-clang --target=x86_64-linux-gnu -ffreestanding -c "$dir/caller.c" -o caller.o
-llvm-nm caller.o
+cc -c "$dir/caller.c" -o caller.o
+nm caller.o
 ```
 
 ```text
                  U answer
 0000000000000000 T main
 ```
+
+On macOS, use `clang --target=x86_64-linux-gnu -ffreestanding -c "$dir/caller.c" -o caller.o` and `llvm-nm caller.o` to inspect the same target.
 
 [provider.ava](provider.ava) contains the matching definition. It has no Ava entry point, so we tell the compiler to check it as a library.
 
@@ -63,3 +65,92 @@ In [notify.ava](notify.ava), compare `show eval-ir` with `show ir` in library mo
 Follow `pub sum -> function 1` in the first name table. The IR calls that function `f1.add`. The alias changes its Ava spelling. The C name comes from [add.ava](math/add.ava).
 
 The wildcard reaches that same definition again through [api.ava](math/api.ava). Count the bodies of `add` and check whether the compiler visited [extra/square.ava](math/extra/square.ava).
+
+## Link the same caller twice · Section 5
+
+Keep the Linux x86-64 `caller.o` from the first example. Each library supplies `answer`. The C runtime supplies startup code.
+
+```sh
+./ava emit obj "$dir/provider.ava" provider.o --as-library --no-prelude
+./ava emit obj "$dir/alias.ava" alias.o --as-library --no-prelude
+nm provider.o alias.o
+cc caller.o provider.o -o direct
+./direct
+echo $?
+cc caller.o alias.o -o indirect
+./indirect
+echo $?
+```
+
+Both exit statuses are `42`. In `alias.o`, look for uppercase `T` beside `answer` and `add`, and lowercase `t` beside the local helper whose name ends in `twice`.
+
+## Where do the arguments arrive? · Sections 6–7
+
+[The C caller](parameters/caller.c) passes a signed byte, a Boolean and a seventh argument on the stack to [three exports](parameters/narrow.ava). [Subtraction](parameters/difference.ava) makes a register swap visible.
+
+```sh
+p="$dir/parameters"
+./ava emit obj "$p/narrow.ava" narrow.o --as-library --no-prelude
+cc "$p/caller.c" narrow.o -o narrow
+./narrow
+./ava emit obj "$p/difference.ava" difference.o --as-library --no-prelude
+cc "$p/difference.c" difference.o -o difference
+./difference
+```
+
+```text
+widen(-3) = -3
+flag(false) = 7
+seventh = 38
+7
+```
+
+Compare [eight C parameters](parameters/probe.ava) with [nine Ava parameters](parameters/pick.ava). The two unit parameters in `pick` take no space. Its seventh physical argument, `g`, arrives at `[rbp + 16]` and goes into `[rbp - 56]`.
+
+```sh
+./ava show asm "$p/probe.ava" --as-library --no-prelude
+./ava show asm "$p/pick.ava" --no-prelude
+./ava run "$p/pick.ava" --no-prelude
+```
+
+The last command prints `42`.
+
+## Observe a void call · Section 8
+
+[The host](observer/caller.c) calls `notify` and prints the call count and last value maintained by [the C observer](observer/observer.c). Link these same C objects first with [one call](observer/notify.ava), then with [a loop](observer/loop.ava).
+
+```sh
+obs="$dir/observer"
+cc -c "$obs/caller.c" -o host.o
+cc -c "$obs/observer.c" -o observer.o
+./ava emit obj "$obs/notify.ava" notify.o --as-library --no-prelude
+./ava emit obj "$obs/loop.ava" loop.o --as-library --no-prelude
+cc host.o notify.o observer.o -o once
+./once
+cc host.o loop.o observer.o -o repeated
+./repeated
+```
+
+```text
+calls = 1, last value = 42
+calls = 3, last value = 42
+```
+
+Find the single `call.c.void` instruction and the single relocation for `record`. The loop reaches that instruction three times. Try linking without `observer.o` to see which name the linker still needs.
+
+```sh
+./ava show ir "$obs/loop.ava" --as-library --no-prelude
+readelf -rW loop.o
+```
+
+Finally, [calculate](observer/preserve.ava) keeps `19 * 2` across the call to `record`. Use [its own host](observer/preserve.c) with the same observer.
+
+```sh
+./ava emit obj "$obs/preserve.ava" preserve.o --as-library --no-prelude
+cc "$obs/preserve.c" preserve.o observer.o -o preserved
+./preserved
+```
+
+```text
+calls = 1, last value = 19, result = 42
+```

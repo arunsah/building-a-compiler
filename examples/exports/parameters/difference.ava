@@ -1,0 +1,4 @@
+// Swapping the first two incoming registers changes 7 into -7.
+export "c" fn difference(a: i32, b: i32) -> i32 {
+    a - b
+}

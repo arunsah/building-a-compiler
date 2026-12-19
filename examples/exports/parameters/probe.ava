@@ -1,0 +1,8 @@
+// Inspect the eight parameter transfers with show asm.
+// The two full-width arguments move directly from r8 and r9.
+export "c" fn probe(
+    a: i8, b: u16, c: bool, d: i32,
+    e: i64, f: u64, g: u8, h: i16
+) -> i32 {
+    a as i32
+}
