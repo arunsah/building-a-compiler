@@ -1,0 +1,17 @@
+fn validate(n: i32) -> void {
+    100 / n;
+}
+
+fn main() -> i32 {
+    var n = 2
+    var checked = validate(n)
+
+    // Only n needs storage. Reassigning checked still increments n.
+    checked = validate({
+        n += 1
+        n
+    })
+
+    let same = checked == validate(n)
+    if same { n + 39 } else { 0 }
+}

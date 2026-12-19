@@ -1,0 +1,8 @@
+fn answer(checked: void, value: i32) -> i32 {
+    value
+}
+
+fn main() -> i32 {
+    // Returning from main stops argument evaluation before the division.
+    answer({ return 7 }, 100 / 0)
+}

@@ -1,0 +1,13 @@
+fn validate(n: i32) -> void {
+    100 / n;
+}
+
+fn choose(stop: bool) -> i32 {
+    // Both branches jump to the same block without passing it a value.
+    let done = if stop { validate(5) } else { validate(2) }
+    42
+}
+
+fn main() -> i32 {
+    choose(false)
+}

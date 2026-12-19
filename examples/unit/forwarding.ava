@@ -1,0 +1,17 @@
+fn validate(n: i32) -> void {
+    100 / n;
+}
+
+fn leaf(x: i32) -> i32 with (audit: void) {
+    x
+}
+
+fn middle(x: i32) -> i32 with (var audit: void) {
+    audit = validate(5)
+    // The compiler forwards audit to leaf without loading a local slot.
+    leaf(x)
+}
+
+fn main() -> i32 {
+    middle(42) with (audit = validate(2))
+}

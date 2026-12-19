@@ -1,0 +1,9 @@
+fn validate(n: i32) -> void {
+    100 / n;
+}
+
+fn main() -> i32 {
+    // The call appears in the IR, but the false left operand skips it.
+    let same = false and (validate(0) == ())
+    if same { 0 } else { 42 }
+}

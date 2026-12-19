@@ -1,0 +1,9 @@
+// One parameter instruction, one return and no numbered values.
+fn relay(checked: void) -> void {
+    checked
+}
+
+fn main() -> i32 {
+    relay(())
+    42
+}

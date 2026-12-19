@@ -5359,10 +5359,26 @@ typedef enum {
     IR_RETURN
 } IrOpcode;
 
+// calloc leaves each argument missing until we explicitly supply it.
+typedef enum {
+    IR_ARGUMENT_MISSING = 0,
+    IR_ARGUMENT_VALUE,
+    IR_ARGUMENT_UNIT
+} IrArgumentKind;
+
+typedef struct {
+    IrArgumentKind kind;
+    size_t index; // Only IR_ARGUMENT_VALUE names a numbered value.
+} IrArgument;
+
+static IrArgument value_argument(size_t index) {
+    return (IrArgument){.kind = IR_ARGUMENT_VALUE, .index = index};
+}
+
 typedef struct {
     IrOpcode opcode;
     size_t function_index;
-    size_t *arguments; // Owned by a call or request. The request number is in operand.
+    IrArgument *arguments; // Owned by a call or request. The request number is in operand.
     size_t argument_count;
     size_t parameter_index;
     size_t constant_index;
@@ -5377,6 +5393,9 @@ typedef struct {
     size_t otherwise;
     Token token;
 } IrInstruction;
+
+// Zero is a real value number. Use this only for an absent IR field.
+static const size_t IR_NO_VALUE = SIZE_MAX;
 
 typedef struct {
     const struct IrProgram *owner;
@@ -5538,7 +5557,12 @@ static void print_ir_arguments(const IrInstruction *instruction) {
     putchar('(');
     for (size_t j = 0; j < instruction->argument_count; j++) {
         if (j != 0) fputs(", ", stdout);
-        printf("%%%zu", instruction->arguments[j]);
+        IrArgument argument = instruction->arguments[j];
+        switch (argument.kind) {
+        case IR_ARGUMENT_VALUE:   printf("%%%zu", argument.index); break;
+        case IR_ARGUMENT_UNIT:    fputs("()", stdout); break;
+        case IR_ARGUMENT_MISSING: fputs("<missing>", stdout); break;
+        }
     }
     puts(")");
 }
@@ -5619,7 +5643,9 @@ static void print_ir(const Sources *sources, size_t index,
         case IR_MODULE_CONST: {
             size_t id = instruction.constant_index;
             const IrCalculation *entry = &program->owner->module_constants[id];
-            printf("    %%%zu = module_const.%s ", instruction.result, type);
+            fputs("    ", stdout);
+            if (instruction.type != TYPE_UNIT) printf("%%%zu = ", instruction.result);
+            printf("module_const.%s ", type);
             print_constant_name(sources, id, entry->calculation.name);
             putchar('\n');
             break;
@@ -5636,7 +5662,9 @@ static void print_ir(const Sources *sources, size_t index,
             if (instruction.opcode == IR_CALL) {
                 op = callee->abi == ABI_C ? "call.c" : "call";
             }
-            printf("    %%%zu = %s.%s @", instruction.result, op, type);
+            fputs("    ", stdout);
+            if (instruction.type != TYPE_UNIT) printf("%%%zu = ", instruction.result);
+            printf("%s.%s @", op, type);
             print_ir_name(sources, instruction.function_index, callee->name);
             if (instruction.opcode == IR_DEFAULT) {
                 printf(", %zu\n", instruction.parameter_index);
@@ -5646,7 +5674,9 @@ static void print_ir(const Sources *sources, size_t index,
             break;
         }
         case IR_PARAM:
-            printf("    %%%zu = param.%s %zu\n", instruction.result, type, instruction.parameter_index);
+            fputs("    ", stdout);
+            if (instruction.type != TYPE_UNIT) printf("%%%zu = ", instruction.result);
+            printf("param.%s %zu\n", type, instruction.parameter_index);
             break;
         case IR_CONST:
             printf("    %%%zu = const.%s ", instruction.result, type);
@@ -5689,7 +5719,8 @@ static void print_ir(const Sources *sources, size_t index,
                    names[instruction.opcode], type, instruction.left, instruction.right);
             break;
         case IR_RETURN:
-            printf("    return.%s %%%zu\n", type, instruction.operand);
+            if (instruction.type == TYPE_UNIT) puts("    return.void");
+            else printf("    return.%s %%%zu\n", type, instruction.operand);
             break;
         }
     }
@@ -5736,6 +5767,31 @@ static bool add_edge(const IrFunction *program, ControlFlow *flow, size_t pc,
     return true;
 }
 
+// A unit instruction can perform work without defining a numbered value.
+static bool verify_unit_form(const IrInstruction *instruction, size_t pc) {
+    switch (instruction->opcode) {
+    case IR_PARAM:
+    case IR_CALL:
+    case IR_MODULE_CONST:
+    case IR_DEFAULT:
+    case IR_UNAVAILABLE:
+        if (instruction->result != IR_NO_VALUE) {
+            fprintf(stderr, "IR error at instruction %zu: unit cannot define a numbered value\n", pc);
+            return false;
+        }
+        return true;
+    case IR_RETURN:
+        if (instruction->operand != IR_NO_VALUE) {
+            fprintf(stderr, "IR error at instruction %zu: return.void takes no operand\n", pc);
+            return false;
+        }
+        return true;
+    default:
+        fprintf(stderr, "IR error at instruction %zu: invalid unit instruction\n", pc);
+        return false;
+    }
+}
+
 static bool build_flow(const IrFunction *program, ControlFlow *flow) {
     if (program->count < program->parameter_count) {
         fputs("IR error: missing parameter instructions\n", stderr);
@@ -5769,8 +5825,19 @@ static bool build_flow(const IrFunction *program, ControlFlow *flow) {
         terminated = op == IR_BRANCH || op == IR_JUMP || op == IR_RETURN;
         if (terminated) flow->blocks[block].end = pc;
 
-        if (op == IR_BRANCH || ((op == IR_BLOCK || op == IR_JUMP) &&
-                               instruction.type == TYPE_UNKNOWN)) continue;
+        if (instruction.type == TYPE_UNIT) {
+            if (!verify_unit_form(&instruction, pc)) return false;
+            continue;
+        }
+        if (op == IR_BRANCH) continue;
+        if ((op == IR_BLOCK || op == IR_JUMP) && instruction.type == TYPE_UNKNOWN) {
+            size_t field = op == IR_BLOCK ? instruction.result : instruction.operand;
+            if (field != IR_NO_VALUE) {
+                fprintf(stderr, "IR error at instruction %zu: unexpected block argument\n", pc);
+                return false;
+            }
+            continue;
+        }
         if (instruction.type < TYPE_BOOL || instruction.type > TYPE_USIZE) {
             fprintf(stderr, "IR error at instruction %zu: invalid type\n", pc);
             return false;
@@ -5951,7 +6018,17 @@ static bool verify_call_site(const IrFunction *caller, const ControlFlow *flow,
     }
     for (size_t i = 0; i < op->argument_count; i++) {
         TypeKind expected = callee->parameters[i].type_kind;
-        if (!verify_operand(flow, pc, op->arguments[i], expected)) return false;
+        IrArgument argument = op->arguments[i];
+        if (argument.kind == IR_ARGUMENT_MISSING) {
+            fprintf(stderr, "IR error at instruction %zu: missing argument %zu\n", pc, i + 1);
+            return false;
+        }
+        if (expected == TYPE_UNIT && argument.kind == IR_ARGUMENT_UNIT) continue;
+        if (expected == TYPE_UNIT || argument.kind != IR_ARGUMENT_VALUE) {
+            fprintf(stderr, "IR error at instruction %zu: wrong kind for argument %zu\n", pc, i + 1);
+            return false;
+        }
+        if (!verify_operand(flow, pc, argument.index, expected)) return false;
     }
     return true;
 }
@@ -5979,7 +6056,11 @@ static bool verify_linux_syscall(const IrFunction *body, const ControlFlow *flow
     }
     if (!verify_operand(flow, pc, op->operand, TYPE_USIZE)) return false;
     for (size_t i = 0; i < op->argument_count; i++) {
-        size_t word = op->arguments[i];
+        if (op->arguments[i].kind != IR_ARGUMENT_VALUE) {
+            fprintf(stderr, "IR error at instruction %zu: expected a system call word\n", pc);
+            return false;
+        }
+        size_t word = op->arguments[i].index;
         if (!value_available(flow, pc, word)) return false;
         TypeKind kind = flow->definitions[word].type;
         if (kind != TYPE_I64 && kind != TYPE_USIZE) {
@@ -6126,7 +6207,9 @@ static bool verify_instructions(const IrFunction *program, const ControlFlow *fl
                 fputs("IR error: incorrect return type\n", stderr);
                 return false;
             }
-            if (!verify_operand(flow, pc, instruction.operand, type)) return false;
+            if (type != TYPE_UNIT && !verify_operand(flow, pc, instruction.operand, type)) {
+                return false;
+            }
             continue;
         default:
             fprintf(stderr, "IR error at instruction %zu: unknown opcode\n", pc);
@@ -6342,7 +6425,7 @@ static bool push_frame(Interpreter *vm, const IrFunction *function,
         // Obtain the caller after realloc, while it is still the top frame.
         const Frame *caller = current_frame(vm);
         for (size_t i = 0; i < function->parameter_count; i++) {
-            size_t operand = call->arguments[i];
+            size_t operand = call->arguments[i].index;
             frame.values[i] = caller->values[operand];
         }
         // We just performed the verified param prefix. Run the stores next.
@@ -6696,6 +6779,14 @@ typedef struct {
     bool terminated; // No path falls through the expression being lowered.
 } Lowering;
 
+// Private to lowering. SIZE_MAX already means an unavailable binding.
+static const size_t LOWERED_UNIT = SIZE_MAX - 1;
+
+static IrArgument lowered_argument(size_t result) {
+    if (result == LOWERED_UNIT) return (IrArgument){.kind = IR_ARGUMENT_UNIT};
+    return value_argument(result);
+}
+
 static IrOpcode binary_opcode(TokenKind kind) {
     switch (kind) {
     case TOKEN_PLUS: case TOKEN_PLUS_ASSIGN:               return IR_ADD;
@@ -6719,6 +6810,14 @@ static IrOpcode binary_opcode(TokenKind kind) {
 }
 
 static bool emit_result(IrFunction *program, IrInstruction instruction, size_t *result) {
+    // Unit calls and requests still run, but define no numbered result.
+    if (instruction.type == TYPE_UNIT) {
+        instruction.result = IR_NO_VALUE;
+        if (!emit_ir(program, instruction)) return false;
+        *result = LOWERED_UNIT;
+        return true;
+    }
+
     instruction.result = program->value_count;
     if (!emit_ir(program, instruction)) {
         return false;
@@ -6735,13 +6834,19 @@ static bool lower_expression(Lowering *lowering, size_t index, size_t *result);
 static bool start_block(Lowering *lowering, TypeKind type, size_t *result) {
     lowering->terminated = false;
     IrInstruction label = {.opcode = IR_BLOCK, .type = type};
-    if (type == TYPE_UNKNOWN) return emit_ir(lowering->program, label);
+    if (type == TYPE_UNKNOWN) {
+        label.result = IR_NO_VALUE;
+        if (!emit_ir(lowering->program, label)) return false;
+        if (result) *result = LOWERED_UNIT;
+        return true;
+    }
     return emit_result(lowering->program, label, result);
 }
 
 static bool jump_to_join(Lowering *lowering, TypeKind type, size_t value, size_t *jump) {
     *jump = lowering->program->count;
-    IrInstruction instruction = {.opcode = IR_JUMP, .type = type, .operand = value};
+    IrInstruction instruction = {.opcode = IR_JUMP, .type = type};
+    instruction.operand = type == TYPE_UNKNOWN ? IR_NO_VALUE : value;
     return emit_ir(lowering->program, instruction);
 }
 
@@ -6832,6 +6937,10 @@ static bool lower_binding_read(Lowering *lowering, size_t index, Token at, size_
     size_t location = lowering->locations[index];
     if (location == SIZE_MAX && lowering->constants &&
         lowering->constants[index].type != TYPE_UNKNOWN) {
+        if (binding->type == TYPE_UNIT) {
+            *result = LOWERED_UNIT;
+            return true;
+        }
         instruction.opcode = IR_CONST;
         instruction.literal = lowering->constants[index].bits;
         return emit_result(lowering->program, instruction, result);
@@ -6841,7 +6950,8 @@ static bool lower_binding_read(Lowering *lowering, size_t index, Token at, size_
         instruction.opcode = IR_UNAVAILABLE;
         return emit_result(lowering->program, instruction, result);
     }
-    if (!binding->is_mutable) {
+    // An available unit binding has no slot, even if it is mutable.
+    if (!binding->is_mutable || location == LOWERED_UNIT) {
         *result = location;
         return true;
     }
@@ -6893,7 +7003,7 @@ static bool lower_linux_syscall(Lowering *lowering, const Expression *node, size
                 return false;
             }
         }
-        request.arguments[i] = value;
+        request.arguments[i] = value_argument(value);
     }
 
     // Successful emission transfers ownership to the caller's IR.
@@ -6939,7 +7049,7 @@ static bool lower_call(Lowering *lowering, const Expression *node, size_t *resul
             free(call.arguments);
             return ok;
         }
-        call.arguments[argument->parameter_index] = value;
+        call.arguments[argument->parameter_index] = lowered_argument(value);
     }
 
     // The checker recorded pairs in parameter order. Read after all written arguments.
@@ -6947,11 +7057,12 @@ static bool lower_call(Lowering *lowering, const Expression *node, size_t *resul
         ForwardedArgument pair = node->forwarded[i];
         // An implicit read has no written identifier at the call site.
         Token provider = lowering->function->bindings.items[pair.binding_index].name;
-        if (!lower_binding_read(lowering, pair.binding_index, provider,
-                                &call.arguments[pair.parameter_index])) {
+        size_t value;
+        if (!lower_binding_read(lowering, pair.binding_index, provider, &value)) {
             free(call.arguments);
             return false;
         }
+        call.arguments[pair.parameter_index] = lowered_argument(value);
     }
 
     size_t next_forward = 0;
@@ -6969,10 +7080,12 @@ static bool lower_call(Lowering *lowering, const Expression *node, size_t *resul
             .type = callee->parameters[i].type_kind,
             .token = node->token
         };
-        if (!emit_result(caller, request, &call.arguments[i])) {
+        size_t value;
+        if (!emit_result(caller, request, &value)) {
             free(call.arguments);
             return false;
         }
+        call.arguments[i] = lowered_argument(value);
     }
 
     // Successful emission transfers the operand array to the caller's IR.
@@ -6986,6 +7099,11 @@ static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
     const Expressions *expressions = &lowering->function->expressions;
     const Expression *node = &expressions->nodes[index];
     IrInstruction instruction = {.type = node->type, .token = node->token};
+
+    if (node->kind == EXPR_UNIT) {
+        *result = LOWERED_UNIT;
+        return true;
+    }
 
     // Both a bare name and a qualified member can refer to this declaration.
     if (node->is_module_constant) {
@@ -7060,14 +7178,22 @@ static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
         if (is_comparison(instruction.opcode)) {
             instruction.type = expressions->nodes[node->left].type;
         }
-        if (!lower_expression(lowering, node->left, &instruction.left)) {
-            return false;
-        }
+        size_t left, right;
+        if (!lower_expression(lowering, node->left, &left)) return false;
         if (lowering->terminated) return true;
-        if (!lower_expression(lowering, node->right, &instruction.right)) {
-            return false;
-        }
+        if (!lower_expression(lowering, node->right, &right)) return false;
         if (lowering->terminated) return true;
+
+        // Only == and != accept unit. Both operands have now finished.
+        if (instruction.type == TYPE_UNIT) {
+            IrInstruction known = {
+                .opcode = IR_CONST, .type = TYPE_BOOL,
+                .literal = instruction.opcode == IR_EQ, .token = node->token
+            };
+            return emit_result(lowering->program, known, result);
+        }
+        instruction.left = left;
+        instruction.right = right;
     } else {
         fprintf(stderr, "%s:%zu:%zu: expression not supported by IR generation yet\n",
                 source->path, node->token.line, node->token.column);
@@ -7115,6 +7241,11 @@ static bool lower_declaration(Lowering *lowering, const Statement *statement) {
         size_t unused;
         return emit_result(program, unavailable, &unused);
     }
+    // The initialiser has run and the binding is available here.
+    if (declaration->type == TYPE_UNIT) {
+        lowering->locations[binding] = LOWERED_UNIT;
+        return true;
+    }
     size_t slot = program->local_count;
     program->local_count++;
     program->local_types[slot] = declaration->type;
@@ -7142,6 +7273,9 @@ static bool lower_assignment(Lowering *lowering, const Statement *statement) {
         return emit_result(lowering->program, unavailable, &unused);
     }
 
+    // The right side still runs. Only the store disappears.
+    if (slot == LOWERED_UNIT) return true;
+
     if (op.kind != TOKEN_ASSIGN) {
         // Read the old value before evaluating the right operand.
         IrInstruction operation = {
@@ -7166,9 +7300,9 @@ static bool lower_assignment(Lowering *lowering, const Statement *statement) {
 static bool emit_return(Lowering *lowering, size_t value) {
     IrInstruction ret = {
         .opcode = IR_RETURN,
-        .type = lowering->program->result_kind,
-        .operand = value
+        .type = lowering->program->result_kind
     };
+    ret.operand = value == LOWERED_UNIT ? IR_NO_VALUE : value;
     if (!emit_ir(lowering->program, ret)) {
         return false;
     }
@@ -7189,7 +7323,7 @@ static bool probe_exit(Lowering *lowering, Token keyword) {
 }
 
 static bool emit_jump(IrFunction *program, size_t target) {
-    IrInstruction jump = {.opcode = IR_JUMP, .target = target};
+    IrInstruction jump = {.opcode = IR_JUMP, .target = target, .operand = IR_NO_VALUE};
     return emit_ir(program, jump);
 }
 
@@ -7277,7 +7411,8 @@ static bool lower_block(Lowering *lowering, const Block *block, size_t *result) 
         if (lowering->terminated) return true;
     }
 
-    // A discarded block may finish without producing a value.
+    // Reaching the end without a final expression supplies unit.
+    *result = LOWERED_UNIT;
     return true;
 }
 
@@ -7297,7 +7432,7 @@ static bool lower_parameters(Lowering *lowering) {
 
     for (size_t i = 0; i < ir->parameter_count; i++) {
         const Parameter *parameter = &ir->parameters[i];
-        if (!parameter->is_mutable) continue;
+        if (!parameter->is_mutable || parameter->type_kind == TYPE_UNIT) continue;
 
         size_t incoming = lowering->locations[i];
         size_t slot = ir->local_count++;
@@ -8160,7 +8295,7 @@ static MachineOperand argument_location(size_t index, OperandKind stack_kind) {
 static bool emit_call(MachineProgram *machine, const IrInstruction *call) {
     for (size_t i = 0; i < call->argument_count; i++) {
         MachineOperand destination = argument_location(i, OPERAND_OUTGOING);
-        MachineOperand value = stack_slot(call->arguments[i]);
+        MachineOperand value = stack_slot(call->arguments[i].index);
         if (!transfer_argument(machine, destination, value)) return false;
     }
 
@@ -8178,7 +8313,7 @@ static bool emit_call(MachineProgram *machine, const IrInstruction *call) {
 static bool emit_linux_syscall(MachineProgram *machine, const IrInstruction *request) {
     for (size_t i = 0; i < request->argument_count; i++) {
         MachineOperand destination = reg(syscall_registers[i], WIDTH_64);
-        MachineOperand value = stack_slot(request->arguments[i]);
+        MachineOperand value = stack_slot(request->arguments[i].index);
         if (!emit2(machine, X64_MOV, destination, value)) return false;
     }
 
@@ -8669,7 +8804,7 @@ static bool verify_syscall(const MachineProgram *program, const MachineFunction 
 
     size_t first = i - 1 - n;
     for (size_t j = 0; j < n; j++) {
-        if (!moves_slot(code[first + j], syscall_registers[j], request->arguments[j], true)) {
+        if (!moves_slot(code[first + j], syscall_registers[j], request->arguments[j].index, true)) {
             fprintf(stderr, "backend: wrong syscall argument %zu in %s at instruction %zu\n",
                     j + 1, fn->symbol, first + j);
             return false;
@@ -8725,7 +8860,7 @@ static bool verify_call_arguments(const MachineProgram *program, const MachineFu
             }
             dest = X64_RAX;
         }
-        if (!moves_slot(code[--cursor], dest, call->arguments[j], true)) {
+        if (!moves_slot(code[--cursor], dest, call->arguments[j].index, true)) {
             fprintf(stderr, "backend: wrong argument %zu load in %s at instruction %zu\n",
                     n, fn->symbol, cursor);
             return false;
@@ -11851,11 +11986,11 @@ static bool prepare_module_constants(const Program *program, IrProgram *ir) {
     return true;
 }
 
-// Lesson 20 checkpoint: the old IR still expects a numbered value for
-// every binding, argument and return. Check all signatures before any call.
-static bool check_ir_support(const Sources *sources, const Function *scope) {
+// Lesson 20 checkpoint: evaluation IR is ready for inspection. Keep unit
+// out of the interpreter and machine backend until they can handle it.
+static bool check_execution_support(const Sources *sources, const Function *scope) {
     const Source *source = &sources->items[scope->name.source_id];
-    const char *message = "unit values are not supported in IR yet. Use 'show calls' to check this program";
+    const char *message = "unit execution is not supported yet. Use 'show eval-ir' to inspect this program";
     if (scope->result_kind == TYPE_UNIT)
         return declaration_error(source, scope->name, message);
 
@@ -11875,15 +12010,19 @@ static bool check_ir_support(const Sources *sources, const Function *scope) {
     return true;
 }
 
+static bool can_execute_program(const Sources *sources, const Program *program) {
+    for (size_t i = 0; i < program->count; i++) {
+        if (!check_execution_support(sources, &program->functions[i])) return false;
+    }
+    for (size_t i = 0; i < program->constant_count; i++) {
+        if (!check_execution_support(sources, &program->constants[i].scope)) return false;
+    }
+    return true;
+}
+
 // Prepare all signatures before lowering any body. A raw system call
 // belongs to its caller and has no function body of its own.
 static bool prepare_evaluation(const Sources *sources, const Program *program, IrProgram *ir) {
-    for (size_t i = 0; i < program->count; i++) {
-        if (!check_ir_support(sources, &program->functions[i])) return false;
-    }
-    for (size_t i = 0; i < program->constant_count; i++) {
-        if (!check_ir_support(sources, &program->constants[i].scope)) return false;
-    }
     if (!prepare_signatures(program, ir)) return false;
     if (!prepare_module_constants(program, ir)) return false;
     for (size_t i = 0; i < ir->function_count; i++) {
@@ -11958,7 +12097,7 @@ static bool specialise_calls(const Compilation *compilation, IrFunction *body) {
             .opcode = IR_POP_COUNT,
             .type = op->type,
             .result = op->result,
-            .operand = op->arguments[0],
+            .operand = op->arguments[0].index,
             .token = op->token
         };
         free(op->arguments);
@@ -12120,7 +12259,8 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
         ok = process_ir(compilation, &evaluation, action, output_path);
     } else if (ok) {
         bool specialise = action == SHOW_TARGET_IR || needs_machine(action);
-        ok = resolve_requests(sources, &evaluation)
+        ok = can_execute_program(sources, program)
+          && resolve_requests(sources, &evaluation)
           && prepare_runtime(compilation, &evaluation, &runtime, specialise);
         if (ok && action == CHECK_PROGRAM) {
             puts("check ok");

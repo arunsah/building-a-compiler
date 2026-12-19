@@ -769,4 +769,4 @@ cd ..
 
 ## Unit · Lesson 20
 
-The [unit examples](unit/README.md) follow a call from its source spelling to the checked arguments. At the end of Section 8 use `./ava show calls examples/unit/answer.ava`. Later sections add IR and execution for unit values.
+The [unit examples](unit/README.md) follow a call from the source to verified evaluation IR. In Section 8 use `./ava show calls examples/unit/answer.ava`. By Section 13, try `./ava show eval-ir examples/unit/select.ava --no-prelude` to see how four parameters define just two numbered inputs.

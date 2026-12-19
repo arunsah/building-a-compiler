@@ -1,0 +1,11 @@
+fn mark() -> void {}
+
+fn select(a: void, x: i32, b: void, y: i32) -> i32 {
+    // x and y occupy parameter positions 1 and 3 but define %0 and %1.
+    x + y
+}
+
+fn main() -> i32 {
+    // Both calls to mark remain in the IR.
+    select(mark(), 20, mark(), 22)
+}
