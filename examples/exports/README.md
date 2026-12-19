@@ -117,7 +117,9 @@ The last command prints `42`.
 
 ## Observe a void call · Section 8
 
-[The host](observer/caller.c) calls `notify` and prints the call count and last value maintained by [the C observer](observer/observer.c). Link these same C objects first with [one call](observer/notify.ava), then with [a loop](observer/loop.ava).
+[The host](observer/caller.c) defines `calls` and `last_value`. It calls `notify` and prints the values that [the C observer](observer/observer.c) writes. Use this observer for both links. The Lesson 20 observer also defines `record`, but it takes an unsigned argument and writes to private storage. The linker cannot check that difference.
+
+Link the same C objects first with [one call](observer/notify.ava), then with [a loop](observer/loop.ava).
 
 ```sh
 obs="$dir/observer"
@@ -195,7 +197,35 @@ cc -pthread "$t/worker.c" sample.o -o worker
 echo $?
 ```
 
-Expect the same three diagnostic lines and status `1`. Neither `host continued` nor `cleanup` appears. Change the argument to `2` in a scratch copy of the worker and rebuild the host. The worker returns normally and the host exits with status `0`.
+Expect the same three diagnostic lines and status `1`. None of the three host messages appears.
+
+For the successful case, run `cp "$t/worker.c" success.c`. In `success.c`, replace the entire `worker` function with the following definition.
+
+```c
+static void *worker(void *unused) {
+    (void)unused;
+    int64_t result = calculate(2);
+    fprintf(stderr, "result = %lld\n", (long long)result);
+    return NULL;
+}
+```
+
+Reuse the same Ava object.
+
+```sh
+cc -pthread success.c sample.o -o success
+./success
+echo $?
+```
+
+```text
+result = 42
+host continued
+cleanup
+0
+```
+
+The main thread waits for the worker before printing `host continued`. Returning from `main` runs the registered cleanup function.
 
 To exercise the other paths, substitute [overflow.ava](trace/overflow.ava), [shift.ava](trace/shift.ava) or [deep.ava](trace/deep.ava) for `sample.ava`. Emit each as a separate library and link it with the worker. The first two report signed quotient overflow and an invalid shift respectively. The recursive example stops after eight caller notes.
 

@@ -3,7 +3,7 @@
 
 extern void notify(void);
 
-// Both objects use the same counters, initially zero.
+// The host defines both variables. They start at zero.
 unsigned calls;
 int32_t last_value;
 
