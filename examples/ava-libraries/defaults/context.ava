@@ -1,0 +1,8 @@
+import "./math.ava" as math
+
+fn main() -> i32 {
+    // Keep the default scale and override only the contextual argument.
+    with (let bias = 5) {
+        math.affine(value = 19)
+    }
+}

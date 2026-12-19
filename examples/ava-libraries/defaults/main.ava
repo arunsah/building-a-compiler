@@ -1,0 +1,6 @@
+import "./math.ava" as math
+
+fn main() -> i32 {
+    // The caller supplies the two defaults. 19 * 2 + 4 gives 42.
+    math.affine(value = 19)
+}

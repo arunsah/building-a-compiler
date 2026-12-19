@@ -100,8 +100,9 @@ The [independent client](independent/main.ava) uses the original name and passes
 
 ```sh
 out=$(mktemp -d)
-cp "$dir/independent/main.ava" "$dir/independent/math.ava" "$out/"
-./ava emit obj "$out/main.ava" "$out/main.o" --no-prelude
+mkdir "$out/handwritten"
+cp "$dir/independent/main.ava" "$dir/independent/math.ava" "$out/handwritten/"
+./ava emit obj "$out/handwritten/main.ava" "$out/main.o" --no-prelude
 ./ava emit obj "$dir/provider.ava" "$out/math.o" --as-library --module acme.math --no-prelude
 ./ava link "$out/main.o" "$out/math.o" "$out/app"
 ./ava link "$out/math.o" "$out/main.o" "$out/reversed"
@@ -116,6 +117,8 @@ chmod +x "$out/app"
 "$out/app"
 echo $?
 ```
+
+Compare `$out/handwritten/math.ava` with the generated `$out/math.ava`. Both describe `affine`. The compiler also included the other public function, `double`.
 
 Try `./ava link "$out/main.o" "$out/alone"`. Expect an undefined symbol for `acme.math.affine` at `.text+0x4f`. The `local` build above succeeds without `math.o` because the required evaluation of `choose(true)` removed the call.
 
@@ -165,3 +168,81 @@ In `api.o`, look for `times_two` and `twice_value` at the same address. Remove t
 - [The failing client](trace/main.ava) exits with status `1`. The diagnostic points to the division in [the provider](trace/provider.ava) and includes one caller note for `divide`. The trace ends before it reaches the other object.
 
 To run any of these on Linux x86-64, repeat the commands for `app` with `two`, `probe` or `trace` in its place.
+
+## Generate an interface and an object together
+
+The [provider](defaults/math.ava) uses a private constant and a private function to calculate its defaults. Preview the interface, then ask Ava to compile the library.
+
+```sh
+defaults="$dir/defaults"
+pkg="$out/defaults"
+mkdir "$pkg"
+./ava show interface "$defaults/math.ava" --as-library --module acme.math --no-prelude > "$out/preview.txt"
+./ava emit obj "$defaults/math.ava" "$pkg/math.o" --as-library --module acme.math --no-prelude
+cmp "$out/preview.txt" "$pkg/math.ava"
+cat "$pkg/math.ava"
+```
+
+`cmp` prints nothing. The generated file contains both defaults as typed values.
+
+```ava
+// ava-interface format=1 abi=ava_v1 target=x86_64-linux
+unsafe extern "ava" module "acme.math" {
+    pub fn affine(value: i32, scale: i32 = 2i32) -> i32 with (bias: i32 = 4i32)
+}
+```
+
+Copy the clients next to the generated interface. This lets us try the library without giving the clients access to its private declarations.
+
+```sh
+cp "$defaults/main.ava" "$defaults/context.ava" "$defaults/limits-client.ava" "$pkg/"
+./ava build "$pkg/main.ava" "$pkg/math.o" "$out/defaulted" --no-prelude
+./ava build "$pkg/context.ava" "$pkg/math.o" "$out/context" --no-prelude
+./ava emit obj "$defaults/limits.ava" "$pkg/limits.o" --as-library --module acme.limits --no-prelude
+./ava build "$pkg/limits-client.ava" "$pkg/limits.o" "$out/limits" --no-prelude
+```
+
+| Linux executable | What the caller supplies | Exit status |
+|---|---|---:|
+| [defaulted](defaults/main.ava) | `19`, default scale `2`, default bias `4` | 42 |
+| [context](defaults/context.ava) | `19`, default scale `2`, local bias `5` | 43 |
+| [limits](defaults/limits-client.ava) | [Signed and unsigned limits, a Boolean and unit](defaults/limits.ava) | 42 |
+
+## Which library supplies a re-export?
+
+Build [arithmetic](forwarding/arithmetic.ava) first. Put [math.ava](forwarding/math.ava) beside the generated `arithmetic.ava` so its import sees only the external declaration. Put the resulting pair in a separate directory for the client.
+
+```sh
+fwd="$dir/forwarding"
+mkdir "$out/lib" "$out/dist" "$out/wrapped"
+cp "$fwd/math.ava" "$fwd/wrapper.ava" "$out/lib/"
+./ava emit obj "$fwd/arithmetic.ava" "$out/lib/arithmetic.o" --as-library --module acme.arithmetic --no-prelude
+./ava emit obj "$out/lib/math.ava" "$out/dist/math.o" --as-library --module acme.math --no-prelude
+cat "$out/dist/math.ava"
+cp "$fwd/sum.ava" "$fwd/square.ava" "$fwd/main.ava" "$out/dist/"
+./ava build "$out/dist/sum.ava" "$out/lib/arithmetic.o" "$out/sum" --no-prelude
+./ava build "$out/dist/square.ava" "$out/dist/math.o" "$out/square" --no-prelude
+./ava build "$out/dist/main.ava" "$out/dist/math.o" "$out/lib/arithmetic.o" "$out/combined" --no-prelude
+```
+
+Look for `add as sum` under `acme.arithmetic` and `square` under `acme.math`. Each client imports only `math.ava`. The calls determine which objects to link.
+
+| Client | Required objects | Exit status |
+|---|---|---:|
+| [sum](forwarding/sum.ava) | `arithmetic.o` | 42 |
+| [square](forwarding/square.ava) | `math.o` | 36 |
+| [combined](forwarding/main.ava) | Both | 42 |
+
+Now give `sum` its own [Ava body](forwarding/wrapper.ava) and rebuild the same client.
+
+```sh
+./ava emit obj "$out/lib/wrapper.ava" "$out/wrapped/math.o" --as-library --module acme.math --no-prelude
+cp "$fwd/sum.ava" "$out/wrapped/"
+./ava build "$out/wrapped/sum.ava" "$out/wrapped/math.o" "$out/lib/arithmetic.o" "$out/wrapper" --no-prelude
+```
+
+The result is still `42`. This time the client calls `acme.math.sum`, which calls `acme.arithmetic.add`. Both objects are required.
+
+## Protect the source file
+
+For a named Ava library, the compiler replaces the final `.o` with `.ava` or appends `.ava` if the output has no `.o` suffix. Try emitting the forwarding library to `$out/lib/math.o`. Its companion path would be `$out/lib/math.ava`, the source we just copied. Ava refuses to overwrite it and leaves no `math.o` there.

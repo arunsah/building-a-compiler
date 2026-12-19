@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
@@ -247,16 +248,20 @@ static Value cast_integer(Value value, TypeKind target) {
     return make_value(target, bits);
 }
 
-static void print_value(Value value) {
+static void write_value(FILE *out, Value value) {
     if (value.type == TYPE_UNIT) {
-        fputs("()", stdout);
+        fputs("()", out);
     } else if (value.type == TYPE_BOOL) {
-        fputs(value.bits ? "true" : "false", stdout);
+        fputs(value.bits ? "true" : "false", out);
     } else if (is_signed_integer(value.type)) {
-        printf("%" PRId64, signed_value(value));
+        fprintf(out, "%" PRId64, signed_value(value));
     } else {
-        printf("%" PRIu64, value.bits);
+        fprintf(out, "%" PRIu64, value.bits);
     }
+}
+
+static void print_value(Value value) {
+    write_value(stdout, value);
 }
 
 // Lexical analysis ===========================================================
@@ -2830,6 +2835,34 @@ static bool read_header(const Compilation *c, Module *module) {
     return true;
 }
 
+// A generated interface is ordinary Ava source with a versioned first line.
+#define AVA_ABI_NAME "ava_v1"
+#define INTERFACE_MARKER "// ava-interface"
+#define INTERFACE_PREFIX INTERFACE_MARKER " format=1 abi=" AVA_ABI_NAME " target="
+
+static bool check_interface_header(const Source *file, const Target *target) {
+    const unsigned char *bytes = file->bytes;
+    size_t marker = sizeof INTERFACE_MARKER - 1;
+    if (file->length < marker || memcmp(bytes, INTERFACE_MARKER, marker) != 0)
+        return true;
+
+    if (file->length > marker && is_word_continue(bytes[marker])) return true;
+
+    size_t end = marker;
+    while (end < file->length && bytes[end] != '\n' && bytes[end] != '\r') end++;
+
+    size_t prefix = sizeof INTERFACE_PREFIX - 1;
+    size_t length = strlen(target->name);
+    if (end == prefix + length &&
+        memcmp(bytes, INTERFACE_PREFIX, prefix) == 0 &&
+        memcmp(bytes + prefix, target->name, length) == 0) return true;
+
+    fprintf(stderr, "%s:1:1: error: incompatible or malformed Ava interface header\n",
+            file->path);
+    fprintf(stderr, "expected: %s%s\n", INTERFACE_PREFIX, target->name);
+    return false;
+}
+
 // Takes ownership of canonical_path even on failure. The root keeps its
 // command-line spelling for diagnostics. Imported sources borrow their path.
 static bool start_module(Compilation *compilation, ModuleIds *stack,
@@ -2880,6 +2913,8 @@ static bool start_module(Compilation *compilation, ModuleIds *stack,
     }
     const char *path = root_path ? root_path : canonical_path;
     return load_source(&compilation->sources, path, &module->source_id)
+        && check_interface_header(&compilation->sources.items[module->source_id],
+                                  compilation->target)
         && read_header(compilation, module)
         && push_module_id(stack, id);
 }
@@ -12468,7 +12503,7 @@ static bool encode_ava_symbol(ByteBuffer *out, const Sources *sources,
         if (module[i] == '.') components++;
     }
 
-    if (!symbol_text(out, "ava_v1") ||
+    if (!symbol_text(out, AVA_ABI_NAME) ||
         !symbol_count_field(out, 'm', components) ||
         !emit_byte(out, '.')) return false;
     for (size_t i = 0; i < length; i++) {
@@ -12550,6 +12585,261 @@ static void print_link_names(const Compilation *compilation) {
     }
 }
 
+// Ava interfaces =============================================================
+
+static void write_interface_name(FILE *out, const Sources *sources, Token name) {
+    const Source *source = &sources->items[name.source_id];
+    fwrite(source->bytes + name.start, 1, name.length, out);
+}
+
+// Both parameter lists use the same indices as the evaluation IR.
+static bool write_interface_parameters(FILE *out, const Sources *sources,
+                                       const IrFunction *fn, size_t first, size_t end) {
+    fputc('(', out);
+    for (size_t i = first; i < end; i++) {
+        const Parameter *p = &fn->parameters[i];
+        if (i != first) fputs(", ", out);
+        write_interface_name(out, sources, p->name);
+        fprintf(out, ": %s", type_names[p->type_kind]);
+        if (!p->has_default) continue;
+
+        const IrCalculation *entry = &fn->defaults[i];
+        if (entry->state != CALC_EVALUATED || entry->value.type != p->type_kind) {
+            fputs("ava: unresolved interface default\n", stderr);
+            return false;
+        }
+        fputs(" = ", out);
+        write_value(out, entry->value);
+        if (is_integer(p->type_kind)) fputs(type_names[p->type_kind], out);
+    }
+    fputc(')', out);
+    return true;
+}
+
+static bool write_interface_signature(FILE *out, const Sources *sources,
+                                      const Function *decl, const IrFunction *fn) {
+    size_t split = decl->ordinary_parameter_count;
+    if (!write_interface_parameters(out, sources, fn, 0, split)) return false;
+    fprintf(out, " -> %s", type_names[decl->result_kind]);
+    if (split < decl->parameter_count) {
+        fputs(" with ", out);
+        if (!write_interface_parameters(out, sources, fn, split, decl->parameter_count))
+            return false;
+    }
+    fputc('\n', out);
+    return true;
+}
+
+// Borrow a module name from --module or from a quoted declaration.
+typedef struct {
+    const unsigned char *bytes;
+    size_t length;
+} InterfaceModule;
+
+static InterfaceModule interface_provider(const Compilation *c, const Function *fn) {
+    if (is_external_ava(fn)) {
+        Token name = fn->external_module;
+        const Source *source = &c->sources.items[name.source_id];
+        return (InterfaceModule){source->bytes + name.start + 1, name.length - 2};
+    }
+    return (InterfaceModule){(const unsigned char *)c->library_module,
+                             strlen(c->library_module)};
+}
+
+static bool same_provider(InterfaceModule a, InterfaceModule b) {
+    return a.length == b.length && memcmp(a.bytes, b.bytes, a.length) == 0;
+}
+
+static bool write_interface_member(FILE *out, const Compilation *c,
+                                   const IrProgram *evaluation, const ModuleName *entry) {
+    const Function *decl = &c->program.functions[entry->target];
+    const IrFunction *fn = &evaluation->functions[entry->target];
+    const Sources *sources = &c->sources;
+
+    fputs(decl->is_unsafe ? "    pub unsafe fn " : "    pub fn ", out);
+    if (is_external_ava(decl) &&
+        !same_spelling(sources, decl->external_name, entry->name)) {
+        write_interface_name(out, sources, decl->external_name);
+        fputs(" as ", out);
+    }
+    write_interface_name(out, sources, entry->name);
+    return write_interface_signature(out, sources, decl, fn);
+}
+
+static bool write_interface(FILE *out, const Compilation *c,
+                            const IrProgram *evaluation) {
+    const Module *root = &c->modules.items[0];
+    const Function *functions = c->program.functions;
+    bool first = true;
+
+    fprintf(out, "%s%s\n", INTERFACE_PREFIX, c->target->name);
+
+    // The first public binding for a provider opens its group.
+    for (size_t i = 0; i < root->name_count; i++) {
+        const ModuleName *entry = &root->names[i];
+        if (!entry->is_public) continue;
+        InterfaceModule provider = interface_provider(c, &functions[entry->target]);
+
+        bool seen = false;
+        for (size_t j = 0; j < i; j++) {
+            const ModuleName *prior = &root->names[j];
+            if (!prior->is_public) continue;
+            if (same_provider(provider, interface_provider(c, &functions[prior->target]))) {
+                seen = true;
+                break;
+            }
+        }
+        if (seen) continue;
+
+        if (!first) fputc('\n', out);
+        first = false;
+        fputs("unsafe extern \"ava\" module \"", out);
+        fwrite(provider.bytes, 1, provider.length, out);
+        fputs("\" {\n", out);
+
+        for (size_t j = i; j < root->name_count; j++) {
+            const ModuleName *member = &root->names[j];
+            if (!member->is_public) continue;
+            const Function *fn = &functions[member->target];
+            if (!same_provider(provider, interface_provider(c, fn))) continue;
+            if (!write_interface_member(out, c, evaluation, member)) return false;
+        }
+        fputs("}\n", out);
+    }
+    if (fflush(out) == EOF || ferror(out)) {
+        fputs("ava: could not finish writing interface\n", stderr);
+        return false;
+    }
+    return true;
+}
+
+// A named Ava library produces two sibling files. Never replace either one.
+static char *interface_path(const char *object) {
+    size_t n = strlen(object);
+    if (n >= 2 && string_equals(object + n - 2, ".o")) n -= 2;
+    if (n > SIZE_MAX - sizeof ".ava") {
+        fputs("interface path too long\n", stderr);
+        return NULL;
+    }
+    char *path = malloc(n + sizeof ".ava");
+    if (!path) {
+        perror("malloc");
+        return NULL;
+    }
+    memcpy(path, object, n);
+    memcpy(path + n, ".ava", sizeof ".ava");
+    return path;
+}
+
+static bool output_available(const char *path) {
+    struct stat info;
+    if (lstat(path, &info) == 0) {
+        fprintf(stderr, "ava: refusing to overwrite '%s'\n", path);
+        return false;
+    }
+    if (errno == ENOENT) return true;
+    perror(path);
+    return false;
+}
+
+// Keep temporary files on the same filesystem and out of folder imports.
+static FILE *open_staged(const char *path, char **temporary) {
+    const char *slash = strrchr(path, '/');
+    size_t dir = slash ? (size_t)(slash + 1 - path) : 0;
+    static const char pattern[] = ".ava-XXXXXX";
+    if (dir > SIZE_MAX - sizeof pattern) {
+        fputs("temporary path too long\n", stderr);
+        return NULL;
+    }
+    char *name = malloc(dir + sizeof pattern);
+    if (!name) {
+        perror("malloc");
+        return NULL;
+    }
+    memcpy(name, path, dir);
+    memcpy(name + dir, pattern, sizeof pattern);
+    int fd = mkstemp(name);
+    if (fd < 0) {
+        perror(path);
+        free(name);
+        return NULL;
+    }
+    *temporary = name;
+    FILE *out = fdopen(fd, "wb");
+    if (!out) {
+        perror(path);
+        close(fd);
+    }
+    return out;
+}
+
+static bool discard_staged(char *name) {
+    if (!name) return true;
+    bool ok = unlink(name) == 0;
+    if (!ok) perror(name);
+    free(name);
+    return ok;
+}
+
+// Only undo a publication if the name still refers to our staged object.
+static void undo_object(const char *temporary, const char *object) {
+    struct stat original, current;
+    if (lstat(object, &current) != 0) {
+        if (errno != ENOENT) perror(object);
+        return;
+    }
+    if (lstat(temporary, &original) != 0 ||
+        current.st_dev != original.st_dev || current.st_ino != original.st_ino) {
+        fprintf(stderr, "ava: cannot safely remove '%s'\n", object);
+        return;
+    }
+    if (unlink(object) != 0) perror(object);
+}
+
+static bool write_library(const Compilation *c, const IrProgram *evaluation,
+                          const char *object, const ByteBuffer *image) {
+    char *interface = interface_path(object);
+    if (!interface) return false;
+    char *code = NULL;
+    char *text = NULL;
+    bool ok = false;
+    if (!output_available(object) || !output_available(interface)) goto done;
+
+    FILE *out = open_staged(object, &code);
+    if (!out) goto done;
+    size_t written = fwrite(image->bytes, 1, image->count, out);
+    if (fclose(out) != 0 || written != image->count) {
+        fprintf(stderr, "ava: could not finish writing '%s'\n", object);
+        goto done;
+    }
+
+    out = open_staged(interface, &text);
+    if (!out) goto done;
+    bool complete = write_interface(out, c, evaluation);
+    if (fclose(out) != 0 || !complete) {
+        fprintf(stderr, "ava: could not finish writing '%s'\n", interface);
+        goto done;
+    }
+
+    // Another build may have created a file since the initial checks.
+    if (link(code, object) != 0) {
+        perror(object);
+        goto done;
+    }
+    if (link(text, interface) != 0) {
+        perror(interface);
+        undo_object(code, object);
+        goto done;
+    }
+    ok = true;
+
+done:
+    if (!discard_staged(text)) ok = false;
+    if (!discard_staged(code)) ok = false;
+    free(interface);
+    return ok;
+}
+
 // Compiler driver ============================================================
 //
 // The command selects how far to follow the pipeline. Linking a saved
@@ -12563,6 +12853,7 @@ typedef enum {
     SHOW_NAMES,
     SHOW_CALLS,
     SHOW_LINK_NAMES,
+    SHOW_INTERFACE,
     SHOW_TYPED,
     CHECK_PROGRAM,
     SHOW_EVAL_IR,
@@ -12586,8 +12877,9 @@ static bool needs_machine(ParsedAction action) {
     return action == SHOW_MIR || action == SHOW_ASM || needs_bytes(action);
 }
 
-static bool output_bytes(const MachineProgram *program, ParsedAction action,
-                         ObjectPaths objects, const char *output_path) {
+static bool output_bytes(const Compilation *c, const IrProgram *evaluation,
+                         const MachineProgram *program, ParsedAction action,
+                         const char *output_path) {
     if (action == EMIT_BIN) {
         for (size_t i = program->startup_end; i < program->count; i++) {
             if (!is_external_call(program, i)) continue;
@@ -12624,7 +12916,9 @@ static bool output_bytes(const MachineProgram *program, ParsedAction action,
             .bytes = image.bytes,
             .length = image.count
         };
-        ok = link_files(&object, objects.paths, objects.count, output_path);
+        ok = link_files(&object, c->objects.paths, c->objects.count, output_path);
+    } else if (ok && action == EMIT_OBJ && c->library_module) {
+        ok = write_library(c, evaluation, output_path, &image);
     } else if (ok) {
         ok = write_binary(output_path, &image);
     }
@@ -12909,6 +13203,7 @@ static bool prepare_runtime(const Compilation *compilation,
 }
 
 static bool process_ir(const Compilation *compilation, const IrProgram *ir,
+                       const IrProgram *evaluation,
                        ParsedAction action, const char *output_path) {
     const Sources *sources = &compilation->sources;
     if (action == SHOW_IR || action == SHOW_EVAL_IR || action == SHOW_TARGET_IR) {
@@ -12949,7 +13244,7 @@ static bool process_ir(const Compilation *compilation, const IrProgram *ir,
         MachineProgram machine = {.sources = sources, .root = root};
         bool ok = select_machine(ir, &machine) && verify_machine(compilation, &machine, ir);
         if (ok && needs_bytes(action)) {
-            ok = output_bytes(&machine, action, compilation->objects, output_path);
+            ok = output_bytes(compilation, evaluation, &machine, action, output_path);
         } else if (ok) {
             MachineView view = action == SHOW_MIR ? MACHINE_IR : MACHINE_ASSEMBLY;
             ok = print_machine(&machine, view);
@@ -12968,13 +13263,15 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
     IrProgram runtime = {.sources = sources};
     bool ok = prepare_evaluation(sources, program, &evaluation);
     if (ok && action == SHOW_EVAL_IR) {
-        ok = process_ir(compilation, &evaluation, action, output_path);
+        ok = process_ir(compilation, &evaluation, NULL, action, output_path);
     } else if (ok) {
         bool specialise = action == SHOW_TARGET_IR || needs_machine(action);
         ok = resolve_requests(sources, &evaluation)
           && prepare_runtime(compilation, &evaluation, &runtime, specialise);
         if (ok && action == CHECK_PROGRAM) {
             puts("check ok");
+        } else if (ok && action == SHOW_INTERFACE) {
+            ok = write_interface(stdout, compilation, &evaluation);
         } else if (ok && action == SHOW_TYPED) {
             for (size_t i = 0; i < program->count; i++) {
                 const Function *function = &program->functions[i];
@@ -12983,7 +13280,7 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
                                evaluation.functions[i].defaults);
             }
         } else if (ok) {
-            ok = process_ir(compilation, &runtime, action, output_path);
+            ok = process_ir(compilation, &runtime, &evaluation, action, output_path);
         }
     }
     free_ir_program(&runtime);
@@ -13105,7 +13402,7 @@ static int usage(void) {
           "       ava emit {bin|obj} SOURCE_FILE OUTPUT_FILE\n"
           "       ava build SOURCE_FILE [OBJECT_FILE ...] OUTPUT_FILE\n"
           "       ava link OBJECT_FILE [OBJECT_FILE ...] OUTPUT_FILE\n"
-          "       ava show {source|tokens|modules|syntax|ast|signatures|names|calls|link-names|typed|eval-ir|ir|target-ir|mir|asm|bytes} SOURCE_FILE\n"
+          "       ava show {source|tokens|modules|syntax|ast|signatures|names|calls|link-names|interface|typed|eval-ir|ir|target-ir|mir|asm|bytes} SOURCE_FILE\n"
           "       ava show {target|config}\n"
           "Options: --target NAME, --arch ARCH, --os OS, --cpu-features LIST\n"
           "         --no-prelude, --enable NAME, --lib-root DIR, --library NAME=PATH\n"
@@ -13123,6 +13420,10 @@ static int process_source_file(Compilation *compilation, const char *path,
                                ParsedAction action,
                                const char *output_path) {
     int status = 1;
+    if (action == SHOW_INTERFACE && !compilation->library_module) {
+        fputs("ava: show interface requires --as-library --module NAME\n", stderr);
+        return 1;
+    }
     if (!configure_libraries(compilation)) return 1;
     if (discover_root(compilation, path, false)) {
         bool needs_names = action != SHOW_SYNTAX && action != SHOW_AST && action != SHOW_SIGNATURES;
@@ -13155,6 +13456,7 @@ static int show_file(Compilation *compilation, const char *view, const char *pat
         {"names",  SHOW_NAMES},
         {"calls",  SHOW_CALLS},
         {"link-names", SHOW_LINK_NAMES},
+        {"interface", SHOW_INTERFACE},
         {"typed",  SHOW_TYPED},
         {"eval-ir", SHOW_EVAL_IR},
         {"ir",     SHOW_IR},

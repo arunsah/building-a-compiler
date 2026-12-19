@@ -1,0 +1,10 @@
+import "./arithmetic.ava" as arithmetic
+
+pub fn square(x: i32) -> i32 {
+    x * x
+}
+
+// This definition gives sum its own public symbol and calls the dependency.
+pub fn sum(a: i32, b: i32) -> i32 {
+    arithmetic.add(a, b)
+}

@@ -1,0 +1,6 @@
+// With source, the library owns sum. With a compiled provider, it forwards add.
+pub import "./arithmetic.ava" {add as sum}
+
+pub fn square(x: i32) -> i32 {
+    x * x
+}

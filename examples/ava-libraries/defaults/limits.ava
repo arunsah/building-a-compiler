@@ -1,0 +1,11 @@
+// Try reading the generated defaults back through an ordinary import.
+pub fn limits(low: i64 = -9223372036854775808i64,
+              high: u64 = 18446744073709551615u64,
+              enabled: bool = true,
+              marker: () = ()) -> i32 {
+    if enabled and low < 0i64 and high > 0u64 {
+        42
+    } else {
+        0
+    }
+}

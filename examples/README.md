@@ -788,3 +788,5 @@ Finish Lesson 21 by following [a trace across a C call](exports/trace/sample.ava
 Start with [a call through the source](ava-libraries/distinct.ava). Then check [the same calculation through a handwritten interface](ava-libraries/client/main.ava). The [walkthrough](ava-libraries/README.md) shows how two public names share one implementation and where the caller finds the missing arguments.
 
 Link [an independent client](ava-libraries/independent/main.ava) with the compiled library. Compare [two calls to one export](ava-libraries/client/names.ava) with [two calls to different exports](ava-libraries/client/both.ava). Finally, try [two libraries that both define `add`](ava-libraries/addition/main.ava).
+
+Generate a library interface with [private expressions as defaults](ava-libraries/defaults/math.ava). Compare [forwarding a declaration](ava-libraries/forwarding/math.ava) with [writing a wrapper](ava-libraries/forwarding/wrapper.ava). The [distribution walkthrough](ava-libraries/README.md#generate-an-interface-and-an-object-together) shows which files the client needs at each step.

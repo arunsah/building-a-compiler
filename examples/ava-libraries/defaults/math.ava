@@ -1,0 +1,12 @@
+// The generated interface needs the values of these private declarations.
+const SCALE = 2
+
+fn offset() -> i32 {
+    4
+}
+
+pub fn affine(value: i32, scale: i32 = SCALE) -> i32
+    with (bias: i32 = offset())
+{
+    value * scale + bias
+}

@@ -1,0 +1,6 @@
+import "./math.ava" as math
+
+fn main() -> i32 {
+    // With the forwarded interface, this call goes directly to arithmetic.add.
+    math.sum(19, 23)
+}

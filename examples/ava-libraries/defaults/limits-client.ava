@@ -1,0 +1,6 @@
+import "./limits.ava" as lib
+
+fn main() -> i32 {
+    // The unit argument has a logical position but needs no register.
+    lib.limits()
+}

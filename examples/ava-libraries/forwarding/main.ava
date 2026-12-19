@@ -1,0 +1,6 @@
+import "./math.ava" as math
+
+fn main() -> i32 {
+    // With the forwarded interface, the two calls need two different objects.
+    math.square(6) + math.sum(1, 5)
+}
