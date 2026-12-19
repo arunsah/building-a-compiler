@@ -1,0 +1,17 @@
+fn affine(value: i32, offset: i32 = 2) -> i32 with (scale: i32 = 1) {
+    value * scale + offset
+}
+
+fn main() -> i32 {
+    // Taking the function value does not capture the provider.
+    let f = with (let scale = 4) { affine }
+
+    with (var scale = 3) {
+        let a = f(10, 2)
+        let b = f(10, 2) with (scale = 5)
+
+        // The second argument changes scale before the forwarded read.
+        let c = f(10, { scale = 6; 2 })
+        a + b + c
+    }
+}

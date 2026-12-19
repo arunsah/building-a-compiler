@@ -1,0 +1,16 @@
+fn calculate(value: i32) -> i32 with (scale: i32, bias: i32) {
+    value * scale + bias
+}
+
+fn main() -> i32 {
+    let f = calculate
+    // Both calls supply 6, 7 and 1 in parameter order.
+    let a = f(6) with (bias = 1, scale = 7)
+    let b = with (var scale = 2) {
+        f(6) with (bias = {
+            scale = 7
+            1
+        })
+    }
+    a + b
+}

@@ -1,0 +1,15 @@
+fn double(n: i32 = 21) -> i32 { n * 2 }
+fn add_ten(value: i32 = 5) -> i32 { value + 10 }
+
+// The wrapper supplies double's default by calling the declaration directly.
+fn default_double() -> i32 { double() }
+
+fn apply(operation: fn(i32) -> i32 = double) -> i32 {
+    // The default selects a function. We still supply its input.
+    operation(21)
+}
+
+fn main() -> i32 {
+    let answer = default_double
+    answer() + apply() + apply(add_ten)
+}

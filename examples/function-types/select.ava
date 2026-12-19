@@ -1,0 +1,11 @@
+fn double(n: i32) -> i32 { n * 2 }
+fn add_ten(n: i32) -> i32 { n + 10 }
+
+fn select(flag: bool) -> fn(i32) -> i32 {
+    if flag { double } else { add_ten }
+}
+
+fn main() -> i32 {
+    // The first call chooses the function. The second supplies its argument.
+    select(true)(21)
+}

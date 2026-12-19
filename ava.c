@@ -928,7 +928,9 @@ typedef struct {
     size_t constant_index;
     size_t base_index;     // Expression to the left of a dot.
     size_t callee_index;   // Expression to the left of the argument list.
-    size_t function_index; // Direct call target established by the checker.
+    bool is_function_ref;  // A name that resolves to a function declaration.
+    bool is_indirect;      // A call through a value in callee_index.
+    size_t function_index; // A function reference or direct call target.
     Argument *arguments;
     size_t argument_count;
     size_t ordinary_argument_count;
@@ -978,6 +980,31 @@ typedef enum {
     IMPL_INTRINSIC,
     IMPL_EXTERNAL
 } ImplementationKind;
+
+// A reference needs a local body or a symbol supplied at link time.
+// Some builtins can only be expanded at a direct call site.
+typedef enum {
+    BODY_LOCAL,
+    BODY_AT_CALL,
+    BODY_EXTERNAL,
+    BODY_INVALID
+} BodyPlan;
+
+static BodyPlan implementation_plan(ImplementationKind implementation, IntrinsicKind intrinsic) {
+    switch (implementation) {
+    case IMPL_SOURCE:
+        if (intrinsic == INTRINSIC_NONE) return BODY_LOCAL;
+        break;
+    case IMPL_INTRINSIC:
+        if (intrinsic == INTRINSIC_POP_COUNT) return BODY_LOCAL;
+        if (intrinsic == INTRINSIC_LINUX_SYSCALL) return BODY_AT_CALL;
+        break;
+    case IMPL_EXTERNAL:
+        if (intrinsic == INTRINSIC_NONE) return BODY_EXTERNAL;
+        break;
+    }
+    return BODY_INVALID;
+}
 
 enum {
     LINUX_X64_MAX_WORDS = 6,
@@ -1349,6 +1376,7 @@ typedef struct {
     size_t core_id;
     Program program;
     Signatures signatures;
+    Token first_function_value; // Temporary guard until IR supports function values.
     LibraryRoots libraries;
     const Target *target;
     FeatureSetting features[FEATURE_COUNT];
@@ -1919,11 +1947,17 @@ static bool parse_arguments(Parser *parser, Expression *call, size_t *capacity) 
     return expect_token(parser, TOKEN_RIGHT_PAREN, "expected ',' or ')' after argument");
 }
 
+static bool is_name_expression(const Expression *node) {
+    return node->kind == EXPR_MEMBER ||
+           (node->kind == EXPR_LEAF && node->token.kind == TOKEN_IDENTIFIER);
+}
+
 static bool parse_call(Parser *parser, size_t callee, size_t *index) {
+    const Expression *left = &parser->expressions->nodes[callee];
     // Copy the diagnostic token before parsing arguments can move the array.
     Expression call = {
         .kind = EXPR_CALL,
-        .token = parser->expressions->nodes[callee].token,
+        .token = is_name_expression(left) ? left->token : parser->current,
         .callee_index = callee,
     };
     bool saved = parser->ignore_line_breaks;
@@ -3533,13 +3567,19 @@ static bool find_binding(const Source *source, const Bindings *bindings,
     return false;
 }
 
+typedef enum {
+    USE_VALUE,
+    USE_CALLEE,
+    USE_NAMESPACE
+} NameUse;
+
 static void name_location(const Sources *sources, Token at, const char *message);
 static bool resolve_module_name(const Function *scope, const ActiveBindings *active,
-                                const Expression *node, ModuleNameKind wanted,
+                                const Expression *node, NameUse use,
                                 const ModuleName **result);
 
 static bool resolve_name(const Source *source, Function *scope,
-                         const ActiveBindings *active, Expression *node) {
+                         const ActiveBindings *active, Expression *node, NameUse use) {
     Token name = node->token;
     if (node->kind == EXPR_LEAF) {
         const Bindings *bindings = &scope->bindings;
@@ -3553,25 +3593,19 @@ static bool resolve_name(const Source *source, Function *scope,
             fputs("' because its initialiser always exits\n", stderr);
             return false;
         }
-
-        const Function *owner = active->default_owner;
-        if (owner) {
-            for (size_t i = 0; i < owner->parameter_count; i++) {
-                if (same_name(source, name, owner->parameters[i].name)) {
-                    fprintf(stderr, "%s:%zu:%zu: error: a default cannot read parameter '",
-                            source->path, name.line, name.column);
-                    fwrite(&source->bytes[name.start], 1, name.length, stderr);
-                    fputs("'\n", stderr);
-                    return false;
-                }
-            }
-        }
     }
 
     const ModuleName *entry;
-    if (!resolve_module_name(scope, active, node, NAME_CONSTANT, &entry)) return false;
-    node->is_module_constant = true;
-    node->constant_index = entry->target;
+    if (!resolve_module_name(scope, active, node, use, &entry)) return false;
+    if (entry->kind == NAME_FUNCTION) {
+        const Program *program = &active->compilation->program;
+        node->is_function_ref = true;
+        node->function_index = entry->target;
+        node->type = program->functions[entry->target].signature_id;
+    } else {
+        node->is_module_constant = true;
+        node->constant_index = entry->target;
+    }
     return true;
 }
 
@@ -3598,7 +3632,9 @@ static bool check_declaration_name(const Source *source, const Bindings *binding
 static bool check_assignment_target(const Source *source, Function *function,
                                     const ActiveBindings *active, size_t target_index) {
     Expression *target = &function->expressions.nodes[target_index];
-    if (!resolve_name(source, function, active, target)) return false;
+    if (!resolve_name(source, function, active, target, USE_VALUE)) return false;
+    if (target->is_function_ref)
+        return declaration_error(source, target->token, "cannot assign to a function declaration");
     if (target->is_module_constant) {
         const Compilation *c = active->compilation;
         const ModuleConstant *constant = &c->program.constants[target->constant_index];
@@ -4139,7 +4175,7 @@ static bool call_error(const Sources *sources, Token at, const char *message, To
 
 // Start in the enclosing module. Each dot crosses a public interface.
 static bool resolve_module_name(const Function *scope, const ActiveBindings *active,
-                                const Expression *node, ModuleNameKind wanted,
+                                const Expression *node, NameUse use,
                                 const ModuleName **result) {
     const Compilation *c = active->compilation;
     const Sources *sources = &c->sources;
@@ -4150,7 +4186,7 @@ static bool resolve_module_name(const Function *scope, const ActiveBindings *act
     if (node->kind == EXPR_MEMBER) {
         const Expression *left = &scope->expressions.nodes[node->base_index];
         const ModuleName *base;
-        if (!resolve_module_name(scope, active, left, NAME_NAMESPACE, &base)) return false;
+        if (!resolve_module_name(scope, active, left, USE_NAMESPACE, &base)) return false;
         entry = find_module_name(sources, &modules[base->target], name);
         if (!entry) return call_error(sources, name, "unknown member", name);
         if (!entry->is_public) {
@@ -4161,12 +4197,10 @@ static bool resolve_module_name(const Function *scope, const ActiveBindings *act
     } else if (node->kind == EXPR_LEAF && name.kind == TOKEN_IDENTIFIER) {
         const Source *source = &sources->items[name.source_id];
         size_t binding;
-        // resolve_name has already checked locals for a bare value.
-        if (wanted != NAME_CONSTANT &&
+        // resolve_name already searched local bindings for values and calls.
+        if (use == USE_NAMESPACE &&
             find_binding(source, &scope->bindings, active, name, &binding)) {
-            const char *message = wanted == NAME_NAMESPACE
-                ? "cannot use local binding as a namespace" : "cannot call local binding";
-            call_error(sources, name, message, name);
+            call_error(sources, name, "cannot use local binding as a namespace", name);
             name_location(sources, scope->bindings.items[binding].name,
                           "note: local binding declared here\n");
             return false;
@@ -4177,47 +4211,41 @@ static bool resolve_module_name(const Function *scope, const ActiveBindings *act
             if (entry && !entry->is_public) entry = NULL;
         }
         if (!entry) {
+            // Parameters are absent from a default's scope. Use their names
+            // only to explain a failed lookup after trying visible declarations.
+            const Function *owner = active->default_owner;
+            if (owner) {
+                for (size_t i = 0; i < owner->parameter_count; i++) {
+                    if (same_name(source, name, owner->parameters[i].name))
+                        return call_error(sources, name, "a default cannot read parameter", name);
+                }
+            }
             const char *message = "unknown name";
-            if (wanted == NAME_NAMESPACE) message = "unknown namespace";
-            if (wanted == NAME_FUNCTION) message = "unknown function";
+            if (use == USE_NAMESPACE) message = "unknown namespace";
+            if (use == USE_CALLEE) message = "unknown function";
             return call_error(sources, name, message, name);
         }
     } else if (node->kind == EXPR_CALL) {
-        const char *message = wanted == NAME_NAMESPACE
-            ? "cannot access members of the result of" : "cannot yet call the result of";
-        return call_error(sources, name, message, name);
+        return call_error(sources, name, "cannot access members of the result of", name);
     } else {
         return call_error(sources, name, "expected a function or namespace name, found", name);
     }
 
-    if (entry->kind != wanted) {
+    if (use == USE_NAMESPACE && entry->kind != NAME_NAMESPACE) {
         if (entry->kind == NAME_CONSTANT) {
             const ModuleConstant *constant = &c->program.constants[entry->target];
-            const char *message = wanted == NAME_FUNCTION
-                ? "cannot call module constant" : "cannot use module constant as a namespace";
-            call_error(sources, name, message, name);
+            call_error(sources, name, "cannot use module constant as a namespace", name);
             name_location(sources, constant->declaration.name, "note: constant declared here\n");
             return false;
         }
-        if (wanted == NAME_NAMESPACE)
-            return call_error(sources, name, "cannot use function as a namespace", name);
-        if (wanted == NAME_FUNCTION)
-            return call_error(sources, name, "cannot call namespace", name);
-        const char *message = entry->kind == NAME_FUNCTION
-            ? "cannot use function as a value" : "cannot use namespace as a value";
+        return call_error(sources, name, "cannot use function as a namespace", name);
+    }
+    if (use != USE_NAMESPACE && entry->kind == NAME_NAMESPACE) {
+        const char *message = use == USE_CALLEE
+            ? "cannot call namespace" : "cannot use namespace as a value";
         return call_error(sources, name, message, name);
     }
     *result = entry;
-    return true;
-}
-
-static bool resolve_function(const Function *caller, const ActiveBindings *active,
-                             Expression *call) {
-    const Expression *callee = &caller->expressions.nodes[call->callee_index];
-    const ModuleName *entry;
-    if (!resolve_module_name(caller, active, callee, NAME_FUNCTION, &entry)) return false;
-    call->function_index = entry->target;
-    call->type = active->compilation->program.functions[entry->target].result_kind;
     return true;
 }
 
@@ -4278,12 +4306,111 @@ static bool check_syscall_word(const Source *source, Function *caller,
     return true;
 }
 
-static bool check_call(const Source *source, Function *caller,
-                       ActiveBindings *active, Expression *call) {
+// The role tokens in a shared signature can come from another file.
+// Only a direct call has a particular declaration to point to.
+static void note_context_requirement(const Compilation *c, const Function *caller,
+                                     const Expression *call, size_t slot) {
+    if (call->is_indirect) {
+        TypeId type = caller->expressions.nodes[call->callee_index].type;
+        name_location(&c->sources, call->token, "note: function value has type '");
+        write_checked_type(stderr, c, type);
+        fputs("'\n", stderr);
+    } else {
+        const Function *fn = &c->program.functions[call->function_index];
+        note_context_parameter(c, &fn->parameters[slot]);
+    }
+}
+
+// The two call forms share the same role names and parameter positions.
+// Keep a copy of the signature header while checking argument expressions.
+static bool check_context_arguments(const Source *source, Function *caller,
+                                    ActiveBindings *active, Expression *call, Signature sig) {
+    const Compilation *c = active->compilation;
+    const Sources *sources = &c->sources;
+    size_t first = sig.ordinary_count;
+    size_t next = first;
+    bool saw_named = false;
+
+    // Explicit arguments stay in source order, even if their slots are reversed.
+    for (size_t i = call->ordinary_argument_count; i < call->argument_count; i++) {
+        Argument *arg = &call->arguments[i];
+        Token at = caller->expressions.nodes[arg->value_index].token;
+        size_t slot;
+        if (arg->named) {
+            saw_named = true;
+            at = arg->label;
+            slot = first;
+            while (slot < sig.count && !same_spelling(sources, at, sig.roles[slot - first]))
+                slot++;
+            if (slot == sig.count)
+                return call_error(sources, at, "unknown contextual parameter", at);
+        } else {
+            if (saw_named) {
+                if (call->is_indirect)
+                    return declaration_error(source, at, "positional argument after named argument");
+                return call_error(sources, at, "positional argument after named argument in call to",
+                                  call->token);
+            }
+            if (next == sig.count) {
+                if (call->is_indirect)
+                    return declaration_error(source, at, "too many contextual arguments");
+                return call_error(sources, at, "too many contextual arguments for", call->token);
+            }
+            slot = next++;
+        }
+        if (supplied(call, i, slot))
+            return call_error(sources, at, "duplicate argument for", sig.roles[slot - first]);
+        arg->parameter_index = slot;
+        if (!visit_expected_expression(source, caller, active, arg->value_index,
+                                       sig.parameters[slot], "the argument")) return false;
+    }
+
+    // Record the provider's binding now. Lowering will read it after all
+    // explicit argument expressions have run.
+    for (size_t slot = first; slot < sig.count; slot++) {
+        if (supplied(call, call->argument_count, slot)) continue;
+        Token role = sig.roles[slot - first];
+        size_t index;
+        if (!find_provider(caller, active, role, &index)) {
+            if (!call->is_indirect) {
+                const Function *fn = &c->program.functions[call->function_index];
+                if (fn->parameters[slot].has_default) continue;
+            }
+            call_error(sources, call->token, "missing contextual argument for", role);
+            note_context_requirement(c, caller, call, slot);
+            return false;
+        }
+
+        const Binding *binding = &caller->bindings.items[index];
+        if (binding->type != sig.parameters[slot]) {
+            call_error(sources, call->token, "incompatible context for", role);
+            fprintf(stderr, "%s:%zu:%zu: note: provider has type '",
+                    source->path, binding->name.line, binding->name.column);
+            write_checked_type(stderr, c, binding->type);
+            fputs("'\n", stderr);
+            note_context_requirement(c, caller, call, slot);
+            return false;
+        }
+        if (!call->forwarded) {
+            call->forwarded = calloc(sig.count - first, sizeof *call->forwarded);
+            if (!call->forwarded) {
+                perror("calloc");
+                return false;
+            }
+        }
+        call->forwarded[call->forwarded_count++] = (ForwardedArgument){
+            .parameter_index = slot, .binding_index = index
+        };
+    }
+    return true;
+}
+
+static bool check_direct_call(const Source *source, Function *caller,
+                              ActiveBindings *active, Expression *call) {
     const Sources *sources = &active->compilation->sources;
-    if (!resolve_function(caller, active, call)) return false;
     const Function *callee = &active->compilation->program.functions[call->function_index];
 
+    call->type = callee->result_kind;
     if (callee->is_unsafe && !active->allow_unsafe) {
         call_error(sources, call->token, "call to unsafe function", call->token);
         Token name = callee->name;
@@ -4294,42 +4421,27 @@ static bool check_call(const Source *source, Function *caller,
         return false;
     }
 
-    // Search only the parameter range belonging to the current list.
-    size_t first = 0;
     size_t end = callee->ordinary_parameter_count;
-    size_t next = first;
+    size_t next = 0;
     bool saw_named = false;
-
-    for (size_t i = 0; i < call->argument_count; i++) {
-        bool contextual = i >= call->ordinary_argument_count;
-        if (i == call->ordinary_argument_count) {
-            first = callee->ordinary_parameter_count;
-            end = callee->parameter_count;
-            next = first;
-            saw_named = false;
-        }
-
+    for (size_t i = 0; i < call->ordinary_argument_count; i++) {
         Argument *argument = &call->arguments[i];
         Token at = caller->expressions.nodes[argument->value_index].token;
         size_t slot;
         if (argument->named) {
             saw_named = true;
             at = argument->label;
-            slot = first;
+            slot = 0;
             while (slot < end && !same_spelling(sources, at, callee->parameters[slot].name)) {
                 slot++;
             }
-            if (slot == end) {
-                const char *message = contextual ? "unknown contextual parameter"
-                                                 : "unknown parameter";
-                return call_error(sources, at, message, at);
-            }
+            if (slot == end) return call_error(sources, at, "unknown parameter", at);
         } else {
             if (saw_named) {
                 return call_error(sources, at, "positional argument after named argument in call to",
                                   call->token);
             }
-            if (next == end && !contextual && callee->intrinsic_kind == INTRINSIC_LINUX_SYSCALL) {
+            if (next == end && callee->intrinsic_kind == INTRINSIC_LINUX_SYSCALL) {
                 if (i - end >= LINUX_X64_MAX_WORDS) {
                     return call_error(sources, at, "at most six words may follow the number in",
                                       call->token);
@@ -4338,11 +4450,7 @@ static bool check_call(const Source *source, Function *caller,
                 if (!check_syscall_word(source, caller, active, argument)) return false;
                 continue;
             }
-            if (next == end) {
-                const char *message = contextual ? "too many contextual arguments for"
-                                                 : "too many arguments for";
-                return call_error(sources, at, message, call->token);
-            }
+            if (next == end) return call_error(sources, at, "too many arguments for", call->token);
             slot = next++;
         }
 
@@ -4357,48 +4465,129 @@ static bool check_call(const Source *source, Function *caller,
         }
     }
 
-    for (size_t i = 0; i < callee->parameter_count; i++) {
+    for (size_t i = 0; i < end; i++) {
         const Parameter *parameter = &callee->parameters[i];
-        if (supplied(call, call->argument_count, i)) continue;
-        size_t index;
-        if (i >= callee->ordinary_parameter_count &&
-            find_provider(caller, active, parameter->name, &index)) {
-            const Binding *binding = &caller->bindings.items[index];
-            if (binding->type != parameter->type_kind) {
-                call_error(sources, call->token, "incompatible context for", parameter->name);
-                fprintf(stderr, "%s:%zu:%zu: note: provider has type '",
-                        source->path, binding->name.line, binding->name.column);
-                write_checked_type(stderr, active->compilation, binding->type);
-                fputs("'\n", stderr);
-                note_context_parameter(active->compilation, parameter);
-                return false;
-            }
-            // Allocate once, only for calls that actually forward a value.
-            if (!call->forwarded) {
-                size_t limit = callee->parameter_count - callee->ordinary_parameter_count;
-                call->forwarded = calloc(limit, sizeof *call->forwarded);
-                if (!call->forwarded) {
-                    perror("calloc");
-                    return false;
-                }
-            }
-            call->forwarded[call->forwarded_count++] = (ForwardedArgument){
-                .parameter_index = i, .binding_index = index
-            };
-            continue;
-        }
-        if (parameter->has_default) continue;
-        const char *message = i < callee->ordinary_parameter_count
-                            ? "missing argument for" : "missing contextual argument for";
-        call_error(sources, call->token, message, parameter->name);
-        if (i >= callee->ordinary_parameter_count) note_context_parameter(active->compilation, parameter);
-        return false;
+        if (!supplied(call, call->ordinary_argument_count, i) && !parameter->has_default)
+            return call_error(sources, call->token, "missing argument for", parameter->name);
     }
-    return true;
+
+    // A variadic builtin has no fixed signature and takes no context.
+    if (end == callee->parameter_count) {
+        if (call->ordinary_argument_count == call->argument_count) return true;
+        const Argument *arg = &call->arguments[call->ordinary_argument_count];
+        if (arg->named)
+            return call_error(sources, arg->label, "unknown contextual parameter", arg->label);
+        Token at = caller->expressions.nodes[arg->value_index].token;
+        return call_error(sources, at, "too many contextual arguments for", call->token);
+    }
+    const Signature *sig = signature_for(&active->compilation->signatures, callee->signature_id);
+    if (!sig) return declaration_error(source, call->token, "missing function signature");
+    return check_context_arguments(source, caller, active, call, *sig);
 }
 
 static bool check_module_constant(Compilation *compilation,
                                   ModuleConstant *constant, Token use, size_t depth);
+
+// A named function can be called directly or used as a value. A module
+// constant has to be checked before we know whether its value is callable.
+static bool check_named_expression(const Source *source, Function *scope,
+                                   ActiveBindings *active, Expression *node, NameUse use) {
+    if (!resolve_name(source, scope, active, node, use)) return false;
+    Compilation *c = active->compilation;
+    if (node->is_function_ref && use == USE_VALUE) {
+        if (node->type == TYPE_UNKNOWN) {
+            call_error(&c->sources, node->token,
+                       "cannot take a function value of variadic builtin", node->token);
+            fputs("help: wrap the operation in a function with a fixed signature\n", stderr);
+            return false;
+        }
+        const Function *fn = &c->program.functions[node->function_index];
+        BodyPlan plan = implementation_plan(fn->implementation, fn->intrinsic_kind);
+        if (plan != BODY_LOCAL && plan != BODY_EXTERNAL)
+            return call_error(&c->sources, node->token,
+                              "no callable implementation for", node->token);
+        if (!c->first_function_value.length) c->first_function_value = node->token;
+    }
+    if (node->is_module_constant) {
+        ModuleConstant *constant = &c->program.constants[node->constant_index];
+        if (constant->scope.result_kind == TYPE_UNKNOWN &&
+            !check_module_constant(c, constant, node->token, active->constant_depth)) {
+            return false;
+        }
+        node->type = constant->scope.result_kind;
+    }
+    return true;
+}
+
+// Copy the header. Checking an argument can grow the signature table, but
+// the input arrays owned by each entry stay in place.
+static bool check_indirect_call(const Source *source, Function *caller,
+                                ActiveBindings *active, Expression *call, Signature sig) {
+    call->is_indirect = true;
+    call->type = sig.result;
+    if (sig.is_unsafe && !active->allow_unsafe)
+        return declaration_error(source, call->token,
+                                 "calling an unsafe function value requires an unsafe block");
+    if (sig.ordinary_count == sig.count && call->ordinary_argument_count < call->argument_count)
+        return declaration_error(source, call->token,
+                                 "this function type has no contextual parameters");
+
+    for (size_t i = 0; i < call->ordinary_argument_count; i++) {
+        Argument *arg = &call->arguments[i];
+        if (arg->named)
+            return declaration_error(source, arg->label,
+                                     "ordinary arguments through a function value must be positional");
+        if (i >= sig.ordinary_count) {
+            Token at = caller->expressions.nodes[arg->value_index].token;
+            return declaration_error(source, at, "too many arguments for function value");
+        }
+        arg->parameter_index = i;
+        if (!visit_expected_expression(source, caller, active, arg->value_index,
+                                       sig.parameters[i], "the argument")) return false;
+    }
+    if (call->ordinary_argument_count < sig.ordinary_count) {
+        Token at = call->token;
+        fprintf(stderr, "%s:%zu:%zu: error: function value expects %zu ordinary %s, got %zu\n",
+                source->path, at.line, at.column, sig.ordinary_count,
+                sig.ordinary_count == 1 ? "argument" : "arguments", call->ordinary_argument_count);
+        return false;
+    }
+    return check_context_arguments(source, caller, active, call, sig);
+}
+
+// Resolve the expression before deciding which argument rules apply.
+static bool check_call(const Source *source, Function *caller,
+                       ActiveBindings *active, Expression *call) {
+    Expression *callee = &caller->expressions.nodes[call->callee_index];
+    if (is_name_expression(callee)) {
+        if (!check_named_expression(source, caller, active, callee, USE_CALLEE)) return false;
+        if (callee->is_function_ref) {
+            call->function_index = callee->function_index;
+            return check_direct_call(source, caller, active, call);
+        }
+    } else if (!visit_expected_expression(source, caller, active, call->callee_index,
+                                          TYPE_UNKNOWN, "the callee")) {
+        return false;
+    }
+
+    const Compilation *c = active->compilation;
+    const Signature *sig = signature_for(&c->signatures, callee->type);
+    if (sig) return check_indirect_call(source, caller, active, call, *sig);
+
+    Token at = call->token;
+    fprintf(stderr, "%s:%zu:%zu: error: cannot call a value of type '",
+            source->path, at.line, at.column);
+    write_checked_type(stderr, c, callee->type);
+    fputs("'\n", stderr);
+    if (callee->is_module_constant) {
+        const ModuleConstant *constant = &c->program.constants[callee->constant_index];
+        name_location(&c->sources, constant->declaration.name, "note: constant declared here\n");
+    } else if (is_name_expression(callee)) {
+        Token name = caller->bindings.items[callee->binding_index].name;
+        name_location(&c->sources, name, "note: local binding declared here\n");
+    }
+    return false;
+}
 
 static const TypeSyntax *ungroup_type(const TypeNodes *types, TypeSyntaxIndex index) {
     const TypeSyntax *node = type_node(types, index);
@@ -4426,19 +4615,8 @@ static bool visit_expression(const Source *source, Function *function,
 
     case EXPR_MEMBER:
     case EXPR_LEAF:
-        if (node->kind == EXPR_MEMBER || node->token.kind == TOKEN_IDENTIFIER) {
-            if (!resolve_name(source, function, active, node)) return false;
-            if (!node->is_module_constant) return true;
-
-            Compilation *c = active->compilation;
-            ModuleConstant *constant = &c->program.constants[node->constant_index];
-            if (constant->scope.result_kind == TYPE_UNKNOWN &&
-                !check_module_constant(c, constant, node->token, active->constant_depth)) {
-                return false;
-            }
-            node->type = constant->scope.result_kind;
-            return true;
-        }
+        if (is_name_expression(node))
+            return check_named_expression(source, function, active, node, USE_VALUE);
         if (node->token.kind == TOKEN_TRUE || node->token.kind == TOKEN_FALSE) {
             node->type = TYPE_BOOL;
         } else if (node->token.kind == TOKEN_INTEGER) {
@@ -4926,6 +5104,7 @@ static bool resolve_type(Compilation *c, TypeSyntaxIndex index, TypeId *id) {
         return false;
     }
 
+    if (!c->first_function_value.length) c->first_function_value = node->first;
     Signature s = {.abi = node->abi, .is_unsafe = node->is_unsafe};
     if (!allocate_inputs(&s, node->ordinary_count, node->input_count)) return false;
     for (size_t i = 0; i < s.count; i++) {
@@ -5674,6 +5853,14 @@ static void print_scope_calls(const Compilation *compilation, const Function *ca
         Token at = call->token;
         const Source *file = &compilation->sources.items[at.source_id];
         printf("module %zu  %zu:%zu  ", caller->module_id, at.line, at.column);
+        if (call->is_indirect) {
+            if (at.kind == TOKEN_LEFT_PAREN) fputs("<expression>", stdout);
+            else print_spelling(file, at);
+            fputs(" -> indirect ", stdout);
+            write_checked_type(stdout, compilation, expressions->nodes[call->callee_index].type);
+            putchar('\n');
+            continue;
+        }
         print_spelling(file, at);
         printf(" -> function %zu", call->function_index);
         const Function *callee = &compilation->program.functions[call->function_index];
@@ -6120,28 +6307,8 @@ typedef struct {
     size_t local_count;
 } IrFunction;
 
-// Only local implementations can have a body in this IR program.
-typedef enum {
-    BODY_LOCAL,
-    BODY_AT_CALL,
-    BODY_EXTERNAL,
-    BODY_INVALID
-} BodyPlan;
-
 static BodyPlan body_plan(const IrFunction *fn) {
-    switch (fn->implementation) {
-    case IMPL_SOURCE:
-        if (fn->intrinsic_kind == INTRINSIC_NONE) return BODY_LOCAL;
-        break;
-    case IMPL_INTRINSIC:
-        if (fn->intrinsic_kind == INTRINSIC_POP_COUNT) return BODY_LOCAL;
-        if (fn->intrinsic_kind == INTRINSIC_LINUX_SYSCALL) return BODY_AT_CALL;
-        break;
-    case IMPL_EXTERNAL:
-        if (fn->intrinsic_kind == INTRINSIC_NONE) return BODY_EXTERNAL;
-        break;
-    }
-    return BODY_INVALID;
+    return implementation_plan(fn->implementation, fn->intrinsic_kind);
 }
 
 typedef struct IrProgram {
@@ -13947,15 +14114,12 @@ static int process_program(Compilation *compilation, ParsedAction action,
                 continue;
             if (!check_function(compilation, function)) return 1;
         }
-        // The checker can compare function types before IR can carry their values.
-        if (action != SHOW_CALLS) {
-            for (size_t i = 0; i < program->types.count; i++) {
-                const TypeSyntax *node = type_node(&program->types, i);
-                if (node->kind != TYPE_SYNTAX_FUNCTION) continue;
-                const Source *source = &sources->items[node->first.source_id];
-                declaration_error(source, node->first, "function value lowering is not implemented yet");
-                return 1;
-            }
+        // Inferred function values also need IR support, even without a written type.
+        Token pending = compilation->first_function_value;
+        if (action != SHOW_CALLS && pending.length) {
+            declaration_error(&sources->items[pending.source_id], pending,
+                              "function value lowering is not implemented yet");
+            return 1;
         }
         if (action == SHOW_LINK_NAMES || needs_machine(action)) {
             if (!prepare_ava_symbols(compilation)) return 1;

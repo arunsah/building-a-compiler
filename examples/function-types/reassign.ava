@@ -1,0 +1,16 @@
+fn double(n: i32 = 21) -> i32 { n * 2 }
+fn add_ten(value: i32 = 5) -> i32 { value + 10 }
+
+fn select(flag: bool) -> fn(i32) -> i32 {
+    if flag { double } else { add_ten }
+}
+
+fn main() -> i32 {
+    var operation = select(false)
+    let a = operation(21)
+
+    // Changing the destination preserves the type and its required argument.
+    operation = double
+    let b = operation(21)
+    a + b
+}

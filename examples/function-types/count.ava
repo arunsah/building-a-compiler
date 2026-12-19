@@ -1,0 +1,9 @@
+import "std/bits"
+
+fn main() -> i32 {
+    // The direct call can specialise. The value needs a callable body.
+    let count = bits.pop_count
+    let a = bits.pop_count(0b1010_1010u8)
+    let b = count(0b1010_1010u8)
+    (a + b) as i32
+}

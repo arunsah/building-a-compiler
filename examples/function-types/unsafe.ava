@@ -1,0 +1,22 @@
+import "std/os/linux" {numbers, raw}
+
+/// # Safety
+/// Supply GETPID or GETPPID.
+unsafe fn query(number: usize) -> i64 {
+    // SAFETY: Both allowed requests take no arguments.
+    unsafe { raw.syscall(number) }
+}
+
+/// # Safety
+/// The operation must accept GETPID with no additional requirements.
+unsafe fn invoke(operation: unsafe fn(usize) -> i64) -> i64 {
+    // SAFETY: Our caller guarantees that GETPID is a valid input.
+    unsafe { operation(numbers.GETPID) }
+}
+
+fn main() -> i32 {
+    let f = query
+    // SAFETY: query accepts GETPID.
+    let pid = unsafe { invoke(f) }
+    if pid > 0 { 42 } else { 1 }
+}

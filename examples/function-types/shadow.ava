@@ -1,0 +1,11 @@
+fn double(n: i32 = 21) -> i32 { n * 2 }
+fn add_ten(value: i32 = 5) -> i32 { value + 10 }
+
+fn main() -> i32 {
+    let a = double()
+
+    // The same spelling now names a local binding of type fn(i32) -> i32.
+    let double = add_ten
+    let b = double(21)
+    a + b
+}
