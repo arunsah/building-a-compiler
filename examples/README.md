@@ -818,3 +818,7 @@ Try [leaving out both annotations](anonymous-functions/inferred.ava) when the ca
 [Follow two saved addresses](anonymous-functions/compose.ava), [pass a private callback to C](anonymous-functions/c/main.ava) and [call two private functions across an Ava library boundary](anonymous-functions/library/main.ava). The [build instructions](anonymous-functions/README.md#which-object-supplies-the-address) keep generated interfaces in a temporary directory.
 
 [Relink a client after changing or removing its default callback](anonymous-functions/README.md#who-chooses-the-default). Compare [direct and indirect calls](anonymous-functions/README.md#does-a-direct-call-save-work) in Appendix W, then [reconstruct an integer from its quotient and remainder](anonymous-functions/decimal.ava).
+
+## Keeping two values together · Lesson 25
+
+Keep the [quotient and remainder](tuples/parts.ava) in one tuple, [select a field inside another tuple](tuples/select.ava) and [call a function stored beside its argument](tuples/job.ava). The [tuple walkthrough](tuples/README.md) shows how to inspect the syntax tree and check the calls before we can run the examples.

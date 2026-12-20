@@ -1,0 +1,9 @@
+fn main() -> i32 {
+    let a: () = ()                // Unit.
+    let b: (i32) = (42)           // Grouping preserves the integer.
+    let c: (i32,) = (42,)         // The comma creates a one-element tuple.
+    let d: ((),) = ((),)          // The single element can itself be unit.
+    let e: (i32, i32,) = (4, 3,)  // The final comma is optional here.
+    let f: ((i32, i32), bool) = ((4, 3), true)
+    f.0.0 * 10 + f.0.1
+}

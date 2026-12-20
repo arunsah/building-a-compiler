@@ -1,0 +1,7 @@
+fn main() -> i32 {
+    let parts = ((4, 3), (10,), ())
+    let digits: (i32, i32) = parts.0
+    let base: i32 = parts.1.0 // Select (10,), then take its only element.
+    let empty: () = parts.2
+    digits.0 * base + digits.1
+}

@@ -1,0 +1,4 @@
+fn main() -> i32 {
+    let job = (fn(x: i32) { x * 2 }, 21) // The annotation on x lets us infer the pair's type.
+    job.0(job.1)
+}

@@ -1,0 +1,9 @@
+fn main() -> i32 {
+    let job: (fn(u8) -> u8, (u8, i32), ()) = (
+        fn(x) { x * 2 },      // The first field gives x its type, u8.
+        (250 + 10, 250 + 10), // The inner pair supplies different widths.
+        (),
+    )
+    let answer = job.0(job.1.0) // Try job.1.1 here. Which type would the function receive?
+    (answer as i32) + job.1.1
+}

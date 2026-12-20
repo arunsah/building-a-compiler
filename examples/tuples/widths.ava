@@ -1,0 +1,8 @@
+fn main() -> i32 {
+    let a: (u8, i32) = (250 + 10, 42) // The first addition wraps to 4 in u8.
+    let b = (250 + 10, 42)            // Without an expected type it produces 260 in i32.
+
+    let small: u8 = a.0
+    let wide: i32 = b.0
+    (small as i32) + wide
+}

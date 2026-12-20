@@ -151,7 +151,7 @@ enum {
     TYPE_I8, TYPE_I16, TYPE_I32, TYPE_I64,
     TYPE_U8, TYPE_U16, TYPE_U32, TYPE_U64,
     TYPE_USIZE,
-    FIRST_FUNCTION // The first ID after the built-in types.
+    FIRST_DYNAMIC // The first ID after the built-in types.
 };
 
 static const char *const type_names[] = {
@@ -819,6 +819,12 @@ typedef enum {
 typedef size_t TypeSyntaxIndex;
 static const TypeSyntaxIndex NO_TYPE_SYNTAX = SIZE_MAX;
 
+// A type lists type indices. An expression lists indices in its own function.
+typedef struct {
+    size_t *elements;
+    size_t count;
+} TupleSyntax;
+
 typedef struct {
     Token role; // Only a contextual input has a name.
     TypeSyntaxIndex type;
@@ -828,6 +834,7 @@ typedef enum {
     TYPE_SYNTAX_NAME,
     TYPE_SYNTAX_UNIT,
     TYPE_SYNTAX_GROUP,
+    TYPE_SYNTAX_TUPLE,
     TYPE_SYNTAX_FUNCTION
 } TypeSyntaxKind;
 
@@ -836,6 +843,7 @@ typedef struct {
     Token first;
     Token last;
     TypeSyntaxIndex child; // Enclosed type of a group or result of a function.
+    TupleSyntax tuple;
     FunctionAbi abi;
     bool is_unsafe;
     TypeInput *inputs;
@@ -893,6 +901,8 @@ typedef enum {
     EXPR_LEAF,
     EXPR_ANONYMOUS_FUNCTION,
     EXPR_UNIT,
+    EXPR_TUPLE,
+    EXPR_PROJECT,
     EXPR_MEMBER,
     EXPR_CALL,
     EXPR_UNARY,
@@ -933,6 +943,8 @@ typedef struct {
     size_t binding_index;
     bool is_module_constant;
     size_t constant_index;
+    TupleSyntax tuple;
+    size_t position;       // Zero-based selector in a projection.
     size_t base_index;     // Expression to the left of a dot.
     size_t callee_index;   // Expression to the left of the argument list.
     bool is_function_ref;  // A name that resolves to a function declaration.
@@ -1333,10 +1345,31 @@ typedef struct {
 } Signature;
 
 typedef struct {
-    Signature *items;
+    TypeId *elements; // One checked type per immediate element, in source order.
+    size_t count;
+} TupleType;
+
+typedef enum {
+    KIND_FUNCTION,
+    KIND_TUPLE
+} TypeKind;
+
+typedef struct {
+    TypeKind kind;
+    uint32_t index; // Position in the description array for this kind.
+} TypeEntry;
+
+typedef struct {
+    TypeEntry *entries;
     size_t count;
     size_t capacity;
-} Signatures;
+    Signature *signatures;
+    size_t signature_count;
+    size_t signature_capacity;
+    TupleType *tuples;
+    size_t tuple_count;
+    size_t tuple_capacity;
+} TypeTable;
 
 static void free_signature(Signature *s) {
     free(s->parameters);
@@ -1364,11 +1397,35 @@ static bool allocate_inputs(Signature *s, size_t ordinary, size_t count) {
     return true;
 }
 
-// A lookup borrows a pointer until the next insertion. Store IDs across calls.
-static const Signature *signature_for(const Signatures *table, TypeId id) {
-    if (id < FIRST_FUNCTION) return NULL;
-    size_t i = id - FIRST_FUNCTION;
-    return i < table->count ? &table->items[i] : NULL;
+static void free_type_table(TypeTable *table) {
+    for (size_t i = 0; i < table->signature_count; i++)
+        free_signature(&table->signatures[i]);
+    for (size_t i = 0; i < table->tuple_count; i++)
+        free(table->tuples[i].elements);
+    free(table->signatures);
+    free(table->tuples);
+    free(table->entries);
+}
+
+// These pointers are borrowed until the next insertion. Keep IDs across calls.
+static const TypeEntry *type_entry(const TypeTable *table, TypeId id) {
+    if (!table || id < FIRST_DYNAMIC) return NULL;
+    size_t i = id - FIRST_DYNAMIC;
+    return i < table->count ? &table->entries[i] : NULL;
+}
+
+static const Signature *signature_for(const TypeTable *table, TypeId id) {
+    const TypeEntry *entry = type_entry(table, id);
+    if (!entry || entry->kind != KIND_FUNCTION || entry->index >= table->signature_count)
+        return NULL;
+    return &table->signatures[entry->index];
+}
+
+static const TupleType *tuple_for(const TypeTable *table, TypeId id) {
+    const TypeEntry *entry = type_entry(table, id);
+    if (!entry || entry->kind != KIND_TUPLE || entry->index >= table->tuple_count)
+        return NULL;
+    return &table->tuples[entry->index];
 }
 
 typedef enum {
@@ -1385,7 +1442,7 @@ typedef struct {
     bool has_core;
     size_t core_id;
     Program program;
-    Signatures signatures;
+    TypeTable types;
     bool interface_has_callbacks;
     LibraryRoots libraries;
     const Target *target;
@@ -1457,6 +1514,8 @@ static void free_function(Function *function) {
         Expression *node = &function->expressions.nodes[i];
         if (node->kind == EXPR_BLOCK) {
             free(node->block.statements);
+        } else if (node->kind == EXPR_TUPLE) {
+            free(node->tuple.elements);
         } else if (node->kind == EXPR_CALL) {
             free(node->arguments);
             free(node->forwarded);
@@ -1477,8 +1536,10 @@ static void free_program(Program *program) {
     for (size_t i = 0; i < program->constant_count; i++) {
         free_function(&program->constants[i].scope);
     }
-    for (size_t i = 0; i < program->types.count; i++)
+    for (size_t i = 0; i < program->types.count; i++) {
         free(program->types.nodes[i].inputs);
+        free(program->types.nodes[i].tuple.elements);
+    }
     free(program->types.nodes);
     free(program->functions);
     free(program->constants);
@@ -1589,6 +1650,25 @@ static bool declaration_error(const Source *source, Token at, const char *messag
     fprintf(stderr, "%s:%zu:%zu: error: %s\n",
             source->path, at.line, at.column, message);
     return false;
+}
+
+static bool append_tuple_element(TupleSyntax *tuple, size_t *capacity, size_t index) {
+    if (tuple->count == *capacity) {
+        if (*capacity > SIZE_MAX / sizeof(size_t) / 2) {
+            fputs("too many tuple elements\n", stderr);
+            return false;
+        }
+        size_t next = *capacity == 0 ? 2 : *capacity * 2;
+        size_t *elements = realloc(tuple->elements, next * sizeof(size_t));
+        if (!elements) {
+            perror("realloc");
+            return false;
+        }
+        tuple->elements = elements;
+        *capacity = next;
+    }
+    tuple->elements[tuple->count++] = index;
+    return true;
 }
 
 static bool append_type(TypeNodes *types, TypeSyntax node, TypeSyntaxIndex *index) {
@@ -1709,34 +1789,53 @@ static bool parse_function_type(Parser *parser, TypePosition position, TypeSynta
     return advance_token(parser) && parse_type_inputs(parser, node, &capacity, true);
 }
 
+static bool parse_parenthesised_type(Parser *parser, TypeSyntax *node) {
+    if (!advance_token(parser)) return false;
+    if (parser->current.kind == TOKEN_RIGHT_PAREN) {
+        node->kind = TYPE_SYNTAX_UNIT;
+        node->last = parser->current;
+        return advance_token(parser);
+    }
+
+    TypeSyntaxIndex first;
+    if (!parse_type(parser, TYPE_INDEPENDENT, "expected a type", &first)) return false;
+    if (parser->current.kind != TOKEN_COMMA) {
+        node->kind = TYPE_SYNTAX_GROUP;
+        node->child = first;
+        return take_token(parser, TOKEN_RIGHT_PAREN, "expected ')' after type", &node->last);
+    }
+
+    node->kind = TYPE_SYNTAX_TUPLE;
+    size_t capacity = 0;
+    if (!append_tuple_element(&node->tuple, &capacity, first)) return false;
+    while (parser->current.kind == TOKEN_COMMA) {
+        if (!advance_token(parser)) return false;
+        if (parser->current.kind == TOKEN_RIGHT_PAREN) break;
+        TypeSyntaxIndex next;
+        if (!parse_type(parser, TYPE_INDEPENDENT, "expected a tuple element type", &next) ||
+            !append_tuple_element(&node->tuple, &capacity, next)) return false;
+    }
+    return take_token(parser, TOKEN_RIGHT_PAREN, "expected ')' after tuple type", &node->last);
+}
+
 static bool parse_type(Parser *parser, TypePosition position,
                        const char *message, TypeSyntaxIndex *index) {
     Token first = parser->current;
     TypeSyntax node = {.first = first, .last = first};
+    bool ok;
     if (first.kind == TOKEN_LEFT_PAREN) {
-        if (!advance_token(parser)) return false;
-        if (parser->current.kind == TOKEN_RIGHT_PAREN) {
-            node.kind = TYPE_SYNTAX_UNIT;
-        } else {
-            node.kind = TYPE_SYNTAX_GROUP;
-            if (!parse_type(parser, TYPE_INDEPENDENT, "expected a type", &node.child))
-                return false;
-        }
-        if (!take_token(parser, TOKEN_RIGHT_PAREN, "expected ')' after type", &node.last))
-            return false;
+        ok = parse_parenthesised_type(parser, &node);
     } else if (first.kind == TOKEN_FN || first.kind == TOKEN_UNSAFE ||
                is_abi_word(parser->lexer.source, first)) {
-        if (!parse_function_type(parser, position, &node)) {
-            free(node.inputs);
-            return false;
-        }
+        ok = parse_function_type(parser, position, &node);
     } else {
         node.kind = TYPE_SYNTAX_NAME;
-        if (!expect_token(parser, TOKEN_IDENTIFIER, message)) return false;
+        ok = expect_token(parser, TOKEN_IDENTIFIER, message);
     }
 
     // Completed children belong to the collection even if the parent fails.
-    if (append_type(&parser->program->types, node, index)) return true;
+    if (ok && append_type(&parser->program->types, node, index)) return true;
+    free(node.tuple.elements);
     free(node.inputs);
     return false;
 }
@@ -2006,6 +2105,39 @@ static bool starts_provider(TokenKind kind) {
 
 static bool parse_anonymous_function(Parser *parser, size_t *index);
 
+static bool parse_parenthesised_expression(Parser *parser, size_t *index) {
+    Token open = parser->current;
+    if (!advance_token(parser)) return false;
+    if (parser->current.kind == TOKEN_RIGHT_PAREN) {
+        Expression unit = {.kind = EXPR_UNIT, .token = open};
+        return advance_token(parser) && append_expression(parser->expressions, unit, index);
+    }
+
+    size_t first;
+    if (!parse_expression(parser, PREC_LOWEST, &first, "expected an expression after '('"))
+        return false;
+    if (parser->current.kind != TOKEN_COMMA) {
+        *index = first;
+        return expect_token(parser, TOKEN_RIGHT_PAREN, "expected ')' after expression");
+    }
+
+    Expression node = {.kind = EXPR_TUPLE, .token = open};
+    size_t capacity = 0;
+    bool ok = append_tuple_element(&node.tuple, &capacity, first);
+    while (ok && parser->current.kind == TOKEN_COMMA) {
+        ok = advance_token(parser);
+        if (!ok || parser->current.kind == TOKEN_RIGHT_PAREN) break;
+        size_t next;
+        ok = parse_expression(parser, PREC_LOWEST, &next, "expected a tuple element")
+          && append_tuple_element(&node.tuple, &capacity, next);
+    }
+
+    if (ok && expect_token(parser, TOKEN_RIGHT_PAREN, "expected ')' after tuple") &&
+        append_expression(parser->expressions, node, index)) return true;
+    free(node.tuple.elements);
+    return false;
+}
+
 static bool parse_primary(Parser *parser, size_t *index, const char *expected) {
     const Source *source = parser->lexer.source;
     Token token = parser->current;
@@ -2061,18 +2193,7 @@ static bool parse_primary(Parser *parser, size_t *index, const char *expected) {
         bool saved = parser->ignore_line_breaks;
         parser->ignore_line_breaks = true;
 
-        bool ok = advance_token(parser);
-        if (ok && parser->current.kind == TOKEN_RIGHT_PAREN) {
-            Expression unit = {.kind = EXPR_UNIT, .token = token};
-            ok = advance_token(parser)
-                && append_expression(parser->expressions, unit, index);
-        } else if (ok) {
-            ok = parse_expression(parser, PREC_LOWEST, index,
-                                  "expected an expression after '('")
-                && expect_token(parser, TOKEN_RIGHT_PAREN,
-                                "expected ')' after expression");
-        }
-
+        bool ok = parse_parenthesised_expression(parser, index);
         parser->ignore_line_breaks = saved;
         return ok;
     }
@@ -2088,13 +2209,36 @@ static bool parse_primary(Parser *parser, size_t *index, const char *expected) {
     }
 }
 
-static bool parse_member(Parser *parser, size_t base, size_t *index) {
-    Expression member = {.kind = EXPR_MEMBER, .base_index = base};
-    if (!advance_token(parser) ||
-        !take_token(parser, TOKEN_IDENTIFIER, "expected a member name after '.'",
-                    &member.token)) return false;
+// A position has one decimal spelling. It is never a typed integer expression.
+static bool read_tuple_position(const Source *source, Token token, size_t *position) {
+    const unsigned char *digits = source->bytes + token.start;
+    size_t value = 0;
+    for (size_t i = 0; i < token.length; i++) {
+        if (!is_ascii_digit(digits[i]))
+            return declaration_error(source, token, "tuple position must contain only decimal digits");
+        size_t digit = digits[i] - '0';
+        if (value > (SIZE_MAX - digit) / 10)
+            return declaration_error(source, token, "tuple position is too large");
+        value = value * 10 + digit;
+    }
+    if (token.length > 1 && digits[0] == '0')
+        return declaration_error(source, token, "tuple position cannot have a leading zero");
+    *position = value;
+    return true;
+}
 
-    return append_expression(parser->expressions, member, index);
+static bool parse_member(Parser *parser, size_t base, size_t *index) {
+    if (!advance_token(parser)) return false;
+    Token token = parser->current;
+    Expression member = {.kind = EXPR_MEMBER, .token = token, .base_index = base};
+    if (token.kind == TOKEN_INTEGER) {
+        member.kind = EXPR_PROJECT;
+        if (!read_tuple_position(parser->lexer.source, token, &member.position)) return false;
+    } else if (token.kind != TOKEN_IDENTIFIER) {
+        return declaration_error(parser->lexer.source, token,
+                                 "expected a member name or tuple position after '.'");
+    }
+    return advance_token(parser) && append_expression(parser->expressions, member, index);
 }
 
 static bool parse_postfix(Parser *parser, size_t *index, const char *expected) {
@@ -3110,9 +3254,7 @@ static void free_compilation(Compilation *compilation) {
     free(compilation->build.names);
     free_libraries(&compilation->libraries);
     free_program(&compilation->program);
-    for (size_t i = 0; i < compilation->signatures.count; i++)
-        free_signature(&compilation->signatures.items[i]);
-    free(compilation->signatures.items);
+    free_type_table(&compilation->types);
     Modules *modules = &compilation->modules;
     free_sources(&compilation->sources);
     for (size_t i = 0; i < modules->count; i++) {
@@ -3983,6 +4125,13 @@ static ValueFlow expression_flow(const Function *function, size_t index) {
     const Expression *node = &function->expressions.nodes[index];
 
     switch (node->kind) {
+    case EXPR_TUPLE:
+        for (size_t i = 0; i < node->tuple.count; i++) {
+            ValueFlow flow = expression_flow(function, node->tuple.elements[i]);
+            if (flow != FLOW_VALUE) return flow;
+        }
+        return FLOW_VALUE;
+    case EXPR_PROJECT:
     case EXPR_MEMBER:
         return expression_flow(function, node->base_index);
 
@@ -4161,8 +4310,12 @@ static bool check_comparison(const Source *source, Function *function,
     }
 
     Token op = node->token;
-    if (first_type >= FIRST_FUNCTION || operand_value_type(function, second) >= FIRST_FUNCTION)
+    const TypeTable *types = &active->compilation->types;
+    TypeId second_type = operand_value_type(function, second);
+    if (signature_for(types, first_type) || signature_for(types, second_type))
         return declaration_error(source, op, "function values cannot be compared");
+    if (tuple_for(types, first_type) || tuple_for(types, second_type))
+        return declaration_error(source, op, "tuple comparison is not implemented yet");
     bool is_equality = op.kind == TOKEN_EQUAL || op.kind == TOKEN_NOT_EQUAL;
     if (!is_equality) {
         TypeId left = operand_value_type(function, node->left);
@@ -4194,36 +4347,106 @@ static bool same_signature(const Sources *sources, const Signature *a, const Sig
     return true;
 }
 
-// Consume the candidate. Only a new entry keeps its arrays.
+// Return the new array only on success. Its owner keeps the old pointer on failure.
+static void *grow_type_array(void *items, size_t *capacity, size_t size) {
+    if (*capacity > SIZE_MAX / size / 2) {
+        fputs("type table is too large\n", stderr);
+        return NULL;
+    }
+    size_t next = *capacity == 0 ? 8 : *capacity * 2;
+    void *larger = realloc(items, next * size);
+    if (!larger) {
+        perror("realloc");
+        return NULL;
+    }
+    *capacity = next;
+    return larger;
+}
+
+// Reserve both slots before publishing either. Each detail count is at most
+// the entry count, so the ID limit also protects the per-kind index.
+static bool reserve_type(TypeTable *table, TypeKind kind) {
+    if (table->count > UINT32_MAX - FIRST_DYNAMIC) {
+        fputs("too many types\n", stderr);
+        return false;
+    }
+    if (table->count == table->capacity) {
+        TypeEntry *items = grow_type_array(table->entries, &table->capacity, sizeof *items);
+        if (!items) return false;
+        table->entries = items;
+    }
+    if (kind == KIND_FUNCTION && table->signature_count == table->signature_capacity) {
+        Signature *items = grow_type_array(table->signatures, &table->signature_capacity,
+                                           sizeof *items);
+        if (!items) return false;
+        table->signatures = items;
+    }
+    if (kind == KIND_TUPLE && table->tuple_count == table->tuple_capacity) {
+        TupleType *items = grow_type_array(table->tuples, &table->tuple_capacity, sizeof *items);
+        if (!items) return false;
+        table->tuples = items;
+    }
+    return true;
+}
+
+// Each interning function consumes its candidate, even on a match or failure.
 static bool intern_signature(Compilation *c, Signature candidate, TypeId *id) {
-    Signatures *table = &c->signatures;
+    TypeTable *table = &c->types;
     for (size_t i = 0; i < table->count; i++) {
-        if (same_signature(&c->sources, &table->items[i], &candidate)) {
+        TypeId existing = FIRST_DYNAMIC + (TypeId)i;
+        const Signature *s = signature_for(table, existing);
+        if (s && same_signature(&c->sources, s, &candidate)) {
             free_signature(&candidate);
-            *id = FIRST_FUNCTION + (TypeId)i;
+            *id = existing;
             return true;
         }
     }
-    bool grow = table->count == table->capacity;
-    if (table->count > UINT32_MAX - FIRST_FUNCTION ||
-        (grow && table->capacity > SIZE_MAX / sizeof candidate / 2)) {
-        fputs("too many function types\n", stderr);
+    if (!reserve_type(table, KIND_FUNCTION)) {
         free_signature(&candidate);
         return false;
     }
-    if (grow) {
-        size_t capacity = table->capacity == 0 ? 8 : table->capacity * 2;
-        Signature *items = realloc(table->items, capacity * sizeof candidate);
-        if (!items) {
-            perror("realloc");
-            free_signature(&candidate);
+    *id = FIRST_DYNAMIC + (TypeId)table->count;
+    TypeEntry entry = {KIND_FUNCTION, (uint32_t)table->signature_count};
+    table->signatures[table->signature_count++] = candidate;
+    table->entries[table->count++] = entry;
+    return true;
+}
+
+static bool intern_tuple(TypeTable *table, TupleType candidate, TypeId *id) {
+    if (!candidate.count) {
+        free(candidate.elements);
+        *id = TYPE_UNIT;
+        return true;
+    }
+    // A missing expectation cannot become part of a checked type.
+    for (size_t i = 0; i < candidate.count; i++) {
+        TypeId child = candidate.elements[i];
+        if (child == TYPE_UNKNOWN || (child >= FIRST_DYNAMIC && !type_entry(table, child))) {
+            fputs("invalid tuple element type\n", stderr);
+            free(candidate.elements);
             return false;
         }
-        table->items = items;
-        table->capacity = capacity;
     }
-    *id = FIRST_FUNCTION + (TypeId)table->count;
-    table->items[table->count++] = candidate;
+    for (size_t i = 0; i < table->count; i++) {
+        TypeId existing = FIRST_DYNAMIC + (TypeId)i;
+        const TupleType *tuple = tuple_for(table, existing);
+        if (!tuple || tuple->count != candidate.count) continue;
+        size_t j = 0;
+        while (j < tuple->count && tuple->elements[j] == candidate.elements[j]) j++;
+        if (j == tuple->count) {
+            free(candidate.elements);
+            *id = existing;
+            return true;
+        }
+    }
+    if (!reserve_type(table, KIND_TUPLE)) {
+        free(candidate.elements);
+        return false;
+    }
+    *id = FIRST_DYNAMIC + (TypeId)table->count;
+    TypeEntry entry = {KIND_TUPLE, (uint32_t)table->tuple_count};
+    table->tuples[table->tuple_count++] = candidate;
+    table->entries[table->count++] = entry;
     return true;
 }
 
@@ -4233,7 +4456,7 @@ static void write_checked_type(FILE *out, const Compilation *c, TypeId id);
 
 static void write_result_type(FILE *out, const Compilation *c, TypeId id,
                               bool outer_context) {
-    const Signature *result = signature_for(&c->signatures, id);
+    const Signature *result = signature_for(&c->types, id);
     bool group = result && (outer_context || result->ordinary_count < result->count);
     if (group) fputc('(', out);
     write_checked_type(out, c, id);
@@ -4241,11 +4464,22 @@ static void write_result_type(FILE *out, const Compilation *c, TypeId id,
 }
 
 static void write_checked_type(FILE *out, const Compilation *c, TypeId id) {
-    if (id > TYPE_UNKNOWN && id < FIRST_FUNCTION) {
+    if (id > TYPE_UNKNOWN && id < FIRST_DYNAMIC) {
         fputs(type_names[id], out);
         return;
     }
-    const Signature *s = signature_for(&c->signatures, id);
+    const TupleType *tuple = tuple_for(&c->types, id);
+    if (tuple) {
+        fputc('(', out);
+        for (size_t i = 0; i < tuple->count; i++) {
+            if (i) fputs(", ", out);
+            write_checked_type(out, c, tuple->elements[i]);
+        }
+        if (tuple->count == 1) fputc(',', out);
+        fputc(')', out);
+        return;
+    }
+    const Signature *s = signature_for(&c->types, id);
     if (!s) {
         fputs("<unknown>", out);
         return;
@@ -4610,7 +4844,7 @@ static bool check_direct_call(const Source *source, Function *caller,
         Token at = caller->expressions.nodes[arg->value_index].token;
         return call_error(sources, at, "too many contextual arguments for", call->token);
     }
-    const Signature *sig = signature_for(&active->compilation->signatures, callee->signature_id);
+    const Signature *sig = signature_for(&active->compilation->types, callee->signature_id);
     if (!sig) return declaration_error(source, call->token, "missing function signature");
     return check_context_arguments(source, caller, active, call, *sig);
 }
@@ -4700,7 +4934,7 @@ static bool check_call(const Source *source, Function *caller,
     }
 
     const Compilation *c = active->compilation;
-    const Signature *sig = signature_for(&c->signatures, callee->type);
+    const Signature *sig = signature_for(&c->types, callee->type);
     if (sig) return check_indirect_call(source, caller, active, call, *sig);
 
     Token at = call->token;
@@ -4747,6 +4981,75 @@ static bool check_expected_type(const Compilation *c, Token at, TypeId expected,
 static bool check_anonymous_function(const Function *parent, const ActiveBindings *active,
                                      Expression *node, TypeId expected);
 
+static bool check_tuple(const Source *source, Function *function, ActiveBindings *active,
+                        Expression *node, TypeId expected) {
+    TypeTable *types = &active->compilation->types;
+    const TupleType *shape = tuple_for(types, expected);
+    size_t count = node->tuple.count;
+    if (shape && shape->count != count) {
+        Token at = node->token;
+        fprintf(stderr, "%s:%zu:%zu: error: expected %zu tuple element%s, found %zu\n",
+                source->path, at.line, at.column, shape->count,
+                shape->count == 1 ? "" : "s", count);
+        return false;
+    }
+
+    // Checking a child can move the tuple table. Its element arrays stay put.
+    const TypeId *hints = shape ? shape->elements : NULL;
+    bool exits = false;
+    for (size_t i = 0; i < count; i++) {
+        size_t child = node->tuple.elements[i];
+        TypeId hint = hints ? hints[i] : TYPE_UNKNOWN;
+        if (!visit_expected_expression(source, function, active, child, hint,
+                                       "a tuple element")) return false;
+        if (expression_flow(function, child) == FLOW_EXITS) exits = true;
+    }
+
+    // Check every child, but only a completed tuple needs a type.
+    if (exits) return true;
+    if (hints) {
+        node->type = expected;
+        return true;
+    }
+
+    TupleType tuple = {.count = count};
+    tuple.elements = calloc(count, sizeof *tuple.elements);
+    if (!tuple.elements) {
+        perror("calloc");
+        return false;
+    }
+    for (size_t i = 0; i < count; i++) {
+        size_t child = node->tuple.elements[i];
+        tuple.elements[i] = function->expressions.nodes[child].type;
+    }
+    return intern_tuple(types, tuple, &node->type);
+}
+
+static bool check_projection(const Source *source, Function *function,
+                             ActiveBindings *active, Expression *node) {
+    size_t base = node->base_index;
+    if (!visit_expected_expression(source, function, active, base, TYPE_UNKNOWN,
+                                   "the base of a tuple selection")) return false;
+    if (expression_flow(function, base) == FLOW_EXITS) return true;
+
+    const Compilation *c = active->compilation;
+    TypeId type = function->expressions.nodes[base].type;
+    const TupleType *tuple = tuple_for(&c->types, type);
+    if (!tuple || node->position >= tuple->count) {
+        Token at = node->token;
+        fprintf(stderr, "%s:%zu:%zu: error: ", source->path, at.line, at.column);
+        if (!tuple)
+            fprintf(stderr, "cannot select .%zu from a value of type '", node->position);
+        else
+            fprintf(stderr, "position .%zu is out of range for '", node->position);
+        write_checked_type(stderr, c, type);
+        fputs("'\n", stderr);
+        return false;
+    }
+    node->type = tuple->elements[node->position];
+    return true;
+}
+
 static bool visit_expression(const Source *source, Function *function,
                              ActiveBindings *active, size_t index, TypeId expected) {
     Expression *node = &function->expressions.nodes[index];
@@ -4754,6 +5057,10 @@ static bool visit_expression(const Source *source, Function *function,
     switch (node->kind) {
     case EXPR_ANONYMOUS_FUNCTION:
         return check_anonymous_function(function, active, node, expected);
+    case EXPR_TUPLE:
+        return check_tuple(source, function, active, node, expected);
+    case EXPR_PROJECT:
+        return check_projection(source, function, active, node);
     case EXPR_UNIT:
         node->type = TYPE_UNIT;
         return true;
@@ -4815,7 +5122,7 @@ static bool visit_expression(const Source *source, Function *function,
         const TypeSyntax *syntax = ungroup_type(&active->compilation->program.types,
                                                 node->target_type);
         Token target = syntax->first;
-        if (syntax->kind == TYPE_SYNTAX_FUNCTION)
+        if (syntax->kind == TYPE_SYNTAX_FUNCTION || syntax->kind == TYPE_SYNTAX_TUPLE)
             return declaration_error(source, target, "'as' requires an integer target type");
         TypeId target_kind = type_from_syntax(source, syntax);
         if (target_kind == TYPE_UNKNOWN) {
@@ -4953,9 +5260,9 @@ static bool visit_expression(const Source *source, Function *function,
                 continue;
             }
 
-            // A sibling can settle an integer width. A function signature
-            // must come from outside the conditional.
-            TypeId hint = expected >= FIRST_FUNCTION ? expected : TYPE_UNKNOWN;
+            // A sibling can settle an integer width. Pass an enclosing
+            // tuple or function expectation into both branches.
+            TypeId hint = expected >= FIRST_DYNAMIC ? expected : TYPE_UNKNOWN;
             if (is_integer(result_type)) hint = result_type;
             if (!visit_expected_expression(source, function, active, branch,
                                            hint, "a branch of 'if'")) return false;
@@ -5342,7 +5649,7 @@ static bool is_c_scalar(TypeId type) {
 // By the time we see its ID here, only its calling convention remains to check.
 static bool is_c_value(const Compilation *c, TypeId type) {
     if (is_c_scalar(type)) return true;
-    const Signature *sig = signature_for(&c->signatures, type);
+    const Signature *sig = signature_for(&c->types, type);
     return sig && sig->abi == ABI_C;
 }
 
@@ -5351,12 +5658,34 @@ static bool is_c_result(const Compilation *c, TypeId type) {
     return type == TYPE_UNIT || is_c_value(c, type);
 }
 
+// A tuple can contain a callback. Passing a tuple itself needs a call layout.
+static bool check_call_type(const Compilation *c, TypeId type, Token at) {
+    if (!tuple_for(&c->types, type)) return true;
+    return declaration_error(&c->sources.items[at.source_id], at,
+                             "tuple parameters and results are not implemented yet");
+}
+
 // Resolve the children first. A syntax node belongs to the program and stays
-// valid while interning grows the separate table of checked signatures.
+// valid while interning grows the separate table of checked types.
 static bool resolve_type(Compilation *c, TypeSyntaxIndex index, TypeId *id) {
     const TypeNodes *types = &c->program.types;
     const TypeSyntax *node = ungroup_type(types, index);
     const Source *source = &c->sources.items[node->first.source_id];
+    if (node->kind == TYPE_SYNTAX_TUPLE) {
+        TupleType tuple = {.count = node->tuple.count};
+        tuple.elements = calloc(tuple.count, sizeof *tuple.elements);
+        if (!tuple.elements) {
+            perror("calloc");
+            return false;
+        }
+        for (size_t i = 0; i < tuple.count; i++) {
+            if (!resolve_type(c, node->tuple.elements[i], &tuple.elements[i])) {
+                free(tuple.elements);
+                return false;
+            }
+        }
+        return intern_tuple(&c->types, tuple, id);
+    }
     if (node->kind != TYPE_SYNTAX_FUNCTION) {
         *id = type_from_syntax(source, node);
         if (*id != TYPE_UNKNOWN) return true;
@@ -5393,6 +5722,10 @@ static bool resolve_type(Compilation *c, TypeSyntaxIndex index, TypeId *id) {
             free_signature(&s);
             return false;
         }
+        if (!check_call_type(c, s.parameters[i], type_node(types, input.type)->first)) {
+            free_signature(&s);
+            return false;
+        }
         if (s.abi == ABI_C && !is_c_value(c, s.parameters[i])) {
             free_signature(&s);
             return declaration_error(source, type_node(types, input.type)->first,
@@ -5400,6 +5733,10 @@ static bool resolve_type(Compilation *c, TypeSyntaxIndex index, TypeId *id) {
         }
     }
     if (!resolve_type(c, node->child, &s.result)) {
+        free_signature(&s);
+        return false;
+    }
+    if (!check_call_type(c, s.result, type_node(types, node->child)->first)) {
         free_signature(&s);
         return false;
     }
@@ -5447,10 +5784,10 @@ static bool check_literal_shape(const Compilation *c, const Function *fn,
 }
 
 static bool check_signature(Compilation *c, Function *function, TypeId expected) {
-    const Signature *sig = signature_for(&c->signatures, expected);
+    const Signature *sig = signature_for(&c->types, expected);
     if (sig && !check_literal_shape(c, function, sig)) return false;
 
-    // Resolving a written type can grow the signature table. The input
+    // Resolving a written type can grow the type table. The input
     // array is separately allocated and the result is a stable type ID.
     const TypeId *inputs = sig ? sig->parameters : NULL;
     TypeId result = sig ? sig->result : TYPE_UNKNOWN;
@@ -5482,6 +5819,7 @@ static bool check_signature(Compilation *c, Function *function, TypeId expected)
                                                "the parameter type")) return false;
         }
 
+        if (!check_call_type(c, parameter->type_kind, name)) return false;
         if (i == function->ordinary_parameter_count) saw_default = false;
         if (parameter->has_default) {
             saw_default = true;
@@ -5500,7 +5838,8 @@ static bool check_signature(Compilation *c, Function *function, TypeId expected)
 
     if (!resolve_type(c, function->return_type, &function->result_kind)) return false;
     Token at = type_node(&c->program.types, function->return_type)->first;
-    return check_expected_type(c, at, result, function->result_kind, "the result type");
+    return check_call_type(c, function->result_kind, at) &&
+           check_expected_type(c, at, result, function->result_kind, "the result type");
 }
 
 static Token type_location(const TypeNodes *types, TypeSyntaxIndex index, Token fallback) {
@@ -5683,6 +6022,15 @@ static void write_type(FILE *out, const Source *source, const TypeNodes *types,
     case TYPE_SYNTAX_GROUP:
         fputc('(', out);
         write_type(out, source, types, node->child);
+        fputc(')', out);
+        return;
+    case TYPE_SYNTAX_TUPLE:
+        fputc('(', out);
+        for (size_t i = 0; i < node->tuple.count; i++) {
+            if (i) fputs(", ", out);
+            write_type(out, source, types, node->tuple.elements[i]);
+        }
+        if (node->tuple.count == 1) fputc(',', out);
         fputc(')', out);
         return;
     case TYPE_SYNTAX_FUNCTION:
@@ -6172,6 +6520,8 @@ static bool check_anonymous_function(const Function *parent, const ActiveBinding
     };
     bool infer = child->result_kind == TYPE_UNKNOWN;
     if (infer && !check_function(c, child, &link)) return false;
+    if (child->return_type == NO_TYPE_SYNTAX &&
+        !check_call_type(c, child->result_kind, child->name)) return false;
     if (child->abi == ABI_C && !check_c_signature(c, child)) return false;
     if (!record_signature(c, child)) return false;
     if (!infer && !check_function(c, child, &link)) return false;
@@ -6344,11 +6694,13 @@ static void print_ir_name(const Sources *sources, size_t index, Token name) {
 }
 
 static void print_checked_value(const Compilation *c, Value value) {
-    if (value.type >= FIRST_FUNCTION) {
+    if (signature_for(&c->types, value.type)) {
         putchar('@');
         print_ir_name(&c->sources, value.bits, c->program.functions[value.bits].name);
-    } else {
+    } else if (value.type < FIRST_DYNAMIC) {
         print_value(value);
+    } else {
+        fputs("<unsupported value>", stdout);
     }
 }
 
@@ -6375,6 +6727,13 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
     case EXPR_ANONYMOUS_FUNCTION:
         print_function(printer, node->function_index, depth);
         return;
+    case EXPR_TUPLE:
+        label = "tuple";
+        spelling = NULL;
+        break;
+    case EXPR_PROJECT:
+        label = "project";
+        break;
     case EXPR_MEMBER:
         label = "member";
         break;
@@ -6449,6 +6808,13 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
     putchar('\n');
 
     switch (node->kind) {
+    case EXPR_TUPLE:
+        for (size_t i = 0; i < node->tuple.count; i++)
+            print_expression(printer, node->tuple.elements[i], depth + 1);
+        break;
+    case EXPR_PROJECT:
+        print_expression(printer, node->base_index, depth + 1);
+        break;
     case EXPR_MEMBER: {
         // A namespace prefix is syntax, not a local binding.
         TreePrinter prefix = *printer;
@@ -6713,7 +7079,7 @@ static BodyPlan body_plan(const IrFunction *fn) {
 
 typedef struct IrProgram {
     const Sources *sources; // Borrowed for checking source locations.
-    const Signatures *signatures; // The checker's table outlives both IR programs.
+    const TypeTable *types; // The checker's table outlives both IR programs.
     IrFunction *functions;
     size_t function_count;
     size_t main_index;
@@ -6723,8 +7089,8 @@ typedef struct IrProgram {
 } IrProgram;
 
 static const Signature *ir_signature(const IrProgram *ir, TypeId id) {
-    if (!ir || !ir->signatures) return NULL;
-    return signature_for(ir->signatures, id);
+    if (!ir || !ir->types) return NULL;
+    return signature_for(ir->types, id);
 }
 
 typedef enum {
@@ -6924,7 +7290,7 @@ static void print_ir(const Compilation *c, size_t index, const IrFunction *progr
     for (size_t i = 0; i < program->count; i++) {
         IrInstruction instruction = program->instructions[i];
         // Only scalar-only instructions use the short spelling below.
-        const char *type = instruction.type < FIRST_FUNCTION ? type_names[instruction.type] : NULL;
+        const char *type = instruction.type < FIRST_DYNAMIC ? type_names[instruction.type] : NULL;
         switch (instruction.opcode) {
         case IR_BLOCK:
             printf("\nblock%zu", i);
@@ -7324,7 +7690,8 @@ static bool verify_operand(const ControlFlow *flow, size_t pc, size_t operand, T
     if (!value_available(flow, pc, operand)) return false;
     TypeId actual = flow->definitions[operand].type;
     if (actual != expected) {
-        if (expected >= FIRST_FUNCTION || actual >= FIRST_FUNCTION) {
+        if (expected == TYPE_UNKNOWN || actual == TYPE_UNKNOWN ||
+            expected >= FIRST_DYNAMIC || actual >= FIRST_DYNAMIC) {
             fprintf(stderr, "IR error at instruction %zu: expected type %u, got type %u for %%%zu\n",
                     pc, (unsigned)expected, (unsigned)actual, operand);
         } else {
@@ -8385,16 +8752,19 @@ static bool lower_logical(Lowering *lowering, const Expression *node, size_t *re
     return start_block(lowering, TYPE_BOOL, result);
 }
 
-// Preserve the identity of a known function when it reappears in IR.
-// Unit is handled by the caller and has no numbered value.
-static void materialise_value(IrInstruction *op, Value value) {
-    if (value.type >= FIRST_FUNCTION) {
+// Only a function value carries a function index. Unit has no numbered value.
+static bool materialise_value(const IrProgram *owner, IrInstruction *op, Value value) {
+    if (ir_signature(owner, value.type)) {
         op->opcode = IR_FUNCTION_REF;
         op->function_index = (size_t)value.bits;
-    } else {
+    } else if (value.type == TYPE_BOOL || is_integer(value.type)) {
         op->opcode = IR_CONST;
         op->literal = value.bits;
+    } else {
+        fputs("IR error: cannot materialise this value as a scalar\n", stderr);
+        return false;
     }
+    return true;
 }
 
 static bool lower_binding_read(Lowering *lowering, size_t index, Token at, size_t *result) {
@@ -8407,8 +8777,8 @@ static bool lower_binding_read(Lowering *lowering, size_t index, Token at, size_
             *result = LOWERED_UNIT;
             return true;
         }
-        materialise_value(&instruction, lowering->constants[index]);
-        return emit_result(lowering->program, instruction, result);
+        return materialise_value(lowering->program->owner, &instruction, lowering->constants[index])
+            && emit_result(lowering->program, instruction, result);
     }
     if (location == SIZE_MAX) {
         // Only an executed read requires the value.
@@ -8571,6 +8941,10 @@ static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
     const Expressions *expressions = &lowering->function->expressions;
     const Expression *node = &expressions->nodes[index];
     IrInstruction instruction = {.type = node->type, .token = node->token};
+
+    if (node->kind == EXPR_TUPLE || node->kind == EXPR_PROJECT ||
+        tuple_for(lowering->program->owner->types, node->type))
+        return declaration_error(source, node->token, "tuple lowering is not implemented yet");
 
     if (node->kind == EXPR_UNIT) {
         *result = LOWERED_UNIT;
@@ -9115,7 +9489,7 @@ static bool materialise_requests(IrFunction *body, const IrProgram *evaluation) 
             has_unit_requests = true;
             continue;
         }
-        materialise_value(op, entry->value);
+        if (!materialise_value(evaluation, op, entry->value)) return false;
     }
     if (has_unit_requests && !remove_unit_requests(body)) return false;
     return verify_ir(body, IR_RESOLVED);
@@ -9334,6 +9708,7 @@ typedef struct {
     size_t count;
     size_t capacity;
     const Sources *sources; // Borrowed until machine code generation finishes.
+    const TypeTable *types; // Same type identities as the verified IR.
     const Module *root; // Borrow the public bindings until emission finishes.
     Diagnostic *diagnostics;
 } MachineProgram;
@@ -9532,7 +9907,7 @@ static bool emit_epilogue(MachineProgram *machine) {
 // Narrow the result after each operation, then extend it to fill a stack slot.
 // For example, 255u8 + 1 must become zero before a later cast to i32.
 static bool normalise_result(MachineProgram *machine, TypeId type) {
-    if (type >= FIRST_FUNCTION) return true; // Preserve the full code address.
+    if (signature_for(machine->types, type)) return true; // Preserve the full code address.
     MachineOperand rax = reg(X64_RAX, WIDTH_64);
     MachineOperand eax = reg(X64_RAX, WIDTH_32);
     MachineOperand ax = reg(X64_RAX, WIDTH_16);
@@ -9849,7 +10224,7 @@ static bool receive_argument(MachineProgram *machine, FunctionAbi abi,
     TypeId type = param->type;
     if (abi == ABI_AVA) return transfer_argument(machine, slot, input);
 
-    if (type >= FIRST_FUNCTION) {
+    if (signature_for(machine->types, type)) {
         // Load a stack argument once. Check and save the same register.
         if (input.kind == OPERAND_INCOMING) {
             if (!emit2(machine, X64_MOV, rax, input)) return false;
@@ -9999,7 +10374,7 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
                 // A direct call to an Ava body already guarantees its result.
                 bool foreign = instruction.opcode == IR_CALL_INDIRECT ||
                     ir->owner->functions[instruction.function_index].implementation == IMPL_EXTERNAL;
-                if (foreign && instruction.type >= FIRST_FUNCTION &&
+                if (foreign && signature_for(machine->types, instruction.type) &&
                     !require_callback(machine, rax, NULL_CALLBACK_RESULT, instruction.token))
                     return false;
 
@@ -10617,7 +10992,8 @@ static bool verify_call_result(const MachineProgram *program, const MachineFunct
         return true;
     }
 
-    if (type >= FIRST_FUNCTION && abi == ABI_C &&
+    bool callback = signature_for(program->types, type) != NULL;
+    if (callback && abi == ABI_C &&
         (call->opcode == IR_CALL_INDIRECT || program->functions[call->function_index].external)) {
         if (!verify_callback_check(program, cursor, fn->end, X64_RAX,
                                    NULL_CALLBACK_RESULT, call->token)) {
@@ -10628,7 +11004,7 @@ static bool verify_call_result(const MachineProgram *program, const MachineFunct
         cursor += 2;
     }
 
-    bool full_slot = type >= FIRST_FUNCTION || type == TYPE_I64 ||
+    bool full_slot = callback || type == TYPE_I64 ||
                      type == TYPE_U64 || type == TYPE_USIZE ||
                      (type == TYPE_BOOL && abi == ABI_AVA);
     if (!full_slot) {
@@ -10676,7 +11052,8 @@ static bool verify_parameters(const MachineProgram *program, const MachineFuncti
         TypeId type = param->type;
         if (type == TYPE_UNIT) continue;
 
-        bool extend = body->abi == ABI_C && type < FIRST_FUNCTION &&
+        bool callback = signature_for(program->types, type) != NULL;
+        bool extend = body->abi == ABI_C && !callback &&
                       type != TYPE_I64 && type != TYPE_U64 && type != TYPE_USIZE;
         MachineRegister source;
         if (extend || physical >= EXPECTED_REGISTERS) {
@@ -10703,7 +11080,7 @@ static bool verify_parameters(const MachineProgram *program, const MachineFuncti
             }
             cursor++;
         }
-        if (body->abi == ABI_C && type >= FIRST_FUNCTION) {
+        if (body->abi == ABI_C && callback) {
             if (!verify_callback_check(program, cursor, end, source,
                                        NULL_CALLBACK_ARGUMENT, param->token)) {
                 fprintf(stderr, "backend: invalid callback check for parameter %zu of %s\n",
@@ -13186,7 +13563,7 @@ static bool read_link_type(const char **p, size_t depth, bool print) {
         if (print) print_link_signature(&nested);
         return true;
     }
-    for (size_t i = TYPE_UNIT; i < FIRST_FUNCTION; i++) {
+    for (size_t i = TYPE_UNIT; i < FIRST_DYNAMIC; i++) {
         if (field_equals(tag, type_names[i])) {
             if (print) fputs(type_names[i], stderr);
             return true;
@@ -14088,14 +14465,15 @@ static bool symbol_signature(ByteBuffer *out, const Compilation *c,
                              const Signature *sig, size_t depth);
 
 static bool symbol_type(ByteBuffer *out, const Compilation *c, TypeId type, size_t depth) {
-    if (type < FIRST_FUNCTION)
+    if (type == TYPE_UNKNOWN) return false;
+    if (type < FIRST_DYNAMIC)
         return emit_byte(out, '.') && symbol_text(out, type_names[type]);
 
     if (depth >= MAX_LINK_NESTING) {
         fputs("ava: function type nested too deeply in link name\n", stderr);
         return false;
     }
-    const Signature *sig = signature_for(&c->signatures, type);
+    const Signature *sig = signature_for(&c->types, type);
     return sig && symbol_text(out, sig->abi == ABI_C ? ".fn.c" : ".fn.ava") &&
            symbol_signature(out, c, sig, depth + 1);
 }
@@ -14132,7 +14510,7 @@ static bool encode_ava_symbol(ByteBuffer *out, const Compilation *c,
     for (size_t i = 0; i < length; i++) {
         if (!emit_byte(out, module[i])) return false;
     }
-    const Signature *sig = signature_for(&c->signatures, fn->signature_id);
+    const Signature *sig = signature_for(&c->types, fn->signature_id);
     return sig && emit_byte(out, '.') && symbol_token(out, &c->sources, name) &&
            symbol_signature(out, c, sig, 0) && emit_byte(out, 0);
 }
@@ -14250,10 +14628,10 @@ static bool prepare_interface(Compilation *c, const IrProgram *evaluation) {
         const ModuleName *name = &root->names[i];
         if (!name->is_public) continue;
         Function *fn = &c->program.functions[name->target];
-        if (fn->result_kind >= FIRST_FUNCTION) c->interface_has_callbacks = true;
+        if (signature_for(&c->types, fn->result_kind)) c->interface_has_callbacks = true;
         for (size_t j = 0; j < fn->parameter_count; j++) {
             Parameter *p = &fn->parameters[j];
-            if (p->type_kind < FIRST_FUNCTION) continue;
+            if (!signature_for(&c->types, p->type_kind)) continue;
             c->interface_has_callbacks = true;
             if (!p->has_default) continue;
             const IrCalculation *entry = &evaluation->functions[name->target].defaults[j];
@@ -14282,7 +14660,7 @@ static bool write_interface_parameters(FILE *out, const Compilation *c,
             return false;
         }
         fputs(" = ", out);
-        if (p->type_kind >= FIRST_FUNCTION) {
+        if (signature_for(&c->types, p->type_kind)) {
             write_interface_name(out, &c->sources, *p->public_default);
         } else {
             write_value(out, entry->value);
@@ -14935,7 +15313,7 @@ static bool process_ir(const Compilation *compilation, const IrProgram *ir,
 
     if (needs_machine(action)) {
         const Module *root = &compilation->modules.items[0];
-        MachineProgram machine = {.sources = sources, .root = root};
+        MachineProgram machine = {.sources = sources, .types = ir->types, .root = root};
         bool ok = select_machine(ir, &machine) && verify_machine(compilation, &machine, ir);
         if (ok && needs_bytes(action)) {
             ok = output_bytes(compilation, evaluation, &machine, action, output_path);
@@ -14953,8 +15331,8 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
                            const char *output_path) {
     const Sources *sources = &compilation->sources;
     Program *program = &compilation->program;
-    IrProgram evaluation = {.sources = sources, .signatures = &compilation->signatures};
-    IrProgram runtime = {.sources = sources, .signatures = &compilation->signatures};
+    IrProgram evaluation = {.sources = sources, .types = &compilation->types};
+    IrProgram runtime = {.sources = sources, .types = &compilation->types};
     bool ok = prepare_evaluation(sources, program, &evaluation);
     if (ok && action == SHOW_EVAL_IR) {
         ok = process_ir(compilation, &evaluation, NULL, action, output_path);

@@ -1,0 +1,4 @@
+fn main() -> i32 {
+    let job: (fn(i32) -> i32, i32) = (fn(x) { x * 2 }, 21)
+    job.0(job.1) // The first field supplies the function and the second its argument.
+}

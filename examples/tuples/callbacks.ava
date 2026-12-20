@@ -1,0 +1,7 @@
+fn main() -> i32 {
+    let operations: (fn(i32) -> i32, fn(i32) -> i32) = (
+        fn(x) { x * 2 },
+        fn(x) { x + 10 },
+    )
+    operations.1(operations.0(16)) // Double 16 first, then add 10.
+}

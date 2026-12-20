@@ -1,0 +1,10 @@
+fn apply(operation: fn(i32) -> i32, value: i32) -> i32 {
+    operation(value)
+}
+
+fn main() -> i32 {
+    let q = apply(fn(x) { x / 10 }, 43)
+    let r = apply(fn(x) { x % 10 }, 43)
+    let parts = (q, r) // The quotient goes in position 0 and the remainder in 1.
+    parts.0 * 10 + parts.1
+}
