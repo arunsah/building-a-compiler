@@ -1,0 +1,35 @@
+fn count_missed() -> i32 {
+    var n = 0
+    var count = 0
+    var missed = 0
+
+    // Try every byte as the dividend and every nonzero byte as the divisor.
+    while n < 256 {
+        var d = 1
+        while d < 256 {
+            let parts = (n / d, n % d)
+            let (q, r) = parts
+            if q * d + r != n or r < 0 or r >= d { return -1 }
+
+            if q > 0 {
+                // Moving one group into the remainder preserves the sum.
+                let wrong = (q - 1, r + d)
+                let (a, b) = wrong
+                if a * d + b != n { return -2 }
+                if b < d { return -3 }
+                missed += 1
+            }
+
+            count += 1
+            d += 1
+        }
+        n += 1
+    }
+
+    if count != 65280 { return -4 }
+    missed
+}
+
+fn main() -> i32 {
+    count_missed()
+}

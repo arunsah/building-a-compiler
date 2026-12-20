@@ -2,7 +2,7 @@
 
 In [Lesson 24](../anonymous-functions/decimal.ava) we used two names to reconstruct 43. In [parts.ava](parts.ava) we keep the same two integers in one value. Which field supplies the tens digit?
 
-Run these commands from the repository root with the compiler built from this checkpoint.
+Run these commands from the repository root with the compiler built from this checkpoint. Use a copy of each example for the suggested changes. This lesson covers local tuples. Passing a tuple to a function and returning one from a function come next.
 
 ```sh
 ./ava show ast examples/tuples/parts.ava
@@ -29,7 +29,7 @@ For `nested.ava`, the checker reports the call at the opening parenthesis.
 module 0  7:23  <expression> -> indirect fn(u8) -> u8
 ```
 
-Replace `job.0(job.1.0)` with `job.0(job.1.1)` and repeat `show calls`. The checker can reject the `i32` argument before evaluating either addition.
+In a copy of `nested.ava`, replace `job.0(job.1.0)` with `job.0(job.1.1)` and repeat `show calls` on that copy. The checker can reject the `i32` argument before evaluating either addition.
 
 ## What happens before we select a field?
 
@@ -108,7 +108,14 @@ Run [update.ava](update.ava) and read the answer as two pairs of digits. The sav
 
 ## When does a name come into scope?
 
-Compare `let (x, y) = (1, x)` with two consecutive declarations. The pattern introduces both names together, after the entire initialiser has run. Which `x` does each version read?
+In [scope.ava](scope.ava), the inner `x` becomes visible only after the entire initialiser has run. The expression `x + n` reads the outer 4 and the incremented 1. What happens if we split the declaration in the inner block into these two lines?
+
+```ava
+let x = 1
+let (_, y) = ({ n += 1; n }, x + n)
+```
+
+Now `x + n` reads the inner 1. The result changes from 1541 to 1241.
 
 ```sh
 ./ava run examples/tuples/scope.ava
@@ -189,6 +196,18 @@ In `score.ava`, follow the two jumps to `block12`. Both paths write to the same 
 | [decimal.ava](decimal.ava) | Remove the exchange. The saved pair still gives 43, but the check for 34 fails. | 43 |
 | [remainder.ava](remainder.ava) | Replace `(n / d, n % d)` with `(3, 13)`, then with `(429496733, 9)`. Which check rejects each pair? | 43 |
 
+In a fresh copy of `decimal.ava`, replace the exchange with `parts = (2, 14)`. The program still returns 43 because `2 * 10 + 14` is 34. Replace the second condition with `if parts != (3, 4) { return -2 }` to catch the wrong pair.
+
+In [count.ava](count.ava), we try 65,280 combinations of dividend and divisor. Whenever the quotient is positive, we move one group from the quotient into the remainder. The wrong pair `(q - 1, r + d)` still reconstructs the dividend, but its remainder is at least `d`.
+
+```sh
+./ava run examples/tuples/count.ava --no-prelude
+```
+
+For each dividend `n`, the divisors 1 through `n` give a positive quotient. Adding those counts gives `1 + 2 + … + 255 = 32640`. The interpreter prints the full count.
+
+## What does the shell see?
+
 To run the generated executable on Linux x86-64, use a fresh directory for the output.
 
 ```sh
@@ -199,4 +218,12 @@ chmod u+x "$out/decimal"
 echo $?
 ```
 
-The exit status is 43. For larger answers, use `./ava run` to see the complete integer. The shell reports only the low eight bits of the exit status.
+The exit status is 43. Repeat with `count.ava` and a fresh output name. The shell reports 128, the low eight bits of 32640. To check the entire value, replace only `main` in a copy of `count.ava` and build it under another fresh name.
+
+```ava
+fn main() -> i32 {
+    if count_missed() == 32640 { 0 } else { 1 }
+}
+```
+
+The executable exits with status 0. Try changing the expected count to 128. The status becomes 1 even though both counts have the same low byte.
