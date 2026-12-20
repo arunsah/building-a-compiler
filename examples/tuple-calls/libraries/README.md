@@ -27,9 +27,10 @@ Expect 42. The interface uses format 3. Now wrap the first factor in a singleton
 ```sh
 ./ava show link-names "$src/score/plain.ava" --as-library --module acme.math --no-prelude
 ./ava show link-names "$src/score/nested.ava" --as-library --module acme.math --no-prelude
+./ava emit obj "$src/score/nested.ava" "$out/nested.o" --as-library --module acme.math --no-prelude
 ```
 
-Look for `.t2.i32.i32` and `.t2.t1.i32.i32`. Linking the original caller against the second definition would fail. A client compiled against the second interface must supply `((2,), 4)`.
+Look for `.t2.i32.i32` and `.t2.t1.i32.i32`. To see the expected link error, run `./ava link "$out/plain/main.o" "$out/nested.o" "$out/mismatch"` separately. The diagnostic shows both shapes. A client compiled against the second interface must supply `((2,), 4)`.
 
 ## Who supplies a missing pair?
 
@@ -46,7 +47,20 @@ cat "$out/default/math.ava"
 
 Expect 42 again. The interface contains `(2i32, 4i32)`. Compare the call with the explicit one. Both callers supply a complete pair.
 
-To try a change of default, make a copy of `default.ava` called `"$out/updated.ava"`. In `weights` change `(2, 4)` to `(2, 5)`. Build it in a fresh directory alongside another copy of `main.ava`. Relink the original client object before rebuilding the client against the new interface. Expect 42 after relinking and 43 after recompiling. The next example demonstrates those steps with a function inside the tuple.
+Change just the second field in `weights`. Keep the original client object so we can try the new provider with both clients.
+
+```sh
+mkdir "$out/updated"
+sed 's/(2, 4)/(2, 5)/' "$src/score/default.ava" > "$out/updated/provider.ava"
+cp "$src/score/main.ava" "$out/updated/main.ava"
+./ava emit obj "$out/updated/provider.ava" "$out/updated/math.o" --as-library --module acme.math --no-prelude
+cmp "$out/default/math.o" "$out/updated/math.o"
+./ava link "$out/default/main.o" "$out/updated/math.o" "$out/old-score"
+./ava emit obj "$out/updated/main.ava" "$out/updated/main.o" --no-prelude
+./ava link "$out/updated/main.o" "$out/updated/math.o" "$out/new-score"
+```
+
+`cmp` is silent. Both library objects contain the same instructions. The old client still sends 19, 2 and 4, giving 42. The newly compiled client sends 19, 2 and 5, giving 43.
 
 ## What if the default contains a function?
 
@@ -100,14 +114,48 @@ cp "$src/division/main.ava" "$out/main.ava"
 ./ava link "$out/main.o" "$out/division.o" "$out/decimal.o" "$out/linked"
 ```
 
-Expect 43. Compare with [three-calls.ava](../three-calls.ava), where the evaluator can execute both bodies. To see why the answer alone is insufficient, try [verify.ava](../verify.ava).
+Expect 43. Compare with [three-calls.ava](../three-calls.ava), where the evaluator can execute both bodies.
+
+## Can a wrong pair still give 43?
+
+Keep the client and consumer. Substitute [a deliberately incorrect producer](division/wrong.ava) that returns (3, 13) for 43 divided by 10.
+
+```sh
+./ava emit obj "$src/division/wrong.ava" "$out/wrong.o" --as-library --module acme.division --no-prelude
+./ava link "$out/main.o" "$out/wrong.o" "$out/decimal.o" "$out/misleading"
+```
+
+Both paths through the client still give 43. The consumer only computes `3 * 10 + 13`. To check the remainder too, make a copy of [verify.ava](../verify.ava) with its local `div_rem` definition replaced by an import. Compile this client once and link it with each producer.
+
+```sh
+echo 'import "./division.ava" {div_rem}' > "$out/check.ava"
+sed '/^fn div_rem(/,/^}/d' "$src/../verify.ava" >> "$out/check.ava"
+./ava emit obj "$out/check.ava" "$out/check.o" --no-prelude
+./ava link "$out/check.o" "$out/division.o" "$out/checked"
+./ava link "$out/check.o" "$out/wrong.o" "$out/caught"
+```
+
+`checked` returns 0 after checking 65,280 divisions. `caught` returns 3 because the first invalid pair stops the count early.
+
+## What can change behind an identical interface?
+
+Return to the original `score` client. [The last provider](score/reversed.ava) changes how it interprets the two integers. Compare the generated interfaces before relinking.
+
+```sh
+./ava emit obj "$src/score/reversed.ava" "$out/reversed.o" --as-library --module acme.math --no-prelude
+cmp "$out/default/math.ava" "$out/reversed.ava"
+./ava link "$out/default/main.o" "$out/reversed.o" "$out/swapped"
+```
+
+The interfaces agree byte for byte. The client still supplies (2, 4). The provider now reads 2 as the bias and 4 as the scale, so it computes `19 * 4 + 2` and returns 78. The linker can distinguish the nested pair from the original pair. It cannot tell what each integer means.
 
 ## Run the executables on Linux x86-64
 
 If you compiled on another system, copy the output directory to Linux and set `out` to its new path. The values below are the exit statuses of the programmes.
 
 ```sh
-for name in explicit default-score original relinked rebuilt invoke linked
+for name in explicit default-score old-score new-score original relinked rebuilt invoke \
+            linked misleading checked caught swapped
 do
     chmod +x "$out/$name"
     status=0
@@ -119,9 +167,15 @@ done
 ```text
 explicit 42
 default-score 42
+old-score 42
+new-score 43
 original 42
 relinked 42
 rebuilt 65
 invoke 42
 linked 43
+misleading 43
+checked 0
+caught 3
+swapped 78
 ```

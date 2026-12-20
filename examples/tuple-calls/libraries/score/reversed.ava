@@ -1,0 +1,10 @@
+// Keep the same public signature and default as default.ava.
+fn weights() -> (i32, i32) {
+    (2, 4)
+}
+
+pub fn score(x: i32, factors: (i32, i32) = weights()) -> i32 {
+    // Deliberately exchange the roles of the two fields.
+    let (bias, scale) = factors
+    x * scale + bias
+}

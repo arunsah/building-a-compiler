@@ -269,7 +269,9 @@ In [combine.ava](combine.ava) only five scalars precede the triple. Its address 
 
 ## What crosses the library boundary?
 
-In [the library walkthrough](libraries/README.md), keep an old client object and change the provider. Compare a different tuple type, a different default and a different callback. Finally, link `div_rem`, `join` and `main` from three objects. Both paths through [the client](libraries/division/main.ava) give 43. Does that tell us which pair `div_rem` returned?
+In [the library walkthrough](libraries/README.md), keep an old client object and change the provider. Compare a different tuple type, a different default and a different callback. Then try [exchanging the roles of two integers](libraries/score/reversed.ava) without changing the interface. Why does the old client now return 78?
+
+Finally, link `div_rem`, `join` and `main` from three objects. Both paths through [the client](libraries/division/main.ava) give 43. Relink it with [a deliberately incorrect producer](libraries/division/wrong.ava). Does that answer tell us which pair `div_rem` returned?
 
 ## Which pairs give us 43?
 
