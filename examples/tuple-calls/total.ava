@@ -1,0 +1,12 @@
+// The first request evaluates PARTS. The second reuses it.
+const TOTAL = PARTS.0 + PARTS.1
+
+fn increment(p: (i32, i32)) -> (i32, i32) {
+    (p.0 + 1, p.1)
+}
+
+const PARTS = increment((19, 22))
+
+fn main() -> i32 {
+    TOTAL
+}

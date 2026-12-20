@@ -1,0 +1,11 @@
+fn increment(p: (i32, i32)) -> (i32, i32) {
+    (p.0 + 1, p.1)
+}
+
+const PARTS = increment((19, 22))
+
+fn main() -> i32 {
+    // Both projections now use one tuple constructor.
+    let p = PARTS
+    p.0 + p.1
+}

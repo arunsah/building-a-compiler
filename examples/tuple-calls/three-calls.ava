@@ -1,0 +1,22 @@
+fn div_rem(n: i32, d: i32) -> (i32, i32) {
+    (n / d, n % d)
+}
+
+fn join(parts: (i32, i32)) -> i32 {
+    let (q, r) = parts
+    q * 10 + r
+}
+
+// These two calls finish before main begins. Compare the two IR listings.
+const earlier = join(div_rem(43, 10))
+
+fn main() -> i32 {
+    let direct = join(div_rem(43, 10))
+    let split = div_rem
+    let combine = join
+    let indirect = combine(split(43, 10))
+    if earlier != 43 { return 1 }
+    if direct != earlier { return 2 }
+    if indirect != earlier { return 3 }
+    direct
+}

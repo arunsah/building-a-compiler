@@ -1,0 +1,10 @@
+fn advance(p: (i32, i32), n: i32) -> (i32, i32) {
+    if n == 0 { return p }
+    advance((p.0 + 1, p.1), n - 1)
+}
+
+fn main() -> i32 {
+    // Counting main and the call with n = 0 gives 22 active frames.
+    let result = advance((1, 21), 20)
+    result.0 + result.1
+}

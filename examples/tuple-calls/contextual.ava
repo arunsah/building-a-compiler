@@ -1,0 +1,6 @@
+fn main() -> i32 {
+    // The function type supplies both missing parameter types in the body.
+    let f: fn((u8, u8)) -> u8 with (offset: (u8, u8)) =
+        fn(p) with (offset) { p.0 + offset.0 }
+    f((40, 1)) with (offset = (2, 3)) as i32
+}

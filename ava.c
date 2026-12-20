@@ -8803,6 +8803,20 @@ static bool prepare_components(Frame *frame) {
     return true;
 }
 
+// Each tuple keeps its own range. Only its components change.
+// A move within one frame may have overlapping source and destination ranges.
+static void copy_value(Frame *to_frame, Value *to,
+                       const Frame *from_frame, const Value *from) {
+    const TupleType *tuple = ir_tuple(from_frame->function->owner, from->type);
+    if (!tuple) {
+        *to = *from;
+    } else if (tuple->component_count) {
+        memmove(to_frame->components + to->first,
+                from_frame->components + from->first,
+                tuple->component_count * sizeof(Value));
+    }
+}
+
 // A calculation request has no incoming arguments and may have no destination.
 static bool push_frame(Interpreter *vm, const IrFunction *function,
                        const IrInstruction *call, IrCalculation *pending) {
@@ -8849,7 +8863,8 @@ static bool push_frame(Interpreter *vm, const IrFunction *function,
             if (parameter->type == TYPE_UNIT) continue;
 
             size_t operand = call->arguments[i].index;
-            frame.values[parameter->result] = caller->values[operand];
+            copy_value(&frame, &frame.values[parameter->result],
+                       caller, &caller->values[operand]);
         }
         // Each parameter occupies one instruction, including unit parameters.
         frame.pc = function->parameter_count;
@@ -9018,15 +9033,8 @@ static Value *component_data(Frame *frame, Value *value) {
     return value;
 }
 
-// Copy the contents into the destination's own range. Keep its first index.
-static void copy_in_frame(Frame *frame, Value *to, Value *from) {
-    const TupleType *tuple = ir_tuple(frame->function->owner, from->type);
-    if (!tuple) {
-        *to = *from;
-    } else if (tuple->component_count) {
-        memmove(component_data(frame, to), component_data(frame, from),
-                tuple->component_count * sizeof(Value));
-    }
+static void copy_in_frame(Frame *frame, Value *to, const Value *from) {
+    copy_value(frame, to, frame, from);
 }
 
 static void construct_tuple(Frame *frame, const IrInstruction *op) {
@@ -9245,17 +9253,15 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
             } else if (vm->count == 1) {
                 // A local const, a let probe or the result of the program.
                 if (!save_result(frame, returned, result)) return false;
+            } else if (destination != IR_NO_VALUE) {
+                // Copy while the callee still owns the returned components.
+                Frame *caller = &vm->frames[vm->count - 2];
+                copy_value(caller, &caller->values[destination], frame, &returned);
             }
 
             pop_frame(vm);
             if (!vm->count) return true;
-            Frame *caller = current_frame(vm);
-            if (entry) {
-                restore_result(caller, destination, &entry->saved);
-            } else if (destination != IR_NO_VALUE) {
-                // Ordinary function results are still scalar at this point.
-                caller->values[destination] = returned;
-            }
+            if (entry) restore_result(current_frame(vm), destination, &entry->saved);
             continue;
         }
         default:
@@ -16410,7 +16416,7 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
     return ok;
 }
 
-// Temporary while we implement tuple transfers beyond the checker.
+// Temporary until the native backend and library interfaces support tuples.
 static bool has_tuple_signature(const TypeTable *types) {
     for (size_t i = 0; i < types->signature_count; i++) {
         const Signature *s = &types->signatures[i];
@@ -16473,9 +16479,11 @@ static int process_program(Compilation *compilation, ParsedAction action,
                 continue;
             if (!check_function(compilation, function, NULL)) return 1;
         }
-        if (action != SHOW_CALLS && action != SHOW_EVAL_IR &&
+        bool needs_interface = action == SHOW_INTERFACE ||
+                               (action == CHECK_PROGRAM && compilation->library_module);
+        if ((needs_machine(action) || action == SHOW_LINK_NAMES || needs_interface) &&
             has_tuple_signature(&compilation->types)) {
-            fputs("ava: tuple calls currently stop at evaluation IR. Try 'show eval-ir'.\n",
+            fputs("ava: native code and library interfaces for tuple calls are not available yet.\n",
                   stderr);
             return 1;
         }

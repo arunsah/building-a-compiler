@@ -829,4 +829,6 @@ Keep the [quotient and remainder](tuples/parts.ava) in one tuple, [select a nest
 
 ## Passing and returning composite values · Lesson 26
 
-[Return a quotient and remainder](tuple-calls/decimal.ava), [save two results](tuple-calls/twice.ava) and [pass a pair through a callback](tuple-calls/callback.ava). The [walkthrough](tuple-calls/README.md) shows which examples run at this checkpoint and how to follow a tuple through the evaluation IR.
+[Return a quotient and remainder](tuple-calls/decimal.ava), [save two results](tuple-calls/twice.ava) and [pass a pair through a callback](tuple-calls/callback.ava). The [walkthrough](tuple-calls/README.md) follows a pair between interpreter frames and compares evaluation IR with runtime IR.
+
+[Trace a recursive call](tuple-calls/recursive.ava), [supply a contextual pair](tuple-calls/with.ava) and [save a tuple in a module constant](tuple-calls/constant.ava). Compare [make.ava](tuple-calls/make.ava) with [answer.ava](tuple-calls/answer.ava). Both return 62. Which one still needs a tuple at runtime?

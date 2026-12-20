@@ -1,0 +1,10 @@
+fn increment(p: (i32, i32)) -> (i32, i32) {
+    (p.0 + 1, p.1)
+}
+
+const PARTS = increment((19, 22))
+
+fn main() -> i32 {
+    // Two uses reconstruct the same saved pair. The initialiser runs once.
+    PARTS.0 + PARTS.1
+}

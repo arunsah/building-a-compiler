@@ -1,0 +1,9 @@
+fn div_rem(n: i32, d: i32) -> (i32, i32) {
+    (n / d, n % d)
+}
+
+fn main() -> i32 {
+    // Both fields must survive the return from div_rem.
+    let parts = div_rem(43, 10)
+    parts.0 * 10 + parts.1
+}
