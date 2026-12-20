@@ -1,0 +1,8 @@
+fn double(x: i32) -> i32 { x * 2 }
+
+const JOB: (fn(i32) -> i32, i32) = (double, 20 + 1)
+
+fn main() -> i32 {
+    let answer = JOB.0(JOB.1) // The saved function is called at runtime.
+    answer
+}

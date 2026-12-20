@@ -1,0 +1,15 @@
+fn choose(flag: bool) -> i32 {
+    var n = 0
+    let pair = if { n += 10; flag } {
+        n += 1
+        (4, 3)
+    } else {
+        n += 2
+        (3, 4)
+    }
+    n * 100 + pair.0 * 10 + pair.1
+}
+
+fn main() -> i32 {
+    choose(true) // One condition and one branch give 1143. Try false for 1234.
+}

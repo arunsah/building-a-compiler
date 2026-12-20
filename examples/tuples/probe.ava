@@ -1,0 +1,5 @@
+fn main() -> i32 {
+    let pair = (20, 22)
+    const answer = pair.0 + pair.1 // Both fields are available during compilation.
+    answer
+}

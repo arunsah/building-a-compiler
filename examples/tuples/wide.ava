@@ -1,0 +1,5 @@
+fn main() -> i32 {
+    let pair = (4294967297u64, 8589934593u64)
+    // The low 32 bits of both fields are 1. Read the high halves instead.
+    ((pair.0 >> 32) as i32) * 10 + ((pair.1 >> 32) as i32)
+}

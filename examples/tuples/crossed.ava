@@ -1,0 +1,12 @@
+fn choose(flag: bool) -> i32 {
+    let pair = if flag {
+        (250 + 10, 7u16)  // The second field determines the width of 65535 + 1.
+    } else {
+        (1u8, 65535 + 1)  // The first field determines the width of 250 + 10.
+    }
+    (pair.0 as i32) * 10 + (pair.1 as i32)
+}
+
+fn main() -> i32 {
+    choose(true) * 100 + choose(false) // (4, 7) and (1, 0) give 47 and 10.
+}

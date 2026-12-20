@@ -1,0 +1,16 @@
+const FIRST = {
+    let prefix = (1, 2, 3)
+    PARTS.0 + prefix.0 // The first read starts the calculation of PARTS.
+}
+
+const PARTS = {
+    let prefix = (17, 18)
+    (prefix.0 + 3, prefix.1 + 4)
+}
+
+const SECOND = {
+    let prefix = (1,)
+    PARTS.1 - prefix.0 // The saved pair follows a shorter prefix in this frame.
+}
+
+fn main() -> i32 { FIRST + SECOND }

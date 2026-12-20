@@ -1,0 +1,7 @@
+const DIGITS = (4, 3)
+
+fn next(x: i32 = (42, true).0) -> i32 { x }
+
+fn main() -> i32 {
+    DIGITS.0 + next() // The default supplies 42. The first digit adds 4.
+}

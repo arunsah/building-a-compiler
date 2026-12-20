@@ -1,0 +1,14 @@
+fn count(limit: i32) -> i32 {
+    var n = 0
+    while n < limit { n += 1 }
+    n
+}
+
+const PARTS = {
+    let n = count(50000) // One call supplies both fields.
+    (n - 49980, n - 49978)
+}
+
+fn main() -> i32 {
+    PARTS.0 + PARTS.1 // Both reads use the saved result.
+}

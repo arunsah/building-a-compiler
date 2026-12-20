@@ -821,4 +821,4 @@ Try [leaving out both annotations](anonymous-functions/inferred.ava) when the ca
 
 ## Keeping two values together · Lesson 25
 
-Keep the [quotient and remainder](tuples/parts.ava) in one tuple, [select a field inside another tuple](tuples/select.ava) and [call a function stored beside its argument](tuples/job.ava). The [tuple walkthrough](tuples/README.md) shows how to inspect the syntax tree and check the calls before we can run the examples.
+Keep the [quotient and remainder](tuples/parts.ava) in one tuple, [select a nested field](tuples/select.ava) and [call a function stored beside its argument](tuples/job.ava). Follow the [tuple walkthrough](tuples/README.md) to run the examples, trace a pair through two branches and compare the same call at compile time and at runtime.

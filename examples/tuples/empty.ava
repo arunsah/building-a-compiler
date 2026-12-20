@@ -1,0 +1,6 @@
+const FLAGS = ((), ((), ()))
+
+fn main() -> i32 {
+    const pair = FLAGS.1 // A complete pair with no scalar components.
+    if pair.0 == pair.1 { 42 } else { 7 }
+}

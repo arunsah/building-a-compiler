@@ -166,8 +166,15 @@ static const char *const type_names[] = {
 
 typedef struct {
     TypeId type;
-    uint64_t bits;
+    uint64_t bits; // Scalar bits or a function index, according to type.
+    size_t first;  // A tuple starts here in its owner's component array.
 } Value;
+
+// A completed calculation owns a copy of just its result's scalar leaves.
+typedef struct {
+    Value value; // A saved tuple starts at component zero.
+    Value *components;
+} SavedValue;
 
 static bool is_integer(TypeId type) {
     switch (type) {
@@ -1345,8 +1352,15 @@ typedef struct {
 } Signature;
 
 typedef struct {
+    size_t first;
+    size_t count;
+} ComponentRange;
+
+typedef struct {
     TypeId *elements; // One checked type per immediate element, in source order.
     size_t count;
+    ComponentRange *ranges; // Relative to the start of this tuple.
+    size_t component_count;
 } TupleType;
 
 typedef enum {
@@ -1400,8 +1414,10 @@ static bool allocate_inputs(Signature *s, size_t ordinary, size_t count) {
 static void free_type_table(TypeTable *table) {
     for (size_t i = 0; i < table->signature_count; i++)
         free_signature(&table->signatures[i]);
-    for (size_t i = 0; i < table->tuple_count; i++)
+    for (size_t i = 0; i < table->tuple_count; i++) {
         free(table->tuples[i].elements);
+        free(table->tuples[i].ranges);
+    }
     free(table->signatures);
     free(table->tuples);
     free(table->entries);
@@ -3687,17 +3703,35 @@ static bool parse_declarations(Compilation *compilation, size_t module_id) {
 
 typedef struct ScopeLink ScopeLink;
 
-typedef struct {
+typedef struct PendingResult {
     Expression *node;
     bool directly_negated; // The magnitude of -128 can fit an i8 here.
-} PendingInteger;
+    struct PendingResult *next;
+} PendingResult;
 
 typedef struct {
-    TypeId type;
+    TypeId type; // Observed evidence, never a hint for an anonymous parameter.
     Token first;
-    PendingInteger *pending;
+    size_t parent;
+    size_t children;
     size_t count;
+    Expression *integer;
+    PendingResult *pending;
+} ResultPosition;
+
+typedef struct {
+    ResultPosition *positions; // Index zero means no position.
+    size_t count;
+    size_t capacity;
+    size_t root; // Only returns from this function contribute to this root.
+    PendingResult *pending; // One stable array shared by all positions.
+    size_t pending_count;
 } ResultInference;
+
+static void free_inference(ResultInference *results) {
+    free(results->positions);
+    free(results->pending);
+}
 
 typedef struct {
     size_t *indices;
@@ -4266,7 +4300,7 @@ static void supply_integer_type(Function *function, size_t index, TypeId type) {
 
 static bool visit_block(const Source *source, Function *function,
                         ActiveBindings *active, Block *block, TypeId expected,
-                        bool pending_integer);
+                        size_t position);
 
 static bool visit_expected_expression(const Source *source, Function *function,
                                       ActiveBindings *active, size_t index,
@@ -4412,6 +4446,30 @@ static bool intern_signature(Compilation *c, Signature candidate, TypeId *id) {
     return true;
 }
 
+// Every child already has a checked type. A nested tuple supplies its total.
+static bool plan_components(const TypeTable *table, TupleType *tuple) {
+    tuple->ranges = calloc(tuple->count, sizeof *tuple->ranges);
+    if (!tuple->ranges) {
+        perror("calloc");
+        return false;
+    }
+    size_t first = 0;
+    for (size_t i = 0; i < tuple->count; i++) {
+        TypeId type = tuple->elements[i];
+        const TupleType *child = tuple_for(table, type);
+        size_t count = type == TYPE_UNIT ? 0 : 1;
+        if (child) count = child->component_count;
+        if (count > SIZE_MAX - first) {
+            fputs("tuple has too many components\n", stderr);
+            return false;
+        }
+        tuple->ranges[i] = (ComponentRange){.first = first, .count = count};
+        first += count;
+    }
+    tuple->component_count = first;
+    return true;
+}
+
 static bool intern_tuple(TypeTable *table, TupleType candidate, TypeId *id) {
     if (!candidate.count) {
         free(candidate.elements);
@@ -4439,7 +4497,8 @@ static bool intern_tuple(TypeTable *table, TupleType candidate, TypeId *id) {
             return true;
         }
     }
-    if (!reserve_type(table, KIND_TUPLE)) {
+    if (!reserve_type(table, KIND_TUPLE) || !plan_components(table, &candidate)) {
+        free(candidate.ranges);
         free(candidate.elements);
         return false;
     }
@@ -5050,6 +5109,22 @@ static bool check_projection(const Source *source, Function *function,
     return true;
 }
 
+static bool infer_branches(const Source *source, Function *function,
+                           ActiveBindings *active, Expression *node);
+
+// Follow only expressions that can supply the result of this branch.
+static bool has_tuple_literal(const Function *function, size_t index) {
+    const Expression *node = &function->expressions.nodes[index];
+    if (node->kind == EXPR_BLOCK) {
+        const Statement *last = block_result(&node->block);
+        return last && has_tuple_literal(function, last->value_index);
+    }
+    if (node->kind == EXPR_IF && node->has_else)
+        return has_tuple_literal(function, node->then_index) ||
+               has_tuple_literal(function, node->else_index);
+    return node->kind == EXPR_TUPLE;
+}
+
 static bool visit_expression(const Source *source, Function *function,
                              ActiveBindings *active, size_t index, TypeId expected) {
     Expression *node = &function->expressions.nodes[index];
@@ -5216,7 +5291,7 @@ static bool visit_expression(const Source *source, Function *function,
         return true;
     }
     case EXPR_BLOCK: {
-        if (!visit_block(source, function, active, &node->block, expected, false)) {
+        if (!visit_block(source, function, active, &node->block, expected, 0)) {
             return false;
         }
 
@@ -5244,6 +5319,8 @@ static bool visit_expression(const Source *source, Function *function,
         }
 
         size_t second = node->else_index;
+        if (expected == TYPE_UNKNOWN && has_tuple_literal(function, index))
+            return infer_branches(source, function, active, node);
         if (needs_integer_type(function, first) && !needs_integer_type(function, second)) {
             first = node->else_index;
             second = node->then_index;
@@ -5329,70 +5406,210 @@ static bool check_initialiser(const Source *source, Function *function, ActiveBi
     return ok;
 }
 
-// A concrete result constrains every exit of this function.
-static bool record_result(ActiveBindings *active, Token at, TypeId type) {
-    ResultInference *results = &active->results;
-    if (results->type == TYPE_UNKNOWN) {
-        results->type = type;
-        results->first = at;
+// Keep indices across growth. Reserve all siblings before visiting a child.
+static size_t add_positions(ResultInference *r, size_t parent, size_t count) {
+    if (count >= SIZE_MAX - r->count) return 0;
+    size_t first = r->count + 1;
+    while (first + count > r->capacity) {
+        ResultPosition *items = grow_type_array(r->positions, &r->capacity, sizeof *items);
+        if (!items) return 0;
+        r->positions = items;
+    }
+    for (size_t i = 0; i < count; i++)
+        r->positions[first + i] = (ResultPosition){.parent = parent};
+    r->count += count;
+    return first;
+}
+
+static void write_position(const ResultInference *r, size_t index) {
+    size_t parent = r->positions[index].parent;
+    if (!parent) return;
+    write_position(r, parent);
+    fprintf(stderr, ".%zu", index - r->positions[parent].children);
+}
+
+static void note_position(const ActiveBindings *active, size_t index, Token at) {
+    const ResultInference *r = &active->results;
+    name_location(&active->compilation->sources, at, "note: other result");
+    if (r->positions[index].parent) {
+        fputs(" for tuple position ", stderr);
+        write_position(r, index);
+    }
+    fputs(" here\n", stderr);
+}
+
+// A previously checked name can supply a complete type for an entire subtree.
+static bool observe_type(ActiveBindings *active, size_t index, Token at, TypeId type) {
+    ResultInference *r = &active->results;
+    ResultPosition *p = &r->positions[index];
+    const Compilation *c = active->compilation;
+    if (p->count) {
+        const TupleType *shape = tuple_for(&c->types, type);
+        if (!shape || shape->count != p->count) {
+            name_location(&c->sources, at, "error: incompatible tuple shape\n");
+            note_position(active, index, p->first);
+            return false;
+        }
+        for (size_t i = 0; i < p->count; i++)
+            if (!observe_type(active, p->children + i, at, shape->elements[i])) return false;
         return true;
     }
-    if (check_expected_type(active->compilation, at, results->type, type,
-                            "the function result")) return true;
-
-    name_location(&active->compilation->sources, results->first,
-                  "note: other result here\n");
+    if (p->type == TYPE_UNKNOWN) {
+        p->type = type;
+        p->first = at;
+        return true;
+    }
+    const char *role = p->parent ? "a tuple element" :
+                       index == r->root ? "the function result" : "a branch of 'if'";
+    if (check_expected_type(c, at, p->type, type, role)) return true;
+    note_position(active, index, p->first);
     return false;
 }
 
-// Only enter for a result that satisfies needs_integer_type. Check everything
-// outside the width-dependent calculation while its names are in scope.
-static bool defer_integer(const Source *source, Function *function,
-                          ActiveBindings *active, size_t index, bool negated) {
-    Expression *node = &function->expressions.nodes[index];
-    ResultInference *results = &active->results;
-    if (!results->pending) {
-        // Each expression belongs to at most one such calculation.
-        results->pending = calloc(function->expressions.count, sizeof *results->pending);
-        if (!results->pending) {
+static size_t tuple_positions(ActiveBindings *active, size_t index, Token at, size_t count) {
+    ResultInference *r = &active->results;
+    ResultPosition *p = &r->positions[index];
+    if (p->count) {
+        if (p->count == count) return p->children;
+        name_location(&active->compilation->sources, at, "error: incompatible tuple arity\n");
+        note_position(active, index, p->first);
+        return 0;
+    }
+
+    size_t first = add_positions(r, index, count);
+    if (!first) return 0;
+    p = &r->positions[index];
+    p->children = first;
+    p->count = count;
+    Token previous = p->first;
+    p->first = at;
+    // Open an earlier complete type only when a literal needs its positions.
+    if (p->type != TYPE_UNKNOWN && !observe_type(active, index, previous, p->type)) return 0;
+    return first;
+}
+
+// Each expression is pending at most once. Blocks and tuples also need the
+// completed type, but only integer literals need a deferred range check.
+static bool remember_result(Function *function, ResultInference *r, size_t index,
+                            Expression *node, bool negated) {
+    if (!r->pending) {
+        r->pending = calloc(function->expressions.count, sizeof *r->pending);
+        if (!r->pending) {
             perror("calloc");
             return false;
         }
     }
-    results->pending[results->count++] = (PendingInteger){node, negated};
+    ResultPosition *p = &r->positions[index];
+    PendingResult *item = &r->pending[r->pending_count++];
+    *item = (PendingResult){.node = node, .directly_negated = negated, .next = p->pending};
+    p->pending = item;
+    return true;
+}
 
-    switch (node->kind) {
-    case EXPR_LEAF:
-        return true;
-    case EXPR_UNARY:
-        return defer_integer(source, function, active, node->operand,
-                             node->token.kind == TOKEN_MINUS);
-    case EXPR_BINARY:
-        if (!defer_integer(source, function, active, node->left, false)) return false;
-        if (is_shift(node->token.kind))
-            return check_shift(source, function, active, node->token, TYPE_UNKNOWN, node->right);
-        return defer_integer(source, function, active, node->right, false);
-    case EXPR_BLOCK:
-        return visit_block(source, function, active, &node->block, TYPE_UNKNOWN, true);
-    case EXPR_IF: {
+static bool collect_result(const Source *source, Function *function, ActiveBindings *active,
+                           size_t index, size_t position, bool negated) {
+    Expression *node = &function->expressions.nodes[index];
+    ResultInference *r = &active->results;
+    if (expression_flow(function, index) == FLOW_EXITS)
+        return visit_expression(source, function, active, index, TYPE_UNKNOWN);
+
+    if (node->kind == EXPR_BLOCK) {
+        if (!visit_block(source, function, active, &node->block, TYPE_UNKNOWN, position))
+            return false;
+        if (!block_result(&node->block) &&
+            !observe_type(active, position, node->token, TYPE_UNIT)) return false;
+    } else if (node->kind == EXPR_IF && node->has_else) {
         if (!visit_expected_expression(source, function, active, node->condition_index,
                                        TYPE_BOOL, "the if condition")) return false;
+        if (!collect_result(source, function, active, node->then_index, position, false) ||
+            !collect_result(source, function, active, node->else_index, position, false))
+            return false;
+    } else if (node->kind == EXPR_TUPLE) {
+        size_t first = tuple_positions(active, position, node->token, node->tuple.count);
+        if (!first) return false;
+        for (size_t i = 0; i < node->tuple.count; i++) {
+            if (!collect_result(source, function, active, node->tuple.elements[i],
+                                first + i, false)) return false;
+        }
+    } else if (needs_integer_type(function, index)) {
+        if (!r->positions[position].integer) r->positions[position].integer = node;
+        if (node->kind == EXPR_UNARY) {
+            if (!collect_result(source, function, active, node->operand, position,
+                                node->token.kind == TOKEN_MINUS)) return false;
+        } else if (node->kind == EXPR_BINARY) {
+            if (!collect_result(source, function, active, node->left, position, false))
+                return false;
+            if (is_shift(node->token.kind)) {
+                if (!check_shift(source, function, active, node->token,
+                                 TYPE_UNKNOWN, node->right)) return false;
+            } else if (!collect_result(source, function, active, node->right, position, false))
+                return false;
+        }
+    } else {
+        // Check names, calls and function bodies while their scopes are live.
+        if (!visit_expression(source, function, active, index, TYPE_UNKNOWN)) return false;
+        return observe_type(active, position, node->token, node->type);
+    }
+    return remember_result(function, r, position, node, negated);
+}
 
-        size_t branches[] = {node->then_index, node->else_index};
-        for (size_t i = 0; i < 2; i++) {
-            size_t branch = branches[i];
-            if (expression_flow(function, branch) == FLOW_EXITS) {
-                if (!visit_expression(source, function, active, branch, TYPE_UNKNOWN))
-                    return false;
-            } else if (!defer_integer(source, function, active, branch, false)) {
+static bool finish_position(const Source *source, ActiveBindings *active, size_t index) {
+    ResultInference *r = &active->results;
+    ResultPosition *p = &r->positions[index];
+    if (p->count) {
+        TupleType tuple = {.count = p->count};
+        tuple.elements = calloc(tuple.count, sizeof *tuple.elements);
+        if (!tuple.elements) {
+            perror("calloc");
+            return false;
+        }
+        for (size_t i = 0; i < tuple.count; i++) {
+            size_t child = p->children + i;
+            if (!finish_position(source, active, child)) {
+                free(tuple.elements);
                 return false;
             }
+            tuple.elements[i] = r->positions[child].type;
         }
-        return true;
+        if (!intern_tuple(&active->compilation->types, tuple, &p->type)) return false;
     }
-    default:
-        abort();
+
+    bool fixed = p->type != TYPE_UNKNOWN;
+    if (!fixed) {
+        p->type = p->integer ? TYPE_I32 : TYPE_UNIT;
+        if (p->integer) p->first = p->integer->token;
     }
+    if (p->integer && !is_integer(p->type)) {
+        name_location(&active->compilation->sources, p->integer->token,
+                      "error: an integer expression cannot supply this result\n");
+        note_position(active, index, p->first);
+        return false;
+    }
+    for (PendingResult *item = p->pending; item; item = item->next) {
+        item->node->type = p->type;
+        if (item->node->kind == EXPR_LEAF &&
+            !check_integer_literal(source, item->node, item->directly_negated)) {
+            if (fixed)
+                name_location(&active->compilation->sources, p->first,
+                              "note: result type inferred here\n");
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool infer_branches(const Source *source, Function *function,
+                           ActiveBindings *active, Expression *node) {
+    ResultInference *r = &active->results;
+    size_t root = add_positions(r, 0, 1);
+    if (!root ||
+        !collect_result(source, function, active, node->then_index, root, false) ||
+        !collect_result(source, function, active, node->else_index, root, false)) return false;
+    if (expression_flow(function, node->then_index) == FLOW_EXITS &&
+        expression_flow(function, node->else_index) == FLOW_EXITS) return true;
+    if (!finish_position(source, active, root)) return false;
+    node->type = r->positions[root].type;
+    return true;
 }
 
 static bool visit_result(const Source *source, Function *function,
@@ -5400,48 +5617,25 @@ static bool visit_result(const Source *source, Function *function,
     if (function->result_kind != TYPE_UNKNOWN)
         return visit_expected_expression(source, function, active, index,
                                          function->result_kind, "the function result");
-
-    if (expression_flow(function, index) == FLOW_EXITS)
-        return visit_expression(source, function, active, index, TYPE_UNKNOWN);
-    if (needs_integer_type(function, index))
-        return defer_integer(source, function, active, index, false);
-
-    if (!visit_expression(source, function, active, index, TYPE_UNKNOWN)) return false;
-    const Expression *value = &function->expressions.nodes[index];
-    return record_result(active, value->token, value->type);
+    ResultInference *r = &active->results;
+    if (!r->root) r->root = add_positions(r, 0, 1);
+    return r->root && collect_result(source, function, active, index, r->root, false);
 }
 
 static bool finish_result(const Source *source, Function *function, ActiveBindings *active) {
-    ResultInference *results = &active->results;
-    bool has_evidence = results->type != TYPE_UNKNOWN;
-    // The existing missing-return check will reject a non-unit result
-    // if control can reach the end without producing a value.
-    if (results->type == TYPE_UNKNOWN) {
-        results->type = results->count ? TYPE_I32 : TYPE_UNIT;
-        if (results->count) results->first = results->pending[0].node->token;
+    ResultInference *r = &active->results;
+    if (!r->root) {
+        function->result_kind = TYPE_UNIT;
+        return true;
     }
-
-    if (results->count && !is_integer(results->type))
-        return record_result(active, results->pending[0].node->token, TYPE_I32);
-
-    for (size_t i = 0; i < results->count; i++) {
-        PendingInteger item = results->pending[i];
-        item.node->type = results->type;
-        if (item.node->kind == EXPR_LEAF &&
-            !check_integer_literal(source, item.node, item.directly_negated)) {
-            if (has_evidence)
-                name_location(&active->compilation->sources, results->first,
-                              "note: result type inferred here\n");
-            return false;
-        }
-    }
-    function->result_kind = results->type;
+    if (!finish_position(source, active, r->root)) return false;
+    function->result_kind = r->positions[r->root].type;
     return true;
 }
 
 static bool visit_block(const Source *source, Function *function,
                         ActiveBindings *active, Block *block, TypeId expected,
-                        bool pending_integer) {
+                        size_t position) {
     size_t saved_count = active->count;
     bool saved_permission = active->allow_unsafe;
     active->allow_unsafe = saved_permission || block->is_unsafe;
@@ -5519,8 +5713,8 @@ static bool visit_block(const Source *source, Function *function,
                     ok = visit_expression(source, function, active, index, TYPE_UNKNOWN);
                 else
                     ok = visit_result(source, function, active, index);
-            } else if (pending_integer) {
-                ok = defer_integer(source, function, active, index, false);
+            } else if (position) {
+                ok = collect_result(source, function, active, index, position, false);
             } else {
                 ok = visit_expression(source, function, active, index, expected);
             }
@@ -6394,6 +6588,7 @@ static bool check_module_constant(Compilation *compilation,
     };
     if (!prepare_bindings(scope, &active)) return false;
     bool ok = check_initialiser(source, scope, &active, decl, &scope->result_kind);
+    free_inference(&active.results);
     free(active.indices);
     if (!ok) return false;
 
@@ -6454,8 +6649,10 @@ static bool check_defaults(const Source *source, Function *function,
             .compilation = body->compilation,
             .default_owner = function,
         };
-        if (!visit_expected_expression(source, function, &local, parameter->default_index,
-                                       parameter->type_kind, "the parameter default")) {
+        bool ok = visit_expected_expression(source, function, &local, parameter->default_index,
+                                            parameter->type_kind, "the parameter default");
+        free_inference(&local.results);
+        if (!ok) {
             Token name = parameter->name;
             fprintf(stderr, "%s:%zu:%zu: note: while checking the default for '",
                     source->path, name.line, name.column);
@@ -6481,11 +6678,13 @@ static bool check_function(Compilation *compilation, Function *function,
     bind_parameters(function, &active);
     bool ok = check_defaults(source, function, &active);
     if (ok && function->implementation == IMPL_SOURCE) {
-        ok = visit_block(source, function, &active, &function->body, function->result_kind, false);
+        ok = visit_block(source, function, &active, &function->body, function->result_kind, 0);
         if (ok && function->result_kind == TYPE_UNKNOWN)
             ok = finish_result(source, function, &active);
     }
-    free(active.results.pending);
+    Token first = {0};
+    if (active.results.root) first = active.results.positions[active.results.root].first;
+    free_inference(&active.results);
     free(active.indices);
     if (!ok || function->implementation != IMPL_SOURCE) return ok;
 
@@ -6499,8 +6698,8 @@ static bool check_function(Compilation *compilation, Function *function,
                 source->path, at.line, at.column);
         write_checked_type(stderr, compilation, function->result_kind);
         fputs("'\n", stderr);
-        if (active.results.type != TYPE_UNKNOWN)
-            name_location(&compilation->sources, active.results.first,
+        if (active.results.root)
+            name_location(&compilation->sources, first,
                           "note: result type inferred here\n");
         return false;
     }
@@ -6693,8 +6892,28 @@ static void print_ir_name(const Sources *sources, size_t index, Token name) {
     print_spelling(&sources->items[name.source_id], name);
 }
 
-static void print_checked_value(const Compilation *c, Value value) {
-    if (signature_for(&c->types, value.type)) {
+// Descend through the type, borrowing the same array for every nested tuple.
+static Value saved_element(const TypeTable *types, const Value *components,
+                           Value base, const TupleType *tuple, size_t index) {
+    TypeId type = tuple->elements[index];
+    size_t first = base.first + tuple->ranges[index].first;
+    if (type == TYPE_UNIT) return (Value){.type = TYPE_UNIT};
+    if (tuple_for(types, type)) return (Value){.type = type, .first = first};
+    return components[first];
+}
+
+static void print_checked_value(const Compilation *c, Value value, const Value *components) {
+    const TupleType *tuple = tuple_for(&c->types, value.type);
+    if (tuple) {
+        putchar('(');
+        for (size_t i = 0; i < tuple->count; i++) {
+            if (i) fputs(", ", stdout);
+            Value item = saved_element(&c->types, components, value, tuple, i);
+            print_checked_value(c, item, components);
+        }
+        if (tuple->count == 1) putchar(',');
+        putchar(')');
+    } else if (signature_for(&c->types, value.type)) {
         putchar('@');
         print_ir_name(&c->sources, value.bits, c->program.functions[value.bits].name);
     } else if (value.type < FIRST_DYNAMIC) {
@@ -6711,7 +6930,7 @@ typedef struct {
     const Program *program;
     const struct IrProgram *evaluation;
     const struct IrProgram *runtime;
-    const Value *constants;
+    const SavedValue *constants;
 } TreePrinter;
 
 static void print_function(const TreePrinter *parent, size_t index, int depth);
@@ -6943,7 +7162,8 @@ static void print_statement(const TreePrinter *printer, const Statement *stateme
                     fputs(" [evaluated per visit]", stdout);
                 } else {
                     fputs(" = ", stdout);
-                    print_checked_value(printer->checked, printer->constants[index]);
+                    const SavedValue *saved = &printer->constants[index];
+                    print_checked_value(printer->checked, saved->value, saved->components);
                 }
             }
         }
@@ -6977,6 +7197,8 @@ typedef enum {
     IR_LINUX_SYSCALL,
     IR_DEFAULT,
     IR_MODULE_CONST,
+    IR_TUPLE,
+    IR_PROJECT,
     IR_CONST,
     IR_LOAD,
     IR_STORE,
@@ -7027,8 +7249,9 @@ typedef struct {
     IrOpcode opcode;
     TypeId callee_type; // IR_CALL_INDIRECT expects this signature in operand.
     size_t function_index; // Named target for a reference, direct call or default.
-    IrArgument *arguments; // Owned by a call or request. The request number is in operand.
+    IrArgument *arguments; // Owned by a call, system call or tuple constructor.
     size_t argument_count;
+    size_t position; // IR_PROJECT selects this element of operand.
     size_t parameter_index;
     size_t constant_index;
     TypeId type;
@@ -7051,7 +7274,8 @@ typedef struct {
     struct IrCalculation *defaults; // Owned only by evaluation bodies.
     const Parameter *default_parameter; // Set only on a default calculation.
     const Statement *module_constant;   // Borrow the checked declaration.
-    Value *constants; // Resolved bindings for the runtime body, if needed.
+    SavedValue *constants; // One entry per binding when the body needs constants.
+    size_t constant_count;
     // Borrow the signature while the checked syntax tree is alive.
     TypeId signature_id;
     Token name;
@@ -7093,6 +7317,10 @@ static const Signature *ir_signature(const IrProgram *ir, TypeId id) {
     return signature_for(ir->types, id);
 }
 
+static const TupleType *ir_tuple(const IrProgram *ir, TypeId id) {
+    return ir ? tuple_for(ir->types, id) : NULL;
+}
+
 typedef enum {
     CALC_UNEVALUATED,
     CALC_EVALUATING,
@@ -7102,7 +7330,7 @@ typedef enum {
 typedef struct IrCalculation {
     CalculationState state;
     IrFunction calculation;
-    Value value;
+    SavedValue saved;
 } IrCalculation;
 
 // Print a literal at its use, switching to its own expression and binding indices.
@@ -7142,7 +7370,8 @@ static void print_function(const TreePrinter *parent, size_t index, int depth) {
             if (printer.checked) {
                 const IrCalculation *defaults = printer.evaluation->functions[index].defaults;
                 fputs("default = ", stdout);
-                print_checked_value(printer.checked, defaults[i].value);
+                const SavedValue *saved = &defaults[i].saved;
+                print_checked_value(printer.checked, saved->value, saved->components);
                 putchar('\n');
             } else {
                 puts("default");
@@ -7190,15 +7419,18 @@ static void free_ir_function(IrFunction *function) {
     for (size_t i = 0; i < function->count; i++) {
         IrInstruction *instruction = &function->instructions[i];
         if (instruction->opcode == IR_CALL || instruction->opcode == IR_CALL_INDIRECT ||
-            instruction->opcode == IR_LINUX_SYSCALL)
+            instruction->opcode == IR_LINUX_SYSCALL || instruction->opcode == IR_TUPLE)
             free(instruction->arguments);
     }
     if (function->defaults) {
         for (size_t i = 0; i < function->parameter_count; i++) {
+            free(function->defaults[i].saved.components);
             free_ir_function(&function->defaults[i].calculation);
         }
         free(function->defaults);
     }
+    for (size_t i = 0; i < function->constant_count; i++)
+        free(function->constants[i].components);
     free(function->constants);
     free(function->local_types);
     free(function->instructions);
@@ -7210,6 +7442,7 @@ static void free_ir_program(IrProgram *program) {
     }
     free(program->functions);
     for (size_t i = 0; i < program->module_constant_count; i++) {
+        free(program->module_constants[i].saved.components);
         free_ir_function(&program->module_constants[i].calculation);
     }
     free(program->module_constants);
@@ -7335,6 +7568,19 @@ static void print_ir(const Compilation *c, size_t index, const IrFunction *progr
             putchar('\n');
             break;
         }
+        case IR_TUPLE:
+            printf("    %%%zu = tuple ", instruction.result);
+            write_checked_type(stdout, c, instruction.type);
+            putchar(' ');
+            print_ir_arguments(&instruction);
+            break;
+        case IR_PROJECT:
+            fputs("    ", stdout);
+            if (instruction.type != TYPE_UNIT) printf("%%%zu = ", instruction.result);
+            fputs("project.", stdout);
+            write_checked_type(stdout, c, instruction.type);
+            printf(" %%%zu, %zu\n", instruction.operand, instruction.position);
+            break;
         case IR_LINUX_SYSCALL:
             printf("    %%%zu = linux_syscall.%s %%%zu", instruction.result,
                    type, instruction.operand);
@@ -7481,6 +7727,7 @@ static bool verify_unit_form(const IrInstruction *instruction, size_t pc) {
     case IR_PARAM:
     case IR_CALL:
     case IR_CALL_INDIRECT:
+    case IR_PROJECT:
     case IR_MODULE_CONST:
     case IR_DEFAULT:
     case IR_UNAVAILABLE:
@@ -7553,8 +7800,16 @@ static bool build_flow(const IrFunction *program, ControlFlow *flow) {
             if (op != IR_FUNCTION_REF && op != IR_PARAM && op != IR_CALL &&
                 op != IR_CALL_INDIRECT && op != IR_LOAD && op != IR_STORE &&
                 op != IR_BLOCK && op != IR_JUMP && op != IR_RETURN &&
-                op != IR_DEFAULT && op != IR_MODULE_CONST && op != IR_UNAVAILABLE) {
+                op != IR_DEFAULT && op != IR_MODULE_CONST && op != IR_UNAVAILABLE &&
+                op != IR_PROJECT) {
                 fprintf(stderr, "IR error at instruction %zu: invalid function operation\n", pc);
+                return false;
+            }
+        } else if (ir_tuple(program->owner, instruction.type)) {
+            if (op != IR_TUPLE && op != IR_PROJECT && op != IR_LOAD && op != IR_STORE &&
+                op != IR_BLOCK && op != IR_JUMP && op != IR_RETURN &&
+                op != IR_MODULE_CONST && op != IR_UNAVAILABLE) {
+                fprintf(stderr, "IR error at instruction %zu: invalid tuple operation\n", pc);
                 return false;
             }
         } else if (instruction.type < TYPE_BOOL || instruction.type > TYPE_USIZE) {
@@ -7729,7 +7984,30 @@ static bool verify_function_ref(const IrFunction *caller, size_t pc) {
     return true;
 }
 
-// Both call forms supply one logical argument per parameter, including unit.
+// The caller has checked the length. Unit still occupies one position.
+static bool verify_operands(const IrInstruction *op, const TypeId *types,
+                            const ControlFlow *flow, size_t pc) {
+    bool tuple = op->opcode == IR_TUPLE;
+    const char *item = tuple ? "tuple element" : "argument";
+    for (size_t i = 0; i < op->argument_count; i++) {
+        TypeId expected = types[i];
+        IrArgument argument = op->arguments[i];
+        if (argument.kind == IR_ARGUMENT_MISSING) {
+            fprintf(stderr, "IR error at instruction %zu: missing %s %zu\n",
+                    pc, item, tuple ? i : i + 1);
+            return false;
+        }
+        if (expected == TYPE_UNIT && argument.kind == IR_ARGUMENT_UNIT) continue;
+        if (expected == TYPE_UNIT || argument.kind != IR_ARGUMENT_VALUE) {
+            fprintf(stderr, "IR error at instruction %zu: wrong kind for %s %zu\n",
+                    pc, item, tuple ? i : i + 1);
+            return false;
+        }
+        if (!verify_operand(flow, pc, argument.index, expected)) return false;
+    }
+    return true;
+}
+
 static bool verify_arguments(const IrInstruction *op, const Signature *sig,
                              const ControlFlow *flow, size_t pc) {
     if (!sig || op->type != sig->result || op->argument_count != sig->count ||
@@ -7737,19 +8015,34 @@ static bool verify_arguments(const IrInstruction *op, const Signature *sig,
         fprintf(stderr, "IR error at instruction %zu: call does not match signature\n", pc);
         return false;
     }
-    for (size_t i = 0; i < op->argument_count; i++) {
-        TypeId expected = sig->parameters[i];
-        IrArgument argument = op->arguments[i];
-        if (argument.kind == IR_ARGUMENT_MISSING) {
-            fprintf(stderr, "IR error at instruction %zu: missing argument %zu\n", pc, i + 1);
+    return verify_operands(op, sig->parameters, flow, pc);
+}
+
+static bool verify_tuple_operation(const IrFunction *program, const ControlFlow *flow,
+                                   size_t pc) {
+    const IrInstruction *op = &program->instructions[pc];
+    if (op->opcode == IR_TUPLE) {
+        const TupleType *tuple = ir_tuple(program->owner, op->type);
+        if (!tuple || op->argument_count != tuple->count || !op->arguments) {
+            fprintf(stderr, "IR error at instruction %zu: constructor does not match tuple type\n", pc);
             return false;
         }
-        if (expected == TYPE_UNIT && argument.kind == IR_ARGUMENT_UNIT) continue;
-        if (expected == TYPE_UNIT || argument.kind != IR_ARGUMENT_VALUE) {
-            fprintf(stderr, "IR error at instruction %zu: wrong kind for argument %zu\n", pc, i + 1);
-            return false;
-        }
-        if (!verify_operand(flow, pc, argument.index, expected)) return false;
+        return verify_operands(op, tuple->elements, flow, pc);
+    }
+
+    // A projection names its result type. The base gives us the tuple type.
+    if (!value_available(flow, pc, op->operand)) return false;
+    TypeId base = flow->definitions[op->operand].type;
+    const TupleType *tuple = ir_tuple(program->owner, base);
+    if (!tuple || op->position >= tuple->count) {
+        fprintf(stderr, "IR error at instruction %zu: invalid tuple selection .%zu\n",
+                pc, op->position);
+        return false;
+    }
+    if (op->type != tuple->elements[op->position]) {
+        fprintf(stderr, "IR error at instruction %zu: wrong result type for .%zu\n",
+                pc, op->position);
+        return false;
     }
     return true;
 }
@@ -7842,6 +8135,10 @@ static bool verify_instructions(const IrFunction *program, const ControlFlow *fl
             memcpy(initialised, block->initialised, program->local_count * sizeof *initialised);
         }
         if (op == IR_BLOCK || op == IR_PARAM) continue;
+        if (op == IR_TUPLE || op == IR_PROJECT) {
+            if (!verify_tuple_operation(program, flow, pc)) return false;
+            continue;
+        }
         if (op == IR_MODULE_CONST) {
             if (stage != IR_UNRESOLVED) {
                 fprintf(stderr, "IR error at instruction %zu: unresolved module constant\n", pc);
@@ -8128,6 +8425,7 @@ typedef struct {
     const IrFunction *function;
     Value *values;
     Value *locals;
+    Value *components; // Scalar leaves of this invocation's tuple results and locals.
     size_t pc;
     size_t return_destination;
     Token call_site;
@@ -8148,9 +8446,49 @@ static Frame *current_frame(Interpreter *vm) {
 
 static void pop_frame(Interpreter *vm) {
     Frame *frame = current_frame(vm);
+    free(frame->components);
     free(frame->locals);
     free(frame->values);
     vm->count--;
+}
+
+static bool place_tuple(Value *slot, TypeId type, const TupleType *tuple, size_t *used) {
+    if (tuple->component_count > SIZE_MAX / sizeof(Value) - *used) {
+        fputs("interpreter frame has too many components\n", stderr);
+        return false;
+    }
+    *slot = (Value){.type = type, .first = *used};
+    *used += tuple->component_count;
+    return true;
+}
+
+// Each definition has a fixed destination, even if a loop visits it repeatedly.
+static bool prepare_components(Frame *frame) {
+    const IrFunction *fn = frame->function;
+    if (!fn->owner->types || !fn->owner->types->tuple_count) return true;
+    size_t used = 0;
+    for (size_t pc = 0; pc < fn->count; pc++) {
+        const IrInstruction *op = &fn->instructions[pc];
+        // A store, jump or return can carry a tuple without defining one.
+        if (op->opcode == IR_STORE || op->opcode == IR_BRANCH ||
+            op->opcode == IR_JUMP || op->opcode == IR_RETURN)
+            continue;
+        const TupleType *tuple = ir_tuple(fn->owner, op->type);
+        if (tuple && !place_tuple(&frame->values[op->result], op->type, tuple, &used))
+            return false;
+    }
+    for (size_t i = 0; i < fn->local_count; i++) {
+        TypeId type = fn->local_types[i];
+        const TupleType *tuple = ir_tuple(fn->owner, type);
+        if (tuple && !place_tuple(&frame->locals[i], type, tuple, &used)) return false;
+    }
+    if (used == 0) return true;
+    frame->components = calloc(used, sizeof *frame->components);
+    if (!frame->components) {
+        perror("calloc");
+        return false;
+    }
+    return true;
 }
 
 // A calculation request has no incoming arguments and may have no destination.
@@ -8183,6 +8521,12 @@ static bool push_frame(Interpreter *vm, const IrFunction *function,
             free(frame.values);
             return false;
         }
+    }
+
+    if (!prepare_components(&frame)) {
+        free(frame.locals);
+        free(frame.values);
+        return false;
     }
 
     if (call) {
@@ -8235,7 +8579,8 @@ static void print_calculation_name(const Sources *sources, const IrCalculation *
     }
 }
 
-// The verifier has already checked the declaration index and result type.
+// The checker supplies the declaration indices during lowering. Interpreter
+// requests have also passed the unresolved IR verifier.
 static IrCalculation *requested_calculation(const IrProgram *owner,
                                             const IrInstruction *op) {
     if (op->opcode == IR_MODULE_CONST) {
@@ -8243,6 +8588,37 @@ static IrCalculation *requested_calculation(const IrProgram *owner,
     }
     IrFunction *function = &owner->functions[op->function_index];
     return &function->defaults[op->parameter_index];
+}
+
+// The frame already checked the component count and byte size at allocation.
+static bool save_result(const Frame *frame, Value value, SavedValue *saved) {
+    const TupleType *tuple = ir_tuple(frame->function->owner, value.type);
+    Value *components = NULL;
+    if (tuple && tuple->component_count) {
+        size_t bytes = tuple->component_count * sizeof *components;
+        components = malloc(bytes);
+        if (!components) {
+            perror("malloc");
+            return false;
+        }
+        memcpy(components, frame->components + value.first, bytes);
+    }
+    value.first = 0;
+    *saved = (SavedValue){.value = value, .components = components};
+    return true;
+}
+
+// Both a first request and a cache hit use the caller's own reserved range.
+static void restore_result(Frame *frame, size_t destination, const SavedValue *saved) {
+    if (destination == IR_NO_VALUE) return;
+    Value *to = &frame->values[destination];
+    const TupleType *tuple = ir_tuple(frame->function->owner, saved->value.type);
+    if (!tuple) {
+        *to = saved->value;
+    } else if (tuple->component_count) {
+        memcpy(frame->components + to->first, saved->components,
+               tuple->component_count * sizeof *saved->components);
+    }
 }
 
 static bool start_calculation(Interpreter *vm, IrCalculation *entry,
@@ -8257,9 +8633,7 @@ static bool request_calculation(const Sources *sources, Interpreter *vm,
     Frame *caller = current_frame(vm);
     IrCalculation *entry = requested_calculation(caller->function->owner, request);
     if (entry->state == CALC_EVALUATED) {
-        if (request->result != IR_NO_VALUE) {
-            caller->values[request->result] = entry->value;
-        }
+        restore_result(caller, request->result, &entry->saved);
         return true;
     }
 
@@ -8325,8 +8699,49 @@ static void print_call_trace(const Sources *sources, const Interpreter *vm) {
     if (i > 1) fprintf(stderr, "note: %zu earlier calls omitted\n", i - 1);
 }
 
+// Only ask for the address of a nonempty range. A scalar is its own leaf.
+static Value *component_data(Frame *frame, Value *value) {
+    if (ir_tuple(frame->function->owner, value->type))
+        return frame->components + value->first;
+    return value;
+}
+
+// Copy the contents into the destination's own range. Keep its first index.
+static void copy_in_frame(Frame *frame, Value *to, Value *from) {
+    const TupleType *tuple = ir_tuple(frame->function->owner, from->type);
+    if (!tuple) {
+        *to = *from;
+    } else if (tuple->component_count) {
+        memmove(component_data(frame, to), component_data(frame, from),
+                tuple->component_count * sizeof(Value));
+    }
+}
+
+static void construct_tuple(Frame *frame, const IrInstruction *op) {
+    const TupleType *tuple = ir_tuple(frame->function->owner, op->type);
+    Value *result = &frame->values[op->result];
+    for (size_t i = 0; i < tuple->count; i++) {
+        ComponentRange range = tuple->ranges[i];
+        if (!range.count) continue;
+        Value *input = &frame->values[op->arguments[i].index];
+        Value *to = frame->components + result->first + range.first;
+        memmove(to, component_data(frame, input), range.count * sizeof(Value));
+    }
+}
+
+static void project_element(Frame *frame, const IrInstruction *op) {
+    Value *base = &frame->values[op->operand];
+    const TupleType *tuple = ir_tuple(frame->function->owner, base->type);
+    ComponentRange range = tuple->ranges[op->position];
+    // A unit has no result number. A tuple of units already has its type.
+    if (!range.count) return;
+    Value *from = frame->components + base->first + range.first;
+    Value *result = &frame->values[op->result];
+    memmove(component_data(frame, result), from, range.count * sizeof(Value));
+}
+
 // Each iteration fetches from the current frame. Calls can move the array.
-static bool interpret_ir(const Sources *sources, Interpreter *vm, Value *result) {
+static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *result) {
     const char *phase = vm->mode == EXEC_RUNTIME ? "runtime" : "compile-time";
     if (vm->mode == EXEC_PROBE) phase = NULL;
     while (vm->count > 0) {
@@ -8364,14 +8779,20 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, Value *result)
             if (type != TYPE_UNKNOWN) {
                 // Pass the value along the edge into the destination block's parameter.
                 size_t parameter = program->instructions[frame->pc].result;
-                values[parameter] = values[instruction.operand];
+                copy_in_frame(frame, &values[parameter], &values[instruction.operand]);
             }
             continue;
+        case IR_TUPLE:
+            construct_tuple(frame, &instruction);
+            continue;
+        case IR_PROJECT:
+            project_element(frame, &instruction);
+            continue;
         case IR_LOAD:
-            values[instruction.result] = locals[instruction.slot];
+            copy_in_frame(frame, &values[instruction.result], &locals[instruction.slot]);
             continue;
         case IR_STORE:
-            locals[instruction.slot] = values[instruction.operand];
+            copy_in_frame(frame, &locals[instruction.slot], &values[instruction.operand]);
             continue;
         case IR_CONST:
             bits = instruction.literal;
@@ -8501,20 +8922,26 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, Value *result)
             continue;
         }
         case IR_RETURN: {
-            Value returned = {.type = TYPE_UNIT, .bits = 0};
+            Value returned = {.type = TYPE_UNIT};
             if (type != TYPE_UNIT) returned = values[instruction.operand];
             size_t destination = frame->return_destination;
-            if (frame->pending) {
-                frame->pending->value = returned;
-                frame->pending->state = CALC_EVALUATED;
+            IrCalculation *entry = frame->pending;
+
+            if (entry) {
+                if (!save_result(frame, returned, &entry->saved)) return false;
+                entry->state = CALC_EVALUATED;
+            } else if (vm->count == 1) {
+                // A local const, a let probe or the result of the program.
+                if (!save_result(frame, returned, result)) return false;
             }
+
             pop_frame(vm);
-            if (vm->count == 0) {
-                *result = returned;
-                return true;
-            }
-            if (destination != IR_NO_VALUE) {
-                Frame *caller = current_frame(vm);
+            if (!vm->count) return true;
+            Frame *caller = current_frame(vm);
+            if (entry) {
+                restore_result(caller, destination, &entry->saved);
+            } else if (destination != IR_NO_VALUE) {
+                // Ordinary function results are still scalar at this point.
                 caller->values[destination] = returned;
             }
             continue;
@@ -8527,7 +8954,8 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, Value *result)
     abort();
 }
 
-static bool execute_program(const Sources *sources, const IrFunction *program, Value *result) {
+static bool execute_program(const Sources *sources, const IrFunction *program,
+                            SavedValue *result) {
     Interpreter vm = {.mode = EXEC_RUNTIME, .remaining = CONST_INSTRUCTION_LIMIT};
     if (program->initialiser) {
         vm.mode = probing_let(program) ? EXEC_PROBE : EXEC_REQUIRED;
@@ -8537,7 +8965,7 @@ static bool execute_program(const Sources *sources, const IrFunction *program, V
     if (ok) {
         ok = interpret_ir(sources, &vm, result);
         if (!ok && vm.mode == EXEC_PROBE) {
-            *result = (Value){.type = TYPE_UNKNOWN};
+            *result = (SavedValue){0};
             ok = true;
         }
     }
@@ -8592,9 +9020,10 @@ typedef struct {
     const Source *source;
     const Function *function;
     LoweringPurpose purpose;
+    const IrProgram *resolved; // Available after all module constants and defaults finish.
     IrFunction *program;
     Loop *loop;
-    const Value *constants;
+    const SavedValue *constants;
     // Indexed by binding ID. A let names a result, a var names a slot.
     size_t *locations;
     bool terminated; // No path falls through the expression being lowered.
@@ -8631,7 +9060,7 @@ static IrOpcode binary_opcode(TokenKind kind) {
 }
 
 static bool emit_result(IrFunction *program, IrInstruction instruction, size_t *result) {
-    // Unit calls and requests still run, but define no numbered result.
+    // Unit instructions still run, but define no numbered result.
     if (instruction.type == TYPE_UNIT) {
         instruction.result = IR_NO_VALUE;
         if (!emit_ir(program, instruction)) return false;
@@ -8752,33 +9181,71 @@ static bool lower_logical(Lowering *lowering, const Expression *node, size_t *re
     return start_block(lowering, TYPE_BOOL, result);
 }
 
-// Only a function value carries a function index. Unit has no numbered value.
-static bool materialise_value(const IrProgram *owner, IrInstruction *op, Value value) {
-    if (ir_signature(owner, value.type)) {
-        op->opcode = IR_FUNCTION_REF;
-        op->function_index = (size_t)value.bits;
+// Build from the saved leaves. No initialiser expression runs a second time.
+static bool emit_saved(IrFunction *body, Token at, Value value, const Value *components,
+                       size_t *result) {
+    if (value.type == TYPE_UNIT) {
+        *result = LOWERED_UNIT;
+        return true;
+    }
+
+    IrInstruction op = {.type = value.type, .token = at};
+    const TupleType *tuple = ir_tuple(body->owner, value.type);
+    if (tuple) {
+        op.opcode = IR_TUPLE;
+        op.argument_count = tuple->count;
+        op.arguments = calloc(tuple->count, sizeof *op.arguments);
+        if (!op.arguments) {
+            perror("calloc");
+            return false;
+        }
+        for (size_t i = 0; i < tuple->count; i++) {
+            Value item = saved_element(body->owner->types, components, value, tuple, i);
+            size_t child;
+            if (!emit_saved(body, at, item, components, &child)) {
+                free(op.arguments);
+                return false;
+            }
+            op.arguments[i] = lowered_argument(child);
+        }
+    } else if (ir_signature(body->owner, value.type)) {
+        op.opcode = IR_FUNCTION_REF;
+        op.function_index = (size_t)value.bits;
     } else if (value.type == TYPE_BOOL || is_integer(value.type)) {
-        op->opcode = IR_CONST;
-        op->literal = value.bits;
+        op.opcode = IR_CONST;
+        op.literal = value.bits;
     } else {
-        fputs("IR error: cannot materialise this value as a scalar\n", stderr);
+        fputs("IR error: invalid saved value\n", stderr);
         return false;
     }
-    return true;
+    if (emit_result(body, op, result)) return true;
+    free(op.arguments);
+    return false;
+}
+
+// Expand while lowering. Branches and later values then get their final
+// numbers from the same code that handles a source tuple.
+static bool lower_request(Lowering *lowering, IrInstruction request, size_t *result) {
+    if (!lowering->resolved)
+        return emit_result(lowering->program, request, result);
+
+    const IrCalculation *entry = requested_calculation(lowering->resolved, &request);
+    if (entry->state != CALC_EVALUATED || entry->saved.value.type != request.type) {
+        fputs("IR error: missing or mistyped calculation result\n", stderr);
+        return false;
+    }
+    return emit_saved(lowering->program, request.token, entry->saved.value,
+                      entry->saved.components, result);
 }
 
 static bool lower_binding_read(Lowering *lowering, size_t index, Token at, size_t *result) {
     const Binding *binding = &lowering->function->bindings.items[index];
     IrInstruction instruction = {.type = binding->type, .token = at};
     size_t location = lowering->locations[index];
-    if (location == SIZE_MAX && lowering->constants &&
-        lowering->constants[index].type != TYPE_UNKNOWN) {
-        if (binding->type == TYPE_UNIT) {
-            *result = LOWERED_UNIT;
-            return true;
-        }
-        return materialise_value(lowering->program->owner, &instruction, lowering->constants[index])
-            && emit_result(lowering->program, instruction, result);
+    if (location == SIZE_MAX && lowering->constants) {
+        const SavedValue *saved = &lowering->constants[index];
+        if (saved->value.type != TYPE_UNKNOWN)
+            return emit_saved(lowering->program, at, saved->value, saved->components, result);
     }
     if (location == SIZE_MAX) {
         // Only an executed read requires the value.
@@ -8923,7 +9390,7 @@ static bool lower_call(Lowering *lowering, const Expression *node, size_t *resul
             .token = node->token
         };
         size_t value;
-        if (!emit_result(caller, request, &value)) {
+        if (!lower_request(lowering, request, &value)) {
             free(call.arguments);
             return false;
         }
@@ -8936,15 +9403,48 @@ static bool lower_call(Lowering *lowering, const Expression *node, size_t *resul
     return false;
 }
 
+static bool lower_tuple(Lowering *lowering, const Expression *node, size_t *result) {
+    IrInstruction tuple = {
+        .opcode = IR_TUPLE, .type = node->type, .token = node->token,
+        .argument_count = node->tuple.count
+    };
+    tuple.arguments = calloc(tuple.argument_count, sizeof *tuple.arguments);
+    if (!tuple.arguments) {
+        perror("calloc");
+        return false;
+    }
+
+    for (size_t i = 0; i < tuple.argument_count; i++) {
+        size_t value;
+        bool ok = lower_expression(lowering, node->tuple.elements[i], &value);
+        if (!ok || lowering->terminated) {
+            // An early return leaves the earlier instructions in place.
+            free(tuple.arguments);
+            return ok;
+        }
+        tuple.arguments[i] = lowered_argument(value);
+    }
+
+    if (emit_result(lowering->program, tuple, result)) return true;
+    free(tuple.arguments);
+    return false;
+}
+
 static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
     const Source *source = lowering->source;
     const Expressions *expressions = &lowering->function->expressions;
     const Expression *node = &expressions->nodes[index];
     IrInstruction instruction = {.type = node->type, .token = node->token};
 
-    if (node->kind == EXPR_TUPLE || node->kind == EXPR_PROJECT ||
-        tuple_for(lowering->program->owner->types, node->type))
-        return declaration_error(source, node->token, "tuple lowering is not implemented yet");
+    if (node->kind == EXPR_TUPLE) return lower_tuple(lowering, node, result);
+
+    if (node->kind == EXPR_PROJECT) {
+        instruction.opcode = IR_PROJECT;
+        instruction.position = node->position;
+        if (!lower_expression(lowering, node->base_index, &instruction.operand)) return false;
+        if (lowering->terminated) return true;
+        return emit_result(lowering->program, instruction, result);
+    }
 
     if (node->kind == EXPR_UNIT) {
         *result = LOWERED_UNIT;
@@ -8962,7 +9462,7 @@ static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
     if (node->is_module_constant) {
         instruction.opcode = IR_MODULE_CONST;
         instruction.constant_index = node->constant_index;
-        return emit_result(lowering->program, instruction, result);
+        return lower_request(lowering, instruction, result);
     }
 
     if (node->kind == EXPR_CALL) {
@@ -9397,10 +9897,11 @@ static bool lower_intrinsic(Lowering *lowering) {
 // Lower either a single initialiser or the entire function. The caller owns
 // the instruction and local-type arrays even if lowering stops with an error.
 static bool lower_function(const Source *source, const Function *function,
-                           LoweringPurpose purpose, const Value *constants, IrFunction *program) {
+                           LoweringPurpose purpose, const IrProgram *resolved,
+                           const SavedValue *constants, IrFunction *program) {
     Lowering lowering = {
         .source = source, .function = function, .program = program,
-        .purpose = purpose, .constants = constants
+        .purpose = purpose, .resolved = resolved, .constants = constants
     };
     if (function->implementation == IMPL_INTRINSIC) return lower_intrinsic(&lowering);
 
@@ -9442,64 +9943,10 @@ static bool lower_function(const Source *source, const Function *function,
 // Each outer const gets its own IR and temporary storage. Nested constants
 // share that calculation, so they can read its current local values.
 
-// The unresolved verifier has already checked that each target names a block.
-static bool remove_unit_requests(IrFunction *body) {
-    size_t *position = calloc(body->count, sizeof *position);
-    if (!position) {
-        perror("calloc");
-        return false;
-    }
-
-    size_t kept = 0;
-    for (size_t pc = 0; pc < body->count; pc++) {
-        IrInstruction op = body->instructions[pc];
-        // All remaining requests are completed unit calculations.
-        if (op.opcode == IR_DEFAULT || op.opcode == IR_MODULE_CONST) continue;
-        position[pc] = kept;
-        body->instructions[kept++] = op;
-    }
-    body->count = kept;
-
-    // A branch can point forward, so finish the map before using it.
-    for (size_t pc = 0; pc < body->count; pc++) {
-        IrInstruction *op = &body->instructions[pc];
-        if (op->opcode == IR_BRANCH || op->opcode == IR_JUMP) {
-            op->target = position[op->target];
-        }
-        if (op->opcode == IR_BRANCH) {
-            op->otherwise = position[op->otherwise];
-        }
-    }
-    free(position);
-    return true;
-}
-
-static bool materialise_requests(IrFunction *body, const IrProgram *evaluation) {
-    bool has_unit_requests = false;
-    for (size_t pc = 0; pc < body->count; pc++) {
-        IrInstruction *op = &body->instructions[pc];
-        if (op->opcode != IR_DEFAULT && op->opcode != IR_MODULE_CONST) continue;
-
-        const IrCalculation *entry = requested_calculation(evaluation, op);
-        if (entry->state != CALC_EVALUATED || entry->value.type != op->type) {
-            fprintf(stderr, "IR error at instruction %zu: missing or mistyped result\n", pc);
-            return false;
-        }
-        if (op->type == TYPE_UNIT) {
-            has_unit_requests = true;
-            continue;
-        }
-        if (!materialise_value(evaluation, op, entry->value)) return false;
-    }
-    if (has_unit_requests && !remove_unit_requests(body)) return false;
-    return verify_ir(body, IR_RESOLVED);
-}
-
 // A root has no caller. Its completed value is retained in the same entry.
 static bool evaluate_root(const Sources *sources, Interpreter *vm, IrCalculation *entry) {
     if (entry->state == CALC_EVALUATED) return true;
-    Value result;
-    if (start_calculation(vm, entry, NULL) && interpret_ir(sources, vm, &result)) {
+    if (start_calculation(vm, entry, NULL) && interpret_ir(sources, vm, NULL)) {
         return true;
     }
     print_call_trace(sources, vm);
@@ -9533,30 +9980,13 @@ static bool evaluate_required(const Sources *sources, IrProgram *evaluation) {
     return ok;
 }
 
-static bool resolve_requests(const Sources *sources, IrProgram *evaluation) {
-    if (!evaluate_required(sources, evaluation)) return false;
-    for (size_t i = 0; i < evaluation->module_constant_count; i++) {
-        IrFunction *body = &evaluation->module_constants[i].calculation;
-        if (!materialise_requests(body, evaluation)) return false;
-    }
-    for (size_t i = 0; i < evaluation->function_count; i++) {
-        IrFunction *function = &evaluation->functions[i];
-        if (body_plan(function) == BODY_LOCAL &&
-            !materialise_requests(function, evaluation)) return false;
-        if (!function->defaults) continue;
-        for (size_t j = 0; j < function->parameter_count; j++) {
-            if (!function->parameters[j].has_default) continue;
-            IrCalculation *entry = &function->defaults[j];
-            if (!materialise_requests(&entry->calculation, evaluation)) return false;
-        }
-    }
-    return true;
-}
+// Evaluation bodies keep their verified requests. When a later calculation
+// calls one of them, request_calculation can read the completed entries.
 
 // Resolve required constants in binding order. Probe earlier immutable bindings
 // for usable inputs. A failed probe leaves a let for runtime evaluation.
 static bool evaluate_constants(const Sources *sources, const Function *function,
-                               const IrProgram *evaluation, Value *constants) {
+                               const IrProgram *evaluation, SavedValue *constants) {
     const Source *source = &sources->items[function->name.source_id];
     // Stop after the last const. Later bindings cannot supply any of its inputs.
     size_t count = function->bindings.count;
@@ -9577,9 +10007,9 @@ static bool evaluate_constants(const Sources *sources, const Function *function,
             .initialiser = binding,
             .result_kind = binding->type
         };
-        bool ok = lower_function(source, function, LOWER_INITIALISER, constants, &calculation)
-               && verify_ir(&calculation, IR_UNRESOLVED)
-               && materialise_requests(&calculation, evaluation)
+        bool ok = lower_function(source, function, LOWER_INITIALISER,
+                                 evaluation, constants, &calculation)
+               && verify_ir(&calculation, IR_RESOLVED)
                && execute_program(sources, &calculation, &constants[i]);
         free_ir_function(&calculation);
         if (!ok) {
@@ -10335,6 +10765,10 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
         IrInstruction instruction = ir->instructions[i];
         TypeId result_type = instruction.type;
         switch (instruction.opcode) {
+        case IR_TUPLE:
+        case IR_PROJECT:
+            return declaration_error(&machine->sources->items[instruction.token.source_id],
+                                     instruction.token, "native tuple storage is not implemented yet");
         case IR_PARAM: {
             if (instruction.type == TYPE_UNIT) continue;
             MachineOperand input = argument_location(physical++, OPERAND_INCOMING);
@@ -14584,7 +15018,7 @@ static const Token *public_callback(const Compilation *c, const Function *fn,
                                     const Parameter *p, const IrCalculation *entry) {
     const Sources *sources = &c->sources;
     const Module *root = &c->modules.items[0];
-    Value value = entry->value;
+    Value value = entry->saved.value;
     if (entry->state != CALC_EVALUATED || value.type != p->type_kind ||
         value.bits >= c->program.count ||
         c->program.functions[value.bits].signature_id != value.type) {
@@ -14655,7 +15089,7 @@ static bool write_interface_parameters(FILE *out, const Compilation *c,
         if (!p->has_default) continue;
 
         const IrCalculation *entry = &fn->defaults[i];
-        if (entry->state != CALC_EVALUATED || entry->value.type != p->type_kind) {
+        if (entry->state != CALC_EVALUATED || entry->saved.value.type != p->type_kind) {
             fputs("ava: unresolved interface default\n", stderr);
             return false;
         }
@@ -14663,7 +15097,7 @@ static bool write_interface_parameters(FILE *out, const Compilation *c,
         if (signature_for(&c->types, p->type_kind)) {
             write_interface_name(out, &c->sources, *p->public_default);
         } else {
-            write_value(out, entry->value);
+            write_value(out, entry->saved.value);
             if (is_integer(p->type_kind)) fputs(type_names[p->type_kind], out);
         }
     }
@@ -15042,7 +15476,7 @@ static bool prepare_defaults(const Source *source, const Function *function, IrF
         calculation->name = body->name;
         calculation->default_parameter = parameter;
         calculation->result_kind = parameter->type_kind;
-        if (!lower_function(source, function, LOWER_DEFAULT, NULL, calculation) ||
+        if (!lower_function(source, function, LOWER_DEFAULT, NULL, NULL, calculation) ||
             !verify_ir(calculation, IR_UNRESOLVED)) return false;
     }
     return true;
@@ -15081,7 +15515,7 @@ static bool prepare_evaluation(const Sources *sources, const Program *program, I
         const Function *function = &program->functions[i];
         const Source *source = &sources->items[function->name.source_id];
         if (body_plan(body) == BODY_LOCAL) {
-            if (!lower_function(source, function, LOWER_EVALUATION, NULL, body) ||
+            if (!lower_function(source, function, LOWER_EVALUATION, NULL, NULL, body) ||
                 !verify_ir(body, IR_UNRESOLVED)) return false;
         }
         if (!prepare_defaults(source, function, body)) return false;
@@ -15090,7 +15524,7 @@ static bool prepare_evaluation(const Sources *sources, const Program *program, I
         const Function *scope = &program->constants[i].scope;
         IrFunction *body = &ir->module_constants[i].calculation;
         const Source *source = &sources->items[body->name.source_id];
-        if (!lower_function(source, scope, LOWER_MODULE_CONSTANT, NULL, body) ||
+        if (!lower_function(source, scope, LOWER_MODULE_CONSTANT, NULL, NULL, body) ||
             !verify_ir(body, IR_UNRESOLVED)) return false;
     }
     return true;
@@ -15106,18 +15540,11 @@ static bool prepare_runtime_body(const Sources *sources, const Function *functio
             perror("calloc");
             return false;
         }
+        body->constant_count = count;
     }
-    if (!evaluate_constants(sources, function, evaluation, body->constants) ||
-        !lower_function(source, function, LOWER_RUNTIME, body->constants, body)) {
-        return false;
-    }
-
-    // Only the evaluation program has the declarations for unresolved reads.
-    // This temporary view borrows the instructions and owns no storage.
-    IrFunction unresolved = *body;
-    unresolved.owner = evaluation;
-    return verify_ir(&unresolved, IR_UNRESOLVED)
-        && materialise_requests(body, evaluation);
+    return evaluate_constants(sources, function, evaluation, body->constants)
+        && lower_function(source, function, LOWER_RUNTIME, evaluation, body->constants, body)
+        && verify_ir(body, IR_RESOLVED);
 }
 
 typedef struct {
@@ -15304,9 +15731,10 @@ static bool process_ir(const Compilation *compilation, const IrProgram *ir,
 
     if (action == RUN_PROGRAM) {
         const IrFunction *entry = &ir->functions[ir->main_index];
-        Value result;
+        SavedValue result = {0};
         if (!execute_program(sources, entry, &result)) return false;
-        print_value(result);
+        print_value(result.value);
+        free(result.components);
         putchar('\n');
         return true;
     }
@@ -15338,7 +15766,7 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
         ok = process_ir(compilation, &evaluation, NULL, action, output_path);
     } else if (ok) {
         bool specialise = action == SHOW_TARGET_IR || needs_machine(action);
-        ok = resolve_requests(sources, &evaluation);
+        ok = evaluate_required(sources, &evaluation);
         if (ok && compilation->library_module &&
             (action == CHECK_PROGRAM || action == SHOW_INTERFACE || action == EMIT_OBJ)) {
             ok = prepare_interface(compilation, &evaluation);
@@ -15769,13 +16197,15 @@ static bool evaluate_condition(Compilation *c, Parser *parser,
         binding.keyword.kind = TOKEN_CONST;
         IrProgram empty = {0};
         IrFunction unit = {.owner = &empty, .initialiser = &binding, .result_kind = TYPE_BOOL};
-        Value value;
-        ok = lower_function(source, &scope, LOWER_INITIALISER, NULL, &unit)
+        SavedValue saved = {0};
+        ok = lower_function(source, &scope, LOWER_INITIALISER, NULL, NULL, &unit)
           && verify_ir(&unit, IR_UNRESOLVED)
-          && execute_program(&c->sources, &unit, &value);
-        if (ok) *result = value.bits != 0;
+          && execute_program(&c->sources, &unit, &saved);
+        if (ok) *result = saved.value.bits != 0;
+        free(saved.components);
         free_ir_function(&unit);
     }
+    free_inference(&bindings.results);
     free_function(&scope);
     if (ok) {
         parser->lexer = input.lexer;

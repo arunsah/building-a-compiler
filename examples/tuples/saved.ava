@@ -1,0 +1,14 @@
+fn main() -> i32 {
+    var pair = (4, 3)
+    let saved = pair // Keep the value before the first swap.
+
+    var i = 0
+    while i < 10001 {
+        pair = (pair.1, pair.0)
+        i += 1
+    }
+
+    let before = saved.0 * 10 + saved.1
+    let after = pair.0 * 10 + pair.1
+    before * 100 + after // Try 10000 swaps. Which two digits change?
+}

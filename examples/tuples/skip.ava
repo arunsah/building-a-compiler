@@ -1,0 +1,4 @@
+fn main() -> i32 {
+    // Returning from the first field skips the division and the selection.
+    ({ return 7 }, 1 / 0).0
+}

@@ -1,0 +1,8 @@
+fn digits(flag: bool) -> i32 {
+    let pair = if flag { (4, 3) } else { (3, 4) }
+    pair.0 * 10 + pair.1 // Both selections read the same block parameter.
+}
+
+fn main() -> i32 {
+    digits(true) * 100 + digits(false)
+}

@@ -1,0 +1,5 @@
+fn main() -> i32 {
+    var n = 20
+    let first = ({ n += 1; n }, { n += 1; n }).0
+    first * 100 + n // Both fields ran. The first kept 21 and n reached 22.
+}
