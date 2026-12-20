@@ -7776,6 +7776,15 @@ static bool is_comparison(IrOpcode opcode) {
     return opcode >= IR_EQ && opcode <= IR_GE;
 }
 
+// A store or jump may carry a tuple without defining a new value.
+// A typed block parameter does define one, even for a tuple of units.
+static TypeId ir_result_type(const IrInstruction *op) {
+    if (op->opcode == IR_STORE || op->opcode == IR_BRANCH ||
+        op->opcode == IR_JUMP || op->opcode == IR_RETURN ||
+        op->type == TYPE_UNIT) return TYPE_UNKNOWN;
+    return is_comparison(op->opcode) ? TYPE_BOOL : op->type;
+}
+
 static void print_constant_name(const Sources *sources, size_t index, Token name) {
     printf("@c%zu.", index);
     print_spelling(&sources->items[name.source_id], name);
@@ -8147,14 +8156,14 @@ static bool build_flow(const IrFunction *program, ControlFlow *flow) {
                 return false;
             }
         }
-        if (terminated || op == IR_STORE) continue;
+        TypeId type = ir_result_type(&instruction);
+        if (type == TYPE_UNKNOWN) continue;
 
         if (instruction.result != flow->value_count) {
             fprintf(stderr, "IR error at instruction %zu: expected result %%%zu, got %%%zu\n",
                     pc, flow->value_count, instruction.result);
             return false;
         }
-        TypeId type = is_comparison(op) ? TYPE_BOOL : instruction.type;
         flow->definitions[flow->value_count++] = (Definition){.pc = pc, .type = type};
     }
     if (!terminated || flow->value_count != program->value_count) {
@@ -8793,12 +8802,9 @@ static bool prepare_components(Frame *frame) {
     size_t used = 0;
     for (size_t pc = 0; pc < fn->count; pc++) {
         const IrInstruction *op = &fn->instructions[pc];
-        // A store, jump or return can carry a tuple without defining one.
-        if (op->opcode == IR_STORE || op->opcode == IR_BRANCH ||
-            op->opcode == IR_JUMP || op->opcode == IR_RETURN)
-            continue;
-        const TupleType *tuple = ir_tuple(fn->owner, op->type);
-        if (tuple && !place_tuple(&frame->values[op->result], op->type, tuple, &used))
+        TypeId type = ir_result_type(op);
+        const TupleType *tuple = ir_tuple(fn->owner, type);
+        if (tuple && !place_tuple(&frame->values[op->result], type, tuple, &used))
             return false;
     }
     for (size_t i = 0; i < fn->local_count; i++) {
@@ -10655,7 +10661,11 @@ typedef struct {
     size_t begin;      // First instruction, including the entry label.
     size_t params_end; // First instruction after the incoming parameter moves.
     size_t end;   // First instruction after the body.
-    size_t frame_size;
+    TypeId *value_types;    // A projection needs the type of its source tuple.
+    ComponentRange *values; // Indexed by IR value number.
+    ComponentRange *locals; // Indexed by IR local number.
+    size_t slot_count;      // Values and locals only, before padding and outgoing arguments.
+    size_t frame_size;      // Complete reservation in bytes.
 } MachineFunction;
 
 typedef struct {
@@ -10681,6 +10691,9 @@ static void free_machine(MachineProgram *machine) {
         free(message);
     }
     for (size_t i = 0; i < machine->function_count; i++) {
+        free(machine->functions[i].value_types);
+        free(machine->functions[i].values);
+        free(machine->functions[i].locals);
         free(machine->functions[i].symbol);
     }
     free(machine->functions);
@@ -10790,6 +10803,7 @@ enum {
 enum {
     SLOT_BYTES = 8,
     STACK_ALIGNMENT = 16,
+    MAX_FRAME_SLOTS = (INT32_MAX / STACK_ALIGNMENT) * STACK_ALIGNMENT / SLOT_BYTES,
     FIRST_STACK_ARGUMENT = 2 * SLOT_BYTES // Saved rbp and return address.
 };
 
@@ -10816,31 +10830,71 @@ static size_t outgoing_slots(const IrFunction *ir) {
     return largest - REGISTER_ARGUMENTS;
 }
 
-static bool frame_size(const IrFunction *ir, size_t *bytes) {
-    size_t max_bytes = INT32_MAX - INT32_MAX % STACK_ALIGNMENT;
-    size_t max_slots = max_bytes / SLOT_BYTES;
-    size_t outgoing = outgoing_slots(ir);
-
-    if (ir->value_count > max_slots ||
-        ir->local_count > max_slots - ir->value_count ||
-        outgoing > max_slots - ir->value_count - ir->local_count) {
+// The reservation and the displacements must fit signed 32-bit fields.
+static bool frame_size(size_t slots, size_t outgoing, size_t *bytes) {
+    if (slots > MAX_FRAME_SLOTS || outgoing > MAX_FRAME_SLOTS - slots) {
         fputs("backend: stack frame is too large to encode\n", stderr);
         return false;
     }
-
-    size_t slots = ir->value_count + ir->local_count + outgoing;
-    size_t size = slots * SLOT_BYTES;
+    size_t size = (slots + outgoing) * SLOT_BYTES;
     size_t remainder = size % STACK_ALIGNMENT;
-    if (remainder != 0) {
-        size += STACK_ALIGNMENT - remainder;
-    }
+    if (remainder) size += STACK_ALIGNMENT - remainder;
     *bytes = size;
     return true;
+}
+
+static size_t component_slots(const IrFunction *ir, TypeId type) {
+    if (type == TYPE_UNIT) return 0;
+    const TupleType *tuple = ir_tuple(ir->owner, type);
+    return tuple ? tuple->component_count : 1;
+}
+
+static bool place_slots(MachineFunction *fn, ComponentRange *range, size_t count) {
+    if (count > MAX_FRAME_SLOTS - fn->slot_count) {
+        fputs("backend: stack frame is too large to encode\n", stderr);
+        return false;
+    }
+    *range = (ComponentRange){.first = fn->slot_count, .count = count};
+    fn->slot_count += count;
+    return true;
+}
+
+// Give every definition its own range, then place the mutable locals.
+// An empty range records a position without reserving a word there.
+static bool plan_frame(const IrFunction *ir, MachineFunction *fn) {
+    if (ir->value_count) {
+        fn->value_types = calloc(ir->value_count, sizeof *fn->value_types);
+        fn->values = calloc(ir->value_count, sizeof *fn->values);
+    }
+    if (ir->local_count) fn->locals = calloc(ir->local_count, sizeof *fn->locals);
+    if ((ir->value_count && (!fn->value_types || !fn->values)) ||
+        (ir->local_count && !fn->locals)) {
+        perror("calloc");
+        return false;
+    }
+
+    for (size_t pc = 0; pc < ir->count; pc++) {
+        const IrInstruction *op = &ir->instructions[pc];
+        TypeId type = ir_result_type(op);
+        if (type == TYPE_UNKNOWN) continue;
+        fn->value_types[op->result] = type;
+        if (!place_slots(fn, &fn->values[op->result], component_slots(ir, type))) return false;
+    }
+    for (size_t i = 0; i < ir->local_count; i++) {
+        size_t count = component_slots(ir, ir->local_types[i]);
+        if (!place_slots(fn, &fn->locals[i], count)) return false;
+    }
+    return frame_size(fn->slot_count, outgoing_slots(ir), &fn->frame_size);
 }
 
 static MachineOperand stack_slot(size_t index) {
     size_t offset = (index + 1) * SLOT_BYTES;
     return (MachineOperand){.kind = OPERAND_STACK, .offset = offset};
+}
+
+// Only scalar uses ask for one slot by value number.
+static MachineOperand value_slot(const MachineFunction *fn, size_t value) {
+    return stack_slot(fn->values[value].first);
 }
 
 // Save the caller's frame pointer before reserving
@@ -11131,8 +11185,9 @@ static MachineOperand block_label(const MachineProgram *machine, size_t index) {
 }
 
 static bool emit_branch(MachineProgram *machine, IrInstruction branch) {
+    const MachineFunction *fn = &machine->functions[machine->current_function];
     MachineOperand rax = reg(X64_RAX, WIDTH_64);
-    MachineOperand condition = stack_slot(branch.operand);
+    MachineOperand condition = value_slot(fn, branch.operand);
 
     return emit2(machine, X64_MOV, rax, condition)
         && emit2(machine, X64_CMP, rax, imm(0))
@@ -11140,32 +11195,51 @@ static bool emit_branch(MachineProgram *machine, IrInstruction branch) {
         && emit1(machine, X64_JMP, block_label(machine, branch.otherwise));
 }
 
-static bool emit_block_jump(const IrFunction *ir, MachineProgram *machine,
-                            IrInstruction jump) {
-    if (jump.type != TYPE_UNKNOWN) {
-        IrInstruction block = ir->instructions[jump.target];
-        MachineOperand from = stack_slot(jump.operand);
-        MachineOperand to = stack_slot(block.result);
-        MachineOperand rax = reg(X64_RAX, WIDTH_64);
-
-        if (!emit2(machine, X64_MOV, rax, from) ||
-            !emit2(machine, X64_MOV, to, rax)) {
-            return false;
-        }
-    }
-    return emit1(machine, X64_JMP, block_label(machine, jump.target));
-}
-
 // A memory-to-memory transfer needs a scratch register.
 // rax is never one of our six input registers.
-static bool transfer_argument(MachineProgram *machine, MachineOperand destination,
-                              MachineOperand source) {
+static bool transfer_word(MachineProgram *machine, MachineOperand destination,
+                          MachineOperand source) {
     if (source.kind == OPERAND_REGISTER || destination.kind == OPERAND_REGISTER) {
         return emit2(machine, X64_MOV, destination, source);
     }
     MachineOperand scratch = reg(X64_RAX, WIDTH_64);
     return emit2(machine, X64_MOV, scratch, source)
         && emit2(machine, X64_MOV, destination, scratch);
+}
+
+// The type gives a relative range. The same field has a different starting
+// slot in each copy of the tuple.
+static ComponentRange field_slots(const MachineProgram *machine, size_t value, size_t field) {
+    const MachineFunction *fn = &machine->functions[machine->current_function];
+    const TupleType *tuple = tuple_for(machine->types, fn->value_types[value]);
+    ComponentRange range = tuple->ranges[field];
+    range.first += fn->values[value].first;
+    return range;
+}
+
+// Distinct IR values and locals have disjoint ranges. A field occupies a
+// subrange of its parent. Each component already holds a normalised word.
+static bool move_components(MachineProgram *machine, ComponentRange to, ComponentRange from) {
+    if (to.count != from.count) {
+        fputs("backend: incompatible component ranges\n", stderr);
+        return false;
+    }
+    for (size_t i = 0; i < to.count; i++) {
+        if (!transfer_word(machine, stack_slot(to.first + i), stack_slot(from.first + i)))
+            return false;
+    }
+    return true;
+}
+
+static bool emit_block_jump(const IrFunction *ir, MachineProgram *machine,
+                            IrInstruction jump) {
+    const MachineFunction *fn = &machine->functions[machine->current_function];
+    if (jump.type != TYPE_UNKNOWN) {
+        IrInstruction block = ir->instructions[jump.target];
+        if (!move_components(machine, fn->values[block.result], fn->values[jump.operand]))
+            return false;
+    }
+    return emit1(machine, X64_JMP, block_label(machine, jump.target));
 }
 
 // A required callback must be present even if the body never calls it.
@@ -11179,10 +11253,11 @@ static bool require_callback(MachineProgram *machine, MachineOperand address,
 // before the body can use the parameter, even when it came from the stack.
 static bool receive_argument(MachineProgram *machine, FunctionAbi abi,
                              const IrInstruction *param, MachineOperand input) {
-    MachineOperand slot = stack_slot(param->result);
+    const MachineFunction *fn = &machine->functions[machine->current_function];
+    MachineOperand slot = value_slot(fn, param->result);
     MachineOperand rax = reg(X64_RAX, WIDTH_64);
     TypeId type = param->type;
-    if (abi == ABI_AVA) return transfer_argument(machine, slot, input);
+    if (abi == ABI_AVA) return transfer_word(machine, slot, input);
 
     if (signature_for(machine->types, type)) {
         // Load a stack argument once. Check and save the same register.
@@ -11193,7 +11268,7 @@ static bool receive_argument(MachineProgram *machine, FunctionAbi abi,
         return require_callback(machine, input, NULL_CALLBACK_ARGUMENT, param->token)
             && emit2(machine, X64_MOV, slot, input);
     }
-    if (value_width(type) == 64) return transfer_argument(machine, slot, input);
+    if (value_width(type) == 64) return transfer_word(machine, slot, input);
 
     // A valid C Boolean has a low byte of 0 or 1.
     TypeId extension = type == TYPE_BOOL ? TYPE_U8 : type;
@@ -11211,21 +11286,22 @@ static MachineOperand argument_location(size_t index, OperandKind stack_kind) {
 }
 
 static bool emit_call(MachineProgram *machine, const IrInstruction *call) {
+    const MachineFunction *fn = &machine->functions[machine->current_function];
     size_t physical = 0;
     for (size_t i = 0; i < call->argument_count; i++) {
         IrArgument argument = call->arguments[i];
         if (argument.kind == IR_ARGUMENT_UNIT) continue;
 
         MachineOperand destination = argument_location(physical++, OPERAND_OUTGOING);
-        MachineOperand value = stack_slot(argument.index);
-        if (!transfer_argument(machine, destination, value)) return false;
+        MachineOperand value = value_slot(fn, argument.index);
+        if (!transfer_word(machine, destination, value)) return false;
     }
 
     // The saved callee is separate from the arguments just transferred.
     if (call->opcode == IR_CALL_INDIRECT) {
         return emit_machine(machine, (MachineInstruction){
             .opcode = X64_CALL_INDIRECT,
-            .first = stack_slot(call->operand),
+            .first = value_slot(fn, call->operand),
             .token = call->token
         });
     }
@@ -11242,14 +11318,15 @@ static bool emit_call(MachineProgram *machine, const IrInstruction *call) {
 // All input expressions have finished. Their values are safe in frame slots.
 // syscall clobbers rcx and r11. The common result path saves rax.
 static bool emit_linux_syscall(MachineProgram *machine, const IrInstruction *request) {
+    const MachineFunction *fn = &machine->functions[machine->current_function];
     for (size_t i = 0; i < request->argument_count; i++) {
         MachineOperand destination = reg(syscall_registers[i], WIDTH_64);
-        MachineOperand value = stack_slot(request->arguments[i].index);
+        MachineOperand value = value_slot(fn, request->arguments[i].index);
         if (!emit2(machine, X64_MOV, destination, value)) return false;
     }
 
     MachineOperand rax = reg(X64_RAX, WIDTH_64);
-    if (!emit2(machine, X64_MOV, rax, stack_slot(request->operand))) return false;
+    if (!emit2(machine, X64_MOV, rax, value_slot(fn, request->operand))) return false;
 
     return emit_machine(machine, (MachineInstruction){
         .opcode = X64_SYSCALL,
@@ -11258,8 +11335,9 @@ static bool emit_linux_syscall(MachineProgram *machine, const IrInstruction *req
 }
 
 static bool emit_popcnt(MachineProgram *machine, IrInstruction instruction) {
+    const MachineFunction *fn = &machine->functions[machine->current_function];
     MachineOperand rax = reg(X64_RAX, WIDTH_64);
-    if (!emit2(machine, X64_MOV, rax, stack_slot(instruction.operand))) return false;
+    if (!emit2(machine, X64_MOV, rax, value_slot(fn, instruction.operand))) return false;
 
     // Count only the declared bits, even when the slot is sign-extended.
     unsigned width = value_width(instruction.type);
@@ -11282,7 +11360,7 @@ static FunctionAbi call_abi(const IrProgram *owner, const IrInstruction *call) {
 static bool select_function(const IrFunction *ir, MachineProgram *machine) {
     MachineFunction *function = &machine->functions[machine->current_function];
     function->begin = machine->count;
-    if (!frame_size(ir, &function->frame_size) || !emit_prologue(machine, function)) {
+    if (!plan_frame(ir, function) || !emit_prologue(machine, function)) {
         return false;
     }
 
@@ -11296,9 +11374,23 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
         TypeId result_type = instruction.type;
         switch (instruction.opcode) {
         case IR_TUPLE:
-        case IR_PROJECT:
-            return declaration_error(&machine->sources->items[instruction.token.source_id],
-                                     instruction.token, "native tuple storage is not implemented yet");
+            for (size_t j = 0; j < instruction.argument_count; j++) {
+                ComponentRange to = field_slots(machine, instruction.result, j);
+                // A unit argument has no value index. Its effects have already run.
+                if (!to.count) continue;
+                size_t source = instruction.arguments[j].index;
+                if (!move_components(machine, to, function->values[source])) return false;
+            }
+            continue;
+
+        case IR_PROJECT: {
+            ComponentRange from = field_slots(machine, instruction.operand, instruction.position);
+            // A unit projection has no result number.
+            if (from.count && !move_components(machine, function->values[instruction.result], from))
+                return false;
+            continue;
+        }
+
         case IR_PARAM: {
             if (instruction.type == TYPE_UNIT) continue;
             MachineOperand input = argument_location(physical++, OPERAND_INCOMING);
@@ -11355,35 +11447,23 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
             break;
 
         case IR_CAST:
-            if (!emit2(machine, X64_MOV, rax, stack_slot(instruction.operand))) {
+            if (!emit2(machine, X64_MOV, rax, value_slot(function, instruction.operand))) {
                 return false;
             }
             break;
 
         case IR_LOAD:
-        case IR_STORE: {
-            size_t local_index = ir->value_count + instruction.slot;
-            MachineOperand local = stack_slot(local_index);
-            MachineOperand from;
-            MachineOperand to;
-
-            if (instruction.opcode == IR_LOAD) {
-                from = local;
-                to = stack_slot(instruction.result);
-            } else {
-                from = stack_slot(instruction.operand);
-                to = local;
-            }
-
-            if (!emit2(machine, X64_MOV, rax, from) ||
-                !emit2(machine, X64_MOV, to, rax)) {
-                return false;
-            }
+            if (!move_components(machine, function->values[instruction.result],
+                                 function->locals[instruction.slot])) return false;
             continue;
-        }
+
+        case IR_STORE:
+            if (!move_components(machine, function->locals[instruction.slot],
+                                 function->values[instruction.operand])) return false;
+            continue;
 
         case IR_NOT:
-            if (!emit2(machine, X64_MOV, rax, stack_slot(instruction.operand)) ||
+            if (!emit2(machine, X64_MOV, rax, value_slot(function, instruction.operand)) ||
                 !emit2(machine, X64_CMP, rax, imm(0)) ||
                 !emit_boolean(machine, X64_SETE)) {
                 return false;
@@ -11394,7 +11474,7 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
         case IR_BIT_NOT: {
             MachineOpcode op = instruction.opcode == IR_NEG ? X64_NEG : X64_NOT;
             MachineOperand result = reg(X64_RAX, arithmetic_width(instruction.type));
-            if (!emit2(machine, X64_MOV, rax, stack_slot(instruction.operand)) ||
+            if (!emit2(machine, X64_MOV, rax, value_slot(function, instruction.operand)) ||
                 !emit1(machine, op, result)) {
                 return false;
             }
@@ -11417,8 +11497,8 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
         case IR_REM:
         case IR_SHL:
         case IR_SHR:
-            if (!emit2(machine, X64_MOV, rax, stack_slot(instruction.left)) ||
-                !emit2(machine, X64_MOV, rcx, stack_slot(instruction.right))) {
+            if (!emit2(machine, X64_MOV, rax, value_slot(function, instruction.left)) ||
+                !emit2(machine, X64_MOV, rcx, value_slot(function, instruction.right))) {
                 return false;
             }
             if (is_comparison(instruction.opcode)) {
@@ -11455,7 +11535,7 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
 
         case IR_RETURN:
             if (instruction.type != TYPE_UNIT &&
-                !emit2(machine, X64_MOV, rax, stack_slot(instruction.operand))) {
+                !emit2(machine, X64_MOV, rax, value_slot(function, instruction.operand))) {
                 return false;
             }
             if (!emit_epilogue(machine)) return false;
@@ -11466,7 +11546,7 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
             return false;
         }
 
-        MachineOperand destination = stack_slot(instruction.result);
+        MachineOperand destination = value_slot(function, instruction.result);
         if (!normalise_result(machine, result_type) ||
             !emit2(machine, X64_MOV, destination, rax)) {
             return false;
@@ -11759,13 +11839,43 @@ static bool valid_instruction(MachineInstruction instruction) {
     return false;
 }
 
+// Check the ranges against definitions in order. Checking the byte total alone
+// would miss two values assigned to the same slots.
+static bool verify_frame(const MachineFunction *fn, const IrFunction *body, size_t outgoing) {
+    if ((body->value_count && (!fn->value_types || !fn->values)) ||
+        (body->local_count && !fn->locals) ||
+        fn->slot_count > MAX_FRAME_SLOTS) return false;
+    size_t next = 0;
+    for (size_t pc = 0; pc < body->count; pc++) {
+        const IrInstruction *op = &body->instructions[pc];
+        TypeId type = ir_result_type(op);
+        if (type == TYPE_UNKNOWN) continue;
+        if (fn->value_types[op->result] != type) return false;
+        ComponentRange range = fn->values[op->result];
+        if (range.first != next || range.count != component_slots(body, type) ||
+            range.count > fn->slot_count - next) return false;
+        next += range.count;
+    }
+    for (size_t i = 0; i < body->local_count; i++) {
+        ComponentRange range = fn->locals[i];
+        if (range.first != next || range.count != component_slots(body, body->local_types[i]) ||
+            range.count > fn->slot_count - next) return false;
+        next += range.count;
+    }
+    // Check the size independently of the planner's rounding calculation.
+    if (next != fn->slot_count || outgoing > MAX_FRAME_SLOTS - next ||
+        fn->frame_size % STACK_ALIGNMENT != 0) return false;
+    size_t minimum = (next + outgoing) * SLOT_BYTES;
+    return fn->frame_size >= minimum && fn->frame_size - minimum < STACK_ALIGNMENT;
+}
+
 // valid_instruction has already checked the width and alignment of each move.
-static bool slot_in_frame(MachineOperand operand, const IrFunction *body,
+static bool slot_in_frame(MachineOperand operand, const MachineFunction *fn,
                           size_t incoming, size_t outgoing) {
     size_t slot = operand.offset / SLOT_BYTES;
     switch (operand.kind) {
     case OPERAND_STACK:
-        return slot <= body->value_count + body->local_count;
+        return slot > 0 && slot <= fn->slot_count;
     case OPERAND_INCOMING: {
         size_t index = (operand.offset - FIRST_STACK_ARGUMENT) / SLOT_BYTES;
         return index < incoming;
@@ -11794,13 +11904,13 @@ static bool same_location(Token a, Token b) {
 }
 
 // A load reads the slot. A store writes it.
-static bool moves_slot(MachineInstruction move, MachineRegister id,
-                       size_t value, bool load) {
+static bool moves_slot(const MachineFunction *fn, MachineInstruction move,
+                       MachineRegister id, size_t value, bool load) {
     MachineOperand r = load ? move.first : move.second;
     MachineOperand slot = load ? move.second : move.first;
     return move.opcode == X64_MOV &&
            r.kind == OPERAND_REGISTER && r.reg == id && r.width == WIDTH_64 &&
-           slot.kind == OPERAND_STACK && slot.offset == stack_slot(value).offset;
+           slot.kind == OPERAND_STACK && slot.offset == value_slot(fn, value).offset;
 }
 
 // The selector places the loads and the result store next to syscall.
@@ -11815,18 +11925,18 @@ static bool verify_syscall(const MachineProgram *program, const MachineFunction 
 
     size_t first = i - 1 - n;
     for (size_t j = 0; j < n; j++) {
-        if (!moves_slot(code[first + j], syscall_registers[j], request->arguments[j].index, true)) {
+        if (!moves_slot(fn, code[first + j], syscall_registers[j], request->arguments[j].index, true)) {
             fprintf(stderr, "backend: wrong syscall argument %zu in %s at instruction %zu\n",
                     j + 1, fn->symbol, first + j);
             return false;
         }
     }
-    if (!moves_slot(code[i - 1], X64_RAX, request->operand, true)) {
+    if (!moves_slot(fn, code[i - 1], X64_RAX, request->operand, true)) {
         fprintf(stderr, "backend: wrong syscall number load in %s at instruction %zu\n",
                 fn->symbol, i - 1);
         return false;
     }
-    if (!moves_slot(code[i + 1], X64_RAX, request->result, false)) {
+    if (!moves_slot(fn, code[i + 1], X64_RAX, request->result, false)) {
         fprintf(stderr, "backend: wrong syscall result store in %s at instruction %zu\n",
                 fn->symbol, i + 1);
         return false;
@@ -11880,7 +11990,7 @@ static bool verify_call_arguments(const MachineProgram *program, const MachineFu
             }
             dest = X64_RAX;
         }
-        if (!moves_slot(code[--cursor], dest, argument.index, true)) {
+        if (!moves_slot(fn, code[--cursor], dest, argument.index, true)) {
             fprintf(stderr, "backend: wrong argument %zu load in %s at instruction %zu\n",
                     n, fn->symbol, cursor);
             return false;
@@ -11979,7 +12089,7 @@ static bool verify_call_result(const MachineProgram *program, const MachineFunct
         }
         cursor++;
     }
-    if (cursor >= fn->end || !moves_slot(code[cursor], X64_RAX, call->result, false)) {
+    if (cursor >= fn->end || !moves_slot(fn, code[cursor], X64_RAX, call->result, false)) {
         fprintf(stderr, "backend: wrong result store in %s after call at instruction %zu\n",
                 fn->symbol, i);
         return false;
@@ -12053,9 +12163,9 @@ static bool verify_parameters(const MachineProgram *program, const MachineFuncti
             }
             cursor += 2;
         }
-        if (cursor >= end || !moves_slot(code[cursor], source, param->result, false)) {
+        if (cursor >= end || !moves_slot(fn, code[cursor], source, param->result, false)) {
             fprintf(stderr, "backend: parameter %zu of %s: expected mov [rbp - %zu], %s\n",
-                    i + 1, fn->symbol, stack_slot(param->result).offset,
+                    i + 1, fn->symbol, value_slot(fn, param->result).offset,
                     register_name(reg(source, WIDTH_64)));
             return false;
         }
@@ -12080,7 +12190,7 @@ static bool verify_function_address(const MachineProgram *program,
         (item.opcode == X64_GOT_LOAD) != target->external ||
         !target->symbol || !string_equals(item.second.label, target->symbol) ||
         !is_register64(item.first, X64_RAX) || i + 1 >= fn->end ||
-        !moves_slot(program->instructions[i + 1], X64_RAX, op->result, false)) {
+        !moves_slot(fn, program->instructions[i + 1], X64_RAX, op->result, false)) {
         fprintf(stderr, "backend: wrong function address in %s at instruction %zu\n",
                 fn->symbol, i);
         return false;
@@ -12099,7 +12209,10 @@ static bool verify_body(const MachineProgram *program, size_t index,
     }
     size_t incoming = inputs > EXPECTED_REGISTERS ? inputs - EXPECTED_REGISTERS : 0;
     size_t outgoing = outgoing_slots(body);
-    size_t slots = body->value_count + body->local_count + outgoing;
+    if (!verify_frame(function, body, outgoing)) {
+        fprintf(stderr, "backend: invalid frame layout in %s\n", function->symbol);
+        return false;
+    }
 
     // The entry label, push rbp and mov rbp, rsp precede the reservation.
     if (end - begin < 4) {
@@ -12118,9 +12231,7 @@ static bool verify_body(const MachineProgram *program, size_t index,
     if (reserve.opcode != X64_SUB || reserve.first.kind != OPERAND_REGISTER ||
         reserve.first.reg != X64_RSP || reserve.first.width != WIDTH_64 ||
         reserve.second.kind != OPERAND_IMMEDIATE ||
-        reserve.second.immediate != function->frame_size ||
-        function->frame_size % STACK_ALIGNMENT != 0 ||
-        function->frame_size / SLOT_BYTES < slots) {
+        reserve.second.immediate != function->frame_size) {
         fprintf(stderr, "backend: invalid stack reservation in %s\n", function->symbol);
         return false;
     }
@@ -12131,8 +12242,8 @@ static bool verify_body(const MachineProgram *program, size_t index,
     for (size_t i = begin; i < end; i++) {
         MachineInstruction item = program->instructions[i];
         if (item.first.kind == OPERAND_INCOMING || item.second.kind == OPERAND_OUTGOING ||
-            !slot_in_frame(item.first, body, incoming, outgoing) ||
-            !slot_in_frame(item.second, body, incoming, outgoing)) {
+            !slot_in_frame(item.first, function, incoming, outgoing) ||
+            !slot_in_frame(item.second, function, incoming, outgoing)) {
             fprintf(stderr, "backend: invalid stack slot in %s at instruction %zu\n",
                     function->symbol, i);
             return false;
@@ -12175,7 +12286,7 @@ static bool verify_body(const MachineProgram *program, size_t index,
         }
 
         if (expected == IR_CALL_INDIRECT) {
-            if (item.first.offset != stack_slot(op->operand).offset) {
+            if (item.first.offset != value_slot(function, op->operand).offset) {
                 fprintf(stderr, "backend: wrong callee slot in %s at instruction %zu\n",
                         function->symbol, i);
                 return false;

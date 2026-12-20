@@ -1,0 +1,7 @@
+fn main() -> i32 {
+    var item = ((), (4, 3), 2u8)
+    // Field 0 needs no storage. The first two words belong to field 1.
+    let saved = item.1
+    item.1 = (item.1.1, item.1.0)
+    saved.0 * 10 + item.1.0 + (item.2 as i32)
+}

@@ -87,7 +87,7 @@ The initialiser in [shared.ava](shared.ava) calls `count` once. Each read of `PA
 | [runtime-job.ava](runtime-job.ava) | An indirect call to the function stored in `JOB` | 42 |
 | [computed-job.ava](computed-job.ava) | The same call evaluated while compiling `main` | 42 |
 
-Try `show asm` on the last two examples. At this checkpoint native code generation stops if a tuple survives in runtime IR. In `computed-job.ava` the compiler has already finished the calculation.
+Try `show asm` on the last two examples. In `runtime-job.ava`, find the indirect call through the address saved in the first field. In `computed-job.ava`, find the constant 42 in `main`. Which version needs a body for `double` in the executable?
 
 ## Which fields change during an update?
 
@@ -156,3 +156,47 @@ In [order.ava](order.ava), find both stores to `n` after its initialisation. The
 | [required-comparison.ava](required-comparison.ava) | Only the integer constant and the return remain in the runtime body. | 12 |
 | [compare.ava](compare.ava) | The IR contains three equality tests. Only the first executes. | 0 |
 | [different.ava](different.ava) | Change the first field on the right from 5 to 4. Both writes still execute, but the answer becomes 0. | 55 |
+
+## Where does the executable keep a pair?
+
+```sh
+./ava show asm examples/tuples/frame.ava --no-prelude
+./ava show ir examples/tuples/score.ava --no-prelude
+./ava show mir examples/tuples/score.ava --no-prelude
+./ava show asm examples/tuples/score.ava --no-prelude
+./ava run examples/tuples/nested-swap.ava
+```
+
+In `frame.ava`, find `sub rsp, 112` in the prologue of `main`. The last two occupied slots hold the mutable pair. Change `var` to `let` and look for `sub rsp, 80`. The local and the load that copied it each accounted for two eight-byte slots.
+
+In `score.ava`, follow the two jumps to `block12`. Both paths write to the same two destinations, `[rbp - 80]` and `[rbp - 88]`. Find the `movzx` after the addition. Why does the first field contain 4 when the addition produced 260?
+
+| Try this file | What to follow | Result |
+| --- | --- | ---: |
+| [frame.ava](frame.ava) | The original pair and the saved copy occupy different slots. | 43 |
+| [score.ava](score.ava) | Change both calls to `score(false)` to take the other branch and obtain 40. | 42 |
+| [nested-swap.ava](nested-swap.ava) | The unit field occupies zero words. The saved pair still contains 4 and 3 after the exchange. | 45 |
+
+## Is getting 43 enough?
+
+```sh
+./ava run examples/tuples/decimal.ava
+./ava run examples/tuples/remainder.ava
+```
+
+| Try this file | Change one thing | Original result |
+| --- | --- | ---: |
+| [decimal.ava](decimal.ava) | Remove the exchange. The saved pair still gives 43, but the check for 34 fails. | 43 |
+| [remainder.ava](remainder.ava) | Replace `(n / d, n % d)` with `(3, 13)`, then with `(429496733, 9)`. Which check rejects each pair? | 43 |
+
+To run the generated executable on Linux x86-64, use a fresh directory for the output.
+
+```sh
+out=$(mktemp -d)
+./ava build examples/tuples/decimal.ava "$out/decimal" --no-prelude
+chmod u+x "$out/decimal"
+"$out/decimal"
+echo $?
+```
+
+The exit status is 43. For larger answers, use `./ava run` to see the complete integer. The shell reports only the low eight bits of the exit status.

@@ -1,0 +1,14 @@
+fn main() -> i32 {
+    let n = 43
+    let d = 10
+    let (q, r) = (n / d, n % d)
+
+    // Widen before multiplying. With i32 arithmetic (429496733, 9)
+    // would also reconstruct 43 after wrapping around.
+    let reconstructed = (q as i64) * (d as i64) + (r as i64)
+    if reconstructed != (n as i64) { return -1 }
+
+    // Try (3, 13). It reconstructs 43 but its remainder is too large.
+    if r < 0 or r >= d { return -2 }
+    n
+}

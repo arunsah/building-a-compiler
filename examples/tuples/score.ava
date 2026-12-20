@@ -1,0 +1,17 @@
+fn score(flag: bool) -> i32 {
+    var item = if flag { (250u8, 38) } else { (7u8, 23) }
+    let saved = item
+
+    // Only the first field changes. The byte wraps from 250 to 4.
+    item.0 += 10
+    if saved.0 == item.0 { return -2 }
+    (item.0 as i32) + item.1
+}
+
+fn main() -> i32 {
+    // Compare compile-time evaluation with a call at runtime.
+    const expected = score(true)
+    let actual = score(true)
+    if actual != expected { return -1 }
+    actual
+}

@@ -1,0 +1,6 @@
+fn main() -> i32 {
+    // Change var to let and compare the two stack frames with show asm.
+    var pair = (4, 3)
+    let saved = pair
+    saved.0 * 10 + saved.1
+}

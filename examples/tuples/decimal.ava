@@ -1,0 +1,18 @@
+fn apply(operation: fn(i32) -> i32, value: i32) -> i32 {
+    operation(value)
+}
+
+fn main() -> i32 {
+    let q = apply(fn(x) { x / 10 }, 43)
+    let r = apply(fn(x) { x % 10 }, 43)
+    var parts = (q, r)
+    let saved = parts
+
+    // Check both pairs. Reading only saved would miss a skipped exchange.
+    parts = (parts.1, parts.0)
+    if saved != (4, 3) { return -1 }
+    if parts.0 * 10 + parts.1 != 34 { return -2 }
+
+    let (tens, ones) = saved
+    tens * 10 + ones
+}
