@@ -1,0 +1,19 @@
+struct Span {
+    start: i32,
+    end: i32,
+}
+
+struct Row {
+    span: Span,
+    tag: i32,
+}
+
+fn main() -> i32 {
+    var row = Row { span = Span { start = 10, end = 20 }, tag = 1 }
+    let saved = row
+    row = Row { span = Span { start = 7, end = 100 }, tag = 2 }
+    row.span = saved.span  // Copy both endpoints and keep the current tag.
+    row.span.start = 11
+    if saved.span.start != 10 or row.span.start != 11 { return 1 }
+    row.span.end * 2 + row.tag
+}

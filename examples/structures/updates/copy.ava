@@ -1,0 +1,12 @@
+struct Span {
+    start: i32,
+    end: i32,
+}
+
+fn main() -> i32 {
+    var span = Span { start = 10, end = 20 }
+    let saved = span  // This copy keeps both original endpoints.
+    span.end += 22
+    if saved.end != 20 { return 1 }
+    span.end
+}

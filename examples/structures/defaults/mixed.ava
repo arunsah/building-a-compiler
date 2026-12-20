@@ -1,0 +1,15 @@
+// Follow TOTAL to Ticket.fee and then to standard.rate.
+// Replacing the 6 with TOTAL closes the dependency cycle.
+const TOTAL = Ticket {}.fee
+
+struct Ticket {
+    fee: i32 = standard(),
+}
+
+fn standard() -> i32 with (rate: i32 = 6) {
+    rate
+}
+
+fn main() -> i32 {
+    TOTAL * Ticket {}.fee + standard()
+}

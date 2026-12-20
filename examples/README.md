@@ -843,3 +843,5 @@ Keep the [quotient and remainder](tuples/parts.ava) in one tuple, [select a nest
 ## Structures · Lesson 27
 
 Why can we count a [time interval](structures/meaning.ava) as 42 bytes? Give the two concepts [distinct types](structures/span.ava). Follow the [walkthrough](structures/README.md) to inspect [field offsets](structures/layout.ava), compare [tuple](structures/width.ava) and [structure](structures/ir/span.ava) code, and pass a [saved callback](structures/calls/job.ava) through a nested structure.
+
+[Update a nested endpoint](structures/updates/nested.ava) while replacing the entire row. [Omit a field or explicitly supply zero](structures/defaults/price/main.ava), then [copy a default span and callback](structures/defaults/job.ava). Compare `show eval-ir` and `show ir` to see when the default becomes a value.

@@ -1,0 +1,13 @@
+struct Receipt {
+    value: i32,
+    checked: (),
+}
+
+fn main() -> i32 {
+    var checks = 0
+    var r = Receipt { value = 0, checked = () }
+    // The right operand still runs even though () occupies no storage.
+    r.checked = { checks += 1; }
+    r.value = 41
+    r.value + checks
+}

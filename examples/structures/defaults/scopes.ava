@@ -1,0 +1,10 @@
+struct Pair {
+    // Each n is local to its own default. The first sum wraps to 4.
+    left: u8 = { let n = 250u8; n + 10 },
+    right: i32 = { let n = 38; n },
+}
+
+fn main() -> i32 {
+    let p = Pair {}
+    (p.left as i32) + p.right
+}

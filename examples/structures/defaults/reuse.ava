@@ -1,0 +1,13 @@
+struct Ticket {
+    fee: i32 = 2 * 3,
+}
+
+const A = Ticket {}.fee
+const B = Ticket {}.fee
+
+fn main() -> i32 {
+    let x = Ticket {}
+    let y = Ticket {}
+    // Four uses of 6, one compile-time multiplication.
+    A + B + x.fee + y.fee
+}

@@ -1,0 +1,15 @@
+struct Quote {
+    fee: i32 = 2,
+    units: i32,
+    price: i32,
+}
+
+fn main() -> i32 {
+    var n = 1
+    // Evaluate price first (2), then units (20). The default fee adds 2.
+    let q = Quote {
+        price = { n += 1; n },
+        units = { n *= 10; n },
+    }
+    q.price * q.units + q.fee
+}

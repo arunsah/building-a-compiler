@@ -1,0 +1,15 @@
+struct Price {
+    delivery: i32 = standard(),
+    subtotal: i32,
+}
+
+fn standard() -> i32 {
+    // Supplying delivery explicitly keeps standard from requesting its own result.
+    Price { subtotal = 30, delivery = 6 }.delivery
+}
+
+fn main() -> i32 {
+    let a = Price { subtotal = 36 }
+    let b = Price { subtotal = 36, delivery = 0 }
+    a.subtotal + a.delivery + b.delivery
+}

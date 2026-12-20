@@ -12,7 +12,7 @@ Run these commands from the repository root after building the compiler.
 
 In [span.ava](span.ava), change `byte_count(source_span)` to `byte_count(time_interval)` and check it again. Both fields still have type `u32`. The checker can now tell us that the argument has type `Interval` where the function expects `Span`.
 
-Both original programs print 42. At the end of Section 7, `check ok` includes required evaluation. Supply every field, even if it declares a default. We can replace a whole value now. The next two sections cover assigning a named field and omitting a field with a default.
+Both original programs print 42. A successful `check` includes required evaluation of declared defaults, even for a structure the program never constructs.
 
 ## Which value goes where?
 
@@ -81,6 +81,50 @@ Each example in `calls/` prints 42. In the two listings for `job.ava`, count cal
 | [join.ava](calls/join.ava) | Inspect the block parameter of `choose`. Replacing a whole span preserves an earlier copy. |
 | [job.ava](calls/job.ava) | Find the function reference, nested span and tuple when the compiler reconstructs the saved job. |
 
+## Which endpoint receives the sum?
+
+```sh
+./ava run examples/structures/updates/copy.ava --no-prelude
+./ava run examples/structures/updates/nested.ava --no-prelude
+./ava show ir examples/structures/updates/nested.ava --no-prelude
+./ava run examples/structures/updates/siblings.ava --no-prelude
+```
+
+[Copy a span](updates/copy.ava) before changing its endpoint. The saved endpoint stays 20. In [nested.ava](updates/nested.ava), find the `load.i32 local.0.span.end` before the second `store.Row`. One branch returns 100 immediately. The other adds 22 to the saved 20 and writes 42 into the **current** row, preserving the new start and tag.
+
+The first two runs print 42. [siblings.ava](updates/siblings.ava) prints 433. Change only `row.span.end +=` to `row.span.end =` and try again. Why does the result drop to 413?
+
+| Example | What to look for |
+| --- | --- |
+| [whole.ava](updates/whole.ava) | Copy both endpoints with one `store.Span`. Changing the new start leaves the saved span intact. |
+| [receipt.ava](updates/receipt.ava) and [empty.ava](updates/empty.ava) | Compare an assignment to `()` with an assignment to an empty structure. Both increment a counter. Only the latter needs a typed field store. |
+| [computed.ava](updates/computed.ava) | Both blocks run, even though the first selects a unit field. |
+| [job.ava](updates/job.ava) | Change `copy.input.0.end` and replace a callback while preserving the original job. |
+
+## When is a field default evaluated?
+
+```sh
+./ava run examples/structures/defaults.ava --no-prelude
+./ava show typed examples/structures/defaults/price/main.ava --no-prelude
+./ava show eval-ir examples/structures/defaults/price/main.ava --no-prelude
+./ava show ir examples/structures/defaults/price/main.ava --no-prelude
+./ava run examples/structures/defaults/price/main.ava --no-prelude
+```
+
+Start with [the origin and two points](defaults.ava). In [the order example](defaults/price/main.ava), `STANDARD` is 99 in the caller and 6 in [prices.ava](defaults/price/prices.ava). Find `default = 6` in the checked tree. Compare `field_default.i32 @s0.Price.delivery` with `const.i32 6` in the two IR listings. The explicit zero for pickup stays zero. Both programs print 42.
+
+| Example | Try this | Result |
+| --- | --- | ---: |
+| [order.ava](defaults/order.ava) | Follow the written order of the two expressions, then inspect the declaration order of the constructor operands. | 42 |
+| [checked.ava](defaults/checked.ava) | Count the `field_default.void` requests. One caller supplies `()` explicitly. | 42 |
+| [early.ava](defaults/early.ava) | Find the return that skips the division. Change the default fee to `1 / 0` and run `check`. | 42 |
+| [scopes.ava](defaults/scopes.ava) | Each default declares its own `n`. The addition in `u8` wraps to 4. | 42 |
+| [reuse.ava](defaults/reuse.ava) | Count four uses of 6 in runtime IR. Is there still a multiplication? | 24 |
+| [job.ava](defaults/job.ava) | Check the inferred callback type with `show typed`. Mutate one input and read the other. | 42 |
+| [finite.ava](defaults/finite.ava) | Replace `A { x = 6 }.x` with `A {}.x` to make the default depend on itself. | 6 |
+| [standard.ava](defaults/standard.ava) | Compare the two IR listings. Remove `delivery = 6` inside `standard` to introduce a cycle through a function. | 42 |
+| [mixed.ava](defaults/mixed.ava) | Follow a module constant to a field default and then to a contextual parameter default. | 42 |
+
 ## What else can we check?
 
 | Example | Try this |
@@ -88,7 +132,6 @@ Each example in `calls/` prints 42. In the two listings for `job.ava`, count cal
 | [flags.ava](flags.ava) | Compare the parentheses around the literal in the `if` condition with the argument list in the `while` condition. |
 | [queue.ava](queue.ava) | Follow the forward reference from `Queue` to `Job`. Replace the field `run: fn(Queue) -> i32` with `owner: Queue` to see why the compiler rejects a cycle through stored values. |
 | [job.ava](job.ava) | Find the type of `x` in `show typed`. Change 7 to 256 and check which field supplies the expected type. |
-| [defaults.ava](defaults.ava) | Inspect the field defaults with `show typed`. The two literals supply every coordinate explicitly. |
 
 ## Can a client construct every type it can name?
 

@@ -1,0 +1,7 @@
+const STANDARD: i32 = 2 * 3
+
+pub struct Price {
+    // A required field may follow one with a default.
+    pub delivery: i32 = STANDARD,
+    pub subtotal: i32,
+}

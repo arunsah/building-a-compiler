@@ -1,0 +1,12 @@
+struct Receipt {
+    checked: () = (),
+    amount: i32,
+}
+
+fn main() -> i32 {
+    var checks = 0
+    // Both receipts contain (). Only the second requests the default.
+    let r = Receipt { checked = { checks += 1; }, amount = 40 }
+    let s = Receipt { amount = 1 }
+    r.amount + s.amount + checks
+}

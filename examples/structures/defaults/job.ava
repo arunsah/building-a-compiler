@@ -1,0 +1,18 @@
+struct Job {
+    input: Span = Span { end = 21 },
+    apply: fn(i32) -> i32 = fn(x) { x * 2 },
+}
+
+struct Span {
+    start: i32 = 0,
+    end: i32 = 0,
+}
+
+fn main() -> i32 {
+    var first = Job {}
+    let second = Job {}
+    // The two jobs share their callback and have independent input spans.
+    first.input.end = 7
+    if first.input.end != 7 { return 1 }
+    second.apply(second.input.end - second.input.start)
+}

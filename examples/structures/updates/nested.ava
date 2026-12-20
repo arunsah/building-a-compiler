@@ -1,0 +1,31 @@
+struct Span {
+    start: i32,
+    end: i32,
+}
+
+struct Row {
+    span: Span,
+    tag: i32,
+}
+
+fn update(stop: bool) -> i32 {
+    var row = Row { span = Span { start = 10, end = 20 }, tag = 1 }
+    let saved = row
+
+    // Read 20 before the block. On the continuing path write 42 into the new row.
+    row.span.end += {
+        row = Row { span = Span { start = 7, end = 100 }, tag = 2 }
+        if stop { return row.span.end }
+        22
+    }
+
+    if saved.span.start != 10 or saved.span.end != 20 or saved.tag != 1 { return 1 }
+    if row.span.start != 7 or row.tag != 2 { return 2 }
+    row.span.end
+}
+
+fn main() -> i32 {
+    const checked = update(false)
+    if checked != 42 or update(true) != 100 { return 3 }
+    update(false)
+}

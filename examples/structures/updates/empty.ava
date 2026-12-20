@@ -1,0 +1,16 @@
+struct Marker {}
+struct Tag {
+    marker: Marker,
+    value: i32,
+}
+
+fn keep(marker: Marker) -> Marker { marker }
+
+fn main() -> i32 {
+    var tag = Tag { marker = Marker {}, value = 40 }
+    var checks = 0
+    // An empty structure has a type and an IR value but no components to move.
+    tag.marker = { checks += 1; keep(tag.marker) }
+    tag.value += checks
+    tag.value + checks
+}

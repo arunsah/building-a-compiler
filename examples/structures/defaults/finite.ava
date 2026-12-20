@@ -1,0 +1,8 @@
+struct A {
+    // Try A {}.x here. Omitting x requests the very default being calculated.
+    x: i32 = A { x = 6 }.x,
+}
+
+fn main() -> i32 {
+    A {}.x
+}

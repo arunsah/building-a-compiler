@@ -4,8 +4,10 @@ struct Point {
 }
 
 fn main() -> i32 {
-    // The fields declare defaults. Supply every value until Section 9.
-    let origin = Point { x = 0, y = 0 }
-    let p = Point { x = 40, y = 2 }
-    p.x - origin.x + p.y - origin.y
+    // Omit both coordinates, then supply one at a time.
+    let origin = Point {}
+    let horizontal = Point { x = 40 }
+    let vertical = Point { y = 2 }
+    if horizontal.y != origin.y or vertical.x != origin.x { return 1 }
+    horizontal.x + vertical.y
 }

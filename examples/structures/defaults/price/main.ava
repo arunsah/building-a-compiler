@@ -1,0 +1,9 @@
+import "./prices.ava" { Price }
+
+fn main() -> i32 {
+    let STANDARD = 99  // The field default still uses the private constant in prices.ava.
+    let regular = Price { subtotal = 36 }
+    let pickup = Price { subtotal = 36, delivery = 0 }
+    if pickup.delivery != 0 { return 1 }
+    regular.subtotal + regular.delivery
+}

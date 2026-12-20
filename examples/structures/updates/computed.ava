@@ -1,0 +1,13 @@
+struct Receipt {
+    checked: (),
+    code: i32,
+}
+
+fn main() -> i32 {
+    var calls = 0
+    let saved = Receipt { checked = (), code = 40 }
+    // Both blocks run, including the one that selects a unit field.
+    { calls += 1; saved }.checked
+    let value = { calls += 1; saved }.code
+    value + calls
+}

@@ -7781,6 +7781,9 @@ static void print_calls(const Compilation *compilation) {
     for (size_t i = 0; i < program->constant_count; i++) {
         print_scope_calls(compilation, &program->constants[i].scope);
     }
+    for (size_t i = 0; i < program->structure_count; i++) {
+        print_scope_calls(compilation, &program->structures[i].defaults);
+    }
 }
 
 static void print_module_names(const Compilation *compilation) {
@@ -8314,6 +8317,7 @@ typedef enum {
     IR_CALL_INDIRECT,
     IR_LINUX_SYSCALL,
     IR_DEFAULT,
+    IR_FIELD_DEFAULT,
     IR_MODULE_CONST,
     IR_AGGREGATE,
     IR_PROJECT,
@@ -8364,18 +8368,28 @@ static IrArgument value_argument(size_t index) {
 }
 
 typedef struct {
+    size_t slot;
+    size_t depth; // The empty path selects the whole local.
+    size_t *fields; // Owned by this instruction.
+    ComponentRange selection; // Relative to the local. Used only for a field.
+} IrLocation;
+
+typedef struct {
     IrOpcode opcode;
     TypeId callee_type; // IR_CALL_INDIRECT expects this signature in operand.
-    size_t function_index; // Named target for a reference, direct call or default.
+    union {
+        size_t function_index;  // Reference, direct call or parameter default.
+        size_t structure_index; // IR_FIELD_DEFAULT, paired with position.
+    };
     IrArgument *arguments; // Owned by a call, system call or aggregate constructor.
     size_t argument_count;
-    size_t position; // IR_PROJECT selects this element of operand.
+    size_t position; // Child position for a projection or a field default.
     size_t parameter_index;
     size_t constant_index;
     TypeId type;
     size_t result;
     uint64_t literal;
-    size_t slot;
+    IrLocation location;
     size_t operand;
     size_t left;
     size_t right;
@@ -8390,7 +8404,9 @@ static const size_t IR_NO_VALUE = SIZE_MAX;
 typedef struct {
     const struct IrProgram *owner;
     struct IrCalculation *defaults; // Owned only by evaluation bodies.
-    const Parameter *default_parameter; // Set only on a default calculation.
+    const Token *default_name; // Borrow the parameter or field name.
+    size_t default_index; // Expression in the declaring scope.
+    bool field_default;
     const Statement *module_constant;   // Borrow the checked declaration.
     SavedValue *constants; // One owned result per scheduled initialiser.
     size_t constant_count;
@@ -8428,6 +8444,8 @@ typedef struct IrProgram {
     // Indexed by the checker's module constant index, only in evaluation IR.
     struct IrCalculation *module_constants;
     size_t module_constant_count;
+    // Evaluation only. Each allocated row follows declaration order.
+    struct IrCalculation **field_defaults;
 } IrProgram;
 
 static const Signature *ir_signature(const IrProgram *ir, TypeId id) {
@@ -8441,6 +8459,27 @@ static const AggregateType *ir_aggregate(const IrProgram *ir, TypeId id) {
 
 static const AggregateType *ir_tuple(const IrProgram *ir, TypeId id) {
     return ir ? tuple_for(ir->types, id) : NULL;
+}
+
+// Follow the path from its declared root, ignoring the cached range.
+// Each child starts relative to its parent. A whole local needs no cache.
+static TypeId selected_type(const IrFunction *body, IrLocation loc, ComponentRange *range) {
+    if (loc.slot >= body->local_count) return TYPE_UNKNOWN;
+    if (loc.depth == 0 && loc.fields) return TYPE_UNKNOWN;
+    if (loc.depth != 0 && !loc.fields) return TYPE_UNKNOWN;
+
+    TypeId type = body->local_types[loc.slot];
+    *range = (ComponentRange){0};
+    for (size_t i = 0; i < loc.depth; i++) {
+        const AggregateType *shape = ir_aggregate(body->owner, type);
+        size_t field = loc.fields[i];
+        if (!shape || field >= shape->count) return TYPE_UNKNOWN;
+        ComponentRange child = shape->ranges[field];
+        range->first += child.first;
+        range->count = child.count;
+        type = shape->elements[field];
+    }
+    return type;
 }
 
 typedef enum {
@@ -8523,7 +8562,8 @@ static void print_function(const TreePrinter *parent, size_t index, int depth) {
     print_statements(&printer, &function->body, depth + 2);
 }
 
-static void print_structure(const Compilation *c, const Structure *decl, bool checked) {
+static void print_structure(const Compilation *c, const Structure *decl,
+                            const IrCalculation *defaults, bool checked) {
     const Source *source = &c->sources.items[decl->name.source_id];
     TreePrinter printer = {.source = source, .program = &c->program,
                            .function = &decl->defaults, .checked = checked ? c : NULL};
@@ -8534,7 +8574,14 @@ static void print_structure(const Compilation *c, const Structure *decl, bool ch
         print_named_type(source, &c->program.types, 2, "type", field->type);
         if (field->has_default) {
             print_indent(2);
-            puts("default");
+            if (defaults) {
+                const SavedValue *saved = &defaults[i].saved;
+                fputs("default = ", stdout);
+                print_checked_value(c, saved->value, saved->components);
+                putchar('\n');
+            } else {
+                puts("default");
+            }
             print_expression(&printer, field->default_index, 3);
         }
     }
@@ -8558,6 +8605,8 @@ static void print_function_trees(const Compilation *c, bool checked,
 static void free_ir_function(IrFunction *function) {
     for (size_t i = 0; i < function->count; i++) {
         IrInstruction *instruction = &function->instructions[i];
+        if (instruction->opcode == IR_LOAD || instruction->opcode == IR_STORE)
+            free(instruction->location.fields);
         if (instruction->opcode == IR_CALL || instruction->opcode == IR_CALL_INDIRECT ||
             instruction->opcode == IR_LINUX_SYSCALL || instruction->opcode == IR_AGGREGATE)
             free(instruction->arguments);
@@ -8586,6 +8635,18 @@ static void free_ir_program(IrProgram *program) {
         free_ir_function(&program->module_constants[i].calculation);
     }
     free(program->module_constants);
+    if (program->field_defaults) {
+        for (size_t i = 0; i < program->types->structure_count; i++) {
+            IrCalculation *row = program->field_defaults[i];
+            if (!row) continue;
+            for (size_t j = 0; j < program->types->structure_shapes[i].count; j++) {
+                free(row[j].saved.components);
+                free_ir_function(&row[j].calculation);
+            }
+            free(row);
+        }
+        free(program->field_defaults);
+    }
 }
 
 static bool is_comparison(IrOpcode opcode) {
@@ -8604,6 +8665,13 @@ static TypeId ir_result_type(const IrInstruction *op) {
 static void print_constant_name(const Sources *sources, size_t index, Token name) {
     printf("@c%zu.", index);
     print_spelling(&sources->items[name.source_id], name);
+}
+
+static void print_field_name(const Sources *sources, size_t index, const IrFunction *body) {
+    printf("@s%zu.", index);
+    print_spelling(&sources->items[body->name.source_id], body->name);
+    putchar('.');
+    print_spelling(&sources->items[body->default_name->source_id], *body->default_name);
 }
 
 static void print_ir_argument(IrArgument argument) {
@@ -8645,6 +8713,24 @@ static void print_ir_aggregate(const Compilation *c, const IrInstruction *op) {
     puts(op->argument_count ? " }" : "}");
 }
 
+// Recover names only for display. A path can mix tuple and structure fields.
+static void print_ir_location(const Compilation *c, const IrFunction *body, IrLocation loc) {
+    printf(" local.%zu", loc.slot);
+    TypeId type = body->local_types[loc.slot];
+    for (size_t i = 0; i < loc.depth; i++) {
+        const Structure *decl = structure_for(c, type);
+        size_t field = loc.fields[i];
+        putchar('.');
+        if (decl) {
+            Token name = decl->fields[field].name;
+            print_spelling(&c->sources.items[name.source_id], name);
+        } else {
+            printf("%zu", field);
+        }
+        type = ir_aggregate(body->owner, type)->elements[field];
+    }
+}
+
 static void print_ir(const Compilation *c, size_t index, const IrFunction *program) {
     const Sources *sources = &c->sources;
     static const char *names[] = {
@@ -8665,15 +8751,18 @@ static void print_ir(const Compilation *c, size_t index, const IrFunction *progr
     if (program->module_constant) {
         fputs("const ", stdout);
         print_constant_name(sources, index, program->name);
+    } else if (program->field_default) {
+        fputs("field_default ", stdout);
+        print_field_name(sources, index, program);
     } else {
         if (program->implementation == IMPL_EXTERNAL)
             fputs(program->abi == ABI_C ? "extern \"c\" " : "extern \"ava\" ", stdout);
-        fputs(program->default_parameter ? "default @" : "fn ", stdout);
+        fputs(program->default_name ? "default @" : "fn ", stdout);
         print_ir_name(sources, index, program->name);
     }
-    if (program->default_parameter) {
+    if (program->default_name && !program->field_default) {
         putchar('.');
-        Token name = program->default_parameter->name;
+        Token name = *program->default_name;
         print_spelling(&sources->items[name.source_id], name);
     }
     putchar('(');
@@ -8721,15 +8810,26 @@ static void print_ir(const Compilation *c, size_t index, const IrFunction *progr
         case IR_UNSUPPORTED:
             abort();
         case IR_LOAD:
-            printf("    %%%zu = load.", instruction.result);
-            write_checked_type(stdout, c, instruction.type);
-            printf(" local.%zu\n", instruction.slot);
-            break;
         case IR_STORE:
-            fputs("    store.", stdout);
+            if (instruction.opcode == IR_LOAD) printf("    %%%zu = load.", instruction.result);
+            else fputs("    store.", stdout);
             write_checked_type(stdout, c, instruction.type);
-            printf(" local.%zu, %%%zu\n", instruction.slot, instruction.operand);
+            print_ir_location(c, program, instruction.location);
+            if (instruction.opcode == IR_STORE) printf(", %%%zu", instruction.operand);
+            putchar('\n');
             break;
+        case IR_FIELD_DEFAULT: {
+            size_t id = instruction.structure_index;
+            const IrCalculation *row = program->owner->field_defaults[id];
+            fputs("    ", stdout);
+            if (instruction.type != TYPE_UNIT) printf("%%%zu = ", instruction.result);
+            fputs("field_default.", stdout);
+            write_checked_type(stdout, c, instruction.type);
+            putchar(' ');
+            print_field_name(sources, id, &row[instruction.position].calculation);
+            putchar('\n');
+            break;
+        }
         case IR_MODULE_CONST: {
             size_t id = instruction.constant_index;
             const IrCalculation *entry = &program->owner->module_constants[id];
@@ -8901,6 +9001,7 @@ static bool verify_unit_form(const IrInstruction *instruction, size_t pc) {
     case IR_PROJECT:
     case IR_MODULE_CONST:
     case IR_DEFAULT:
+    case IR_FIELD_DEFAULT:
     case IR_UNAVAILABLE:
         if (instruction->result != IR_NO_VALUE) {
             fprintf(stderr, "IR error at instruction %zu: unit cannot define a numbered value\n", pc);
@@ -8971,8 +9072,8 @@ static bool build_flow(const IrFunction *program, ControlFlow *flow) {
             if (op != IR_FUNCTION_REF && op != IR_PARAM && op != IR_CALL &&
                 op != IR_CALL_INDIRECT && op != IR_LOAD && op != IR_STORE &&
                 op != IR_BLOCK && op != IR_JUMP && op != IR_RETURN &&
-                op != IR_DEFAULT && op != IR_MODULE_CONST && op != IR_UNAVAILABLE &&
-                op != IR_PROJECT) {
+                op != IR_DEFAULT && op != IR_FIELD_DEFAULT && op != IR_MODULE_CONST &&
+                op != IR_UNAVAILABLE && op != IR_PROJECT) {
                 fprintf(stderr, "IR error at instruction %zu: invalid function operation\n", pc);
                 return false;
             }
@@ -8980,7 +9081,7 @@ static bool build_flow(const IrFunction *program, ControlFlow *flow) {
             if (op != IR_AGGREGATE && op != IR_PROJECT && op != IR_LOAD && op != IR_STORE &&
                 op != IR_PARAM && op != IR_CALL && op != IR_CALL_INDIRECT && op != IR_DEFAULT &&
                 op != IR_BLOCK && op != IR_JUMP && op != IR_RETURN &&
-                op != IR_MODULE_CONST && op != IR_UNAVAILABLE) {
+                op != IR_FIELD_DEFAULT && op != IR_MODULE_CONST && op != IR_UNAVAILABLE) {
                 fprintf(stderr, "IR error at instruction %zu: invalid aggregate operation\n", pc);
                 return false;
             }
@@ -8989,9 +9090,11 @@ static bool build_flow(const IrFunction *program, ControlFlow *flow) {
             return false;
         }
         if (op == IR_LOAD || op == IR_STORE) {
-            if (instruction.slot >= program->local_count ||
-                program->local_types[instruction.slot] != instruction.type) {
-                fprintf(stderr, "IR error at instruction %zu: invalid local or type\n", pc);
+            IrLocation loc = instruction.location;
+            ComponentRange actual;
+            if (selected_type(program, loc, &actual) != instruction.type ||
+                actual.first != loc.selection.first || actual.count != loc.selection.count) {
+                fprintf(stderr, "IR error at instruction %zu: invalid location or type\n", pc);
                 return false;
             }
         }
@@ -9022,6 +9125,12 @@ static bool build_flow(const IrFunction *program, ControlFlow *flow) {
         }
     }
     return true;
+}
+
+// A field update requires an already initialised local, even if it
+// happens to cover all components of that local.
+static bool stores_whole_local(const IrInstruction *op) {
+    return op->opcode == IR_STORE && op->location.depth == 0;
 }
 
 // At a join, keep only facts true on every incoming path. A loop can add
@@ -9058,8 +9167,8 @@ static bool analyse_paths(const IrFunction *program, ControlFlow *flow, bool sto
                 stored[slot] = block->initialised[slot];
             }
             for (size_t pc = block->start; pc < block->end; pc++) {
-                IrInstruction instruction = program->instructions[pc];
-                if (instruction.opcode == IR_STORE) stored[instruction.slot] = true;
+                const IrInstruction *op = &program->instructions[pc];
+                if (stores_whole_local(op)) stored[op->location.slot] = true;
             }
 
             for (size_t edge = 0; edge < block->successor_count; edge++) {
@@ -9313,6 +9422,21 @@ static bool verify_instructions(const IrFunction *program, const ControlFlow *fl
             if (!verify_aggregate_operation(program, flow, pc)) return false;
             continue;
         }
+        if (op == IR_FIELD_DEFAULT) {
+            const IrProgram *owner = program->owner;
+            size_t id = instruction.structure_index;
+            size_t field = instruction.position;
+            if (stage != IR_UNRESOLVED || !owner || !owner->types || !owner->field_defaults ||
+                id >= owner->types->structure_count || !owner->field_defaults[id] ||
+                field >= owner->types->structure_shapes[id].count ||
+                !owner->field_defaults[id][field].calculation.field_default ||
+                type != owner->field_defaults[id][field].calculation.result_kind ||
+                type != owner->types->structure_shapes[id].elements[field]) {
+                fprintf(stderr, "IR error at instruction %zu: invalid field default request\n", pc);
+                return false;
+            }
+            continue;
+        }
         if (op == IR_MODULE_CONST) {
             if (stage != IR_UNRESOLVED) {
                 fprintf(stderr, "IR error at instruction %zu: unresolved module constant\n", pc);
@@ -9353,21 +9477,17 @@ static bool verify_instructions(const IrFunction *program, const ControlFlow *fl
             continue;
         }
         if (op == IR_LOAD || op == IR_STORE) {
-            size_t slot = instruction.slot;
-            if (op == IR_STORE) {
-                if (!verify_operand(flow, pc, instruction.operand, type)) {
-                    return false;
-                }
-                initialised[slot] = true;
-                continue;
-            }
-            if (!initialised[slot]) {
+            size_t slot = instruction.location.slot;
+            bool whole_store = stores_whole_local(&instruction);
+            if (!whole_store && !initialised[slot]) {
                 fprintf(stderr, "IR error at instruction %zu: uninitialised local.%zu\n", pc, slot);
                 return false;
             }
+            if (op == IR_STORE && !verify_operand(flow, pc, instruction.operand, type)) return false;
+            if (whole_store) initialised[slot] = true;
+            continue;
         }
-        if (type == TYPE_BOOL && op != IR_LOAD &&
-            op != IR_CONST && op != IR_RETURN && op != IR_UNAVAILABLE &&
+        if (type == TYPE_BOOL && op != IR_CONST && op != IR_RETURN && op != IR_UNAVAILABLE &&
             op != IR_NOT && op != IR_EQ && op != IR_NE) {
             fprintf(stderr, "IR error at instruction %zu: expected an integer type\n", pc);
             return false;
@@ -9379,8 +9499,6 @@ static bool verify_instructions(const IrFunction *program, const ControlFlow *fl
                 fputs("IR error: unavailable value in runtime program\n", stderr);
                 return false;
             }
-            break;
-        case IR_LOAD:
             break;
         case IR_CONST:
             if (instruction.literal > value_mask(type)) {
@@ -9760,9 +9878,9 @@ static void note_ava_provider(const Sources *sources, Token used, const Function
 static void print_calculation_name(const Sources *sources, const IrCalculation *entry) {
     const IrFunction *body = &entry->calculation;
     write_diagnostic_name(sources, body->name);
-    if (body->default_parameter) {
+    if (body->default_name) {
         fputc('.', stderr);
-        write_diagnostic_name(sources, body->default_parameter->name);
+        write_diagnostic_name(sources, *body->default_name);
     }
 }
 
@@ -9770,6 +9888,8 @@ static void print_calculation_name(const Sources *sources, const IrCalculation *
 // requests have also passed the unresolved IR verifier.
 static IrCalculation *requested_calculation(const IrProgram *owner,
                                             const IrInstruction *op) {
+    if (op->opcode == IR_FIELD_DEFAULT)
+        return &owner->field_defaults[op->structure_index][op->position];
     if (op->opcode == IR_MODULE_CONST) {
         return &owner->module_constants[op->constant_index];
     }
@@ -9834,7 +9954,8 @@ static bool request_calculation(const Sources *sources, Interpreter *vm,
         const char *kind = "parameter defaults";
         for (size_t i = first; i < vm->count; i++) {
             const IrCalculation *active = vm->frames[i].pending;
-            if (active && active->calculation.module_constant) kind = "calculation";
+            if (active && (active->calculation.module_constant || active->calculation.field_default))
+                kind = "calculation";
         }
         fprintf(stderr, "%s:%zu:%zu: compile-time error: cyclic %s: ",
                 source->path, at.line, at.column, kind);
@@ -9934,7 +10055,7 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
                 if (!phase) return false;
                 const IrFunction *root = vm->frames[0].function;
                 Token at = root->name;
-                if (root->default_parameter) at = root->default_parameter->name;
+                if (root->default_name) at = *root->default_name;
                 if (root->initialiser) at = root->initialiser->keyword;
                 int limit = vm->frames[0].pending ? REQUIRED_INSTRUCTION_LIMIT
                                                     : CONST_INSTRUCTION_LIMIT;
@@ -9969,11 +10090,23 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
             project_element(frame, &instruction);
             continue;
         case IR_LOAD:
-            copy_in_frame(frame, &values[instruction.result], &locals[instruction.slot]);
+        case IR_STORE: {
+            IrLocation loc = instruction.location;
+            bool load = instruction.opcode == IR_LOAD;
+            Value *local = &locals[loc.slot];
+            Value *value = &values[load ? instruction.result : instruction.operand];
+            if (!loc.depth) {
+                if (load) copy_in_frame(frame, value, local);
+                else copy_in_frame(frame, local, value);
+            } else if (loc.selection.count) {
+                // Empty aggregates have no backing cells to address.
+                Value *field = component_data(frame, local) + loc.selection.first;
+                Value *data = component_data(frame, value);
+                memmove(load ? data : field, load ? field : data,
+                        loc.selection.count * sizeof(Value));
+            }
             continue;
-        case IR_STORE:
-            copy_in_frame(frame, &locals[instruction.slot], &values[instruction.operand]);
-            continue;
+        }
         case IR_CONST:
             bits = instruction.literal;
             break;
@@ -10053,6 +10186,7 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
         }
         case IR_MODULE_CONST:
         case IR_DEFAULT:
+        case IR_FIELD_DEFAULT:
             if (!request_calculation(sources, vm, &instruction)) return false;
             continue;
         case IR_FUNCTION_REF:
@@ -10440,7 +10574,7 @@ static bool lower_binding_read(Lowering *lowering, size_t index, Token at, size_
         return true;
     }
     instruction.opcode = IR_LOAD;
-    instruction.slot = location;
+    instruction.location.slot = location;
     return emit_result(lowering->program, instruction, result);
 }
 
@@ -10587,12 +10721,18 @@ static bool lower_call(Lowering *lowering, const Expression *node, size_t *resul
 
 static bool lower_aggregate(Lowering *lowering, const Expression *node, size_t *result) {
     bool named = node->kind == EXPR_STRUCT;
-    size_t count = named ? node->argument_count : node->tuple.count;
+    size_t supplied_count = named ? node->argument_count : node->tuple.count;
+    size_t count = supplied_count;
+    const AggregateType *shape = NULL;
+    size_t structure_index = 0;
     if (named) {
-        const AggregateType *shape = ir_aggregate(lowering->program->owner, node->type);
-        if (!shape || count != shape->count)
-            return declaration_error(lowering->source, node->token,
-                                     "field defaults are not yet available in IR");
+        const IrProgram *ir = lowering->program->owner;
+        const TypeEntry *entry = type_entry(ir->types, node->type);
+        if (!entry || entry->kind != KIND_STRUCTURE ||
+            entry->index >= ir->types->structure_count) return false;
+        structure_index = entry->index;
+        shape = &ir->types->structure_shapes[structure_index];
+        count = shape->count;
     }
     IrInstruction op = {
         .opcode = IR_AGGREGATE, .type = node->type, .token = node->token,
@@ -10608,7 +10748,7 @@ static bool lower_aggregate(Lowering *lowering, const Expression *node, size_t *
 
     // Evaluate in written order. Place only the resulting operands in
     // declaration order, using the field positions recorded by the checker.
-    for (size_t i = 0; i < count; i++) {
+    for (size_t i = 0; i < supplied_count; i++) {
         size_t child = named ? node->arguments[i].value_index : node->tuple.elements[i];
         size_t position = named ? node->arguments[i].parameter_index : i;
         size_t value;
@@ -10618,6 +10758,23 @@ static bool lower_aggregate(Lowering *lowering, const Expression *node, size_t *
             return ok;
         }
         op.arguments[position] = lowered_argument(value);
+    }
+
+    // Only omitted fields request a default. An explicit () occupies its slot.
+    if (shape && supplied_count < count) {
+        for (size_t i = 0; i < count; i++) {
+            if (op.arguments[i].kind != IR_ARGUMENT_MISSING) continue;
+            IrInstruction request = {
+                .opcode = IR_FIELD_DEFAULT, .structure_index = structure_index,
+                .position = i, .type = shape->elements[i], .token = node->token
+            };
+            size_t value;
+            if (!lower_request(lowering, request, &value)) {
+                free(op.arguments);
+                return false;
+            }
+            op.arguments[i] = lowered_argument(value);
+        }
     }
 
     if (emit_result(lowering->program, op, result)) return true;
@@ -10714,6 +10871,52 @@ static bool lower_tuple_equality(Lowering *lowering, const AggregateType *tuple,
     return true;
 }
 
+// Only a chain of static selections rooted in an available var has a slot.
+// Computed bases and saved values still need ordinary expression lowering.
+static size_t local_field_slot(const Lowering *lowering, const Expression *field,
+                               size_t *depth) {
+    const Expression *root = field;
+    *depth = 0;
+    while (root->kind == EXPR_PROJECT) {
+        (*depth)++;
+        root = &lowering->function->expressions.nodes[root->base_index];
+    }
+    if (root->kind != EXPR_LEAF || root->token.kind != TOKEN_IDENTIFIER ||
+        root->is_module_constant || root->is_function_ref) return SIZE_MAX;
+
+    const Binding *binding = &lowering->function->bindings.items[root->binding_index];
+    return binding->is_mutable ? lowering->locations[root->binding_index] : SIZE_MAX;
+}
+
+// The tree leads from the selected field to the local. Store the steps in
+// the opposite order so that the verifier can start with the local's type.
+static bool emit_field_access(Lowering *lowering, const Expression *field, IrOpcode opcode,
+                              IrLocation loc, size_t operand, size_t *result) {
+    IrFunction *body = lowering->program;
+    loc.fields = calloc(loc.depth, sizeof *loc.fields);
+    if (!loc.fields) {
+        perror("calloc");
+        return false;
+    }
+    const Expression *node = field;
+    for (size_t i = loc.depth; i > 0; i--) {
+        loc.fields[i - 1] = node->position;
+        node = &lowering->function->expressions.nodes[node->base_index];
+    }
+    if (selected_type(body, loc, &loc.selection) != field->type) {
+        fputs("IR error: invalid checked field path\n", stderr);
+        free(loc.fields);
+        return false;
+    }
+
+    // Each emitted instruction owns its path, even in a compound assignment.
+    IrInstruction op = {.opcode = opcode, .location = loc, .operand = operand,
+                        .type = field->type, .token = field->token};
+    bool ok = opcode == IR_STORE ? emit_ir(body, op) : emit_result(body, op, result);
+    if (!ok) free(loc.fields);
+    return ok;
+}
+
 static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
     const Source *source = lowering->source;
     const Expressions *expressions = &lowering->function->expressions;
@@ -10724,6 +10927,17 @@ static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
         return lower_aggregate(lowering, node, result);
 
     if (node->kind == EXPR_PROJECT) {
+        IrLocation loc = {0};
+        loc.slot = local_field_slot(lowering, node, &loc.depth);
+        if (loc.slot != SIZE_MAX) {
+            // A static path has no effects. A computed base must still run below.
+            if (node->type == TYPE_UNIT) {
+                *result = LOWERED_UNIT;
+                return true;
+            }
+            return emit_field_access(lowering, node, IR_LOAD, loc, IR_NO_VALUE, result);
+        }
+
         size_t base;
         if (!lower_expression(lowering, node->base_index, &base)) return false;
         if (lowering->terminated) return true;
@@ -10850,7 +11064,7 @@ static bool emit_store(IrFunction *program, size_t slot, size_t value, Token tok
     IrInstruction store = {
         .opcode = IR_STORE,
         .type = program->local_types[slot],
-        .slot = slot,
+        .location.slot = slot,
         .operand = value,
         .token = token
     };
@@ -10928,86 +11142,6 @@ static bool lower_declaration(Lowering *lowering, const Statement *statement) {
     return lower_binding(lowering, statement->binding_index, value);
 }
 
-// One step in a checked path such as p.0.1. The parent is an IR value number.
-typedef struct {
-    TypeId type;     // Type of the enclosing tuple.
-    size_t position; // Field to replace in that tuple.
-    size_t parent;   // Current value of the enclosing tuple.
-} FieldStep;
-
-static bool replace_field(IrFunction *program, FieldStep step, size_t replacement,
-                          Token at, size_t *result) {
-    const AggregateType *type = ir_tuple(program->owner, step.type);
-    if (!type)
-        return declaration_error(&program->owner->sources->items[at.source_id], at,
-                                 "structure field updates are not yet available in IR");
-    IrInstruction tuple = {
-        .opcode = IR_AGGREGATE, .type = step.type, .token = at,
-        .argument_count = type->count
-    };
-    tuple.arguments = calloc(type->count, sizeof *tuple.arguments);
-    if (!tuple.arguments) {
-        perror("calloc");
-        return false;
-    }
-
-    for (size_t i = 0; i < type->count; i++) {
-        size_t field = LOWERED_UNIT;
-        if (i == step.position) {
-            field = replacement;
-        } else if (type->elements[i] != TYPE_UNIT) {
-            if (!emit_projection(program, step.parent, i, type->elements[i], at, &field)) {
-                free(tuple.arguments);
-                return false;
-            }
-        }
-        tuple.arguments[i] = lowered_argument(field);
-    }
-    if (emit_result(program, tuple, result)) return true;
-    free(tuple.arguments);
-    return false;
-}
-
-// Read the current tuple only after the right side has finished. It may
-// have changed a sibling at any level or even replaced the entire root.
-static bool rebuild_tuple(Lowering *lowering, const Expression *target,
-                          size_t replacement, size_t *result) {
-    const Expression *nodes = lowering->function->expressions.nodes;
-    size_t depth = 0;
-    for (const Expression *p = target; p->kind == EXPR_PROJECT; p = &nodes[p->base_index])
-        depth++;
-
-    FieldStep *path = calloc(depth, sizeof *path);
-    if (!path) {
-        perror("calloc");
-        return false;
-    }
-
-    // The syntax tree leads back to the root. Put the outermost step first.
-    const Expression *root = target;
-    for (size_t i = depth; i > 0; i--) {
-        path[i - 1].position = root->position;
-        root = &nodes[root->base_index];
-        path[i - 1].type = root->type;
-    }
-
-    // One load, then a projection for each nested parent.
-    Token at = target->token;
-    bool ok = lower_binding_read(lowering, root->binding_index, root->token, &path[0].parent);
-    for (size_t i = 1; ok && i < depth; i++) {
-        FieldStep outer = path[i - 1];
-        ok = emit_projection(lowering->program, outer.parent, outer.position,
-                             path[i].type, at, &path[i].parent);
-    }
-
-    // Rebuild from the innermost tuple outwards. Only the root needs a store.
-    for (size_t i = depth; ok && i > 0; i--)
-        ok = replace_field(lowering->program, path[i - 1], replacement, at, &replacement);
-    free(path);
-    if (ok) *result = replacement;
-    return ok;
-}
-
 // The interpreter diagnoses the write only if this instruction is reached.
 static bool unavailable_assignment(Lowering *lowering, Token op, TypeId type) {
     IrInstruction unavailable = {.opcode = IR_UNAVAILABLE, .type = type, .token = op};
@@ -11020,7 +11154,8 @@ static bool lower_assignment(Lowering *lowering, const Statement *statement) {
     Token op = statement->assignment_operator;
     size_t value;
 
-    // No destination stores until the entire right side has completed.
+    // Plain assignment reads no old operand. Today's field paths are static,
+    // so finding the destination after evaluating the right side is harmless.
     if (op.kind == TOKEN_ASSIGN) {
         if (!lower_expression(lowering, statement->value_index, &value)) return false;
         if (lowering->terminated) return true;
@@ -11031,10 +11166,14 @@ static bool lower_assignment(Lowering *lowering, const Statement *statement) {
         }
     }
 
-    size_t slot = lowering->locations[target->binding_index];
-    if (slot == SIZE_MAX) return unavailable_assignment(lowering, op, target->type);
+    IrLocation loc = {0};
+    if (target->kind == EXPR_PROJECT)
+        loc.slot = local_field_slot(lowering, target, &loc.depth);
+    else
+        loc.slot = lowering->locations[target->binding_index];
+    if (loc.slot == SIZE_MAX) return unavailable_assignment(lowering, op, target->type);
 
-    // A unit field has no payload. Its right side has already run.
+    // A unit destination has no payload. Its right side has already run.
     if (target->type == TYPE_UNIT) return true;
 
     if (op.kind != TOKEN_ASSIGN) {
@@ -11044,7 +11183,10 @@ static bool lower_assignment(Lowering *lowering, const Statement *statement) {
             .type = target->type,
             .token = op
         };
-        if (!lower_expression(lowering, statement->target_index, &operation.left)) {
+        if (loc.depth) {
+            if (!emit_field_access(lowering, target, IR_LOAD, loc, IR_NO_VALUE, &operation.left))
+                return false;
+        } else if (!lower_expression(lowering, statement->target_index, &operation.left)) {
             return false;
         }
         if (!lower_expression(lowering, statement->value_index, &operation.right)) {
@@ -11055,9 +11197,9 @@ static bool lower_assignment(Lowering *lowering, const Statement *statement) {
             return false;
         }
     }
-    if (target->kind == EXPR_PROJECT &&
-        !rebuild_tuple(lowering, target, value, &value)) return false;
-    return emit_store(lowering->program, slot, value, op);
+    if (loc.depth)
+        return emit_field_access(lowering, target, IR_STORE, loc, value, NULL);
+    return emit_store(lowering->program, loc.slot, value, op);
 }
 
 static bool emit_return(Lowering *lowering, size_t value) {
@@ -11334,7 +11476,7 @@ static bool lower_function(const Source *source, const Function *function,
     if (purpose == LOWER_INITIALISER) {
         ok = lower_expression(&lowering, program->initialiser->value_index, &result);
     } else if (purpose == LOWER_DEFAULT) {
-        ok = lower_expression(&lowering, program->default_parameter->default_index, &result);
+        ok = lower_expression(&lowering, program->default_index, &result);
     } else if (purpose == LOWER_MODULE_CONSTANT) {
         ok = lower_expression(&lowering, program->module_constant->value_index, &result);
     } else {
@@ -11361,7 +11503,7 @@ static bool evaluate_root(const Sources *sources, Interpreter *vm, IrCalculation
     }
     print_call_trace(sources, vm);
     const IrFunction *body = &entry->calculation;
-    Token at = body->default_parameter ? body->default_parameter->name : body->name;
+    Token at = body->default_name ? *body->default_name : body->name;
     const char *kind = body->module_constant ? "constant" : "default";
     fprintf(stderr, "%s:%zu:%zu: note: while evaluating %s '",
             sources->items[at.source_id].path, at.line, at.column, kind);
@@ -11383,6 +11525,15 @@ static bool evaluate_required(const Sources *sources, IrProgram *evaluation) {
         for (size_t j = 0; ok && j < function->parameter_count; j++) {
             if (!function->parameters[j].has_default) continue;
             ok = evaluate_root(sources, &vm, &function->defaults[j]);
+        }
+    }
+    if (evaluation->field_defaults) {
+        for (size_t i = 0; ok && i < evaluation->types->structure_count; i++) {
+            IrCalculation *row = evaluation->field_defaults[i];
+            if (!row) continue;
+            for (size_t j = 0; ok && j < evaluation->types->structure_shapes[i].count; j++) {
+                if (row[j].calculation.field_default) ok = evaluate_root(sources, &vm, &row[j]);
+            }
         }
     }
     while (vm.count > 0) pop_frame(&vm);
@@ -12438,14 +12589,20 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
             break;
 
         case IR_LOAD:
-            if (!move_components(machine, function->values[instruction.result],
-                                 function->locals[instruction.slot])) return false;
+        case IR_STORE: {
+            IrLocation loc = instruction.location;
+            ComponentRange storage = function->locals[loc.slot];
+            if (loc.depth) {
+                storage.first += loc.selection.first;
+                storage.count = loc.selection.count;
+            }
+            bool load = instruction.opcode == IR_LOAD;
+            size_t index = load ? instruction.result : instruction.operand;
+            ComponentRange value = function->values[index];
+            if (!move_components(machine, load ? value : storage, load ? storage : value))
+                return false;
             continue;
-
-        case IR_STORE:
-            if (!move_components(machine, function->locals[instruction.slot],
-                                 function->values[instruction.operand])) return false;
-            continue;
+        }
 
         case IR_NOT:
             if (!emit2(machine, X64_MOV, rax, value_slot(function, instruction.operand)) ||
@@ -17436,7 +17593,8 @@ static bool prepare_defaults(const Source *source, const Function *function, IrF
         IrFunction *calculation = &body->defaults[i].calculation;
         calculation->owner = body->owner;
         calculation->name = body->name;
-        calculation->default_parameter = parameter;
+        calculation->default_name = &parameter->name;
+        calculation->default_index = parameter->default_index;
         calculation->result_kind = parameter->type_kind;
         if (!lower_function(source, function, LOWER_DEFAULT, NULL, NULL, calculation) ||
             !verify_ir(calculation, IR_UNRESOLVED)) return false;
@@ -17467,11 +17625,58 @@ static bool prepare_module_constants(const Program *program, IrProgram *ir) {
     return true;
 }
 
+// Register every default before verifying any expression. A field may
+// request a later default, including one in a different structure.
+static bool prepare_field_defaults(const Program *program, IrProgram *ir) {
+    size_t count = program->structure_count;
+    if (!count) return true;
+    ir->field_defaults = calloc(count, sizeof *ir->field_defaults);
+    if (!ir->field_defaults) {
+        perror("calloc");
+        return false;
+    }
+    for (size_t i = 0; i < count; i++) {
+        const Structure *decl = &program->structures[i];
+        for (size_t j = 0; j < decl->field_count; j++) {
+            const Field *field = &decl->fields[j];
+            if (!field->has_default) continue;
+            if (!ir->field_defaults[i]) {
+                ir->field_defaults[i] = calloc(decl->field_count, sizeof(IrCalculation));
+                if (!ir->field_defaults[i]) {
+                    perror("calloc");
+                    return false;
+                }
+            }
+            IrFunction *body = &ir->field_defaults[i][j].calculation;
+            body->owner = ir;
+            body->name = decl->name;
+            body->default_name = &field->name;
+            body->default_index = field->default_index;
+            body->field_default = true;
+            body->result_kind = field->type_kind;
+        }
+    }
+    for (size_t i = 0; i < count; i++) {
+        IrCalculation *row = ir->field_defaults[i];
+        if (!row) continue;
+        const Structure *decl = &program->structures[i];
+        const Source *source = &ir->sources->items[decl->name.source_id];
+        for (size_t j = 0; j < decl->field_count; j++) {
+            IrFunction *body = &row[j].calculation;
+            if (!body->field_default) continue;
+            if (!lower_function(source, &decl->defaults, LOWER_DEFAULT, NULL, NULL, body) ||
+                !verify_ir(body, IR_UNRESOLVED)) return false;
+        }
+    }
+    return true;
+}
+
 // Prepare all signatures before lowering any body. A raw system call
 // belongs to its caller and has no function body of its own.
 static bool prepare_evaluation(const Sources *sources, const Program *program, IrProgram *ir) {
     if (!prepare_signatures(program, ir)) return false;
     if (!prepare_module_constants(program, ir)) return false;
+    if (!prepare_field_defaults(program, ir)) return false;
     for (size_t i = 0; i < ir->function_count; i++) {
         IrFunction *body = &ir->functions[i];
         const Function *function = &program->functions[i];
@@ -17688,6 +17893,18 @@ static bool process_ir(const Compilation *compilation, const IrProgram *ir,
             print_ir(compilation, i, &ir->module_constants[i].calculation);
             first = false;
         }
+        if (ir->field_defaults) {
+            for (size_t i = 0; i < ir->types->structure_count; i++) {
+                const IrCalculation *row = ir->field_defaults[i];
+                if (!row) continue;
+                for (size_t j = 0; j < ir->types->structure_shapes[i].count; j++) {
+                    if (!row[j].calculation.field_default) continue;
+                    if (!first) putchar('\n');
+                    print_ir(compilation, i, &row[j].calculation);
+                    first = false;
+                }
+            }
+        }
         return true;
     }
 
@@ -17740,7 +17957,8 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
             ok = write_interface(stdout, compilation, &evaluation);
         } else if (ok && action == SHOW_TYPED) {
             for (size_t i = 0; i < program->structure_count; i++)
-                print_structure(compilation, &program->structures[i], true);
+                print_structure(compilation, &program->structures[i],
+                                evaluation.field_defaults ? evaluation.field_defaults[i] : NULL, true);
             print_function_trees(compilation, true, &evaluation, &runtime);
         } else if (ok) {
             ok = process_ir(compilation, &runtime, &evaluation, action, output_path);
@@ -17768,7 +17986,7 @@ static int process_program(Compilation *compilation, ParsedAction action,
         puts("syntax ok");
     } else if (action == SHOW_AST) {
         for (size_t i = 0; i < program->structure_count; i++)
-            print_structure(compilation, &program->structures[i], false);
+            print_structure(compilation, &program->structures[i], NULL, false);
         print_function_trees(compilation, false, NULL, NULL);
         for (size_t i = 0; i < program->constant_count; i++) {
             const ModuleConstant *constant = &program->constants[i];

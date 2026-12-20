@@ -1,0 +1,31 @@
+struct Job {
+    checked: (),
+    apply: fn(u32) -> u32,
+    input: (Span, u8),
+}
+
+struct Span {
+    start: u32,
+    end: u32,
+}
+
+const JOB: Job = Job {
+    checked = (),
+    apply = fn(n) { n * 2 },
+    input = (Span { start = 10, end = 31 }, 7),
+}
+
+fn execute(job: Job) -> u32 {
+    let span = job.input.0
+    job.apply(span.end - span.start)
+}
+
+fn main() -> i32 {
+    var copy = JOB
+    let before = copy.input.0
+    // Follow a named field, a tuple position and another named field.
+    copy.input.0.end += 1
+    copy.apply = fn(n) { n + 20 }
+    if before.end != 31 or JOB.input.0.end != 31 or copy.input.1 != 7 { return 1 }
+    execute(copy) as i32
+}

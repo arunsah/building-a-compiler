@@ -1,0 +1,21 @@
+struct Span {
+    start: i32,
+    end: i32,
+}
+
+struct Row {
+    span: Span,
+    tag: i32,
+}
+
+fn main() -> i32 {
+    var row = Row { span = Span { start = 10, end = 20 }, tag = 1 }
+    let saved = row
+    row.span.end += {
+        row.span = Span { start = 4, end = 80 }
+        row.tag += 2
+        saved.span.start
+    }
+    // 4 * 100 + (20 + 10) + 3 = 433. Try replacing += on the endpoint with =.
+    row.span.start * 100 + row.span.end + row.tag
+}

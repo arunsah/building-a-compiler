@@ -1,0 +1,14 @@
+struct Quote {
+    fee: i32 = 2,
+    units: i32,
+    price: i32,
+}
+
+fn main() -> i32 {
+    // The return skips the division and construction. The declared fee must still be valid.
+    let q = Quote {
+        price = { return 42 },
+        units = 1 / 0,
+    }
+    q.price * q.units + q.fee
+}
