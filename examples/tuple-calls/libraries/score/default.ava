@@ -1,0 +1,8 @@
+// Only the evaluated pair appears in the interface. The helper stays private.
+fn weights() -> (i32, i32) {
+    (2, 4)
+}
+
+pub fn score(x: i32, factors: (i32, i32) = weights()) -> i32 {
+    x * factors.0 + factors.1
+}

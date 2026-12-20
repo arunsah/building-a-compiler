@@ -1,6 +1,6 @@
 # Passing and returning composite values
 
-Run these commands from the repository root after building the compiler. Every example here runs in the interpreter and builds for Linux x86-64. Sections 7–8 cover up to two payload words. Sections 9–11 extend native calls to wider tuples. Separately compiled tuple interfaces come later.
+Run these commands from the repository root after building the compiler. The single-file examples in this directory run in the interpreter and build for Linux x86-64. Sections 7–8 cover up to two payload words. Sections 9–11 extend native calls to wider tuples. For Sections 12–14, see [compiling tuple libraries](libraries/README.md).
 
 ```sh
 ./ava check examples/tuple-calls/decimal.ava
@@ -266,3 +266,17 @@ In [wide-stack.ava](wide-stack.ava), six scalars fill the argument registers. Af
 [relay.ava](relay.ava) makes an indirect call with the input address in `rdi` and the output address in `r10`. In [mixed.ava](mixed.ava) the callback and 18 occupy two registers, unit takes none, and `rdx` carries the address of the contextual triple. Both programmes and `wide-stack.ava` return 42.
 
 In [combine.ava](combine.ava) only five scalars precede the triple. Its address fits in `r9` and the final argument travels through `[rsp]`. The caller ends with `(9, 3, 2)` and receives `(4, 12, 2)`. The interpreter prints 5293.
+
+## What crosses the library boundary?
+
+In [the library walkthrough](libraries/README.md), keep an old client object and change the provider. Compare a different tuple type, a different default and a different callback. Finally, link `div_rem`, `join` and `main` from three objects. Both paths through [the client](libraries/division/main.ava) give 43. Does that tell us which pair `div_rem` returned?
+
+## Which pairs give us 43?
+
+Both (4, 3) and (3, 13) give 43 when we multiply the first field by 10 and add the second. [verify.ava](verify.ava) also checks the remainder bounds. It widens the operands before multiplying so the calculation cannot wrap back to 43 in `i32`.
+
+```sh
+./ava run examples/tuple-calls/verify.ava --no-prelude
+```
+
+Expect 0. In a scratch copy replace the last `if` expression in `main` with `tested`, then with `missed`. The interpreter prints 65280 and 32640 respectively. The second number counts the deliberately altered pairs that still reconstruct the input. Keep the full comparisons in Ava when running natively. The exit status holds only the low byte.

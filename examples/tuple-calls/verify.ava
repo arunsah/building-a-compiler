@@ -1,0 +1,47 @@
+fn div_rem(n: i32, d: i32) -> (i32, i32) {
+    (n / d, n % d)
+}
+
+fn reconstruct(parts: (i32, i32), d: i32) -> i64 {
+    let (q, r) = parts
+    // Widen before multiplying. The low 32 bits can hide a wrong answer.
+    (q as i64) * (d as i64) + (r as i64)
+}
+
+fn valid(n: i32, d: i32, parts: (i32, i32)) -> bool {
+    // The dividend is non-negative and the divisor is positive.
+    let r = parts.1
+    r >= 0 and r < d and reconstruct(parts, d) == (n as i64)
+}
+
+fn counts() -> (i32, i32) {
+    var tested = 0
+    var missed = 0
+    var n = 0
+    while n < 256 {
+        var d = 1
+        while d < 256 {
+            let parts = div_rem(n, d)
+            if not valid(n, d, parts) { return (-1, -1) }
+            if parts.0 > 0 {
+                // One fewer group and one extra divisor still give the same sum.
+                let wrong = (parts.0 - 1, parts.1 + d)
+                if reconstruct(wrong, d) != (n as i64) { return (-2, -2) }
+                if valid(n, d, wrong) { return (-3, -3) }
+                missed += 1
+            }
+            tested += 1
+            d += 1
+        }
+        n += 1
+    }
+    (tested, missed)
+}
+
+fn main() -> i32 {
+    if valid(43, 10, (5, -7)) { return 1 }
+    if valid(43, 10, (429496733, 9)) { return 2 }
+    let (tested, missed) = counts()
+    // Compare both counts here. Linux reports only the low byte of the result.
+    if tested == 65280 and missed == 32640 { 0 } else { 3 }
+}

@@ -1,0 +1,7 @@
+import "./math.ava"
+
+fn main() -> i32 {
+    // Only job needs an external name. Invoke the returned function indirectly.
+    let (apply, value) = math.job()
+    apply(value)
+}

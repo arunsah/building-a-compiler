@@ -837,3 +837,5 @@ Keep the [quotient and remainder](tuples/parts.ava) in one tuple, [select a nest
 [Follow a pair through two registers](tuple-calls/saved-results.ava) and [pass a pair across the register boundary](tuple-calls/split.ava). In [mark.ava](tuple-calls/mark.ava), an argument takes no space but changes a later argument. The [native walkthrough](tuple-calls/README.md#can-we-return-a-pair-in-two-registers) shows where to find each word.
 
 [Return a triple through a nested call](tuple-calls/wide.ava), [save an argument before another argument changes it](tuple-calls/snapshot.ava) and [pass a triple on the stack](tuple-calls/wide-stack.ava). In the [walkthrough](tuple-calls/README.md#who-provides-space-for-a-third-result-word), trace two addresses through the same call and check the transfer bytes at the signed displacement boundary.
+
+[Compile a tuple library](tuple-calls/libraries/README.md), change a [callback default](tuple-calls/libraries/jobs/replacement.ava) and relink an existing client. Then [pass a pair between three object files](tuple-calls/libraries/division/main.ava) and [check both fields](tuple-calls/verify.ava) over 65,280 divisions.

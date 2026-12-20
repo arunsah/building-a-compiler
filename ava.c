@@ -999,7 +999,6 @@ typedef struct {
     bool is_mutable;
     bool has_default;
     size_t default_index;
-    const Token *public_default; // Borrowed from the completed root module.
 } Parameter;
 
 typedef enum {
@@ -1456,6 +1455,13 @@ typedef enum {
     COMPILE_LIBRARY
 } CompilationKind;
 
+// Ordered by the first interface format that can describe each type.
+typedef enum {
+    INTERFACE_SCALARS,
+    INTERFACE_CALLBACKS,
+    INTERFACE_TUPLES
+} InterfaceFormat;
+
 typedef struct {
     Sources sources;
     Modules modules;
@@ -1466,7 +1472,7 @@ typedef struct {
     size_t core_id;
     Program program;
     TypeTable types;
-    bool interface_has_callbacks;
+    InterfaceFormat interface_format;
     LibraryRoots libraries;
     const Target *target;
     FeatureSetting features[FEATURE_COUNT];
@@ -3380,9 +3386,11 @@ static bool read_header(Compilation *c, Module *module) {
 #define INTERFACE_MARKER "// ava-interface"
 #define INTERFACE_PREFIX(version) INTERFACE_MARKER " format=" version " abi=" AVA_ABI_NAME " target="
 
-// Both versions use the same target and scalar calling convention.
+// Existing scalar and callback signatures keep their original spelling.
 static const char *const interface_prefixes[] = {
-    INTERFACE_PREFIX("1"), INTERFACE_PREFIX("2")
+    [INTERFACE_SCALARS]   = INTERFACE_PREFIX("1"),
+    [INTERFACE_CALLBACKS] = INTERFACE_PREFIX("2"),
+    [INTERFACE_TUPLES]    = INTERFACE_PREFIX("3")
 };
 
 static bool check_interface_header(const Source *file, const Target *target) {
@@ -3397,7 +3405,8 @@ static bool check_interface_header(const Source *file, const Target *target) {
     while (end < file->length && bytes[end] != '\n' && bytes[end] != '\r') end++;
 
     size_t length = strlen(target->name);
-    for (size_t i = 0; i < sizeof interface_prefixes / sizeof interface_prefixes[0]; i++) {
+    size_t count = sizeof interface_prefixes / sizeof interface_prefixes[0];
+    for (size_t i = 0; i < count; i++) {
         const char *prefix = interface_prefixes[i];
         size_t n = strlen(prefix);
         if (end == n + length && memcmp(bytes, prefix, n) == 0 &&
@@ -3406,8 +3415,10 @@ static bool check_interface_header(const Source *file, const Target *target) {
 
     fprintf(stderr, "%s:1:1: error: incompatible or malformed Ava interface header\n",
             file->path);
-    fprintf(stderr, "expected: %s%s\n", interface_prefixes[0], target->name);
-    fprintf(stderr, "      or: %s%s\n", interface_prefixes[1], target->name);
+    for (size_t i = 0; i < count; i++) {
+        fprintf(stderr, "%s%s%s\n", i ? "      or: " : "expected: ",
+                interface_prefixes[i], target->name);
+    }
     return false;
 }
 
@@ -14955,8 +14966,7 @@ static bool field_equals(LinkField field, const char *word) {
            memcmp(field.start, word, field.length) == 0;
 }
 
-static bool link_count(const char **cursor, char tag, size_t *count) {
-    LinkField field = next_link_field(cursor);
+static bool field_count(LinkField field, char tag, size_t *count) {
     if (field.length < 2 || field.start[0] != tag) return false;
     if (field.length > 2 && field.start[1] == '0') return false;
 
@@ -14969,6 +14979,10 @@ static bool link_count(const char **cursor, char tag, size_t *count) {
     }
     *count = value;
     return true;
+}
+
+static bool link_count(const char **cursor, char tag, size_t *count) {
+    return field_count(next_link_field(cursor), tag, count);
 }
 
 // The symbol writer and diagnostic reader share this recursion limit.
@@ -14993,6 +15007,19 @@ static void print_link_signature(const LinkSignature *sig);
 // Consume exactly one type. Only print after validating the entire symbol.
 static bool read_link_type(const char **p, size_t depth, bool print) {
     LinkField tag = next_link_field(p);
+    if (tag.length && tag.start[0] == 't') {
+        size_t count;
+        if (depth >= MAX_LINK_NESTING || !field_count(tag, 't', &count) || count == 0)
+            return false;
+        if (print) fputc('(', stderr);
+        for (size_t i = 0; i < count; i++) {
+            if (print && i) fputs(", ", stderr);
+            if (!read_link_type(p, depth + 1, print)) return false;
+        }
+        if (print && count == 1) fputc(',', stderr);
+        if (print) fputc(')', stderr);
+        return true;
+    }
     if (field_equals(tag, "fn")) {
         if (depth >= MAX_LINK_NESTING) return false;
         LinkField abi = next_link_field(p);
@@ -15908,14 +15935,21 @@ static bool symbol_type(ByteBuffer *out, const Compilation *c, TypeId type, size
     if (type < FIRST_DYNAMIC)
         return emit_byte(out, '.') && symbol_text(out, type_names[type]);
 
-    if (tuple_for(&c->types, type)) {
-        fputs("ava: tuple types in external Ava symbols are not available yet\n", stderr);
-        return false;
-    }
     if (depth >= MAX_LINK_NESTING) {
-        fputs("ava: function type nested too deeply in link name\n", stderr);
+        fputs("ava: type nested too deeply in link name\n", stderr);
         return false;
     }
+
+    // Count the immediate elements, including those that occupy no words.
+    const TupleType *tuple = tuple_for(&c->types, type);
+    if (tuple) {
+        if (!symbol_count_field(out, 't', tuple->count)) return false;
+        for (size_t i = 0; i < tuple->count; i++) {
+            if (!symbol_type(out, c, tuple->elements[i], depth + 1)) return false;
+        }
+        return true;
+    }
+
     const Signature *sig = signature_for(&c->types, type);
     return sig && symbol_text(out, sig->abi == ABI_C ? ".fn.c" : ".fn.ava") &&
            symbol_signature(out, c, sig, depth + 1);
@@ -16023,19 +16057,16 @@ static void write_interface_name(FILE *out, const Sources *sources, Token name) 
 
 // A calculated function index identifies a declaration in this compilation.
 // A client needs a name visible in the interface we are about to publish.
-static const Token *public_callback(const Compilation *c, const Function *fn,
-                                    const Parameter *p, const IrCalculation *entry) {
+static const Token *public_callback(const Compilation *c, const Parameter *p,
+                                    const Expression *expr, Value value) {
     const Sources *sources = &c->sources;
     const Module *root = &c->modules.items[0];
-    Value value = entry->saved.value;
-    if (entry->state != CALC_EVALUATED || value.type != p->type_kind ||
-        value.bits >= c->program.count ||
+    if (value.bits >= c->program.count ||
         c->program.functions[value.bits].signature_id != value.type) {
         fputs("ava: invalid callback default\n", stderr);
         return NULL;
     }
 
-    const Expression *expr = &fn->expressions.nodes[p->default_index];
     const Token *choice = NULL;
     bool ambiguous = false;
     for (size_t i = 0; i < root->name_count; i++) {
@@ -16063,6 +16094,66 @@ static const Token *public_callback(const Compilation *c, const Function *fn,
     return NULL;
 }
 
+// With no stream, validate exactly the same leaves before creating either file.
+// The saved value supplies the data. The expression can identify an explicit alias.
+static bool write_default_value(FILE *out, const Compilation *c, const Function *decl,
+                                const Parameter *p, const Expression *expr,
+                                Value value, const Value *components) {
+    const TupleType *tuple = tuple_for(&c->types, value.type);
+    if (tuple) {
+        if (out) fputc('(', out);
+        for (size_t i = 0; i < tuple->count; i++) {
+            if (out && i) fputs(", ", out);
+            Value item = saved_element(&c->types, components, value, tuple, i);
+            const Expression *source = expr;
+            if (expr->kind == EXPR_TUPLE)
+                source = &decl->expressions.nodes[expr->tuple.elements[i]];
+            if (!write_default_value(out, c, decl, p, source, item, components)) return false;
+        }
+        if (out && tuple->count == 1) fputc(',', out);
+        if (out) fputc(')', out);
+    } else if (signature_for(&c->types, value.type)) {
+        const Token *name = public_callback(c, p, expr, value);
+        if (!name) return false;
+        if (out) write_interface_name(out, &c->sources, *name);
+    } else if (out) {
+        write_value(out, value);
+        if (is_integer(value.type)) fputs(type_names[value.type], out);
+    }
+    return true;
+}
+
+static bool interface_default(FILE *out, const Compilation *c, const Function *decl,
+                              const Parameter *p, const IrCalculation *entry) {
+    const SavedValue *saved = &entry->saved;
+    if (entry->state != CALC_EVALUATED || saved->value.type != p->type_kind) {
+        fputs("ava: unresolved interface default\n", stderr);
+        return false;
+    }
+    const Expression *expr = &decl->expressions.nodes[p->default_index];
+    return write_default_value(out, c, decl, p, expr, saved->value, saved->components);
+}
+
+// A tuple can be hidden inside the signature of a callback.
+// The exported function itself does not count as a callback.
+static InterfaceFormat type_format(const TypeTable *types, TypeId type) {
+    if (tuple_for(types, type)) return INTERFACE_TUPLES;
+
+    const Signature *sig = signature_for(types, type);
+    if (!sig) return INTERFACE_SCALARS;
+    for (size_t i = 0; i < sig->count; i++) {
+        if (type_format(types, sig->parameters[i]) == INTERFACE_TUPLES)
+            return INTERFACE_TUPLES;
+    }
+    if (type_format(types, sig->result) == INTERFACE_TUPLES) return INTERFACE_TUPLES;
+    return INTERFACE_CALLBACKS;
+}
+
+static void include_interface_type(Compilation *c, TypeId type) {
+    InterfaceFormat needed = type_format(&c->types, type);
+    if (needed > c->interface_format) c->interface_format = needed;
+}
+
 // Validate the selected exports, including forwarded declarations, before
 // writing either output. Only this public surface determines the format.
 static bool prepare_interface(Compilation *c, const IrProgram *evaluation) {
@@ -16070,16 +16161,14 @@ static bool prepare_interface(Compilation *c, const IrProgram *evaluation) {
     for (size_t i = 0; i < root->name_count; i++) {
         const ModuleName *name = &root->names[i];
         if (!name->is_public) continue;
-        Function *fn = &c->program.functions[name->target];
-        if (signature_for(&c->types, fn->result_kind)) c->interface_has_callbacks = true;
-        for (size_t j = 0; j < fn->parameter_count; j++) {
-            Parameter *p = &fn->parameters[j];
-            if (!signature_for(&c->types, p->type_kind)) continue;
-            c->interface_has_callbacks = true;
-            if (!p->has_default) continue;
-            const IrCalculation *entry = &evaluation->functions[name->target].defaults[j];
-            p->public_default = public_callback(c, fn, p, entry);
-            if (!p->public_default) return false;
+        const Function *decl = &c->program.functions[name->target];
+        const IrFunction *fn = &evaluation->functions[name->target];
+        include_interface_type(c, decl->result_kind);
+        for (size_t j = 0; j < decl->parameter_count; j++) {
+            const Parameter *p = &decl->parameters[j];
+            include_interface_type(c, p->type_kind);
+            if (p->has_default && !interface_default(NULL, c, decl, p, &fn->defaults[j]))
+                return false;
         }
     }
     return true;
@@ -16087,7 +16176,8 @@ static bool prepare_interface(Compilation *c, const IrProgram *evaluation) {
 
 // Both parameter lists use the same indices as the evaluation IR.
 static bool write_interface_parameters(FILE *out, const Compilation *c,
-                                       const IrFunction *fn, size_t first, size_t end) {
+                                       const Function *decl, const IrFunction *fn,
+                                       size_t first, size_t end) {
     fputc('(', out);
     for (size_t i = first; i < end; i++) {
         const Parameter *p = &fn->parameters[i];
@@ -16097,18 +16187,8 @@ static bool write_interface_parameters(FILE *out, const Compilation *c,
         write_checked_type(out, c, p->type_kind);
         if (!p->has_default) continue;
 
-        const IrCalculation *entry = &fn->defaults[i];
-        if (entry->state != CALC_EVALUATED || entry->saved.value.type != p->type_kind) {
-            fputs("ava: unresolved interface default\n", stderr);
-            return false;
-        }
         fputs(" = ", out);
-        if (signature_for(&c->types, p->type_kind)) {
-            write_interface_name(out, &c->sources, *p->public_default);
-        } else {
-            write_value(out, entry->saved.value);
-            if (is_integer(p->type_kind)) fputs(type_names[p->type_kind], out);
-        }
+        if (!interface_default(out, c, decl, p, &fn->defaults[i])) return false;
     }
     fputc(')', out);
     return true;
@@ -16117,12 +16197,12 @@ static bool write_interface_parameters(FILE *out, const Compilation *c,
 static bool write_interface_signature(FILE *out, const Compilation *c,
                                       const Function *decl, const IrFunction *fn) {
     size_t split = decl->ordinary_parameter_count;
-    if (!write_interface_parameters(out, c, fn, 0, split)) return false;
+    if (!write_interface_parameters(out, c, decl, fn, 0, split)) return false;
     fputs(" -> ", out);
     write_result_type(out, c, decl->result_kind, split < decl->parameter_count);
     if (split < decl->parameter_count) {
         fputs(" with ", out);
-        if (!write_interface_parameters(out, c, fn, split, decl->parameter_count))
+        if (!write_interface_parameters(out, c, decl, fn, split, decl->parameter_count))
             return false;
     }
     fputc('\n', out);
@@ -16171,7 +16251,7 @@ static bool write_interface(FILE *out, const Compilation *c,
     const Function *functions = c->program.functions;
     bool first = true;
 
-    fprintf(out, "%s%s\n", interface_prefixes[c->interface_has_callbacks ? 1 : 0],
+    fprintf(out, "%s%s\n", interface_prefixes[c->interface_format],
             c->target->name);
 
     // The first public binding for a provider opens its group.
@@ -16796,26 +16876,6 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
     return ok;
 }
 
-// Temporary until tuple types can be written in library interfaces.
-static bool check_tuple_interface(const TypeTable *types) {
-    for (size_t i = 0; i < types->signature_count; i++) {
-        const Signature *s = &types->signatures[i];
-        const TupleType *result = tuple_for(types, s->result);
-        if (result) {
-            fputs("ava: library interfaces for tuple results are not available yet\n", stderr);
-            return false;
-        }
-        for (size_t j = 0; j < s->count; j++) {
-            const TupleType *parameter = tuple_for(types, s->parameters[j]);
-            if (parameter) {
-                fputs("ava: library interfaces for tuple parameters are not available yet\n", stderr);
-                return false;
-            }
-        }
-    }
-    return true;
-}
-
 static int process_program(Compilation *compilation, ParsedAction action,
                            const char *output_path) {
     const Sources *sources = &compilation->sources;
@@ -16867,10 +16927,6 @@ static int process_program(Compilation *compilation, ParsedAction action,
                 continue;
             if (!check_function(compilation, function, NULL)) return 1;
         }
-        bool needs_interface = action == SHOW_INTERFACE || action == SHOW_LINK_NAMES ||
-                               (compilation->library_module &&
-                                (action == CHECK_PROGRAM || needs_machine(action)));
-        if (needs_interface && !check_tuple_interface(&compilation->types)) return 1;
         if (action == SHOW_LINK_NAMES || action == SHOW_INTERFACE || needs_machine(action)) {
             if (!prepare_ava_symbols(compilation)) return 1;
         }

@@ -1,0 +1,5 @@
+// Reconstruct a number that was divided by ten.
+pub fn join(parts: (i32, i32)) -> i32 {
+    let (q, r) = parts
+    q * 10 + r
+}

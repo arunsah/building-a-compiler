@@ -1,0 +1,7 @@
+// With no offset in scope, the caller constructs both default tuples.
+import "./math.ava"
+
+fn main() -> i32 {
+    let result = math.compute()
+    result.0
+}

@@ -1,0 +1,4 @@
+// The two fields travel together as one result.
+pub fn div_rem(n: i32, d: i32) -> (i32, i32) {
+    (n / d, n % d)
+}

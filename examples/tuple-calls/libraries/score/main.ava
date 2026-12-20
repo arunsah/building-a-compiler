@@ -1,0 +1,6 @@
+// Compile beside math.ava. The caller supplies the default saved in that file.
+import "./math.ava"
+
+fn main() -> i32 {
+    math.score(19)
+}

@@ -1,0 +1,4 @@
+// The caller supplies both factors. Compare the signature in nested.ava.
+pub fn score(x: i32, factors: (i32, i32)) -> i32 {
+    x * factors.0 + factors.1
+}

@@ -1,0 +1,14 @@
+import "./division.ava"
+import "./decimal.ava"
+
+fn main() -> i32 {
+    let direct = decimal.join(division.div_rem(43, 10))
+
+    // Take both function addresses from the separately linked libraries.
+    let split = division.div_rem
+    let combine = decimal.join
+    let indirect = combine(split(43, 10))
+    if direct != 43 { return 1 }
+    if indirect != 43 { return 2 }
+    direct
+}

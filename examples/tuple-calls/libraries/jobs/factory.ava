@@ -1,0 +1,4 @@
+// The library itself supplies the function address here, so twice can stay private.
+fn twice(x: i32) -> i32 { x * 2 }
+
+pub fn job() -> (fn(i32) -> i32, i32) { (twice, 21) }

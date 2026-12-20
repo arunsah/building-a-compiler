@@ -1,0 +1,6 @@
+// Compile beside the generated math.ava. Pass a pair as one argument.
+import "./math.ava"
+
+fn main() -> i32 {
+    math.score(19, (2, 4))
+}
