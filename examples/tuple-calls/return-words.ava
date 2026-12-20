@@ -1,0 +1,11 @@
+fn data() -> (u64, i64) {
+    (0x1_0000_0001u64, -0x1_0000_0002i64)
+}
+
+fn main() -> i32 {
+    // Both checks depend on bits above the low 32 bits.
+    let p = data()
+    if p.0 != 0x1_0000_0001u64 { return 1 }
+    if p.1 != -0x1_0000_0002i64 { return 2 }
+    42
+}

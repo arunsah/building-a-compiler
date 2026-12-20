@@ -1,0 +1,11 @@
+fn observe(a: i32, b: i32, c: i32, d: i32, e: i32,
+           mark: (), empty: ((), ()), single: (i32,), last: i32) -> i32 {
+    single.0 * 10 + last
+}
+
+fn main() -> i32 {
+    var n = 0
+    // Both increments run. Only the singleton and last need locations after e.
+    observe(1, 2, 3, 4, 5, { n += 1; },
+            ({ n += 1; }, ()), (4,), n)
+}

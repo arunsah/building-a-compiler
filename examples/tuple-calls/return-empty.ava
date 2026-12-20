@@ -1,0 +1,9 @@
+fn validate(d: i32) -> ((), ()) {
+    ({ 84 / d; }, ())
+}
+
+fn main() -> i32 {
+    // Try a zero divisor. The call must run even though its result takes no slots.
+    validate(2);
+    42
+}

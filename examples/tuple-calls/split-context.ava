@@ -1,0 +1,16 @@
+fn examine(a: i32, b: i32, c: i32, d: i32, e: i32,
+           p: ((), (i8, u16))) -> i32 with (last: i32) {
+    if p.1.0 != -2i8 { return 1 }
+    if p.1.1 != 60000u16 { return 2 }
+    if last != 9 { return 3 }
+    if a + b + c + d + e != 15 { return 4 }
+    42
+}
+
+fn main() -> i32 {
+    let f = examine
+    // The u16 and the forwarded last argument arrive at [rbp + 16] and [rbp + 24].
+    with (let last = 9) {
+        f(1, 2, 3, 4, 5, ((), (-2, 60000)))
+    }
+}

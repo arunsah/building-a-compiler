@@ -1,0 +1,9 @@
+fn make() -> (fn(u8) -> u8, u8) {
+    (fn(x) { x + 10 }, 250)
+}
+
+fn main() -> i32 {
+    let job = make()
+    // Call the returned function with the returned byte. The addition wraps to 4.
+    job.0(job.1) as i32
+}

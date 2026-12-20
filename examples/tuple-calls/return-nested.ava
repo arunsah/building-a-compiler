@@ -1,0 +1,11 @@
+fn split(n: i8) -> ((), (i8, u16)) {
+    ((), (n, 300))
+}
+
+fn main() -> i32 {
+    // Unit takes no register. The signed byte goes in rax and the u16 in rdx.
+    let p = split(-2)
+    if p.1.0 != -2i8 { return 1 }
+    if p.1.1 != 300u16 { return 2 }
+    (p.1.0 as i32) + (p.1.1 as i32) - 256
+}

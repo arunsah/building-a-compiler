@@ -1,6 +1,6 @@
 # Passing and returning composite values
 
-Run these commands from the repository root after building the compiler. At the end of Section 6, `check` and `run` work for every example here. Native output and library interfaces for tuple signatures come later.
+Run these commands from the repository root after building the compiler. Every example here runs in the interpreter and builds for Linux x86-64. At the end of Section 8 each native Ava argument and result can carry up to two scalar words. Wider transfers and separately compiled tuple interfaces come later.
 
 ```sh
 ./ava check examples/tuple-calls/decimal.ava
@@ -135,3 +135,64 @@ In [with.ava](with.ava), the three calls use a default, an explicit offset and a
 [override.ava](override.ava) also returns 132. Remove the explicit offset in the inner block of a copy. The nearest provider has type `(i32, i32)`, so the checker rejects it even though the outer provider matches.
 
 [through-value.ava](through-value.ava) returns 87. The function value retains the contextual parameter. It accepts an explicit offset or a matching provider. The declaration’s defaults are unavailable through the value. In [contextual.ava](contextual.ava), the function type supplies the types of both pairs to an anonymous function that returns 42.
+
+## Can we return a pair in two registers?
+
+```sh
+./ava show asm examples/tuple-calls/div-rem.ava --no-prelude
+./ava show asm examples/tuple-calls/decimal.ava --no-prelude
+./ava run examples/tuple-calls/saved-results.ava
+```
+
+In `div_rem`, find the last two loads before the function restores `rsp`. Follow `rax` and `rdx` into the caller’s slots. In `decimal.ava`, find the loads into `rdi` and `rsi` before the call to `join`. In [saved-results.ava](saved-results.ava), the second call replaces both return registers. Which saved word supplies the 4 in 42?
+
+| Example | What crosses the call | Result |
+| --- | --- | ---: |
+| [return-empty.ava](return-empty.ava) | No result words. Try `validate(0)` in a copy to see that the division still executes. | 42 |
+| [return-byte.ava](return-byte.ava) | One byte extended to one word for a singleton tuple | 42 |
+| [return-nested.ava](return-nested.ava) | A signed byte and an unsigned 16-bit integer after an empty field | 42 |
+| [return-words.ava](return-words.ava) | Two words whose upper bits affect the checks | 42 |
+| [return-job.ava](return-job.ava) | A function address and the byte to pass to it | 4 |
+| [return-paths.ava](return-paths.ava) | One pair from an early return and another from the final expression | 42 |
+
+## Where does the pair cross the register boundary?
+
+```sh
+./ava run examples/tuple-calls/digits.ava
+./ava show target-ir examples/tuple-calls/digits.ava --no-prelude
+./ava show asm examples/tuple-calls/digits.ava --no-prelude
+```
+
+[digits.ava](digits.ava) prints 678 in the interpreter. Count the seven arguments in the IR call and the eight words sent by `main`. The first six words use registers. The caller stores the last two at `[rsp]` and `[rsp + 8]`. After saving the previous frame pointer, `collect` reads the same words at `[rbp + 16]` and `[rbp + 24]`.
+
+Move the pair one position each way. Each of these programmes checks all three digits and returns 42 on success.
+
+| Leading words | First digit | Second digit | Last digit |
+| --- | --- | --- | --- |
+| [Four](registers.ava) | `r8` | `r9` | `[rsp]` |
+| [Five](split.ava) | `r9` | `[rsp]` | `[rsp + 8]` |
+| [Six](stack.ava) | `[rsp]` | `[rsp + 8]` | `[rsp + 16]` |
+
+On Linux x86-64, build the middle example with a fresh output path. The shell would report only 166 for a programme returning 678 directly. [split.ava](split.ava) compares the complete answer inside Ava.
+
+```sh
+./ava build examples/tuple-calls/split.ava split --no-prelude
+chmod +x split
+./split
+echo $?
+```
+
+Compare [split-indirect.ava](split-indirect.ava) with the direct call. Find the saved function address in the assembly. Does it consume an argument register? In [split-named.ava](split-named.ava), `last` is evaluated first but passed last. The three digits arrive as 2, 3 and 1. Both programmes return 42.
+
+## Does an empty argument change the next location?
+
+```sh
+./ava run examples/tuple-calls/skip-empty.ava
+./ava run examples/tuple-calls/split-context.ava
+./ava run examples/tuple-calls/mark.ava
+./ava show asm examples/tuple-calls/mark.ava --no-prelude
+```
+
+[skip-empty.ava](skip-empty.ava) evaluates both increments before passing the singleton and the final integer. In [split-context.ava](split-context.ava) the nested pair spans `r9` and the stack. The forwarded `last` takes the next stack slot. Both programmes return 42.
+
+In [mark.ava](mark.ava), constructing the pair of units increments `n` without using an argument location. The digit pair fits in `r8` and `r9`. The contextual argument takes the first stack slot and the interpreter prints 678. Keep `with (last = n)` on the same line as the closing parenthesis of the call. A newline there ends the call before `last` is supplied.

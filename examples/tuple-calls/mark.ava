@@ -1,0 +1,11 @@
+fn collect(a: i32, b: i32, c: i32, d: i32,
+           mark: ((), ()), pair: (i32, i32)) -> i32 with (last: i32) {
+    pair.0 * 100 + pair.1 * 10 + last
+}
+
+fn main() -> i32 {
+    var n = 7
+    let f = collect
+    // Keep with on the call line. The empty pair increments n before last reads it.
+    f(1, 2, 3, 4, ({ n += 1; }, ()), (6, 7)) with (last = n)
+}

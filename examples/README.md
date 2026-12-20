@@ -832,3 +832,5 @@ Keep the [quotient and remainder](tuples/parts.ava) in one tuple, [select a nest
 [Return a quotient and remainder](tuple-calls/decimal.ava), [save two results](tuple-calls/twice.ava) and [pass a pair through a callback](tuple-calls/callback.ava). The [walkthrough](tuple-calls/README.md) follows a pair between interpreter frames and compares evaluation IR with runtime IR.
 
 [Trace a recursive call](tuple-calls/recursive.ava), [supply a contextual pair](tuple-calls/with.ava) and [save a tuple in a module constant](tuple-calls/constant.ava). Compare [make.ava](tuple-calls/make.ava) with [answer.ava](tuple-calls/answer.ava). Both return 62. Which one still needs a tuple at runtime?
+
+[Follow a pair through two registers](tuple-calls/saved-results.ava) and [pass a pair across the register boundary](tuple-calls/split.ava). In [mark.ava](tuple-calls/mark.ava), an argument takes no space but changes a later argument. The [native walkthrough](tuple-calls/README.md#can-we-return-a-pair-in-two-registers) shows where to find each word.

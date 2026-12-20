@@ -1,0 +1,10 @@
+fn collect(a: i32, b: i32, c: i32, d: i32, e: i32,
+           pair: (i32, i32), last: i32) -> i32 {
+    pair.0 * 100 + pair.1 * 10 + last
+}
+
+fn main() -> i32 {
+    // The first digit uses r9. The next two use [rsp] and [rsp + 8].
+    let answer = collect(1, 2, 3, 4, 5, (6, 7), 8)
+    if answer == 678 { 42 } else { 1 }
+}

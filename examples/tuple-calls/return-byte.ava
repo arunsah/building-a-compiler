@@ -1,0 +1,9 @@
+fn next(n: u8) -> (u8,) {
+    (n + 1,)
+}
+
+fn main() -> i32 {
+    // The trailing comma makes a tuple. Try 255 to see the byte wrap to zero.
+    let a = next(41)
+    a.0 as i32
+}

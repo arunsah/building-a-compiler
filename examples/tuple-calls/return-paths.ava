@@ -1,0 +1,13 @@
+fn digits(backwards: bool) -> (i32, i32) {
+    if backwards { return (3, 4) }
+    (4, 3)
+}
+
+fn main() -> i32 {
+    // Check the final expression and the early return independently.
+    let a = digits(false)
+    let b = digits(true)
+    if a != (4, 3) { return 1 }
+    if b != (3, 4) { return 2 }
+    42
+}

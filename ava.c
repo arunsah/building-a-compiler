@@ -10779,13 +10779,17 @@ static const MachineRegister argument_registers[] = {
     X64_RDI, X64_RSI, X64_RDX, X64_RCX, X64_R8, X64_R9
 };
 
+// In field order, return one normalised word in each of these registers.
+static const MachineRegister result_registers[] = {X64_RAX, X64_RDX};
+
 // Linux uses r10 for the fourth word. The request number goes in rax.
 static const MachineRegister syscall_registers[LINUX_X64_MAX_WORDS] = {
     X64_RDI, X64_RSI, X64_RDX, X64_R10, X64_R8, X64_R9
 };
 
 enum {
-    REGISTER_ARGUMENTS = sizeof argument_registers / sizeof argument_registers[0]
+    REGISTER_ARGUMENTS = sizeof argument_registers / sizeof argument_registers[0],
+    REGISTER_RESULTS = sizeof result_registers / sizeof result_registers[0]
 };
 
 enum {
@@ -10795,11 +10799,24 @@ enum {
     FIRST_STACK_ARGUMENT = 2 * SLOT_BYTES // Saved rbp and return address.
 };
 
-// The IR verifier has matched each argument to its declared parameter.
-static size_t physical_argument_count(const IrInstruction *call) {
+static size_t component_slots(const IrFunction *ir, TypeId type) {
+    if (type == TYPE_UNIT) return 0;
+    const TupleType *tuple = ir_tuple(ir->owner, type);
+    return tuple ? tuple->component_count : 1;
+}
+
+// Both call forms have a verified signature, even when the destination varies.
+static const Signature *call_signature(const IrProgram *owner, const IrInstruction *call) {
+    TypeId type = call->opcode == IR_CALL_INDIRECT ? call->callee_type
+                                                  : owner->functions[call->function_index].signature_id;
+    return ir_signature(owner, type);
+}
+
+// Count physical words after the IR verifier has matched the arguments.
+static size_t physical_argument_count(const IrFunction *ir, const Signature *signature) {
     size_t count = 0;
-    for (size_t i = 0; i < call->argument_count; i++) {
-        if (call->arguments[i].kind == IR_ARGUMENT_VALUE) count++;
+    for (size_t i = 0; i < signature->count; i++) {
+        count += component_slots(ir, signature->parameters[i]);
     }
     return count;
 }
@@ -10811,7 +10828,7 @@ static size_t outgoing_slots(const IrFunction *ir) {
         const IrInstruction *op = &ir->instructions[i];
         if (op->opcode != IR_CALL && op->opcode != IR_CALL_INDIRECT) continue;
 
-        size_t count = physical_argument_count(op);
+        size_t count = physical_argument_count(ir, call_signature(ir->owner, op));
         if (count > largest) largest = count;
     }
     if (largest <= REGISTER_ARGUMENTS) return 0;
@@ -10829,12 +10846,6 @@ static bool frame_size(size_t slots, size_t outgoing, size_t *bytes) {
     if (remainder) size += STACK_ALIGNMENT - remainder;
     *bytes = size;
     return true;
-}
-
-static size_t component_slots(const IrFunction *ir, TypeId type) {
-    if (type == TYPE_UNIT) return 0;
-    const TupleType *tuple = ir_tuple(ir->owner, type);
-    return tuple ? tuple->component_count : 1;
 }
 
 static bool place_slots(MachineFunction *fn, ComponentRange *range, size_t count) {
@@ -11240,9 +11251,8 @@ static bool require_callback(MachineProgram *machine, MachineOperand address,
 // A C caller supplies the declared bits. Establish Ava's full-slot invariant
 // before the body can use the parameter, even when it came from the stack.
 static bool receive_argument(MachineProgram *machine, FunctionAbi abi,
-                             const IrInstruction *param, MachineOperand input) {
-    const MachineFunction *fn = &machine->functions[machine->current_function];
-    MachineOperand slot = value_slot(fn, param->result);
+                             const IrInstruction *param, MachineOperand input,
+                             MachineOperand slot) {
     MachineOperand rax = reg(X64_RAX, WIDTH_64);
     TypeId type = param->type;
     if (abi == ABI_AVA) return transfer_word(machine, slot, input);
@@ -11280,9 +11290,11 @@ static bool emit_call(MachineProgram *machine, const IrInstruction *call) {
         IrArgument argument = call->arguments[i];
         if (argument.kind == IR_ARGUMENT_UNIT) continue;
 
-        MachineOperand destination = argument_location(physical++, OPERAND_OUTGOING);
-        MachineOperand value = value_slot(fn, argument.index);
-        if (!transfer_word(machine, destination, value)) return false;
+        ComponentRange range = fn->values[argument.index];
+        for (size_t k = 0; k < range.count; k++) {
+            MachineOperand destination = argument_location(physical++, OPERAND_OUTGOING);
+            if (!transfer_word(machine, destination, stack_slot(range.first + k))) return false;
+        }
     }
 
     // The saved callee is separate from the arguments just transferred.
@@ -11338,11 +11350,25 @@ static bool emit_popcnt(MachineProgram *machine, IrInstruction instruction) {
     return emit2(machine, X64_POPCNT, value, value);
 }
 
-// Both call forms have a verified signature, even when the destination varies.
-static FunctionAbi call_abi(const IrProgram *owner, const IrInstruction *call) {
-    if (call->opcode == IR_CALL_INDIRECT)
-        return ir_signature(owner, call->callee_type)->abi;
-    return owner->functions[call->function_index].abi;
+typedef enum { RETURN_WORDS, COLLECT_WORDS } ResultTransfer;
+
+// The two frames have different ranges. Each side starts with its own first slot.
+static bool emit_result_words(MachineProgram *machine, ComponentRange range,
+                              ResultTransfer direction) {
+    if (range.count > REGISTER_RESULTS) {
+        fputs("backend: result needs a caller-provided destination\n", stderr);
+        return false;
+    }
+    for (size_t i = 0; i < range.count; i++) {
+        MachineOperand slot = stack_slot(range.first + i);
+        MachineOperand word = reg(result_registers[i], WIDTH_64);
+        if (direction == RETURN_WORDS) {
+            if (!emit2(machine, X64_MOV, word, slot)) return false;
+        } else {
+            if (!emit2(machine, X64_MOV, slot, word)) return false;
+        }
+    }
+    return true;
 }
 
 static bool select_function(const IrFunction *ir, MachineProgram *machine) {
@@ -11381,9 +11407,12 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
 
         case IR_PARAM: {
             if (instruction.type == TYPE_UNIT) continue;
-            MachineOperand input = argument_location(physical++, OPERAND_INCOMING);
-            if (!receive_argument(machine, ir->abi, &instruction, input))
-                return false;
+            ComponentRange range = function->values[instruction.result];
+            for (size_t k = 0; k < range.count; k++) {
+                MachineOperand input = argument_location(physical++, OPERAND_INCOMING);
+                MachineOperand slot = stack_slot(range.first + k);
+                if (!receive_argument(machine, ir->abi, &instruction, input, slot)) return false;
+            }
             function->params_end = machine->count;
             continue;
         }
@@ -11414,7 +11443,13 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
             if (!emit_call(machine, &instruction)) return false;
             if (instruction.type == TYPE_UNIT) continue;
 
-            if (call_abi(ir->owner, &instruction) == ABI_C) {
+            if (ir_tuple(ir->owner, instruction.type)) {
+                ComponentRange result = function->values[instruction.result];
+                if (!emit_result_words(machine, result, COLLECT_WORDS)) return false;
+                continue; // The component producers already normalised each word.
+            }
+
+            if (call_signature(ir->owner, &instruction)->abi == ABI_C) {
                 // A direct call to an Ava body already guarantees its result.
                 bool foreign = instruction.opcode == IR_CALL_INDIRECT ||
                     ir->owner->functions[instruction.function_index].implementation == IMPL_EXTERNAL;
@@ -11522,9 +11557,9 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
             continue;
 
         case IR_RETURN:
-            if (instruction.type != TYPE_UNIT &&
-                !emit2(machine, X64_MOV, rax, value_slot(function, instruction.operand))) {
-                return false;
+            if (instruction.type != TYPE_UNIT) {
+                ComponentRange result = function->values[instruction.operand];
+                if (!emit_result_words(machine, result, RETURN_WORDS)) return false;
             }
             if (!emit_epilogue(machine)) return false;
             continue;
@@ -11875,13 +11910,14 @@ static bool slot_in_frame(MachineOperand operand, const MachineFunction *fn,
     }
 }
 
-// Match address producers as well as calls in program order.
+// Match address producers, calls and returns in program order.
 static const char *site_name(IrOpcode op) {
     switch (op) {
     case IR_FUNCTION_REF:  return "function address";
     case IR_CALL:          return "call";
     case IR_CALL_INDIRECT: return "indirect call";
     case IR_LINUX_SYSCALL: return "syscall";
+    case IR_RETURN:        return "return";
     default:               return NULL;
     }
 }
@@ -11892,13 +11928,17 @@ static bool same_location(Token a, Token b) {
 }
 
 // A load reads the slot. A store writes it.
-static bool moves_slot(const MachineFunction *fn, MachineInstruction move,
-                       MachineRegister id, size_t value, bool load) {
+static bool moves_word(MachineInstruction move, MachineRegister id, size_t index, bool load) {
     MachineOperand r = load ? move.first : move.second;
     MachineOperand slot = load ? move.second : move.first;
     return move.opcode == X64_MOV &&
            r.kind == OPERAND_REGISTER && r.reg == id && r.width == WIDTH_64 &&
-           slot.kind == OPERAND_STACK && slot.offset == value_slot(fn, value).offset;
+           slot.kind == OPERAND_STACK && slot.offset == (index + 1) * SLOT_BYTES;
+}
+
+static bool moves_slot(const MachineFunction *fn, MachineInstruction move,
+                       MachineRegister id, size_t value, bool load) {
+    return moves_word(move, id, fn->values[value].first, load);
 }
 
 // The selector places the loads and the result store next to syscall.
@@ -11944,11 +11984,10 @@ enum {
 // The selector emits a contiguous sequence of argument moves before each call.
 // Derive the destinations from the ABI independently of argument_location.
 static bool verify_call_arguments(const MachineProgram *program, const MachineFunction *fn,
-                                  size_t i, const IrInstruction *call) {
+                                  size_t i, const IrInstruction *call, size_t count) {
     const MachineInstruction *code = program->instructions;
     size_t cursor = i;
 
-    size_t count = physical_argument_count(call);
     size_t stack = count > EXPECTED_REGISTERS ? count - EXPECTED_REGISTERS : 0;
     size_t available = i - fn->begin;
     if (count > available || stack > available - count) {
@@ -11962,29 +12001,34 @@ static bool verify_call_arguments(const MachineProgram *program, const MachineFu
         IrArgument argument = call->arguments[n - 1];
         if (argument.kind == IR_ARGUMENT_UNIT) continue;
 
-        size_t j = --physical;
-        MachineRegister dest;
-        if (j < EXPECTED_REGISTERS) {
-            dest = expected_registers[j];
-        } else {
-            MachineInstruction store = code[--cursor];
-            if (store.opcode != X64_MOV || store.first.kind != OPERAND_OUTGOING ||
-                store.first.offset != (j - EXPECTED_REGISTERS) * SLOT_BYTES ||
-                store.second.kind != OPERAND_REGISTER || store.second.reg != X64_RAX ||
-                store.second.width != WIDTH_64) {
-                fprintf(stderr, "backend: wrong outgoing argument %zu in %s at instruction %zu\n",
+        ComponentRange range = fn->values[argument.index];
+        if (range.count > physical) return false;
+        // The last component of the last argument is closest to the call.
+        for (size_t k = range.count; k > 0; k--) {
+            size_t j = --physical;
+            MachineRegister dest;
+            if (j < EXPECTED_REGISTERS) {
+                dest = expected_registers[j];
+            } else {
+                MachineInstruction store = code[--cursor];
+                if (store.opcode != X64_MOV || store.first.kind != OPERAND_OUTGOING ||
+                    store.first.offset != (j - EXPECTED_REGISTERS) * SLOT_BYTES ||
+                    store.second.kind != OPERAND_REGISTER || store.second.reg != X64_RAX ||
+                    store.second.width != WIDTH_64) {
+                    fprintf(stderr, "backend: wrong outgoing argument %zu in %s at instruction %zu\n",
+                            n, fn->symbol, cursor);
+                    return false;
+                }
+                dest = X64_RAX;
+            }
+            if (!moves_word(code[--cursor], dest, range.first + k - 1, true)) {
+                fprintf(stderr, "backend: wrong argument %zu load in %s at instruction %zu\n",
                         n, fn->symbol, cursor);
                 return false;
             }
-            dest = X64_RAX;
-        }
-        if (!moves_slot(fn, code[--cursor], dest, argument.index, true)) {
-            fprintf(stderr, "backend: wrong argument %zu load in %s at instruction %zu\n",
-                    n, fn->symbol, cursor);
-            return false;
         }
     }
-    return true;
+    return physical == 0;
 }
 
 // Both operands must be views of the return register.
@@ -12013,7 +12057,8 @@ static bool valid_result_extension(MachineInstruction move, TypeId type) {
 static bool reads_return_register(MachineInstruction move) {
     if (move.opcode != X64_MOV && move.opcode != X64_MOVSX &&
         move.opcode != X64_MOVZX && move.opcode != X64_MOVSXD) return false;
-    return move.second.kind == OPERAND_REGISTER && move.second.reg == X64_RAX;
+    return move.second.kind == OPERAND_REGISTER &&
+           (move.second.reg == X64_RAX || move.second.reg == X64_RDX);
 }
 
 static bool is_register64(MachineOperand operand, MachineRegister id) {
@@ -12039,6 +12084,36 @@ static bool verify_callback_check(const MachineProgram *program, size_t cursor, 
     return false;
 }
 
+// Check the convention independently of the selector's register table.
+static bool verify_result_words(const MachineInstruction *code, size_t available,
+                                ComponentRange range, ResultTransfer direction) {
+    if (range.count > 2 || range.count > available) return false;
+    for (size_t i = 0; i < range.count; i++) {
+        MachineRegister expected = i == 0 ? X64_RAX : X64_RDX;
+        if (!moves_word(code[i], expected, range.first + i, direction == RETURN_WORDS))
+            return false;
+    }
+    return true;
+}
+
+// At ret, walk back over pop rbp and mov rsp, rbp to the completed result.
+static bool verify_return(const MachineProgram *program, const MachineFunction *fn,
+                          size_t i, const IrInstruction *op) {
+    const MachineInstruction *code = program->instructions;
+    if (i - fn->begin < 2) return false;
+    MachineInstruction reset = code[i - 2];
+    MachineInstruction pop = code[i - 1];
+    if (reset.opcode != X64_MOV || !is_register64(reset.first, X64_RSP) ||
+        !is_register64(reset.second, X64_RBP) ||
+        pop.opcode != X64_POP || !is_register64(pop.first, X64_RBP)) return false;
+
+    ComponentRange range = {0};
+    if (op->type != TYPE_UNIT) range = fn->values[op->operand];
+    if (range.count > i - fn->begin - 2) return false;
+    size_t start = i - 2 - range.count;
+    return verify_result_words(&code[start], range.count, range, RETURN_WORDS);
+}
+
 static bool verify_call_result(const MachineProgram *program, const MachineFunction *fn,
                                size_t i, const IrInstruction *call, FunctionAbi abi) {
     const MachineInstruction *code = program->instructions;
@@ -12048,6 +12123,23 @@ static bool verify_call_result(const MachineProgram *program, const MachineFunct
         // The selector places result moves immediately after the call.
         if (cursor < fn->end && reads_return_register(code[cursor])) {
             fprintf(stderr, "backend: unexpected result move in %s after unit call at instruction %zu\n",
+                    fn->symbol, i);
+            return false;
+        }
+        return true;
+    }
+
+    if (tuple_for(program->types, type)) {
+        ComponentRange range = fn->values[call->result];
+        if (abi != ABI_AVA ||
+            !verify_result_words(&code[cursor], fn->end - cursor, range, COLLECT_WORDS)) {
+            fprintf(stderr, "backend: invalid tuple result in %s after call at instruction %zu\n",
+                    fn->symbol, i);
+            return false;
+        }
+        cursor += range.count;
+        if (cursor < fn->end && reads_return_register(code[cursor])) {
+            fprintf(stderr, "backend: extra result move in %s after call at instruction %zu\n",
                     fn->symbol, i);
             return false;
         }
@@ -12117,48 +12209,51 @@ static bool verify_parameters(const MachineProgram *program, const MachineFuncti
         bool callback = signature_for(program->types, type) != NULL;
         bool extend = body->abi == ABI_C && !callback &&
                       type != TYPE_I64 && type != TYPE_U64 && type != TYPE_USIZE;
-        MachineRegister source;
-        if (extend || physical >= EXPECTED_REGISTERS) {
-            if (cursor >= end || !loads_input(code[cursor], physical)) {
-                fprintf(stderr, "backend: parameter %zu of %s: expected mov rax, ",
-                        i + 1, fn->symbol);
-                if (physical < EXPECTED_REGISTERS)
-                    fprintf(stderr, "%s\n", register_name(reg(expected_registers[physical], WIDTH_64)));
-                else
-                    fprintf(stderr, "[rbp + %zu]\n", incoming_offset(physical));
-                return false;
+        ComponentRange range = fn->values[param->result];
+        for (size_t k = 0; k < range.count; k++) {
+            MachineRegister source;
+            if (extend || physical >= EXPECTED_REGISTERS) {
+                if (cursor >= end || !loads_input(code[cursor], physical)) {
+                    fprintf(stderr, "backend: parameter %zu of %s: expected mov rax, ",
+                            i + 1, fn->symbol);
+                    if (physical < EXPECTED_REGISTERS)
+                        fprintf(stderr, "%s\n", register_name(reg(expected_registers[physical], WIDTH_64)));
+                    else
+                        fprintf(stderr, "[rbp + %zu]\n", incoming_offset(physical));
+                    return false;
+                }
+                cursor++;
+                source = X64_RAX;
+            } else {
+                source = expected_registers[physical];
             }
-            cursor++;
-            source = X64_RAX;
-        } else {
-            source = expected_registers[physical];
-        }
 
-        if (extend) {
-            if (cursor >= end || !valid_result_extension(code[cursor], type)) {
-                fprintf(stderr, "backend: parameter %zu of %s: expected extension for %s\n",
-                        i + 1, fn->symbol, type_names[type]);
+            if (extend) {
+                if (cursor >= end || !valid_result_extension(code[cursor], type)) {
+                    fprintf(stderr, "backend: parameter %zu of %s: expected extension for %s\n",
+                            i + 1, fn->symbol, type_names[type]);
+                    return false;
+                }
+                cursor++;
+            }
+            if (body->abi == ABI_C && callback) {
+                if (!verify_callback_check(program, cursor, end, source,
+                                           NULL_CALLBACK_ARGUMENT, param->token)) {
+                    fprintf(stderr, "backend: invalid callback check for parameter %zu of %s\n",
+                            i + 1, fn->symbol);
+                    return false;
+                }
+                cursor += 2;
+            }
+            if (cursor >= end || !moves_word(code[cursor], source, range.first + k, false)) {
+                fprintf(stderr, "backend: parameter %zu of %s: expected mov [rbp - %zu], %s\n",
+                        i + 1, fn->symbol, (range.first + k + 1) * SLOT_BYTES,
+                        register_name(reg(source, WIDTH_64)));
                 return false;
             }
             cursor++;
+            physical++;
         }
-        if (body->abi == ABI_C && callback) {
-            if (!verify_callback_check(program, cursor, end, source,
-                                       NULL_CALLBACK_ARGUMENT, param->token)) {
-                fprintf(stderr, "backend: invalid callback check for parameter %zu of %s\n",
-                        i + 1, fn->symbol);
-                return false;
-            }
-            cursor += 2;
-        }
-        if (cursor >= end || !moves_slot(fn, code[cursor], source, param->result, false)) {
-            fprintf(stderr, "backend: parameter %zu of %s: expected mov [rbp - %zu], %s\n",
-                    i + 1, fn->symbol, value_slot(fn, param->result).offset,
-                    register_name(reg(source, WIDTH_64)));
-            return false;
-        }
-        cursor++;
-        physical++;
     }
 
     if (cursor != end) {
@@ -12193,7 +12288,7 @@ static bool verify_body(const MachineProgram *program, size_t index,
     size_t end = function->end;
     size_t inputs = 0;
     for (size_t i = 0; i < body->parameter_count; i++) {
-        if (body->parameters[i].type_kind != TYPE_UNIT) inputs++;
+        inputs += component_slots(body, body->parameters[i].type_kind);
     }
     size_t incoming = inputs > EXPECTED_REGISTERS ? inputs - EXPECTED_REGISTERS : 0;
     size_t outgoing = outgoing_slots(body);
@@ -12243,6 +12338,7 @@ static bool verify_body(const MachineProgram *program, size_t index,
         case X64_CALL:             expected = IR_CALL; break;
         case X64_CALL_INDIRECT:    expected = IR_CALL_INDIRECT; break;
         case X64_SYSCALL:          expected = IR_LINUX_SYSCALL; break;
+        case X64_RET:              expected = IR_RETURN; break;
         default: continue;
         }
 
@@ -12258,6 +12354,14 @@ static bool verify_body(const MachineProgram *program, size_t index,
             fprintf(stderr, "backend: wrong call order in %s at instruction %zu\n",
                     function->symbol, i);
             return false;
+        }
+        if (expected == IR_RETURN) {
+            if (!verify_return(program, function, i, op)) {
+                fprintf(stderr, "backend: invalid return in %s at instruction %zu\n",
+                        function->symbol, i);
+                return false;
+            }
+            continue;
         }
         if (!same_location(item.token, op->token)) {
             fprintf(stderr, "backend: wrong %s location in %s at instruction %zu\n",
@@ -12289,9 +12393,10 @@ static bool verify_body(const MachineProgram *program, size_t index,
                 return false;
             }
         }
-        FunctionAbi abi = call_abi(body->owner, op);
-        if (!verify_call_arguments(program, function, i, op) ||
-            !verify_call_result(program, function, i, op, abi)) {
+        const Signature *signature = call_signature(body->owner, op);
+        size_t words = physical_argument_count(body, signature);
+        if (!verify_call_arguments(program, function, i, op, words) ||
+            !verify_call_result(program, function, i, op, signature->abi)) {
             return false;
         }
     }
@@ -15532,6 +15637,10 @@ static bool symbol_type(ByteBuffer *out, const Compilation *c, TypeId type, size
     if (type < FIRST_DYNAMIC)
         return emit_byte(out, '.') && symbol_text(out, type_names[type]);
 
+    if (tuple_for(&c->types, type)) {
+        fputs("ava: tuple types in external Ava symbols are not available yet\n", stderr);
+        return false;
+    }
     if (depth >= MAX_LINK_NESTING) {
         fputs("ava: function type nested too deeply in link name\n", stderr);
         return false;
@@ -16416,16 +16525,32 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
     return ok;
 }
 
-// Temporary until the native backend and library interfaces support tuples.
-static bool has_tuple_signature(const TypeTable *types) {
+// Temporary until wider transfers and library interfaces are ready.
+static bool check_tuple_output(const TypeTable *types, bool interface) {
     for (size_t i = 0; i < types->signature_count; i++) {
         const Signature *s = &types->signatures[i];
-        if (tuple_for(types, s->result)) return true;
+        const TupleType *result = tuple_for(types, s->result);
+        if (result && interface) {
+            fputs("ava: library interfaces for tuple results are not available yet\n", stderr);
+            return false;
+        }
+        if (result && result->component_count > REGISTER_RESULTS) {
+            fputs("ava: native results wider than two words are not available yet\n", stderr);
+            return false;
+        }
         for (size_t j = 0; j < s->count; j++) {
-            if (tuple_for(types, s->parameters[j])) return true;
+            const TupleType *parameter = tuple_for(types, s->parameters[j]);
+            if (parameter && interface) {
+                fputs("ava: library interfaces for tuple parameters are not available yet\n", stderr);
+                return false;
+            }
+            if (parameter && parameter->component_count > 2) {
+                fputs("ava: native arguments wider than two words are not available yet\n", stderr);
+                return false;
+            }
         }
     }
-    return false;
+    return true;
 }
 
 static int process_program(Compilation *compilation, ParsedAction action,
@@ -16479,14 +16604,11 @@ static int process_program(Compilation *compilation, ParsedAction action,
                 continue;
             if (!check_function(compilation, function, NULL)) return 1;
         }
-        bool needs_interface = action == SHOW_INTERFACE ||
-                               (action == CHECK_PROGRAM && compilation->library_module);
-        if ((needs_machine(action) || action == SHOW_LINK_NAMES || needs_interface) &&
-            has_tuple_signature(&compilation->types)) {
-            fputs("ava: native code and library interfaces for tuple calls are not available yet.\n",
-                  stderr);
-            return 1;
-        }
+        bool needs_interface = action == SHOW_INTERFACE || action == SHOW_LINK_NAMES ||
+                               (compilation->library_module &&
+                                (action == CHECK_PROGRAM || needs_machine(action)));
+        if ((needs_interface || needs_machine(action)) &&
+            !check_tuple_output(&compilation->types, needs_interface)) return 1;
         if (action == SHOW_LINK_NAMES || action == SHOW_INTERFACE || needs_machine(action)) {
             if (!prepare_ava_symbols(compilation)) return 1;
         }
