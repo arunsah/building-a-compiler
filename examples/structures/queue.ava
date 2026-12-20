@@ -1,0 +1,18 @@
+struct Queue {
+    item: (u8, Job),
+}
+
+struct Job {
+    // The callback takes a Queue. Storing a Queue here would create a cycle.
+    run: fn(Queue) -> i32,
+}
+
+fn priority(queue: Queue) -> i32 {
+    queue.item.0 as i32
+}
+
+fn main() -> i32 {
+    let job = Job { run = priority }
+    let queue = Queue { item = (42, job) }
+    queue.item.1.run(queue)
+}

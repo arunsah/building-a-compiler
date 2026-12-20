@@ -1,0 +1,14 @@
+struct Span {
+    start: i32,
+    end: i32,
+}
+
+fn main() -> i32 {
+    var start = 4
+    // Move the shorthand before end. Which value of start does it read?
+    let span = Span {
+        end = { start += 1; start * 10 },
+        start,
+    }
+    span.end - span.start
+}

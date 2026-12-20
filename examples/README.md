@@ -839,3 +839,7 @@ Keep the [quotient and remainder](tuples/parts.ava) in one tuple, [select a nest
 [Return a triple through a nested call](tuple-calls/wide.ava), [save an argument before another argument changes it](tuple-calls/snapshot.ava) and [pass a triple on the stack](tuple-calls/wide-stack.ava). In the [walkthrough](tuple-calls/README.md#who-provides-space-for-a-third-result-word), trace two addresses through the same call and check the transfer bytes at the signed displacement boundary.
 
 [Compile a tuple library](tuple-calls/libraries/README.md), change a [callback default](tuple-calls/libraries/jobs/replacement.ava) and relink an existing client. Then [pass a pair between three object files](tuple-calls/libraries/division/main.ava). Can a [wrong pair still give 43](tuple-calls/libraries/README.md#can-a-wrong-pair-still-give-43)? [Check both fields](tuple-calls/verify.ava) over 65,280 divisions and see [what can change behind an identical interface](tuple-calls/libraries/README.md#what-can-change-behind-an-identical-interface).
+
+## Structures · Lesson 27
+
+Why can we count a [time interval](structures/meaning.ava) as 42 bytes? Give the two concepts [distinct types](structures/span.ava). The [walkthrough](structures/README.md) shows how to check field shorthand, defaults, callbacks and access across modules. At the end of Section 4, use `check` and `show typed` for the structure examples.

@@ -1,0 +1,12 @@
+struct Point {
+    x: i32 = 0,
+    y: i32 = 0,
+}
+
+fn main() -> i32 {
+    let origin = Point {}
+    var p = Point { x = 40 }
+    // The default supplies y. The mutable binding lets us change it.
+    p.y += 2
+    p.x - origin.x + p.y - origin.y
+}

@@ -1,0 +1,9 @@
+fn byte_count(span: (u32, u32)) -> u32 {
+    span.1 - span.0
+}
+
+fn main() -> i32 {
+    let time_interval = (10u32, 52u32)
+    // The tuple records two numbers, but what do they measure?
+    byte_count(time_interval) as i32
+}

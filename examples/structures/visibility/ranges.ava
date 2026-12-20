@@ -1,0 +1,14 @@
+pub struct Span {
+    pub start: u32,
+    pub end: u32,
+}
+
+pub struct Cursor {
+    // A default does not give clients permission to construct a Cursor.
+    span: Span = Span { start = 0, end = 0 },
+    pub position: u32 = 0,
+}
+
+pub fn cursor(span: Span) -> Cursor {
+    Cursor { span, position = span.start }
+}

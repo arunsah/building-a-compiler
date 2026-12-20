@@ -1,0 +1,16 @@
+struct Span {
+    start: u32,
+    end: u32,
+}
+
+fn byte_count(span: Span) -> u32 {
+    span.end - span.start
+}
+
+fn main() -> i32 {
+    let end = 52u32
+    let start = 10u32
+    // Each shorthand reads a local binding and names its destination field.
+    let span = Span { end, start }
+    byte_count(span) as i32
+}

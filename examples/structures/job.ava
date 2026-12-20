@@ -1,0 +1,13 @@
+struct Job {
+    input: (u8, (u16, u8)),
+    run: fn(u8) -> u8,
+}
+
+fn main() -> i32 {
+    // The fields supply the types for x and the three integer literals.
+    let job = Job {
+        run = fn(x) { x + 1 },
+        input = (41, (300, 7)),
+    }
+    job.run(job.input.0) as i32
+}

@@ -1,0 +1,14 @@
+struct Flag { ready: bool }
+
+fn enabled(flag: Flag) -> bool { flag.ready }
+
+fn main() -> i32 {
+    var ready = true
+    var x = 0
+    // The argument list encloses one literal. Group the other in the condition.
+    while enabled(Flag { ready }) {
+        if (Flag { ready }).ready { x = 7 }
+        ready = false
+    }
+    x
+}

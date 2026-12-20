@@ -1,0 +1,20 @@
+struct Span {
+    start: u32,
+    end: u32,
+}
+
+struct Interval {
+    start: u32,
+    end: u32,
+}
+
+fn byte_count(span: Span) -> u32 {
+    span.end - span.start
+}
+
+fn main() -> i32 {
+    let source_span = Span { start = 10, end = 52 }
+    let time_interval = Interval { start = 10, end = 52 }
+    // Try passing time_interval here. The fields match, but the types differ.
+    byte_count(source_span) as i32
+}
