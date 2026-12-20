@@ -1,0 +1,18 @@
+fn advance(p: (i32, i32, i32)) -> (i32, i32, i32) {
+    (p.0 + 1, p.1, p.2)
+}
+
+fn relay(f: fn((i32, i32, i32)) -> (i32, i32, i32),
+         p: (i32, i32, i32)) -> (i32, i32, i32) {
+    // The indirect call reads p through rdi and writes q through r10.
+    let q = f(p)
+    (q.2, q.0, q.1)
+}
+
+fn main() -> i32 {
+    let before = (10, 12, 19)
+    let after = relay(advance, before)
+    if before != (10, 12, 19) { return 1 }
+    if after != (19, 11, 12) { return 2 }
+    after.0 + after.1 + after.2
+}

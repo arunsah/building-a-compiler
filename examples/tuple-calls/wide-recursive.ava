@@ -1,0 +1,11 @@
+fn shift(n: i32, p: (u8, ((), i16), u64)) -> (u8, ((), i16), u64) {
+    if n == 0 { return p }
+    shift(n - 1, (p.0 + 1, ((), p.1.1 - 1), p.2 + 1))
+}
+
+fn main() -> i32 {
+    // The byte wraps, the signed field decreases and the marker stays above 32 bits.
+    let p = shift(3, (255, ((), -3), 4294967296))
+    if p != (2, ((), -6), 4294967299) { return 1 }
+    42
+}

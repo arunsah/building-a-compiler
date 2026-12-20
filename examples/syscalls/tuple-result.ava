@@ -1,0 +1,15 @@
+import "std/os/linux" {numbers, raw, errors}
+
+fn probe(n: i32) -> (i32, i32, i64) {
+    // SAFETY: LSEEK takes three integer arguments, ignores the extra word
+    // and rejects descriptor -1. Inspect the load of 123 into r10.
+    let status = unsafe { raw.syscall(numbers.LSEEK, -1, 0, 0usize, 123usize) }
+    // Restore the saved result address after the fourth syscall word has used r10.
+    (n, 2, status)
+}
+
+fn main() -> i32 {
+    let p = probe(40)
+    if p.2 != -errors.EBADF { return 1 }
+    p.0 + p.1
+}

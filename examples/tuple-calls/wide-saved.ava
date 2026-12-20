@@ -1,0 +1,17 @@
+fn split(n: i32) -> (u8, i32, u64) {
+    ((n / 10) as u8, n % 10, 4294967296u64 + (n as u64))
+}
+
+fn relay(n: i32) -> (u8, i32, u64) {
+    let (q, r, mark) = split(n)
+    (q, r, mark + 1)
+}
+
+fn main() -> i32 {
+    let a = relay(43)
+    // The second call must leave the first marker intact, including its upper bits.
+    let b = relay(21)
+    if a.2 != 4294967340u64 { return 1 }
+    if b.2 != 4294967318u64 { return 2 }
+    (a.0 as i32) * 10 + b.1
+}

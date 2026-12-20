@@ -253,6 +253,7 @@ All eleven examples pass `ava check`. The interpreter stops only if execution re
 | [named.ava](syscalls/named.ava) | The direct request with a named number and the safe wrapper both obtain the same PID | Requires native execution |
 | [pid-byte.ava](syscalls/pid-byte.ava) | The PID becomes the return value. The shell sees only the low byte. | Requires native execution |
 | [seek.ava](syscalls/seek.ava) | The request number is separate from three words. The result of `twice` is widened to `i64`. | Requires native execution |
+| [tuple-result.ava](syscalls/tuple-result.ava) | Lesson 26 returns a triple after a Linux request. Use `show asm` to follow the two uses of `r10`. | Requires native execution |
 | [bad-fd.ava](syscalls/bad-fd.ava) | The full signed result is checked against the error range and then against `-EBADF` | Requires native execution |
 | [boundary.ava](syscalls/boundary.ava) | Tests both ends of the Linux error range using ordinary comparisons | 42 |
 | [early.ava](syscalls/early.ava) | The final argument returns from `main`. The call to `twice` survives and the request disappears. | 42 |
@@ -834,3 +835,5 @@ Keep the [quotient and remainder](tuples/parts.ava) in one tuple, [select a nest
 [Trace a recursive call](tuple-calls/recursive.ava), [supply a contextual pair](tuple-calls/with.ava) and [save a tuple in a module constant](tuple-calls/constant.ava). Compare [make.ava](tuple-calls/make.ava) with [answer.ava](tuple-calls/answer.ava). Both return 62. Which one still needs a tuple at runtime?
 
 [Follow a pair through two registers](tuple-calls/saved-results.ava) and [pass a pair across the register boundary](tuple-calls/split.ava). In [mark.ava](tuple-calls/mark.ava), an argument takes no space but changes a later argument. The [native walkthrough](tuple-calls/README.md#can-we-return-a-pair-in-two-registers) shows where to find each word.
+
+[Return a triple through a nested call](tuple-calls/wide.ava), [save an argument before another argument changes it](tuple-calls/snapshot.ava) and [pass a triple on the stack](tuple-calls/wide-stack.ava). In the [walkthrough](tuple-calls/README.md#who-provides-space-for-a-third-result-word), trace two addresses through the same call and check the transfer bytes at the signed displacement boundary.

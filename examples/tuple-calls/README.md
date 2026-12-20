@@ -1,6 +1,6 @@
 # Passing and returning composite values
 
-Run these commands from the repository root after building the compiler. Every example here runs in the interpreter and builds for Linux x86-64. At the end of Section 8 each native Ava argument and result can carry up to two scalar words. Wider transfers and separately compiled tuple interfaces come later.
+Run these commands from the repository root after building the compiler. Every example here runs in the interpreter and builds for Linux x86-64. Sections 7–8 cover up to two payload words. Sections 9–11 extend native calls to wider tuples. Separately compiled tuple interfaces come later.
 
 ```sh
 ./ava check examples/tuple-calls/decimal.ava
@@ -196,3 +196,73 @@ Compare [split-indirect.ava](split-indirect.ava) with the direct call. Find the 
 [skip-empty.ava](skip-empty.ava) evaluates both increments before passing the singleton and the final integer. In [split-context.ava](split-context.ava) the nested pair spans `r9` and the stack. The forwarded `last` takes the next stack slot. Both programmes return 42.
 
 In [mark.ava](mark.ava), constructing the pair of units increments `n` without using an argument location. The digit pair fits in `r8` and `r9`. The contextual argument takes the first stack slot and the interpreter prints 678. Keep `with (last = n)` on the same line as the closing parenthesis of the call. A newline there ends the call before `last` is supplied.
+
+## Who provides space for a third result word?
+
+```sh
+./ava run examples/tuple-calls/wide.ava
+./ava show mir examples/tuple-calls/wide.ava --no-prelude
+./ava show bytes examples/tuple-calls/wide.ava --no-prelude
+```
+
+In [wide.ava](wide.ava), `main` passes the address of its first result slot in `r10`. Find `lea r10, [rbp - 16]` in both `main` and `relay`. Each function has its own frame. Where does `relay` save the address it received before it asks `split` for another triple? Both full markers must survive for the programme to return 43.
+
+| Try this file | What to follow | Result |
+| --- | --- | ---: |
+| [wide-saved.ava](wide-saved.ava) | Two calls to `relay` use different destinations in `main`. Read a digit from each. | 41 |
+| [wide-paths.ava](wide-paths.ava) | An indirect call takes an early return or the final expression. Both produce a signed 64-bit marker. | 42 |
+| [collect.ava](collect.ava) | Compare with [digits.ava](digits.ava). Returning three words leaves all six ordinary input registers available. | 678 |
+| [wide-recursive.ava](wide-recursive.ava) | Each invocation saves its own destination. Follow the wrapped byte, the signed field and the large marker. | 42 |
+
+For a native-only example, build [tuple-result.ava](../syscalls/tuple-result.ava) on Linux x86-64. The fourth syscall word reuses `r10`. Find the reload of the result address after `syscall`. The programme checks the full error code before returning 42. The interpreter reports an error if it reaches the Linux request.
+
+## How far is the last word?
+
+```sh
+./ava show bytes examples/tuple-calls/boundary.ava --no-prelude
+./ava show bytes examples/tuple-calls/offsets.ava --no-prelude
+./ava show bytes examples/tuple-calls/distance.ava --no-prelude
+```
+
+In [boundary.ava](boundary.ava), compare `[r10 - 128]` with `[r10 - 136]`. The first store ends in `80`. The next needs `78 ff ff ff`. In [offsets.ava](offsets.ava) the caller already has sixteen occupied slots, so even the address of the first result word requires a four-byte displacement. In [distance.ava](distance.ava), pass all eighteen words back into a function and find the corresponding loads through `rdi`. Each programme returns 42.
+
+## Which version of the argument arrives?
+
+```sh
+./ava run examples/tuple-calls/snapshot.ava
+./ava show ir examples/tuple-calls/snapshot.ava --no-prelude
+./ava show asm examples/tuple-calls/snapshot.ava --no-prelude
+```
+
+In [snapshot.ava](snapshot.ava), find `%4` in `main`. It contains `(4, 3, 2)`. The second argument changes the local to `(9, 3, 2)` before the call. The address in `rdi` points to the saved first argument. Inside `observe`, follow the three reads through `rdi` into the callee’s private slots. The caller still sees 3 in the second field. The interpreter prints 44293.
+
+On Linux x86-64 use [snapshot-check.ava](snapshot-check.ava) to check both full values before reporting a small exit status. Choose a fresh output path.
+
+```sh
+./ava build examples/tuple-calls/snapshot-check.ava snapshot-check --no-prelude
+chmod +x snapshot-check
+./snapshot-check
+echo $?
+```
+
+Expect 42. In [same-input.ava](same-input.ava), both parameters start with the same tuple. The first parameter changes its private copy, so the sum is 22 + 20.
+
+## Can both addresses travel in one call?
+
+```sh
+./ava show asm examples/tuple-calls/wide-stack.ava --no-prelude
+./ava show asm examples/tuple-calls/relay.ava --no-prelude
+./ava run examples/tuple-calls/combine.ava
+```
+
+In [wide-stack.ava](wide-stack.ava), six scalars fill the argument registers. After establishing its frame, `finish` saves the output address from `r10` before reusing that register to fetch the input address. Find both loads of `r10`. Which one reads a positive offset from `rbp`?
+
+| Value in `wide-stack.ava` | Caller | Callee after the prologue |
+| --- | --- | --- |
+| Address of `(7, 8, 9)` | `[rsp]` | `[rbp + 16]` |
+| Final scalar, 10 | `[rsp + 8]` | `[rbp + 24]` |
+| Address for `(10, 15, 30)` | `r10` | Saved at `[rbp - 192]` |
+
+[relay.ava](relay.ava) makes an indirect call with the input address in `rdi` and the output address in `r10`. In [mixed.ava](mixed.ava) the callback and 18 occupy two registers, unit takes none, and `rdx` carries the address of the contextual triple. Both programmes and `wide-stack.ava` return 42.
+
+In [combine.ava](combine.ava) only five scalars precede the triple. Its address fits in `r9` and the final argument travels through `[rsp]`. The caller ends with `(9, 3, 2)` and receives `(4, 12, 2)`. The interpreter prints 5293.

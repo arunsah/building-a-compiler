@@ -1,0 +1,12 @@
+fn combine(a: i32, b: i32, c: i32, d: i32, e: i32,
+           var p: (i32, i32, i32), last: i32) -> (i32, i32, i32) {
+    p.1 += last
+    p
+}
+
+fn main() -> i32 {
+    var p = (4, 3, 2)
+    // The caller changes its first field. The callee changes its private second field.
+    let q = combine(1, 2, 3, 4, 5, p, { p.0 = 9; p.0 })
+    q.0 * 1000 + q.1 * 100 + p.0 * 10 + p.1
+}

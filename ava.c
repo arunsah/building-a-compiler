@@ -10571,6 +10571,7 @@ typedef enum {
     OPERAND_STACK,     // Private slot below rbp.
     OPERAND_INCOMING,  // Stack argument above rbp.
     OPERAND_OUTGOING,  // Stack argument at or above rsp.
+    OPERAND_INDIRECT,  // A word at [base register - offset].
     OPERAND_DIVISION_LABEL,
     OPERAND_BLOCK_LABEL
 } OperandKind;
@@ -10592,6 +10593,7 @@ typedef enum {
     X64_CALL,
     X64_CALL_INDIRECT,
     X64_FUNCTION_ADDRESS,
+    X64_STACK_ADDRESS, // Address of a private slot, with no link-time fixup.
     X64_GOT_LOAD,
     X64_RET,
     X64_SYSCALL,
@@ -10652,6 +10654,7 @@ typedef struct {
     TypeId *value_types;    // A projection needs the type of its source tuple.
     ComponentRange *values; // Indexed by IR value number.
     ComponentRange *locals; // Indexed by IR local number.
+    ComponentRange result_address; // One saved address for a wide return, otherwise empty.
     size_t slot_count;      // Values and locals only, before padding and outgoing arguments.
     size_t frame_size;      // Complete reservation in bytes.
 } MachineFunction;
@@ -10812,11 +10815,19 @@ static const Signature *call_signature(const IrProgram *owner, const IrInstructi
     return ir_signature(owner, type);
 }
 
+// A wide input consumes one ordinary argument location for its address.
+// Its private frame range still holds all its components.
+enum { INLINE_ARGUMENT_WORDS = 2 };
+
+static size_t argument_words(size_t components) {
+    return components > INLINE_ARGUMENT_WORDS ? 1 : components;
+}
+
 // Count physical words after the IR verifier has matched the arguments.
 static size_t physical_argument_count(const IrFunction *ir, const Signature *signature) {
     size_t count = 0;
     for (size_t i = 0; i < signature->count; i++) {
-        count += component_slots(ir, signature->parameters[i]);
+        count += argument_words(component_slots(ir, signature->parameters[i]));
     }
     return count;
 }
@@ -10883,6 +10894,9 @@ static bool plan_frame(const IrFunction *ir, MachineFunction *fn) {
         size_t count = component_slots(ir, ir->local_types[i]);
         if (!place_slots(fn, &fn->locals[i], count)) return false;
     }
+    // Append the address after the values and locals, leaving their offsets intact.
+    bool wide = component_slots(ir, ir->result_kind) > REGISTER_RESULTS;
+    if (!place_slots(fn, &fn->result_address, wide ? 1 : 0)) return false;
     return frame_size(fn->slot_count, outgoing_slots(ir), &fn->frame_size);
 }
 
@@ -11283,6 +11297,37 @@ static MachineOperand argument_location(size_t index, OperandKind stack_kind) {
     return (MachineOperand){.kind = stack_kind, .offset = offset};
 }
 
+// The argument was evaluated earlier. Its IR value already owns a snapshot.
+static bool send_address(MachineProgram *machine, MachineOperand destination,
+                         ComponentRange range) {
+    MachineOperand first = stack_slot(range.first);
+    if (destination.kind == OPERAND_REGISTER)
+        return emit2(machine, X64_STACK_ADDRESS, destination, first);
+
+    MachineOperand scratch = reg(X64_RAX, WIDTH_64);
+    return emit2(machine, X64_STACK_ADDRESS, scratch, first)
+        && emit2(machine, X64_MOV, destination, scratch);
+}
+
+// A wide result address has already been saved. For a stack argument we
+// can now borrow r10 as the base, leaving rax free to copy each word.
+static bool receive_wide_argument(MachineProgram *machine, MachineOperand input,
+                                  ComponentRange range) {
+    MachineRegister base = input.reg;
+    if (input.kind == OPERAND_INCOMING) {
+        base = X64_R10;
+        if (!emit2(machine, X64_MOV, reg(base, WIDTH_64), input)) return false;
+    }
+    for (size_t k = 0; k < range.count; k++) {
+        MachineOperand source = {
+            .kind = OPERAND_INDIRECT, .reg = base, .width = WIDTH_64,
+            .offset = k * SLOT_BYTES
+        };
+        if (!transfer_word(machine, stack_slot(range.first + k), source)) return false;
+    }
+    return true;
+}
+
 static bool emit_call(MachineProgram *machine, const IrInstruction *call) {
     const MachineFunction *fn = &machine->functions[machine->current_function];
     size_t physical = 0;
@@ -11291,10 +11336,23 @@ static bool emit_call(MachineProgram *machine, const IrInstruction *call) {
         if (argument.kind == IR_ARGUMENT_UNIT) continue;
 
         ComponentRange range = fn->values[argument.index];
+        if (range.count > INLINE_ARGUMENT_WORDS) {
+            MachineOperand destination = argument_location(physical++, OPERAND_OUTGOING);
+            if (!send_address(machine, destination, range)) return false;
+            continue;
+        }
         for (size_t k = 0; k < range.count; k++) {
             MachineOperand destination = argument_location(physical++, OPERAND_OUTGOING);
             if (!transfer_word(machine, destination, stack_slot(range.first + k))) return false;
         }
+    }
+
+    // Let the callee write straight into the result's private slots.
+    if (call->type != TYPE_UNIT) {
+        ComponentRange result = fn->values[call->result];
+        if (result.count > REGISTER_RESULTS &&
+            !emit2(machine, X64_STACK_ADDRESS, reg(X64_R10, WIDTH_64),
+                   stack_slot(result.first))) return false;
     }
 
     // The saved callee is separate from the arguments just transferred.
@@ -11371,6 +11429,21 @@ static bool emit_result_words(MachineProgram *machine, ComponentRange range,
     return true;
 }
 
+// Another call or a Linux request may have reused r10 since entry.
+static bool emit_wide_return(MachineProgram *machine, const MachineFunction *fn,
+                             ComponentRange result) {
+    if (!emit2(machine, X64_MOV, reg(X64_R10, WIDTH_64),
+               stack_slot(fn->result_address.first))) return false;
+    for (size_t k = 0; k < result.count; k++) {
+        MachineOperand destination = {
+            .kind = OPERAND_INDIRECT, .reg = X64_R10, .width = WIDTH_64,
+            .offset = k * SLOT_BYTES
+        };
+        if (!transfer_word(machine, destination, stack_slot(result.first + k))) return false;
+    }
+    return true;
+}
+
 static bool select_function(const IrFunction *ir, MachineProgram *machine) {
     MachineFunction *function = &machine->functions[machine->current_function];
     function->begin = machine->count;
@@ -11380,6 +11453,10 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
 
     MachineOperand rax = reg(X64_RAX, WIDTH_64);
     MachineOperand rcx = reg(X64_RCX, WIDTH_64);
+
+    if (function->result_address.count &&
+        !emit2(machine, X64_MOV, stack_slot(function->result_address.first),
+               reg(X64_R10, WIDTH_64))) return false;
 
     function->params_end = machine->count;
     size_t physical = 0;
@@ -11408,10 +11485,15 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
         case IR_PARAM: {
             if (instruction.type == TYPE_UNIT) continue;
             ComponentRange range = function->values[instruction.result];
-            for (size_t k = 0; k < range.count; k++) {
+            if (range.count > INLINE_ARGUMENT_WORDS) {
                 MachineOperand input = argument_location(physical++, OPERAND_INCOMING);
-                MachineOperand slot = stack_slot(range.first + k);
-                if (!receive_argument(machine, ir->abi, &instruction, input, slot)) return false;
+                if (!receive_wide_argument(machine, input, range)) return false;
+            } else {
+                for (size_t k = 0; k < range.count; k++) {
+                    MachineOperand input = argument_location(physical++, OPERAND_INCOMING);
+                    MachineOperand slot = stack_slot(range.first + k);
+                    if (!receive_argument(machine, ir->abi, &instruction, input, slot)) return false;
+                }
             }
             function->params_end = machine->count;
             continue;
@@ -11445,6 +11527,7 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
 
             if (ir_tuple(ir->owner, instruction.type)) {
                 ComponentRange result = function->values[instruction.result];
+                if (result.count > REGISTER_RESULTS) continue; // Already in our frame.
                 if (!emit_result_words(machine, result, COLLECT_WORDS)) return false;
                 continue; // The component producers already normalised each word.
             }
@@ -11559,7 +11642,9 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
         case IR_RETURN:
             if (instruction.type != TYPE_UNIT) {
                 ComponentRange result = function->values[instruction.operand];
-                if (!emit_result_words(machine, result, RETURN_WORDS)) return false;
+                if (result.count > REGISTER_RESULTS) {
+                    if (!emit_wide_return(machine, function, result)) return false;
+                } else if (!emit_result_words(machine, result, RETURN_WORDS)) return false;
             }
             if (!emit_epilogue(machine)) return false;
             continue;
@@ -11732,13 +11817,29 @@ static bool extended_register(MachineOperand operand) {
            (operand.reg == X64_R8 || operand.reg == X64_R9 || operand.reg == X64_R10);
 }
 
+static bool is_register64(MachineOperand operand, MachineRegister id) {
+    return operand.kind == OPERAND_REGISTER && operand.reg == id && operand.width == WIDTH_64;
+}
+
+static bool argument_register(MachineRegister id) {
+    for (size_t i = 0; i < REGISTER_ARGUMENTS; i++) {
+        if (argument_registers[i] == id) return true;
+    }
+    return false;
+}
+
+static bool valid_indirect_word(MachineOperand memory) {
+    return memory.width == WIDTH_64 && memory.offset <= INT32_MAX &&
+           memory.offset % SLOT_BYTES == 0;
+}
+
 // Check the operand forms supported by this encoder, a subset of x86-64.
 static bool valid_instruction(MachineInstruction instruction) {
     MachineOperand first = instruction.first;
     MachineOperand second = instruction.second;
 
     // The fifth and sixth incoming arguments can be callback addresses.
-    if (extended_register(first)) {
+    if (extended_register(first) && instruction.opcode != X64_STACK_ADDRESS) {
         if (instruction.opcode == X64_CMP)
             return first.width == WIDTH_64 && first.reg != X64_R10 &&
                    second.kind == OPERAND_IMMEDIATE && second.immediate == 0;
@@ -11759,6 +11860,10 @@ static bool valid_instruction(MachineInstruction instruction) {
         if (first.kind == OPERAND_DIVISION_LABEL) return second.kind == OPERAND_NONE;
         return first.kind == OPERAND_LABEL && first.label && first.label[0]
             && second.kind == OPERAND_NONE;
+    case X64_STACK_ADDRESS:
+        return first.kind == OPERAND_REGISTER && first.width == WIDTH_64 &&
+               (first.reg == X64_R10 || first.reg == X64_RAX || argument_register(first.reg)) &&
+               second.kind == OPERAND_STACK && valid_slot(second);
     case X64_CALL_INDIRECT:
         return first.kind == OPERAND_STACK && valid_slot(first)
             && second.kind == OPERAND_NONE;
@@ -11832,6 +11937,12 @@ static bool valid_instruction(MachineInstruction instruction) {
         return register_name(second) && first.width == second.width;
 
     case X64_MOV:
+        if (first.kind == OPERAND_INDIRECT)
+            return is_register64(second, X64_RAX) && first.reg == X64_R10 &&
+                   valid_indirect_word(first);
+        if (second.kind == OPERAND_INDIRECT)
+            return is_register64(first, X64_RAX) && valid_indirect_word(second) &&
+                   (second.reg == X64_R10 || argument_register(second.reg));
         if (second.kind == OPERAND_TRACE_LOAD) {
             if (!register_name(first) || first.width != second.width) return false;
             if (second.reg == X64_RBP && second.width == WIDTH_64)
@@ -11885,6 +11996,9 @@ static bool verify_frame(const MachineFunction *fn, const IrFunction *body, size
             range.count > fn->slot_count - next) return false;
         next += range.count;
     }
+    size_t saved = component_slots(body, body->result_kind) > 2 ? 1 : 0;
+    if (fn->result_address.first != next || fn->result_address.count != saved) return false;
+    next += saved;
     // Check the size independently of the planner's rounding calculation.
     if (next != fn->slot_count || outgoing > MAX_FRAME_SLOTS - next ||
         fn->frame_size % STACK_ALIGNMENT != 0) return false;
@@ -11981,15 +12095,33 @@ enum {
     EXPECTED_REGISTERS = sizeof expected_registers / sizeof expected_registers[0]
 };
 
+static bool forms_address(MachineInstruction op, MachineRegister id, size_t first) {
+    return op.opcode == X64_STACK_ADDRESS && is_register64(op.first, id) &&
+           op.second.kind == OPERAND_STACK && op.second.offset == (first + 1) * SLOT_BYTES;
+}
+
 // The selector emits a contiguous sequence of argument moves before each call.
 // Derive the destinations from the ABI independently of argument_location.
 static bool verify_call_arguments(const MachineProgram *program, const MachineFunction *fn,
-                                  size_t i, const IrInstruction *call, size_t count) {
+                                  size_t i, const IrInstruction *call, size_t count,
+                                  size_t addresses) {
     const MachineInstruction *code = program->instructions;
     size_t cursor = i;
 
+    // The last argument may itself be an address. Only a wide result
+    // requires an extra address in r10 immediately before the call.
+    if (call->type != TYPE_UNIT && fn->values[call->result].count > 2) {
+        if (!addresses || cursor == fn->begin ||
+            !forms_address(code[--cursor], X64_R10, fn->values[call->result].first)) {
+            fprintf(stderr, "backend: wrong result destination in %s at instruction %zu\n",
+                    fn->symbol, i);
+            return false;
+        }
+        addresses--;
+    }
+
     size_t stack = count > EXPECTED_REGISTERS ? count - EXPECTED_REGISTERS : 0;
-    size_t available = i - fn->begin;
+    size_t available = cursor - fn->begin;
     if (count > available || stack > available - count) {
         fprintf(stderr, "backend: incomplete arguments in %s at instruction %zu\n", fn->symbol, i);
         return false;
@@ -12002,9 +12134,11 @@ static bool verify_call_arguments(const MachineProgram *program, const MachineFu
         if (argument.kind == IR_ARGUMENT_UNIT) continue;
 
         ComponentRange range = fn->values[argument.index];
-        if (range.count > physical) return false;
+        bool indirect = range.count > 2;
+        size_t words = indirect ? 1 : range.count;
+        if (words > physical) return false;
         // The last component of the last argument is closest to the call.
-        for (size_t k = range.count; k > 0; k--) {
+        for (size_t k = words; k > 0; k--) {
             size_t j = --physical;
             MachineRegister dest;
             if (j < EXPECTED_REGISTERS) {
@@ -12021,12 +12155,23 @@ static bool verify_call_arguments(const MachineProgram *program, const MachineFu
                 }
                 dest = X64_RAX;
             }
-            if (!moves_word(code[--cursor], dest, range.first + k - 1, true)) {
+            if (indirect) {
+                if (!addresses || !forms_address(code[--cursor], dest, range.first)) {
+                    fprintf(stderr, "backend: wrong argument %zu address in %s at instruction %zu\n",
+                            n, fn->symbol, cursor);
+                    return false;
+                }
+                addresses--;
+            } else if (!moves_word(code[--cursor], dest, range.first + k - 1, true)) {
                 fprintf(stderr, "backend: wrong argument %zu load in %s at instruction %zu\n",
                         n, fn->symbol, cursor);
                 return false;
             }
         }
+    }
+    if (addresses) {
+        fprintf(stderr, "backend: unexpected address before call in %s\n", fn->symbol);
+        return false;
     }
     return physical == 0;
 }
@@ -12059,10 +12204,6 @@ static bool reads_return_register(MachineInstruction move) {
         move.opcode != X64_MOVZX && move.opcode != X64_MOVSXD) return false;
     return move.second.kind == OPERAND_REGISTER &&
            (move.second.reg == X64_RAX || move.second.reg == X64_RDX);
-}
-
-static bool is_register64(MachineOperand operand, MachineRegister id) {
-    return operand.kind == OPERAND_REGISTER && operand.reg == id && operand.width == WIDTH_64;
 }
 
 // The branch must reach this site's diagnostic, even when several checks
@@ -12109,6 +12250,20 @@ static bool verify_return(const MachineProgram *program, const MachineFunction *
 
     ComponentRange range = {0};
     if (op->type != TYPE_UNIT) range = fn->values[op->operand];
+    if (range.count > 2) {
+        // One reload and two moves per component precede the epilogue.
+        size_t available = i - fn->begin - 2;
+        if (available == 0 || range.count > (available - 1) / 2) return false;
+        size_t cursor = i - 2 - (1 + 2 * range.count);
+        if (!moves_word(code[cursor++], X64_R10, fn->result_address.first, true)) return false;
+        for (size_t k = 0; k < range.count; k++) {
+            if (!moves_word(code[cursor++], X64_RAX, range.first + k, true)) return false;
+            MachineInstruction store = code[cursor++];
+            if (store.first.kind != OPERAND_INDIRECT || store.first.offset != k * SLOT_BYTES)
+                return false;
+        }
+        return true;
+    }
     if (range.count > i - fn->begin - 2) return false;
     size_t start = i - 2 - range.count;
     return verify_result_words(&code[start], range.count, range, RETURN_WORDS);
@@ -12131,6 +12286,8 @@ static bool verify_call_result(const MachineProgram *program, const MachineFunct
 
     if (tuple_for(program->types, type)) {
         ComponentRange range = fn->values[call->result];
+        // Only a register result needs collection after the call.
+        if (range.count > 2) range.count = 0;
         if (abi != ABI_AVA ||
             !verify_result_words(&code[cursor], fn->end - cursor, range, COLLECT_WORDS)) {
             fprintf(stderr, "backend: invalid tuple result in %s after call at instruction %zu\n",
@@ -12190,6 +12347,32 @@ static bool loads_input(MachineInstruction move, size_t position) {
     return move.second.kind == OPERAND_INCOMING && move.second.offset == incoming_offset(position);
 }
 
+// The address lives in its incoming register, or arrives on the stack.
+// Check the base and each offset as well as the receiving private slots.
+static bool verify_wide_input(const MachineInstruction *code, size_t *cursor, size_t end,
+                              size_t position, ComponentRange range) {
+    MachineRegister base;
+    if (position < EXPECTED_REGISTERS) {
+        base = expected_registers[position];
+    } else {
+        base = X64_R10;
+        if (*cursor >= end) return false;
+        MachineInstruction load = code[(*cursor)++];
+        if (load.opcode != X64_MOV || !is_register64(load.first, base) ||
+            load.second.kind != OPERAND_INCOMING ||
+            load.second.offset != incoming_offset(position)) return false;
+    }
+    if (range.count > (end - *cursor) / 2) return false;
+    for (size_t k = 0; k < range.count; k++) {
+        MachineInstruction load = code[(*cursor)++];
+        if (load.opcode != X64_MOV || !is_register64(load.first, X64_RAX) ||
+            load.second.kind != OPERAND_INDIRECT || load.second.reg != base ||
+            load.second.offset != k * SLOT_BYTES) return false;
+        if (!moves_word(code[(*cursor)++], X64_RAX, range.first + k, false)) return false;
+    }
+    return true;
+}
+
 // The IR verifier has checked the parameter prefix and its result numbers.
 static bool verify_parameters(const MachineProgram *program, const MachineFunction *fn,
                               const IrFunction *body, size_t cursor) {
@@ -12210,6 +12393,15 @@ static bool verify_parameters(const MachineProgram *program, const MachineFuncti
         bool extend = body->abi == ABI_C && !callback &&
                       type != TYPE_I64 && type != TYPE_U64 && type != TYPE_USIZE;
         ComponentRange range = fn->values[param->result];
+        if (range.count > 2) {
+            if (body->abi != ABI_AVA ||
+                !verify_wide_input(code, &cursor, end, physical, range)) {
+                fprintf(stderr, "backend: wrong copy for parameter %zu of %s\n", i + 1, fn->symbol);
+                return false;
+            }
+            physical++;
+            continue;
+        }
         for (size_t k = 0; k < range.count; k++) {
             MachineRegister source;
             if (extend || physical >= EXPECTED_REGISTERS) {
@@ -12288,7 +12480,8 @@ static bool verify_body(const MachineProgram *program, size_t index,
     size_t end = function->end;
     size_t inputs = 0;
     for (size_t i = 0; i < body->parameter_count; i++) {
-        inputs += component_slots(body, body->parameters[i].type_kind);
+        size_t components = component_slots(body, body->parameters[i].type_kind);
+        inputs += components > 2 ? 1 : components;
     }
     size_t incoming = inputs > EXPECTED_REGISTERS ? inputs - EXPECTED_REGISTERS : 0;
     size_t outgoing = outgoing_slots(body);
@@ -12319,7 +12512,19 @@ static bool verify_body(const MachineProgram *program, size_t index,
         return false;
     }
 
-    if (!verify_parameters(program, function, body, begin + 4)) return false;
+    size_t parameters = begin + 4;
+    if (function->result_address.count) {
+        if (parameters == end ||
+            !moves_word(program->instructions[parameters], X64_R10,
+                        function->result_address.first, false)) {
+            fprintf(stderr, "backend: missing saved result address in %s\n", function->symbol);
+            return false;
+        }
+        parameters++;
+    }
+    if (!verify_parameters(program, function, body, parameters)) return false;
+    size_t stores = 0;
+    size_t addresses = 0;
 
     size_t pc = 0;
     for (size_t i = begin; i < end; i++) {
@@ -12331,6 +12536,19 @@ static bool verify_body(const MachineProgram *program, size_t index,
                     function->symbol, i);
             return false;
         }
+        if (function->result_address.count && i != begin + 4 &&
+            item.first.kind == OPERAND_STACK && item.opcode == X64_MOV &&
+            item.first.offset == (function->result_address.first + 1) * SLOT_BYTES) {
+            fprintf(stderr, "backend: saved result address overwritten in %s\n", function->symbol);
+            return false;
+        }
+        if (item.opcode == X64_STACK_ADDRESS) addresses++;
+        if (item.second.kind == OPERAND_INDIRECT &&
+            (i < parameters || i >= function->params_end)) {
+            fprintf(stderr, "backend: misplaced argument load in %s\n", function->symbol);
+            return false;
+        }
+        if (item.first.kind == OPERAND_INDIRECT) stores++;
         IrOpcode expected;
         switch (item.opcode) {
         case X64_GOT_LOAD:
@@ -12356,11 +12574,13 @@ static bool verify_body(const MachineProgram *program, size_t index,
             return false;
         }
         if (expected == IR_RETURN) {
-            if (!verify_return(program, function, i, op)) {
+            size_t words = component_slots(body, op->type);
+            if (stores != (words > 2 ? words : 0) || !verify_return(program, function, i, op)) {
                 fprintf(stderr, "backend: invalid return in %s at instruction %zu\n",
                         function->symbol, i);
                 return false;
             }
+            stores = 0;
             continue;
         }
         if (!same_location(item.token, op->token)) {
@@ -12395,12 +12615,21 @@ static bool verify_body(const MachineProgram *program, size_t index,
         }
         const Signature *signature = call_signature(body->owner, op);
         size_t words = physical_argument_count(body, signature);
-        if (!verify_call_arguments(program, function, i, op, words) ||
+        if (!verify_call_arguments(program, function, i, op, words, addresses) ||
             !verify_call_result(program, function, i, op, signature->abi)) {
             return false;
         }
+        addresses = 0;
     }
 
+    if (addresses) {
+        fprintf(stderr, "backend: unexpected stack address in %s\n", function->symbol);
+        return false;
+    }
+    if (stores) {
+        fprintf(stderr, "backend: unexpected result store in %s\n", function->symbol);
+        return false;
+    }
     for (; pc < body->count; pc++) {
         const char *kind = site_name(body->instructions[pc].opcode);
         if (kind) {
@@ -12552,6 +12781,11 @@ static bool verify_machine(const Compilation *compilation,
     for (size_t i = 0; i < program->count; i++) {
         if (i >= program->startup_end && i < next) continue;
         MachineOpcode op = program->instructions[i].opcode;
+        if (op == X64_STACK_ADDRESS || program->instructions[i].first.kind == OPERAND_INDIRECT ||
+            program->instructions[i].second.kind == OPERAND_INDIRECT) {
+            fputs("backend: unexpected address transfer outside a function\n", stderr);
+            return false;
+        }
         if (op == X64_CALL_INDIRECT || op == X64_FUNCTION_ADDRESS || op == X64_GOT_LOAD ||
             ((library || i != 2) && op == X64_CALL)) {
             fputs("backend: unexpected call outside a function\n", stderr);
@@ -12713,26 +12947,48 @@ static bool emit_displacement(ByteBuffer *buffer, int32_t value) {
     return emit_u32_le(buffer, (uint32_t)value);
 }
 
-static bool encode_stack_move(ByteBuffer *buffer, uint8_t opcode,
-                              MachineRegister id, MachineOperand slot) {
-    int32_t displacement = (int32_t)slot.offset;
-    if (slot.kind == OPERAND_STACK) displacement = -displacement;
+// A register and a base-relative memory operand, for both mov and lea.
+// The verifier has checked the offset before we convert it to a signed displacement.
+static bool encode_memory(ByteBuffer *buffer, uint8_t opcode,
+                          MachineRegister id, MachineOperand memory) {
+    MachineRegister base;
+    int32_t displacement = (int32_t)memory.offset;
+    switch (memory.kind) {
+    case OPERAND_STACK:
+        base = X64_RBP;
+        displacement = -displacement;
+        break;
+    case OPERAND_INCOMING:
+        base = X64_RBP;
+        break;
+    case OPERAND_OUTGOING:
+        base = X64_RSP;
+        break;
+    case OPERAND_INDIRECT:
+        base = memory.reg;
+        displacement = -displacement;
+        break;
+    default:
+        return false;
+    }
 
-    bool outgoing = slot.kind == OPERAND_OUTGOING;
-    MachineRegister base = outgoing ? X64_RSP : X64_RBP;
-    uint8_t mode = fits_signed_8(displacement) ? 1 : 2;
-    if (outgoing && displacement == 0) mode = 0;
-
+    // The register field and the memory base have independent extension bits.
     uint8_t code = register_code(id);
+    uint8_t base_code = register_code(base);
     uint8_t prefix = REX_W;
     if (code >= 8) prefix |= REX_R_BIT;
-    uint8_t operands = modrm(mode, code & 7, register_code(base));
+    if (base_code >= 8) prefix |= REX_B_BIT;
+
+    // Mode 00 with r/m 101 means RIP-relative, so [rbp] needs a zero byte.
+    uint8_t mode = fits_signed_8(displacement) ? 1 : 2;
+    if (displacement == 0 && (base_code & 7) != 5) mode = 0;
+    uint8_t operands = modrm(mode, code & 7, base_code & 7);
     if (!emit_byte(buffer, prefix) || !emit_byte(buffer, opcode) ||
         !emit_byte(buffer, operands)) return false;
 
     // rsp addressing requires a SIB byte even when there is no index.
     const uint8_t no_index_rsp = 0x24;
-    if (outgoing && !emit_byte(buffer, no_index_rsp)) return false;
+    if ((base_code & 7) == 4 && !emit_byte(buffer, no_index_rsp)) return false;
     if (mode == 0) return true;
     return emit_displacement(buffer, displacement);
 }
@@ -12956,6 +13212,8 @@ static bool encode_instruction(ByteBuffer *buffer, MachineInstruction instructio
             && emit_byte(buffer, modrm(mode, 2, register_code(X64_RBP)))
             && emit_displacement(buffer, displacement);
     }
+    case X64_STACK_ADDRESS:
+        return encode_memory(buffer, 0x8d, first.reg, second);
     case X64_GOT_LOAD:
     case X64_FUNCTION_ADDRESS:
     case X64_LEA: {
@@ -13018,11 +13276,11 @@ static bool encode_instruction(ByteBuffer *buffer, MachineInstruction instructio
                 && emit_byte(buffer, modrm(1, register_code(first.reg), register_code(second.reg)))
                 && emit_byte(buffer, (uint8_t)second.offset);
         }
-        if (valid_slot(first)) {
-            return encode_stack_move(buffer, 0x89, second.reg, first);
+        if (valid_slot(first) || first.kind == OPERAND_INDIRECT) {
+            return encode_memory(buffer, 0x89, second.reg, first);
         }
-        if (valid_slot(second)) {
-            return encode_stack_move(buffer, 0x8b, first.reg, second);
+        if (valid_slot(second) || second.kind == OPERAND_INDIRECT) {
+            return encode_memory(buffer, 0x8b, first.reg, second);
         }
         return encode_mov(buffer, first, second);
     case X64_RET:
@@ -13340,6 +13598,12 @@ static void print_operand(MachineOperand operand) {
         printf("%s PTR [%s + %zu]", operand.width == WIDTH_64 ? "QWORD" : "DWORD",
                operand.reg == X64_RBP ? "rbp" : "rdx", operand.offset);
         break;
+    case OPERAND_INDIRECT: {
+        const char *base = register_name(reg(operand.reg, WIDTH_64));
+        if (operand.offset == 0) printf("QWORD PTR [%s]", base);
+        else printf("QWORD PTR [%s - %zu]", base, operand.offset);
+        break;
+    }
     case OPERAND_STACK:
         printf("QWORD PTR [rbp - %zu]", operand.offset);
         break;
@@ -13381,6 +13645,7 @@ static const char *machine_name(MachineOpcode opcode) {
     case X64_JE: return "je";
     case X64_JNE: return "jne";
     case X64_JMP: return "jmp";
+    case X64_STACK_ADDRESS:
     case X64_FUNCTION_ADDRESS:
     case X64_LEA: return "lea";
     case X64_CDQ: return "cdq";
@@ -13436,6 +13701,12 @@ static void print_instruction(MachineInstruction instruction, MachineView view) 
         } else {
             printf("%s = load GOT[%s]", register_name(instruction.first), instruction.second.label);
         }
+    } else if (opcode == X64_STACK_ADDRESS) {
+        const char *dst = register_name(instruction.first);
+        if (view == MACHINE_ASSEMBLY)
+            printf("lea %s, [rbp - %zu]", dst, instruction.second.offset);
+        else
+            printf("%s = address [rbp - %zu]", dst, instruction.second.offset);
     } else if (opcode == X64_LEA || opcode == X64_FUNCTION_ADDRESS) {
         if (view == MACHINE_ASSEMBLY) {
             printf("lea %s, [rip + %s]", register_name(instruction.first), instruction.second.label);
@@ -16525,27 +16796,19 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
     return ok;
 }
 
-// Temporary until wider transfers and library interfaces are ready.
-static bool check_tuple_output(const TypeTable *types, bool interface) {
+// Temporary until tuple types can be written in library interfaces.
+static bool check_tuple_interface(const TypeTable *types) {
     for (size_t i = 0; i < types->signature_count; i++) {
         const Signature *s = &types->signatures[i];
         const TupleType *result = tuple_for(types, s->result);
-        if (result && interface) {
+        if (result) {
             fputs("ava: library interfaces for tuple results are not available yet\n", stderr);
-            return false;
-        }
-        if (result && result->component_count > REGISTER_RESULTS) {
-            fputs("ava: native results wider than two words are not available yet\n", stderr);
             return false;
         }
         for (size_t j = 0; j < s->count; j++) {
             const TupleType *parameter = tuple_for(types, s->parameters[j]);
-            if (parameter && interface) {
+            if (parameter) {
                 fputs("ava: library interfaces for tuple parameters are not available yet\n", stderr);
-                return false;
-            }
-            if (parameter && parameter->component_count > 2) {
-                fputs("ava: native arguments wider than two words are not available yet\n", stderr);
                 return false;
             }
         }
@@ -16607,8 +16870,7 @@ static int process_program(Compilation *compilation, ParsedAction action,
         bool needs_interface = action == SHOW_INTERFACE || action == SHOW_LINK_NAMES ||
                                (compilation->library_module &&
                                 (action == CHECK_PROGRAM || needs_machine(action)));
-        if ((needs_interface || needs_machine(action)) &&
-            !check_tuple_output(&compilation->types, needs_interface)) return 1;
+        if (needs_interface && !check_tuple_interface(&compilation->types)) return 1;
         if (action == SHOW_LINK_NAMES || action == SHOW_INTERFACE || needs_machine(action)) {
             if (!prepare_ava_symbols(compilation)) return 1;
         }

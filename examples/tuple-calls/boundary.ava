@@ -1,0 +1,15 @@
+fn sequence() -> (i32, i32, i32, i32, i32, i32,
+                  i32, i32, i32, i32, i32, i32,
+                  i32, i32, i32, i32, i32, i32) {
+    (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18)
+}
+
+fn main() -> i32 {
+    let p = sequence()
+    if p.0 != 1 { return 1 }
+    if p.1 != 2 { return 2 }
+    // The displacement for field 16 fits in one signed byte. Field 17 needs four.
+    if p.16 != 17 { return 3 }
+    if p.17 != 18 { return 4 }
+    42
+}

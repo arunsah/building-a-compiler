@@ -1,0 +1,10 @@
+fn score(var p: (i32, i32, i32), q: (i32, i32, i32)) -> i32 {
+    p.0 += 2
+    p.0 + q.0
+}
+
+fn main() -> i32 {
+    let a = (20, 4, 3)
+    // Both arguments read a. Updating the first parameter must leave the second at 20.
+    score(a, a)
+}

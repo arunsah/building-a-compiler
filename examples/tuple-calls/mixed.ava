@@ -1,0 +1,10 @@
+fn run(job: (fn(i32) -> i32, ((), i32))) -> i32 with (limits: (i32, i32, i32)) {
+    job.0(job.1.1) + limits.0 + limits.1 + limits.2
+}
+
+fn main() -> i32 {
+    // The callback and 18 use two words. The three limits travel via one address.
+    with (let limits = (1, 2, 3)) {
+        run((fn(x) { x * 2 }, ((), 18)))
+    }
+}

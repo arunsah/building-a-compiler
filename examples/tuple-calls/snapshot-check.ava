@@ -1,0 +1,13 @@
+fn observe(var sample: (i32, i32, i32), last: i32) -> i32 {
+    sample.1 += 1
+    sample.0 * 1000 + sample.1 * 100 + sample.2 * 10 + last
+}
+
+fn main() -> i32 {
+    var p = (4, 3, 2)
+    let seen = observe(p, { p.0 = 9; p.0 })
+    // Check the whole answer here. The shell sees only the low eight bits.
+    if seen != 4429 { return 1 }
+    if p != (9, 3, 2) { return 2 }
+    42
+}

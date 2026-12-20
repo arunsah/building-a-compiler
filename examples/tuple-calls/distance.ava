@@ -1,0 +1,14 @@
+fn sequence() -> (i32, i32, i32, i32, i32, i32,
+                  i32, i32, i32, i32, i32, i32,
+                  i32, i32, i32, i32, i32, i32) {
+    (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18)
+}
+
+fn sum(p: (i32, i32, i32, i32, i32, i32,
+           i32, i32, i32, i32, i32, i32,
+           i32, i32, i32, i32, i32, i32)) -> i32 {
+    // The last two loads use displacements of -128 and -136 from the same base.
+    p.5 + p.16 + p.17 + 1
+}
+
+fn main() -> i32 { sum(sequence()) }

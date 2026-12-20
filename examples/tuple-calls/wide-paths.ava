@@ -1,0 +1,17 @@
+fn make(n: i32) -> (i32, ((), u16), i64) {
+    if n == 0 { return (3, ((), 4), -4294967297i64) }
+    (n, ((), 7), -4294967298i64)
+}
+
+fn relay(f: fn(i32) -> (i32, ((), u16), i64), n: i32) -> (i32, ((), u16), i64) {
+    f(n)
+}
+
+fn main() -> i32 {
+    // Both the early return and the final expression must write all three words.
+    let a = relay(make, 0)
+    let b = relay(make, 8)
+    if a != (3, ((), 4), -4294967297i64) { return 1 }
+    if b != (8, ((), 7), -4294967298i64) { return 2 }
+    42
+}

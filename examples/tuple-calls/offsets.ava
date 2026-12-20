@@ -1,0 +1,12 @@
+fn sequence() -> (i32, i32, i32, i32, i32, i32,
+                  i32, i32, i32, i32, i32, i32,
+                  i32, i32, i32, i32, i32, i32) {
+    (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18)
+}
+
+fn main() -> i32 {
+    let p = (1, 2, 3, 4, 5, 6, 7, 8)
+    // Eight literals and the eight words of p put the next slot at rbp - 136.
+    let q = sequence()
+    p.7 + q.15 + q.17
+}

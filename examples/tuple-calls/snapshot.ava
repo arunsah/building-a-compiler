@@ -1,0 +1,11 @@
+fn observe(var sample: (i32, i32, i32), last: i32) -> i32 {
+    sample.1 += 1
+    sample.0 * 1000 + sample.1 * 100 + sample.2 * 10 + last
+}
+
+fn main() -> i32 {
+    var p = (4, 3, 2)
+    // Read (4, 3, 2) before the next argument changes the first field to 9.
+    let seen = observe(p, { p.0 = 9; p.0 })
+    seen * 10 + p.1
+}
