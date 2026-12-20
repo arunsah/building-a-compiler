@@ -1,0 +1,6 @@
+import "./math.ava"
+
+fn main() -> i32 {
+    // This call supplies its own operation, so it never needs double.
+    math.apply(fn(x) { x * 3 })
+}

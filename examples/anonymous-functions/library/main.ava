@@ -1,0 +1,8 @@
+import "./math.ava"
+
+fn main() -> i32 {
+    let op = math.make_double()
+    let a = math.apply(op, 21)                  // The library supplies this body.
+    let b = math.apply(fn(x) { x + 10 }, 21)    // The client supplies this one.
+    a + b
+}

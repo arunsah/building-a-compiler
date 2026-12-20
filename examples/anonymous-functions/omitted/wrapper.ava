@@ -1,0 +1,8 @@
+pub fn apply_with(op: fn(i32) -> i32) -> i32 {
+    op(21)
+}
+
+pub fn apply() -> i32 {
+    // The choice now lives inside the library.
+    apply_with(fn(x) { x * 2 })
+}

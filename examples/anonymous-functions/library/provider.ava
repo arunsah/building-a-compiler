@@ -1,0 +1,8 @@
+pub fn make_double() -> fn(i32) -> i32 {
+    // Only the factory needs a public name to return this address.
+    fn(x) { x * 2 }
+}
+
+pub fn apply(operation: fn(i32) -> i32, value: i32) -> i32 {
+    operation(value)
+}

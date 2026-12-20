@@ -1,0 +1,16 @@
+fn make_divider(first: bool) -> fn(i32) -> i32 {
+    if first {
+        fn(x) { 42 / x }
+    } else {
+        fn(x) { 84 / x }
+    }
+}
+
+fn apply(op: fn(i32) -> i32, x: i32) -> i32 {
+    op(x)
+}
+
+fn main() -> i32 {
+    let divide = make_divider(true)
+    apply(divide, 1) // Try 0 with each branch. The factory has already returned.
+}

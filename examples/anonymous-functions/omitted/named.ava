@@ -1,0 +1,6 @@
+pub fn double(x: i32) -> i32 { x * 2 }
+
+// The interface tells the caller which address to supply for an omitted op.
+pub fn apply(op: fn(i32) -> i32 = double) -> i32 {
+    op(21)
+}

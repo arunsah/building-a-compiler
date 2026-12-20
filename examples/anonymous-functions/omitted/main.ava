@@ -1,0 +1,6 @@
+import "./math.ava"
+
+fn main() -> i32 {
+    // Compare the arguments in the IR for the three versions of math.ava.
+    math.apply()
+}

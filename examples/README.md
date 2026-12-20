@@ -814,3 +814,7 @@ Replace [a named function](function-types/apply.ava) with [a function literal](a
 Try [leaving out both annotations](anonymous-functions/inferred.ava) when the caller knows the signature. Then [move an early return](anonymous-functions/order.ava) and compare the two byte additions with [a sum bound to a local](anonymous-functions/independent.ava).
 
 [Select a function using a local constant](anonymous-functions/select.ava), [supply a contextual argument at the call](anonymous-functions/scale.ava) and [compare three ways to schedule the same multiplication](anonymous-functions/README.md#when-does-the-multiplication-run).
+
+[Follow two saved addresses](anonymous-functions/compose.ava), [pass a private callback to C](anonymous-functions/c/main.ava) and [call two private functions across an Ava library boundary](anonymous-functions/library/main.ava). The [build instructions](anonymous-functions/README.md#which-object-supplies-the-address) keep generated interfaces in a temporary directory.
+
+[Relink a client after changing the default](anonymous-functions/README.md#who-chooses-the-default) and [reconstruct an integer from its quotient and remainder](anonymous-functions/decimal.ava).

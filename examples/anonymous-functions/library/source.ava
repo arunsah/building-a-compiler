@@ -1,0 +1,7 @@
+import "./provider.ava"
+
+fn main() -> i32 {
+    // With the source available, the compiler can call the factory now.
+    const op = provider.make_double()
+    op(21)
+}

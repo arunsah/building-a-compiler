@@ -1,6 +1,6 @@
 # Anonymous functions · Lesson 24
 
-Run these commands from the repository root. Each file is a complete program. Start with explicit parameter and result types, then see [which annotations you can leave out](#where-does-x-get-its-type). The listings use `--no-prelude` to keep the function indices easy to compare.
+Run these commands from the repository root. The files in this directory run on their own. The subdirectories pair clients with separately compiled libraries. Start with explicit parameter and result types, then see [which annotations you can leave out](#where-does-x-get-its-type). The listings use `--no-prelude` to keep the function indices easy to compare.
 
 ## Who chooses the operation?
 
@@ -142,3 +142,106 @@ done
 - [mixed.ava](mixed.ava) calls the same function once in each phase. Change `let b` to `const b`. The final addition of 12 and 30 remains until you also require the sum at compile time.
 - [module.ava](module.ava) moves the function value into a module constant. Its runtime IR matches [operation.ava](operation.ava).
 - [divider.ava](divider.ava) returns 42. In a scratch copy, change `divide(1)` to `divide(0)`. Compare `check` and `run`. Then bind `const answer = divide(0)` and return `answer` to see when the diagnostic moves to compilation.
+
+## Where is the address saved?
+
+Compare [operation.ava](operation.ava) with [runtime.ava](runtime.ava). In the first program `main` obtains the address directly. In the second it saves the address returned by `make_double`. The callback can reuse the factory's frame because `main` has its own copy.
+
+```sh
+./ava show asm "$dir/operation.ava" --no-prelude
+./ava show asm "$dir/runtime.ava" --no-prelude
+./ava show asm "$dir/compose.ava" --no-prelude
+./ava run "$dir/compose.ava" --no-prelude
+```
+
+In [compose.ava](compose.ava), find the calls through `[rbp - 8]` and `[rbp - 16]`. The first doubles 16. The second adds ten to 32 and returns 42.
+
+[division.ava](division.ava) returns 42. In a scratch copy, change the divisor from 1 to 0, then change `true` to `false`. The error moves to the other division. The two callers stay the same because `make_divider` returned before the error.
+
+## Which object supplies the address?
+
+Start at the repository root with a freshly built `./ava`. Keep the same shell for the remaining examples. Use a fresh output directory each time. Copy each library client beside its generated `math.ava` so that `import "./math.ava"` finds the right interface. You can build on macOS or Linux. Run the resulting executables on x86-64 Linux.
+
+```sh
+dir=examples/anonymous-functions
+out=$(mktemp -d)
+mkdir "$out/library"
+./ava run "$dir/library/source.ava" --no-prelude
+./ava emit obj "$dir/library/provider.ava" "$out/library/math.o" \
+    --as-library --module acme.math --no-prelude
+cp "$dir/library/main.ava" "$out/library/"
+./ava emit obj "$out/library/main.ava" "$out/library/main.o" --no-prelude
+./ava link "$out/library/main.o" "$out/library/math.o" "$out/library/app"
+chmod +x "$out/library/app"
+```
+
+[The source client](library/source.ava) evaluates the factory during compilation and prints 42. [The separate client](library/main.ava) calls [the library](library/provider.ava) twice through `apply`. The first operation comes from the factory. The second comes from the client. Run `"$out/library/app"` and immediately type `echo "$?"` to see the exit status of 73 (42 + 31).
+
+Use `llvm-readelf -rs "$out/library/main.o" "$out/library/math.o"` (or `readelf -Wrs` on Linux). Both objects define a local `__ava_0_fn`. The client has three call relocations, one for `make_double` and two for `apply`.
+
+## Does C need a public name?
+
+[The first client](c/main.ava) passes an anonymous function to [the same C provider as Lesson 23](../function-types/callbacks/pass/apply.c). [The second](c/byte.ava) receives −2 from [byte.c](c/byte.c). The `abi "c"` prefix tells Ava how the caller passes the argument. Both executables return 42.
+
+On x86-64 Linux use `cc` below. On macOS replace each C compilation's `cc` with `clang --target=x86_64-linux-gnu`.
+
+```sh
+cc -O2 -ffreestanding -fno-asynchronous-unwind-tables -fno-optimize-sibling-calls \
+    -c examples/function-types/callbacks/pass/apply.c -o "$out/apply.o"
+cc -O2 -ffreestanding -fno-asynchronous-unwind-tables -fno-optimize-sibling-calls \
+    -c "$dir/c/byte.c" -o "$out/byte.o"
+./ava emit obj "$dir/c/main.ava" "$out/main.o" --no-prelude
+./ava emit obj "$dir/c/byte.ava" "$out/entry.o" --no-prelude
+./ava link "$out/main.o" "$out/apply.o" "$out/callback"
+./ava link "$out/entry.o" "$out/byte.o" "$out/byte"
+chmod +x "$out/callback" "$out/byte"
+./ava show asm "$dir/c/byte.ava" --no-prelude
+```
+
+Look for `movsx rax, al` before the parameter store. The C entry reconstructs the signed value from the low byte. Run `"$out/callback"` and `"$out/byte"`, checking the exit status after each. The Ava interpreter has no body for either C function.
+
+## Who chooses the default?
+
+Compile [one client](omitted/main.ava) against three interfaces. The source always says `math.apply()`. Compare the arguments in the IR.
+
+```sh
+for name in named changed wrapper
+do
+    dest="$out/$name"
+    mkdir "$dest"
+    ./ava emit obj "$dir/omitted/$name.ava" "$dest/math.o" \
+        --as-library --module acme.math --no-prelude
+    cp "$dir/omitted/main.ava" "$dest/"
+    ./ava show ir "$dest/main.ava" --no-prelude
+    ./ava emit obj "$dest/main.ava" "$dest/main.o" --no-prelude
+    ./ava link "$dest/main.o" "$dest/math.o" "$dest/app"
+    chmod +x "$dest/app"
+done
+./ava link "$out/named/main.o" "$out/changed/math.o" "$out/relinked"
+chmod +x "$out/relinked"
+```
+
+| Executable | Who supplies the operation? | Exit status |
+| --- | --- | ---: |
+| `$out/named/app` | The client passes [double](omitted/named.ava). | 42 |
+| `$out/changed/app` | The recompiled client passes [add_ten](omitted/changed.ava). | 31 |
+| `$out/relinked` | The old client still requests `double`. The changed library retains it. | 42 |
+| `$out/wrapper/app` | The [wrapper](omitted/wrapper.ava) passes its private literal to `apply_with`. | 42 |
+
+The wrapper's `apply` takes zero parameters. It needs a newly compiled client. To bypass a default altogether, [supply a literal explicitly](omitted/explicit.ava). The same object works with both one-parameter versions and returns 63.
+
+```sh
+cp "$dir/omitted/explicit.ava" "$out/named/"
+./ava emit obj "$out/named/explicit.ava" "$out/explicit.o" --no-prelude
+./ava link "$out/explicit.o" "$out/named/math.o" "$out/triple"
+./ava link "$out/explicit.o" "$out/changed/math.o" "$out/triple-relinked"
+chmod +x "$out/triple" "$out/triple-relinked"
+```
+
+## Keeping two answers
+
+[decimal.ava](decimal.ava) applies division and remainder to 43, then reconstructs the original number from 4 and 3. Try changing both inputs to 57. Which two results would you keep together?
+
+```sh
+./ava run "$dir/decimal.ava" --no-prelude
+```

@@ -1,0 +1,6 @@
+unsafe extern "c" fn apply_byte(op: abi "c" fn(i8) -> i32) -> i32
+
+fn main() -> i32 {
+    // byte.c passes -2. The C entry sign-extends the low byte before storing x.
+    unsafe { apply_byte(abi "c" fn(x) { (x as i32) + 44 }) }
+}

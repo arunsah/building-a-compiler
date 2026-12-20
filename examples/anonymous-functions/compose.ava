@@ -1,0 +1,7 @@
+fn main() -> i32 {
+    let twice = fn(x: i32) { x * 2 }
+    let add_ten = fn(x: i32) { x + 10 }
+
+    // The inner call reads the first address. The outer call receives 32.
+    add_ten(twice(16))
+}
