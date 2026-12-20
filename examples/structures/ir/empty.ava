@@ -1,0 +1,20 @@
+struct Marker {}
+
+struct Receipt {
+    marker: Marker,
+    checked: (),
+    code: u16,
+}
+
+fn validate() -> void {}
+
+fn main() -> i32 {
+    // Marker gets a result number. The unit from validate needs none.
+    let r = Receipt {
+        checked = validate(),
+        code = 42,
+        marker = Marker {},
+    }
+    r.checked
+    r.code as i32
+}

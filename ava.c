@@ -167,12 +167,12 @@ static const char *const type_names[] = {
 typedef struct {
     TypeId type;
     uint64_t bits; // Scalar bits or a function index, according to type.
-    size_t first;  // A tuple starts here in its owner's component array.
+    size_t first;  // First cell of this aggregate in the owner's component array.
 } Value;
 
 // A completed calculation owns a copy of just its result's scalar leaves.
 typedef struct {
-    Value value; // A saved tuple starts at component zero.
+    Value value; // A saved aggregate starts at component zero.
     Value *components;
 } SavedValue;
 
@@ -1396,12 +1396,12 @@ typedef struct {
 } ComponentRange;
 
 typedef struct {
-    TypeId *elements; // One checked type per immediate element, in source order.
+    TypeId *elements; // Immediate children in tuple or declaration order.
     size_t count;
-    ComponentRange *ranges; // Relative to the start of this tuple.
+    ComponentRange *ranges; // Relative to the start of this aggregate.
     size_t component_count;
-    size_t first_incomparable; // First field without equality, or count if all support it.
-} TupleType;
+    size_t first_incomparable; // Tuple equality only. Structures require their own rules.
+} AggregateType;
 
 typedef enum {
     KIND_FUNCTION,
@@ -1410,8 +1410,15 @@ typedef enum {
 } TypeKind;
 
 typedef struct {
+    uint64_t size;
+    uint64_t alignment; // Zero until computed. An empty object has alignment one.
+    uint64_t *offsets;   // Owned by the type entry, one per immediate child.
+} ObjectLayout;
+
+typedef struct {
     TypeKind kind;
     uint32_t index; // Position in the description array for this kind.
+    ObjectLayout layout;
 } TypeEntry;
 
 typedef struct {
@@ -1421,9 +1428,11 @@ typedef struct {
     Signature *signatures;
     size_t signature_count;
     size_t signature_capacity;
-    TupleType *tuples;
+    AggregateType *tuples;
     size_t tuple_count;
     size_t tuple_capacity;
+    AggregateType *structure_shapes; // Indexed by declaration, independent of tuple interning.
+    size_t structure_count;
 } TypeTable;
 
 static void free_signature(Signature *s) {
@@ -1459,8 +1468,14 @@ static void free_type_table(TypeTable *table) {
         free(table->tuples[i].elements);
         free(table->tuples[i].ranges);
     }
+    for (size_t i = 0; i < table->structure_count; i++) {
+        free(table->structure_shapes[i].elements);
+        free(table->structure_shapes[i].ranges);
+    }
+    free(table->structure_shapes);
     free(table->signatures);
     free(table->tuples);
+    for (size_t i = 0; i < table->count; i++) free(table->entries[i].layout.offsets);
     free(table->entries);
 }
 
@@ -1478,11 +1493,21 @@ static const Signature *signature_for(const TypeTable *table, TypeId id) {
     return &table->signatures[entry->index];
 }
 
-static const TupleType *tuple_for(const TypeTable *table, TypeId id) {
+static const AggregateType *tuple_for(const TypeTable *table, TypeId id) {
     const TypeEntry *entry = type_entry(table, id);
     if (!entry || entry->kind != KIND_TUPLE || entry->index >= table->tuple_count)
         return NULL;
     return &table->tuples[entry->index];
+}
+
+// Share the ordered children. A named type still has its own TypeId.
+static const AggregateType *aggregate_for(const TypeTable *table, TypeId id) {
+    const TypeEntry *entry = type_entry(table, id);
+    if (!entry) return NULL;
+    if (entry->kind == KIND_TUPLE) return tuple_for(table, id);
+    if (entry->kind != KIND_STRUCTURE || entry->index >= table->structure_count)
+        return NULL;
+    return &table->structure_shapes[entry->index];
 }
 
 typedef enum {
@@ -4637,7 +4662,7 @@ static bool reserve_type(TypeTable *table, TypeKind kind) {
         table->signatures = items;
     }
     if (kind == KIND_TUPLE && table->tuple_count == table->tuple_capacity) {
-        TupleType *items = grow_type_array(table->tuples, &table->tuple_capacity, sizeof *items);
+        AggregateType *items = grow_type_array(table->tuples, &table->tuple_capacity, sizeof *items);
         if (!items) return false;
         table->tuples = items;
     }
@@ -4651,7 +4676,7 @@ static bool reserve_structures(Compilation *c) {
         Structure *decl = &c->program.structures[i];
         if (!reserve_type(table, KIND_STRUCTURE)) return false;
         decl->id = FIRST_DYNAMIC + (TypeId)table->count;
-        table->entries[table->count++] = (TypeEntry){KIND_STRUCTURE, (uint32_t)i};
+        table->entries[table->count++] = (TypeEntry){.kind = KIND_STRUCTURE, .index = (uint32_t)i};
     }
     return true;
 }
@@ -4679,43 +4704,50 @@ static bool intern_signature(Compilation *c, Signature candidate, TypeId *id) {
         return false;
     }
     *id = FIRST_DYNAMIC + (TypeId)table->count;
-    TypeEntry entry = {KIND_FUNCTION, (uint32_t)table->signature_count};
+    TypeEntry entry = {.kind = KIND_FUNCTION, .index = (uint32_t)table->signature_count};
     table->signatures[table->signature_count++] = candidate;
     table->entries[table->count++] = entry;
     return true;
 }
 
-// A tuple containing a structure must wait for the aggregate component plan.
-static bool plan_components(const TypeTable *table, TupleType *tuple) {
-    for (size_t i = 0; i < tuple->count; i++) {
-        const TypeEntry *entry = type_entry(table, tuple->elements[i]);
-        const TupleType *nested = tuple_for(table, tuple->elements[i]);
-        if ((entry && entry->kind == KIND_STRUCTURE) || (nested && !nested->ranges))
-            return true;
+// Interning a tuple can precede resolution of a structure it contains.
+// Finish those plans after checking containment and recording all fields.
+static bool plan_components(TypeTable *table, AggregateType *shape) {
+    // An empty record has no ranges. Every other completed plan has one per child.
+    if (shape->ranges || !shape->count) return true;
+    for (size_t i = 0; i < shape->count; i++) {
+        const TypeEntry *entry = type_entry(table, shape->elements[i]);
+        if (!entry || entry->kind == KIND_FUNCTION) continue;
+        if (entry->kind == KIND_STRUCTURE && !table->structure_shapes) return true;
+        AggregateType *child = entry->kind == KIND_STRUCTURE
+            ? &table->structure_shapes[entry->index] : &table->tuples[entry->index];
+        if (!plan_components(table, child)) return false;
+        // An unresolved structure can be nested several tuples deep.
+        if (child->count && !child->ranges) return true;
     }
-    tuple->ranges = calloc(tuple->count, sizeof *tuple->ranges);
-    if (!tuple->ranges) {
+    shape->ranges = calloc(shape->count, sizeof *shape->ranges);
+    if (!shape->ranges) {
         perror("calloc");
         return false;
     }
     size_t first = 0;
-    for (size_t i = 0; i < tuple->count; i++) {
-        TypeId type = tuple->elements[i];
-        const TupleType *child = tuple_for(table, type);
+    for (size_t i = 0; i < shape->count; i++) {
+        TypeId type = shape->elements[i];
+        const AggregateType *child = aggregate_for(table, type);
         size_t count = type == TYPE_UNIT ? 0 : 1;
         if (child) count = child->component_count;
         if (count > SIZE_MAX - first) {
-            fputs("tuple has too many components\n", stderr);
+            fputs("aggregate has too many components\n", stderr);
             return false;
         }
-        tuple->ranges[i] = (ComponentRange){.first = first, .count = count};
+        shape->ranges[i] = (ComponentRange){.first = first, .count = count};
         first += count;
     }
-    tuple->component_count = first;
+    shape->component_count = first;
     return true;
 }
 
-static bool intern_tuple(TypeTable *table, TupleType candidate, TypeId *id) {
+static bool intern_tuple(TypeTable *table, AggregateType candidate, TypeId *id) {
     if (!candidate.count) {
         free(candidate.elements);
         *id = TYPE_UNIT;
@@ -4731,7 +4763,7 @@ static bool intern_tuple(TypeTable *table, TupleType candidate, TypeId *id) {
             return false;
         }
         // The nested type already knows whether all its fields support equality.
-        const TupleType *nested = tuple_for(table, child);
+        const AggregateType *nested = tuple_for(table, child);
         const TypeEntry *entry = type_entry(table, child);
         if (candidate.first_incomparable == candidate.count &&
             ((entry && entry->kind == KIND_STRUCTURE) || signature_for(table, child) ||
@@ -4740,7 +4772,7 @@ static bool intern_tuple(TypeTable *table, TupleType candidate, TypeId *id) {
     }
     for (size_t i = 0; i < table->count; i++) {
         TypeId existing = FIRST_DYNAMIC + (TypeId)i;
-        const TupleType *tuple = tuple_for(table, existing);
+        const AggregateType *tuple = tuple_for(table, existing);
         if (!tuple || tuple->count != candidate.count) continue;
         size_t j = 0;
         while (j < tuple->count && tuple->elements[j] == candidate.elements[j]) j++;
@@ -4756,7 +4788,7 @@ static bool intern_tuple(TypeTable *table, TupleType candidate, TypeId *id) {
         return false;
     }
     *id = FIRST_DYNAMIC + (TypeId)table->count;
-    TypeEntry entry = {KIND_TUPLE, (uint32_t)table->tuple_count};
+    TypeEntry entry = {.kind = KIND_TUPLE, .index = (uint32_t)table->tuple_count};
     table->tuples[table->tuple_count++] = candidate;
     table->entries[table->count++] = entry;
     return true;
@@ -4786,7 +4818,7 @@ static void write_checked_type(FILE *out, const Compilation *c, TypeId id) {
         fwrite(c->sources.items[name.source_id].bytes + name.start, 1, name.length, out);
         return;
     }
-    const TupleType *tuple = tuple_for(&c->types, id);
+    const AggregateType *tuple = tuple_for(&c->types, id);
     if (tuple) {
         fputc('(', out);
         for (size_t i = 0; i < tuple->count; i++) {
@@ -5389,7 +5421,7 @@ static bool check_anonymous_function(const Function *parent, const ActiveBinding
 static bool check_tuple(const Source *source, Function *function, ActiveBindings *active,
                         Expression *node, TypeId expected) {
     TypeTable *types = &active->compilation->types;
-    const TupleType *shape = tuple_for(types, expected);
+    const AggregateType *shape = tuple_for(types, expected);
     size_t count = node->tuple.count;
     if (shape && shape->count != count) {
         Token at = node->token;
@@ -5417,7 +5449,7 @@ static bool check_tuple(const Source *source, Function *function, ActiveBindings
         return true;
     }
 
-    TupleType tuple = {.count = count};
+    AggregateType tuple = {.count = count};
     tuple.elements = calloc(count, sizeof *tuple.elements);
     if (!tuple.elements) {
         perror("calloc");
@@ -5518,7 +5550,7 @@ static bool set_projection_type(const Source *source, const Compilation *c,
         return true;
     }
 
-    const TupleType *tuple = tuple_for(&c->types, type);
+    const AggregateType *tuple = tuple_for(&c->types, type);
     if (!tuple || node->position >= tuple->count) {
         Token at = node->token;
         fprintf(stderr, "%s:%zu:%zu: error: ", source->path, at.line, at.column);
@@ -5599,9 +5631,9 @@ static bool check_comparison(const Source *source, Function *function,
     if (!equality && !check_integer_operands(source, op,
             operand_value_type(function, node->left),
             operand_value_type(function, node->right))) return false;
-    const TupleType *tuple = tuple_for(types, type);
+    const AggregateType *tuple = tuple_for(types, type);
     if (tuple && tuple->first_incomparable < tuple->count) {
-        const TupleType *nested = tuple;
+        const AggregateType *nested = tuple;
         TypeId leaf;
         do {
             leaf = nested->elements[nested->first_incomparable];
@@ -5939,7 +5971,7 @@ static bool bind_pattern(const Source *source, Function *function, ActiveBinding
     // An initialiser which always exits may supply no type at all.
     const Compilation *c = pending->compilation;
     if (node->kind == EXPR_UNIT && type == TYPE_UNIT) return true;
-    const TupleType *tuple = tuple_for(&c->types, type);
+    const AggregateType *tuple = tuple_for(&c->types, type);
     if (type != TYPE_UNKNOWN && (!tuple || tuple->count != node->tuple.count)) {
         size_t count = node->tuple.count;
         fprintf(stderr, "%s:%zu:%zu: error: pattern expects %zu element%s, found '",
@@ -5950,10 +5982,7 @@ static bool bind_pattern(const Source *source, Function *function, ActiveBinding
     }
     for (size_t i = 0; i < node->tuple.count; i++) {
         TypeId field = tuple ? tuple->elements[i] : TYPE_UNKNOWN;
-        // A structure can postpone the component plan for a whole pattern.
-        size_t child_first = first;
-        if (tuple && first != SIZE_MAX)
-            child_first = tuple->ranges ? first + tuple->ranges[i].first : SIZE_MAX;
+        size_t child_first = tuple ? first + tuple->ranges[i].first : first;
         if (!bind_pattern(source, function, pending, scope_start, statement,
                           node->tuple.elements[i], field, child_first)) return false;
     }
@@ -6032,7 +6061,7 @@ static bool observe_type(ActiveBindings *active, size_t index, Token at, TypeId 
     ResultPosition *p = &r->positions[index];
     const Compilation *c = active->compilation;
     if (p->count) {
-        const TupleType *shape = tuple_for(&c->types, type);
+        const AggregateType *shape = tuple_for(&c->types, type);
         if (!shape || shape->count != p->count) {
             name_location(&c->sources, at, "error: incompatible tuple shape\n");
             note_position(active, index, p->first);
@@ -6204,7 +6233,7 @@ static bool finish_position(const Source *source, ActiveBindings *active, size_t
     ResultInference *r = &active->results;
     ResultPosition *p = &r->positions[index];
     if (p->count) {
-        TupleType tuple = {.count = p->count};
+        AggregateType tuple = {.count = p->count};
         tuple.elements = calloc(tuple.count, sizeof *tuple.elements);
         if (!tuple.elements) {
             perror("calloc");
@@ -6553,7 +6582,7 @@ static bool resolve_type(Compilation *c, size_t module_id, TypeSyntaxIndex index
     const TypeSyntax *node = ungroup_type(types, index);
     const Source *source = &c->sources.items[node->first.source_id];
     if (node->kind == TYPE_SYNTAX_TUPLE) {
-        TupleType tuple = {.count = node->tuple.count};
+        AggregateType tuple = {.count = node->tuple.count};
         tuple.elements = calloc(tuple.count, sizeof *tuple.elements);
         if (!tuple.elements) {
             perror("calloc");
@@ -6642,7 +6671,7 @@ static void write_cycle(const Compilation *c, const Embedding *path,
 }
 
 static bool check_containment(Compilation *c, TypeId id, const Embedding *path) {
-    const TupleType *tuple = tuple_for(&c->types, id);
+    const AggregateType *tuple = tuple_for(&c->types, id);
     if (tuple) {
         for (size_t i = 0; i < tuple->count; i++) {
             if (!check_containment(c, tuple->elements[i], path)) return false;
@@ -6683,7 +6712,7 @@ static bool public_field_type(const Compilation *c, TypeId id, Token at) {
         name_location(&c->sources, decl->name, "note: private type declared here\n");
         return false;
     }
-    const TupleType *tuple = tuple_for(&c->types, id);
+    const AggregateType *tuple = tuple_for(&c->types, id);
     if (tuple) {
         for (size_t i = 0; i < tuple->count; i++)
             if (!public_field_type(c, tuple->elements[i], at)) return false;
@@ -6693,6 +6722,41 @@ static bool public_field_type(const Compilation *c, TypeId id, Token at) {
         for (size_t i = 0; i < sig->count; i++)
             if (!public_field_type(c, sig->parameters[i], at)) return false;
         return public_field_type(c, sig->result, at);
+    }
+    return true;
+}
+
+// All fields have checked types and no by-value cycle remains. Copy only
+// the immediate type IDs. Names and defaults stay with the declaration.
+static bool record_structure_shapes(Compilation *c) {
+    TypeTable *table = &c->types;
+    size_t count = c->program.structure_count;
+    if (!count) return true;
+    table->structure_shapes = calloc(count, sizeof *table->structure_shapes);
+    if (!table->structure_shapes) {
+        perror("calloc");
+        return false;
+    }
+    table->structure_count = count;
+    for (size_t i = 0; i < count; i++) {
+        const Structure *decl = &c->program.structures[i];
+        AggregateType *shape = &table->structure_shapes[i];
+        shape->count = decl->field_count;
+        if (!shape->count) continue;
+        shape->elements = calloc(shape->count, sizeof *shape->elements);
+        if (!shape->elements) {
+            perror("calloc");
+            return false;
+        }
+        for (size_t j = 0; j < shape->count; j++)
+            shape->elements[j] = decl->fields[j].type_kind;
+    }
+    for (size_t i = 0; i < count; i++) {
+        if (!plan_components(table, &table->structure_shapes[i])) return false;
+    }
+    // A callback's signature can mention tuples outside the field graph.
+    for (size_t i = 0; i < table->tuple_count; i++) {
+        if (!plan_components(table, &table->tuples[i])) return false;
     }
     return true;
 }
@@ -6719,8 +6783,108 @@ static bool resolve_structures(Compilation *c) {
     for (size_t i = 0; i < program->structure_count; i++) {
         if (!check_containment(c, program->structures[i].id, NULL)) return false;
     }
+    return record_structure_shapes(c);
+}
+
+// Target object layout =======================================================
+//
+// Offsets are in bytes from the enclosing object. ComponentRange still
+// counts interpreter cells or machine words. Neither can replace the other.
+
+static bool align_size(uint64_t size, uint64_t alignment, uint64_t limit,
+                       uint64_t *result) {
+    uint64_t remainder = size % alignment;
+    uint64_t padding = remainder ? alignment - remainder : 0;
+    if (size > limit || padding > limit - size) return false;
+    *result = size + padding;
     return true;
 }
+
+static bool layout_overflow(const Compilation *c, TypeId id, Token at) {
+    if (at.length) name_location(&c->sources, at, "error: ");
+    else fputs("error: ", stderr);
+    fputs("object too large for target: ", stderr);
+    write_checked_type(stderr, c, id);
+    fputc('\n', stderr);
+    return false;
+}
+
+// Call after checking containment. This walk interns no types, so entries
+// stay put across recursive calls. The caller borrows the offset array.
+static bool layout_of(Compilation *c, TypeId id, ObjectLayout *out) {
+    if (id == TYPE_UNIT) {
+        *out = (ObjectLayout){.alignment = 1};
+        return true;
+    }
+    bool word = id == TYPE_USIZE || signature_for(&c->types, id);
+    if (word || id == TYPE_BOOL || is_integer(id)) {
+        uint64_t bytes;
+        if (id == TYPE_BOOL) bytes = 1;
+        else if (word) bytes = c->target->pointer_width / 8;
+        else bytes = value_width(id) / 8;
+        *out = (ObjectLayout){.size = bytes, .alignment = bytes};
+        return true;
+    }
+
+    const Structure *decl = structure_for(c, id);
+    const AggregateType *shape = aggregate_for(&c->types, id);
+    if (!shape) return false;
+    ObjectLayout *cached = &c->types.entries[id - FIRST_DYNAMIC].layout;
+    if (cached->alignment) {
+        *out = *cached;
+        return true;
+    }
+
+    size_t count = shape->count;
+    ObjectLayout layout = {.alignment = 1};
+    if (count) {
+        layout.offsets = calloc(count, sizeof *layout.offsets);
+        if (!layout.offsets) {
+            perror("calloc");
+            return false;
+        }
+    }
+
+    uint64_t limit = UINT64_MAX >> (64 - c->target->pointer_width);
+    for (size_t i = 0; i < count; i++) {
+        TypeId type = shape->elements[i];
+        ObjectLayout child;
+        if (!layout_of(c, type, &child)) {
+            free(layout.offsets);
+            return false;
+        }
+
+        uint64_t offset;
+        if (!align_size(layout.size, child.alignment, limit, &offset) ||
+            child.size > limit - offset) {
+            free(layout.offsets);
+            return layout_overflow(c, id, decl ? decl->fields[i].name : (Token){0});
+        }
+        layout.offsets[i] = offset;
+        layout.size = offset + child.size;
+        if (child.alignment > layout.alignment) layout.alignment = child.alignment;
+    }
+
+    // A second object placed immediately after this one must also be aligned.
+    if (!align_size(layout.size, layout.alignment, limit, &layout.size)) {
+        free(layout.offsets);
+        return layout_overflow(c, id, decl ? decl->name : (Token){0});
+    }
+    *cached = layout;
+    *out = layout;
+    return true;
+}
+
+static bool plan_layouts(Compilation *c) {
+    for (size_t i = 0; i < c->types.count; i++) {
+        if (c->types.entries[i].kind == KIND_FUNCTION) continue;
+        ObjectLayout layout;
+        if (!layout_of(c, FIRST_DYNAMIC + (TypeId)i, &layout)) return false;
+    }
+    return true;
+}
+
+// Checked function signatures ================================================
 
 static bool record_signature(Compilation *c, Function *fn) {
     Signature s = {.abi = fn->abi, .is_unsafe = fn->is_unsafe, .result = fn->result_kind};
@@ -7653,6 +7817,39 @@ static void print_parameters(const Compilation *c, const Function *function,
     putchar(')');
 }
 
+// Print each aggregate once. Following a nested path adds relative offsets.
+static void print_layouts(const Compilation *c) {
+    printf("target %s (bytes)\n", c->target->name);
+    for (size_t i = 0; i < c->types.count; i++) {
+        const TypeEntry *entry = &c->types.entries[i];
+        if (entry->kind == KIND_FUNCTION) continue;
+        TypeId id = FIRST_DYNAMIC + (TypeId)i;
+        const Structure *decl = structure_for(c, id);
+        const AggregateType *shape = aggregate_for(&c->types, id);
+        const ObjectLayout *layout = &entry->layout;
+        if (decl) {
+            if (c->modules.count > 1) printf("module %zu ", decl->module_id);
+            fputs("struct ", stdout);
+        } else {
+            fputs("tuple ", stdout);
+        }
+        write_checked_type(stdout, c, id);
+        printf("  size %" PRIu64 "  align %" PRIu64 "\n", layout->size, layout->alignment);
+        for (size_t j = 0; j < shape->count; j++) {
+            printf("  +%" PRIu64 "  ", layout->offsets[j]);
+            if (decl) {
+                Token name = decl->fields[j].name;
+                print_spelling(&c->sources.items[name.source_id], name);
+            } else {
+                printf("%zu", j);
+            }
+            fputs(": ", stdout);
+            write_checked_type(stdout, c, shape->elements[j]);
+            putchar('\n');
+        }
+    }
+}
+
 static void print_signatures(const Compilation *compilation) {
     const Program *program = &compilation->program;
     // An empty automatic core alone should not label a single file "module 0".
@@ -7744,37 +7941,48 @@ static void print_ir_name(const Sources *sources, size_t index, Token name) {
     print_spelling(&sources->items[name.source_id], name);
 }
 
-// A projected tuple borrows the components of the whole saved value.
+// A projected aggregate borrows the components of the whole saved value.
 static Value saved_part(const TypeTable *types, const Value *components,
                         TypeId type, size_t first) {
     if (type == TYPE_UNIT) return (Value){.type = TYPE_UNIT};
-    if (tuple_for(types, type)) return (Value){.type = type, .first = first};
+    if (aggregate_for(types, type)) return (Value){.type = type, .first = first};
     return components[first];
 }
 
 static Value saved_element(const TypeTable *types, const Value *components,
-                           Value base, const TupleType *tuple, size_t index) {
-    return saved_part(types, components, tuple->elements[index],
-                      base.first + tuple->ranges[index].first);
+                           Value base, const AggregateType *shape, size_t index) {
+    return saved_part(types, components, shape->elements[index],
+                      base.first + shape->ranges[index].first);
 }
 
 static Value saved_binding(const TypeTable *types, const SavedValue *saved,
                            const Binding *binding) {
-    if (!tuple_for(types, saved->value.type)) return saved->value;
+    if (!aggregate_for(types, saved->value.type)) return saved->value;
     return saved_part(types, saved->components, binding->type, binding->first);
 }
 
 static void print_checked_value(const Compilation *c, Value value, const Value *components) {
-    const TupleType *tuple = tuple_for(&c->types, value.type);
-    if (tuple) {
-        putchar('(');
-        for (size_t i = 0; i < tuple->count; i++) {
+    const AggregateType *shape = aggregate_for(&c->types, value.type);
+    if (shape) {
+        const Structure *decl = structure_for(c, value.type);
+        if (decl) {
+            write_checked_type(stdout, c, value.type);
+            fputs(shape->count ? " { " : " {", stdout);
+        } else {
+            putchar('(');
+        }
+        for (size_t i = 0; i < shape->count; i++) {
             if (i) fputs(", ", stdout);
-            Value item = saved_element(&c->types, components, value, tuple, i);
+            if (decl) {
+                Token name = decl->fields[i].name;
+                print_spelling(&c->sources.items[name.source_id], name);
+                fputs(" = ", stdout);
+            }
+            Value item = saved_element(&c->types, components, value, shape, i);
             print_checked_value(c, item, components);
         }
-        if (tuple->count == 1) putchar(',');
-        putchar(')');
+        if (decl) fputs(shape->count ? " }" : "}", stdout);
+        else fputs(shape->count == 1 ? ",)" : ")", stdout);
     } else if (signature_for(&c->types, value.type)) {
         putchar('@');
         print_ir_name(&c->sources, value.bits, c->program.functions[value.bits].name);
@@ -8107,7 +8315,7 @@ typedef enum {
     IR_LINUX_SYSCALL,
     IR_DEFAULT,
     IR_MODULE_CONST,
-    IR_TUPLE,
+    IR_AGGREGATE,
     IR_PROJECT,
     IR_CONST,
     IR_LOAD,
@@ -8159,7 +8367,7 @@ typedef struct {
     IrOpcode opcode;
     TypeId callee_type; // IR_CALL_INDIRECT expects this signature in operand.
     size_t function_index; // Named target for a reference, direct call or default.
-    IrArgument *arguments; // Owned by a call, system call or tuple constructor.
+    IrArgument *arguments; // Owned by a call, system call or aggregate constructor.
     size_t argument_count;
     size_t position; // IR_PROJECT selects this element of operand.
     size_t parameter_index;
@@ -8227,7 +8435,11 @@ static const Signature *ir_signature(const IrProgram *ir, TypeId id) {
     return signature_for(ir->types, id);
 }
 
-static const TupleType *ir_tuple(const IrProgram *ir, TypeId id) {
+static const AggregateType *ir_aggregate(const IrProgram *ir, TypeId id) {
+    return ir ? aggregate_for(ir->types, id) : NULL;
+}
+
+static const AggregateType *ir_tuple(const IrProgram *ir, TypeId id) {
     return ir ? tuple_for(ir->types, id) : NULL;
 }
 
@@ -8347,7 +8559,7 @@ static void free_ir_function(IrFunction *function) {
     for (size_t i = 0; i < function->count; i++) {
         IrInstruction *instruction = &function->instructions[i];
         if (instruction->opcode == IR_CALL || instruction->opcode == IR_CALL_INDIRECT ||
-            instruction->opcode == IR_LINUX_SYSCALL || instruction->opcode == IR_TUPLE)
+            instruction->opcode == IR_LINUX_SYSCALL || instruction->opcode == IR_AGGREGATE)
             free(instruction->arguments);
     }
     if (function->defaults) {
@@ -8380,7 +8592,7 @@ static bool is_comparison(IrOpcode opcode) {
     return opcode >= IR_EQ && opcode <= IR_GE;
 }
 
-// A store or jump may carry a tuple without defining a new value.
+// A store or jump may carry an aggregate without defining a new value.
 // A typed block parameter does define one, even for a tuple of units.
 static TypeId ir_result_type(const IrInstruction *op) {
     if (op->opcode == IR_STORE || op->opcode == IR_BRANCH ||
@@ -8394,18 +8606,43 @@ static void print_constant_name(const Sources *sources, size_t index, Token name
     print_spelling(&sources->items[name.source_id], name);
 }
 
+static void print_ir_argument(IrArgument argument) {
+    switch (argument.kind) {
+    case IR_ARGUMENT_VALUE:   printf("%%%zu", argument.index); break;
+    case IR_ARGUMENT_UNIT:    fputs("()", stdout); break;
+    case IR_ARGUMENT_MISSING: fputs("<missing>", stdout); break;
+    }
+}
+
 static void print_ir_arguments(const IrInstruction *instruction) {
     putchar('(');
     for (size_t j = 0; j < instruction->argument_count; j++) {
         if (j != 0) fputs(", ", stdout);
-        IrArgument argument = instruction->arguments[j];
-        switch (argument.kind) {
-        case IR_ARGUMENT_VALUE:   printf("%%%zu", argument.index); break;
-        case IR_ARGUMENT_UNIT:    fputs("()", stdout); break;
-        case IR_ARGUMENT_MISSING: fputs("<missing>", stdout); break;
-        }
+        print_ir_argument(instruction->arguments[j]);
     }
     puts(")");
+}
+
+// Only the listing needs the source names. The verifier uses the type ID
+// and the constructor's operands in declaration order.
+static void print_ir_aggregate(const Compilation *c, const IrInstruction *op) {
+    const Structure *decl = structure_for(c, op->type);
+    printf("    %%%zu = %s ", op->result, decl ? "struct" : "tuple");
+    write_checked_type(stdout, c, op->type);
+    if (!decl) {
+        putchar(' ');
+        print_ir_arguments(op);
+        return;
+    }
+    fputs(" {", stdout);
+    for (size_t i = 0; i < op->argument_count; i++) {
+        Token name = decl->fields[i].name;
+        fputs(i ? ", " : " ", stdout);
+        print_spelling(&c->sources.items[name.source_id], name);
+        fputs(" = ", stdout);
+        print_ir_argument(op->arguments[i]);
+    }
+    puts(op->argument_count ? " }" : "}");
 }
 
 static void print_ir(const Compilation *c, size_t index, const IrFunction *program) {
@@ -8505,11 +8742,8 @@ static void print_ir(const Compilation *c, size_t index, const IrFunction *progr
             putchar('\n');
             break;
         }
-        case IR_TUPLE:
-            printf("    %%%zu = tuple ", instruction.result);
-            write_checked_type(stdout, c, instruction.type);
-            putchar(' ');
-            print_ir_arguments(&instruction);
+        case IR_AGGREGATE:
+            print_ir_aggregate(c, &instruction);
             break;
         case IR_PROJECT:
             fputs("    ", stdout);
@@ -8742,12 +8976,12 @@ static bool build_flow(const IrFunction *program, ControlFlow *flow) {
                 fprintf(stderr, "IR error at instruction %zu: invalid function operation\n", pc);
                 return false;
             }
-        } else if (ir_tuple(program->owner, instruction.type)) {
-            if (op != IR_TUPLE && op != IR_PROJECT && op != IR_LOAD && op != IR_STORE &&
+        } else if (ir_aggregate(program->owner, instruction.type)) {
+            if (op != IR_AGGREGATE && op != IR_PROJECT && op != IR_LOAD && op != IR_STORE &&
                 op != IR_PARAM && op != IR_CALL && op != IR_CALL_INDIRECT && op != IR_DEFAULT &&
                 op != IR_BLOCK && op != IR_JUMP && op != IR_RETURN &&
                 op != IR_MODULE_CONST && op != IR_UNAVAILABLE) {
-                fprintf(stderr, "IR error at instruction %zu: invalid tuple operation\n", pc);
+                fprintf(stderr, "IR error at instruction %zu: invalid aggregate operation\n", pc);
                 return false;
             }
         } else if (instruction.type < TYPE_BOOL || instruction.type > TYPE_USIZE) {
@@ -8925,20 +9159,20 @@ static bool verify_function_ref(const IrFunction *caller, size_t pc) {
 // The caller has checked the length. Unit still occupies one position.
 static bool verify_operands(const IrInstruction *op, const TypeId *types,
                             const ControlFlow *flow, size_t pc) {
-    bool tuple = op->opcode == IR_TUPLE;
-    const char *item = tuple ? "tuple element" : "argument";
+    bool constructor = op->opcode == IR_AGGREGATE;
+    const char *item = constructor ? "field" : "argument";
     for (size_t i = 0; i < op->argument_count; i++) {
         TypeId expected = types[i];
         IrArgument argument = op->arguments[i];
         if (argument.kind == IR_ARGUMENT_MISSING) {
             fprintf(stderr, "IR error at instruction %zu: missing %s %zu\n",
-                    pc, item, tuple ? i : i + 1);
+                    pc, item, constructor ? i : i + 1);
             return false;
         }
         if (expected == TYPE_UNIT && argument.kind == IR_ARGUMENT_UNIT) continue;
         if (expected == TYPE_UNIT || argument.kind != IR_ARGUMENT_VALUE) {
             fprintf(stderr, "IR error at instruction %zu: wrong kind for %s %zu\n",
-                    pc, item, tuple ? i : i + 1);
+                    pc, item, constructor ? i : i + 1);
             return false;
         }
         if (!verify_operand(flow, pc, argument.index, expected)) return false;
@@ -8956,28 +9190,30 @@ static bool verify_arguments(const IrInstruction *op, const Signature *sig,
     return verify_operands(op, sig->parameters, flow, pc);
 }
 
-static bool verify_tuple_operation(const IrFunction *program, const ControlFlow *flow,
-                                   size_t pc) {
+static bool verify_aggregate_operation(const IrFunction *program, const ControlFlow *flow,
+                                       size_t pc) {
     const IrInstruction *op = &program->instructions[pc];
-    if (op->opcode == IR_TUPLE) {
-        const TupleType *tuple = ir_tuple(program->owner, op->type);
-        if (!tuple || op->argument_count != tuple->count || !op->arguments) {
-            fprintf(stderr, "IR error at instruction %zu: constructor does not match tuple type\n", pc);
+    if (op->opcode == IR_AGGREGATE) {
+        const AggregateType *shape = ir_aggregate(program->owner, op->type);
+        if (!shape || op->argument_count != shape->count ||
+            (shape->count && !op->arguments)) {
+            fprintf(stderr, "IR error at instruction %zu: constructor does not match aggregate type\n",
+                    pc);
             return false;
         }
-        return verify_operands(op, tuple->elements, flow, pc);
+        return verify_operands(op, shape->elements, flow, pc);
     }
 
-    // A projection names its result type. The base gives us the tuple type.
+    // For a projection, recover the parent type from the defining instruction.
     if (!value_available(flow, pc, op->operand)) return false;
     TypeId base = flow->definitions[op->operand].type;
-    const TupleType *tuple = ir_tuple(program->owner, base);
-    if (!tuple || op->position >= tuple->count) {
-        fprintf(stderr, "IR error at instruction %zu: invalid tuple selection .%zu\n",
+    const AggregateType *shape = ir_aggregate(program->owner, base);
+    if (!shape || op->position >= shape->count) {
+        fprintf(stderr, "IR error at instruction %zu: invalid aggregate selection .%zu\n",
                 pc, op->position);
         return false;
     }
-    if (op->type != tuple->elements[op->position]) {
+    if (op->type != shape->elements[op->position]) {
         fprintf(stderr, "IR error at instruction %zu: wrong result type for .%zu\n",
                 pc, op->position);
         return false;
@@ -9073,8 +9309,8 @@ static bool verify_instructions(const IrFunction *program, const ControlFlow *fl
             memcpy(initialised, block->initialised, program->local_count * sizeof *initialised);
         }
         if (op == IR_BLOCK || op == IR_PARAM) continue;
-        if (op == IR_TUPLE || op == IR_PROJECT) {
-            if (!verify_tuple_operation(program, flow, pc)) return false;
+        if (op == IR_AGGREGATE || op == IR_PROJECT) {
+            if (!verify_aggregate_operation(program, flow, pc)) return false;
             continue;
         }
         if (op == IR_MODULE_CONST) {
@@ -9363,7 +9599,7 @@ typedef struct {
     const IrFunction *function;
     Value *values;
     Value *locals;
-    Value *components; // Scalar leaves of this invocation's tuple results and locals.
+    Value *components; // Scalar leaves of this frame's aggregate results and locals.
     size_t pc;
     size_t return_destination;
     Token call_site;
@@ -9390,32 +9626,33 @@ static void pop_frame(Interpreter *vm) {
     vm->count--;
 }
 
-static bool place_tuple(Value *slot, TypeId type, const TupleType *tuple, size_t *used) {
-    if (tuple->component_count > SIZE_MAX / sizeof(Value) - *used) {
+static bool place_aggregate(Value *slot, TypeId type, const AggregateType *shape, size_t *used) {
+    if (shape->component_count > SIZE_MAX / sizeof(Value) - *used) {
         fputs("interpreter frame has too many components\n", stderr);
         return false;
     }
     *slot = (Value){.type = type, .first = *used};
-    *used += tuple->component_count;
+    *used += shape->component_count;
     return true;
 }
 
 // Each definition has a fixed destination, even if a loop visits it repeatedly.
 static bool prepare_components(Frame *frame) {
     const IrFunction *fn = frame->function;
-    if (!fn->owner->types || !fn->owner->types->tuple_count) return true;
+    const TypeTable *types = fn->owner->types;
+    if (!types || (!types->tuple_count && !types->structure_count)) return true;
     size_t used = 0;
     for (size_t pc = 0; pc < fn->count; pc++) {
         const IrInstruction *op = &fn->instructions[pc];
         TypeId type = ir_result_type(op);
-        const TupleType *tuple = ir_tuple(fn->owner, type);
-        if (tuple && !place_tuple(&frame->values[op->result], type, tuple, &used))
+        const AggregateType *shape = ir_aggregate(fn->owner, type);
+        if (shape && !place_aggregate(&frame->values[op->result], type, shape, &used))
             return false;
     }
     for (size_t i = 0; i < fn->local_count; i++) {
         TypeId type = fn->local_types[i];
-        const TupleType *tuple = ir_tuple(fn->owner, type);
-        if (tuple && !place_tuple(&frame->locals[i], type, tuple, &used)) return false;
+        const AggregateType *shape = ir_aggregate(fn->owner, type);
+        if (shape && !place_aggregate(&frame->locals[i], type, shape, &used)) return false;
     }
     if (used == 0) return true;
     frame->components = calloc(used, sizeof *frame->components);
@@ -9426,17 +9663,17 @@ static bool prepare_components(Frame *frame) {
     return true;
 }
 
-// Each tuple keeps its own range. Only its components change.
+// Each aggregate keeps its own range. Only its components change.
 // A move within one frame may have overlapping source and destination ranges.
 static void copy_value(Frame *to_frame, Value *to,
                        const Frame *from_frame, const Value *from) {
-    const TupleType *tuple = ir_tuple(from_frame->function->owner, from->type);
-    if (!tuple) {
+    const AggregateType *shape = ir_aggregate(from_frame->function->owner, from->type);
+    if (!shape) {
         *to = *from;
-    } else if (tuple->component_count) {
+    } else if (shape->component_count) {
         memmove(to_frame->components + to->first,
                 from_frame->components + from->first,
-                tuple->component_count * sizeof(Value));
+                shape->component_count * sizeof(Value));
     }
 }
 
@@ -9542,10 +9779,10 @@ static IrCalculation *requested_calculation(const IrProgram *owner,
 
 // The frame already checked the component count and byte size at allocation.
 static bool save_result(const Frame *frame, Value value, SavedValue *saved) {
-    const TupleType *tuple = ir_tuple(frame->function->owner, value.type);
+    const AggregateType *shape = ir_aggregate(frame->function->owner, value.type);
     Value *components = NULL;
-    if (tuple && tuple->component_count) {
-        size_t bytes = tuple->component_count * sizeof *components;
+    if (shape && shape->component_count) {
+        size_t bytes = shape->component_count * sizeof *components;
         components = malloc(bytes);
         if (!components) {
             perror("malloc");
@@ -9562,12 +9799,12 @@ static bool save_result(const Frame *frame, Value value, SavedValue *saved) {
 static void restore_result(Frame *frame, size_t destination, const SavedValue *saved) {
     if (destination == IR_NO_VALUE) return;
     Value *to = &frame->values[destination];
-    const TupleType *tuple = ir_tuple(frame->function->owner, saved->value.type);
-    if (!tuple) {
+    const AggregateType *shape = ir_aggregate(frame->function->owner, saved->value.type);
+    if (!shape) {
         *to = saved->value;
-    } else if (tuple->component_count) {
+    } else if (shape->component_count) {
         memcpy(frame->components + to->first, saved->components,
-               tuple->component_count * sizeof *saved->components);
+               shape->component_count * sizeof *saved->components);
     }
 }
 
@@ -9651,7 +9888,7 @@ static void print_call_trace(const Sources *sources, const Interpreter *vm) {
 
 // Only ask for the address of a nonempty range. A scalar is its own leaf.
 static Value *component_data(Frame *frame, Value *value) {
-    if (ir_tuple(frame->function->owner, value->type))
+    if (ir_aggregate(frame->function->owner, value->type))
         return frame->components + value->first;
     return value;
 }
@@ -9660,11 +9897,11 @@ static void copy_in_frame(Frame *frame, Value *to, const Value *from) {
     copy_value(frame, to, frame, from);
 }
 
-static void construct_tuple(Frame *frame, const IrInstruction *op) {
-    const TupleType *tuple = ir_tuple(frame->function->owner, op->type);
+static void construct_aggregate(Frame *frame, const IrInstruction *op) {
+    const AggregateType *shape = ir_aggregate(frame->function->owner, op->type);
     Value *result = &frame->values[op->result];
-    for (size_t i = 0; i < tuple->count; i++) {
-        ComponentRange range = tuple->ranges[i];
+    for (size_t i = 0; i < shape->count; i++) {
+        ComponentRange range = shape->ranges[i];
         if (!range.count) continue;
         Value *input = &frame->values[op->arguments[i].index];
         Value *to = frame->components + result->first + range.first;
@@ -9674,9 +9911,9 @@ static void construct_tuple(Frame *frame, const IrInstruction *op) {
 
 static void project_element(Frame *frame, const IrInstruction *op) {
     Value *base = &frame->values[op->operand];
-    const TupleType *tuple = ir_tuple(frame->function->owner, base->type);
-    ComponentRange range = tuple->ranges[op->position];
-    // A unit has no result number. A tuple of units already has its type.
+    const AggregateType *shape = ir_aggregate(frame->function->owner, base->type);
+    ComponentRange range = shape->ranges[op->position];
+    // A unit has no result number. An empty aggregate already has its type.
     if (!range.count) return;
     Value *from = frame->components + base->first + range.first;
     Value *result = &frame->values[op->result];
@@ -9725,8 +9962,8 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
                 copy_in_frame(frame, &values[parameter], &values[instruction.operand]);
             }
             continue;
-        case IR_TUPLE:
-            construct_tuple(frame, &instruction);
+        case IR_AGGREGATE:
+            construct_aggregate(frame, &instruction);
             continue;
         case IR_PROJECT:
             project_element(frame, &instruction);
@@ -10131,17 +10368,19 @@ static bool emit_saved(IrFunction *body, Token at, Value value, const Value *com
     }
 
     IrInstruction op = {.type = value.type, .token = at};
-    const TupleType *tuple = ir_tuple(body->owner, value.type);
-    if (tuple) {
-        op.opcode = IR_TUPLE;
-        op.argument_count = tuple->count;
-        op.arguments = calloc(tuple->count, sizeof *op.arguments);
-        if (!op.arguments) {
-            perror("calloc");
-            return false;
+    const AggregateType *shape = ir_aggregate(body->owner, value.type);
+    if (shape) {
+        op.opcode = IR_AGGREGATE;
+        op.argument_count = shape->count;
+        if (shape->count) {
+            op.arguments = calloc(shape->count, sizeof *op.arguments);
+            if (!op.arguments) {
+                perror("calloc");
+                return false;
+            }
         }
-        for (size_t i = 0; i < tuple->count; i++) {
-            Value item = saved_element(body->owner->types, components, value, tuple, i);
+        for (size_t i = 0; i < shape->count; i++) {
+            Value item = saved_element(body->owner->types, components, value, shape, i);
             size_t child;
             if (!emit_saved(body, at, item, components, &child)) {
                 free(op.arguments);
@@ -10165,7 +10404,7 @@ static bool emit_saved(IrFunction *body, Token at, Value value, const Value *com
 }
 
 // Expand while lowering. Branches and later values then get their final
-// numbers from the same code that handles a source tuple.
+// numbers from the same code that handles a source aggregate.
 static bool lower_request(Lowering *lowering, IrInstruction request, size_t *result) {
     if (!lowering->resolved)
         return emit_result(lowering->program, request, result);
@@ -10346,30 +10585,43 @@ static bool lower_call(Lowering *lowering, const Expression *node, size_t *resul
     return false;
 }
 
-static bool lower_tuple(Lowering *lowering, const Expression *node, size_t *result) {
-    IrInstruction tuple = {
-        .opcode = IR_TUPLE, .type = node->type, .token = node->token,
-        .argument_count = node->tuple.count
+static bool lower_aggregate(Lowering *lowering, const Expression *node, size_t *result) {
+    bool named = node->kind == EXPR_STRUCT;
+    size_t count = named ? node->argument_count : node->tuple.count;
+    if (named) {
+        const AggregateType *shape = ir_aggregate(lowering->program->owner, node->type);
+        if (!shape || count != shape->count)
+            return declaration_error(lowering->source, node->token,
+                                     "field defaults are not yet available in IR");
+    }
+    IrInstruction op = {
+        .opcode = IR_AGGREGATE, .type = node->type, .token = node->token,
+        .argument_count = count
     };
-    tuple.arguments = calloc(tuple.argument_count, sizeof *tuple.arguments);
-    if (!tuple.arguments) {
-        perror("calloc");
-        return false;
+    if (count) {
+        op.arguments = calloc(count, sizeof *op.arguments);
+        if (!op.arguments) {
+            perror("calloc");
+            return false;
+        }
     }
 
-    for (size_t i = 0; i < tuple.argument_count; i++) {
+    // Evaluate in written order. Place only the resulting operands in
+    // declaration order, using the field positions recorded by the checker.
+    for (size_t i = 0; i < count; i++) {
+        size_t child = named ? node->arguments[i].value_index : node->tuple.elements[i];
+        size_t position = named ? node->arguments[i].parameter_index : i;
         size_t value;
-        bool ok = lower_expression(lowering, node->tuple.elements[i], &value);
+        bool ok = lower_expression(lowering, child, &value);
         if (!ok || lowering->terminated) {
-            // An early return leaves the earlier instructions in place.
-            free(tuple.arguments);
+            free(op.arguments);
             return ok;
         }
-        tuple.arguments[i] = lowered_argument(value);
+        op.arguments[position] = lowered_argument(value);
     }
 
-    if (emit_result(lowering->program, tuple, result)) return true;
-    free(tuple.arguments);
+    if (emit_result(lowering->program, op, result)) return true;
+    free(op.arguments);
     return false;
 }
 
@@ -10390,7 +10642,7 @@ typedef struct {
 } Equality;
 
 // Work on the two saved operands. Only matching pairs reach the next test.
-static bool compare_fields(Lowering *lowering, Equality *test, const TupleType *tuple,
+static bool compare_fields(Lowering *lowering, Equality *test, const AggregateType *tuple,
                            size_t left, size_t right) {
     IrFunction *program = lowering->program;
     for (size_t i = 0; i < tuple->count; i++) {
@@ -10399,7 +10651,7 @@ static bool compare_fields(Lowering *lowering, Equality *test, const TupleType *
         size_t a, b;
         if (!emit_projection(program, left, i, type, test->at, &a) ||
             !emit_projection(program, right, i, type, test->at, &b)) return false;
-        const TupleType *child = ir_tuple(program->owner, type);
+        const AggregateType *child = ir_tuple(program->owner, type);
         if (child) {
             if (!compare_fields(lowering, test, child, a, b)) return false;
             continue;
@@ -10422,7 +10674,7 @@ static bool compare_fields(Lowering *lowering, Equality *test, const TupleType *
     return true;
 }
 
-static bool lower_tuple_equality(Lowering *lowering, const TupleType *tuple, Token op,
+static bool lower_tuple_equality(Lowering *lowering, const AggregateType *tuple, Token op,
                                  size_t left, size_t right, size_t *result) {
     IrFunction *program = lowering->program;
     Equality test = {.at = op, .remaining = tuple->component_count, .last_branch = SIZE_MAX};
@@ -10468,7 +10720,8 @@ static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
     const Expression *node = &expressions->nodes[index];
     IrInstruction instruction = {.type = node->type, .token = node->token};
 
-    if (node->kind == EXPR_TUPLE) return lower_tuple(lowering, node, result);
+    if (node->kind == EXPR_TUPLE || node->kind == EXPR_STRUCT)
+        return lower_aggregate(lowering, node, result);
 
     if (node->kind == EXPR_PROJECT) {
         size_t base;
@@ -10570,7 +10823,7 @@ static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
         if (lowering->terminated) return true;
 
         // A mismatch may skip later tests only after both operands finish.
-        const TupleType *tuple = ir_tuple(lowering->program->owner, instruction.type);
+        const AggregateType *tuple = ir_tuple(lowering->program->owner, instruction.type);
         if (tuple)
             return lower_tuple_equality(lowering, tuple, node->token, left, right, result);
 
@@ -10684,9 +10937,12 @@ typedef struct {
 
 static bool replace_field(IrFunction *program, FieldStep step, size_t replacement,
                           Token at, size_t *result) {
-    const TupleType *type = ir_tuple(program->owner, step.type);
+    const AggregateType *type = ir_tuple(program->owner, step.type);
+    if (!type)
+        return declaration_error(&program->owner->sources->items[at.source_id], at,
+                                 "structure field updates are not yet available in IR");
     IrInstruction tuple = {
-        .opcode = IR_TUPLE, .type = step.type, .token = at,
+        .opcode = IR_AGGREGATE, .type = step.type, .token = at,
         .argument_count = type->count
     };
     tuple.arguments = calloc(type->count, sizeof *tuple.arguments);
@@ -11274,7 +11530,7 @@ typedef struct {
     size_t begin;      // First instruction, including the entry label.
     size_t params_end; // First instruction after the incoming parameter moves.
     size_t end;   // First instruction after the body.
-    TypeId *value_types;    // A projection needs the type of its source tuple.
+    TypeId *value_types;    // A projection needs the type of its source aggregate.
     ComponentRange *values; // Indexed by IR value number.
     ComponentRange *locals; // Indexed by IR local number.
     ComponentRange result_address; // One saved address for a wide return, otherwise empty.
@@ -11427,8 +11683,8 @@ enum {
 
 static size_t component_slots(const IrFunction *ir, TypeId type) {
     if (type == TYPE_UNIT) return 0;
-    const TupleType *tuple = ir_tuple(ir->owner, type);
-    return tuple ? tuple->component_count : 1;
+    const AggregateType *shape = ir_aggregate(ir->owner, type);
+    return shape ? shape->component_count : 1;
 }
 
 // Both call forms have a verified signature, even when the destination varies.
@@ -11844,11 +12100,11 @@ static bool transfer_word(MachineProgram *machine, MachineOperand destination,
 }
 
 // The type gives a relative range. The same field has a different starting
-// slot in each copy of the tuple.
+// slot in each copy of the aggregate.
 static ComponentRange field_slots(const MachineProgram *machine, size_t value, size_t field) {
     const MachineFunction *fn = &machine->functions[machine->current_function];
-    const TupleType *tuple = tuple_for(machine->types, fn->value_types[value]);
-    ComponentRange range = tuple->ranges[field];
+    const AggregateType *shape = aggregate_for(machine->types, fn->value_types[value]);
+    ComponentRange range = shape->ranges[field];
     range.first += fn->values[value].first;
     return range;
 }
@@ -12087,7 +12343,7 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
         IrInstruction instruction = ir->instructions[i];
         TypeId result_type = instruction.type;
         switch (instruction.opcode) {
-        case IR_TUPLE:
+        case IR_AGGREGATE:
             for (size_t j = 0; j < instruction.argument_count; j++) {
                 ComponentRange to = field_slots(machine, instruction.result, j);
                 // A unit argument has no value index. Its effects have already run.
@@ -12148,7 +12404,7 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
             if (!emit_call(machine, &instruction)) return false;
             if (instruction.type == TYPE_UNIT) continue;
 
-            if (ir_tuple(ir->owner, instruction.type)) {
+            if (ir_aggregate(ir->owner, instruction.type)) {
                 ComponentRange result = function->values[instruction.result];
                 if (result.count > REGISTER_RESULTS) continue; // Already in our frame.
                 if (!emit_result_words(machine, result, COLLECT_WORDS)) return false;
@@ -12907,13 +13163,13 @@ static bool verify_call_result(const MachineProgram *program, const MachineFunct
         return true;
     }
 
-    if (tuple_for(program->types, type)) {
+    if (aggregate_for(program->types, type)) {
         ComponentRange range = fn->values[call->result];
         // Only a register result needs collection after the call.
-        if (range.count > 2) range.count = 0;
+        if (range.count > REGISTER_RESULTS) range.count = 0;
         if (abi != ABI_AVA ||
             !verify_result_words(&code[cursor], fn->end - cursor, range, COLLECT_WORDS)) {
-            fprintf(stderr, "backend: invalid tuple result in %s after call at instruction %zu\n",
+            fprintf(stderr, "backend: invalid aggregate result in %s after call at instruction %zu\n",
                     fn->symbol, i);
             return false;
         }
@@ -16552,8 +16808,12 @@ static bool symbol_type(ByteBuffer *out, const Compilation *c, TypeId type, size
         return false;
     }
 
+    if (structure_for(c, type)) {
+        fputs("ava: structure link names are not implemented yet\n", stderr);
+        return false;
+    }
     // Count the immediate elements, including those that occupy no words.
-    const TupleType *tuple = tuple_for(&c->types, type);
+    const AggregateType *tuple = tuple_for(&c->types, type);
     if (tuple) {
         if (!symbol_count_field(out, 't', tuple->count)) return false;
         for (size_t i = 0; i < tuple->count; i++) {
@@ -16711,7 +16971,7 @@ static const Token *public_callback(const Compilation *c, const Parameter *p,
 static bool write_default_value(FILE *out, const Compilation *c, const Function *decl,
                                 const Parameter *p, const Expression *expr,
                                 Value value, const Value *components) {
-    const TupleType *tuple = tuple_for(&c->types, value.type);
+    const AggregateType *tuple = tuple_for(&c->types, value.type);
     if (tuple) {
         if (out) fputc('(', out);
         for (size_t i = 0; i < tuple->count; i++) {
@@ -17047,6 +17307,7 @@ typedef enum {
     SHOW_LINK_NAMES,
     SHOW_INTERFACE,
     SHOW_TYPED,
+    SHOW_LAYOUT,
     CHECK_PROGRAM,
     SHOW_EVAL_IR,
     SHOW_IR,
@@ -17478,6 +17739,8 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
         } else if (ok && action == SHOW_INTERFACE) {
             ok = write_interface(stdout, compilation, &evaluation);
         } else if (ok && action == SHOW_TYPED) {
+            for (size_t i = 0; i < program->structure_count; i++)
+                print_structure(compilation, &program->structures[i], true);
             print_function_trees(compilation, true, &evaluation, &runtime);
         } else if (ok) {
             ok = process_ir(compilation, &runtime, &evaluation, action, output_path);
@@ -17544,21 +17807,15 @@ static int process_program(Compilation *compilation, ParsedAction action,
                 continue;
             if (!check_function(compilation, function, NULL)) return 1;
         }
-        // Temporary checkpoint. The existing IR cannot yet hold a structure.
-        if (program->structure_count) {
-            if (action == CHECK_PROGRAM) {
-                puts("type check ok");
-                return 0;
-            }
-            if (action == SHOW_TYPED) {
-                for (size_t i = 0; i < program->structure_count; i++)
-                    print_structure(compilation, &program->structures[i], true);
-                print_function_trees(compilation, true, NULL, NULL);
-                return 0;
-            }
+        if (!plan_layouts(compilation)) return 1;
+        if (action == SHOW_LAYOUT) {
+            print_layouts(compilation);
+            return 0;
+        }
+        if (program->structure_count && compilation->library_module) {
             Token name = program->structures[0].name;
             declaration_error(&sources->items[name.source_id], name,
-                              "structure lowering is not implemented yet");
+                              "structures in Ava library interfaces are not implemented yet");
             return 1;
         }
         if (action == SHOW_LINK_NAMES || action == SHOW_INTERFACE || needs_machine(action)) {
@@ -17622,7 +17879,7 @@ static int usage(void) {
           "       ava emit {bin|obj} SOURCE_FILE OUTPUT_FILE\n"
           "       ava build SOURCE_FILE [OBJECT_FILE ...] OUTPUT_FILE\n"
           "       ava link OBJECT_FILE [OBJECT_FILE ...] OUTPUT_FILE\n"
-          "       ava show {source|tokens|modules|syntax|ast|signatures|names|calls|link-names|interface|typed|eval-ir|ir|target-ir|mir|asm|bytes} SOURCE_FILE\n"
+          "       ava show {source|tokens|modules|syntax|ast|signatures|names|calls|link-names|interface|typed|layout|eval-ir|ir|target-ir|mir|asm|bytes} SOURCE_FILE\n"
           "       ava show {target|config}\n"
           "Options: --target NAME, --arch ARCH, --os OS, --cpu-features LIST\n"
           "         --no-prelude, --enable NAME, --lib-root DIR, --library NAME=PATH\n"
@@ -17681,6 +17938,7 @@ static int show_file(Compilation *compilation, const char *view, const char *pat
         {"link-names", SHOW_LINK_NAMES},
         {"interface", SHOW_INTERFACE},
         {"typed",  SHOW_TYPED},
+        {"layout", SHOW_LAYOUT},
         {"eval-ir", SHOW_EVAL_IR},
         {"ir",     SHOW_IR},
         {"target-ir", SHOW_TARGET_IR},

@@ -1,0 +1,15 @@
+struct Span {
+    start: u32,
+    end: u32,
+}
+
+fn choose(early: bool) -> i32 {
+    // Only the branch that supplies 10 reaches the constructor.
+    let span = Span {
+        end = 52,
+        start = if early { return 7 } else { 10 },
+    }
+    (span.end - span.start) as i32
+}
+
+fn main() -> i32 { choose(false) }

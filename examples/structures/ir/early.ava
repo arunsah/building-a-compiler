@@ -1,0 +1,13 @@
+struct Span {
+    start: u32,
+    end: u32,
+}
+
+fn main() -> i32 {
+    // The end is evaluated, but execution never reaches the constructor.
+    let span = Span {
+        end = 52,
+        start = { return 7 },
+    }
+    span.start as i32
+}

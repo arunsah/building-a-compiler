@@ -4,9 +4,8 @@ struct Point {
 }
 
 fn main() -> i32 {
-    let origin = Point {}
-    var p = Point { x = 40 }
-    // The default supplies y. The mutable binding lets us change it.
-    p.y += 2
+    // The fields declare defaults. Supply every value until Section 9.
+    let origin = Point { x = 0, y = 0 }
+    let p = Point { x = 40, y = 2 }
     p.x - origin.x + p.y - origin.y
 }

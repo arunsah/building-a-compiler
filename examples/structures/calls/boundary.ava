@@ -1,0 +1,27 @@
+struct Span {
+    start: u32,
+    end: u32,
+}
+
+struct Token {
+    kind: u8,
+    span: Span,
+    flags: u8,
+}
+
+fn narrow(a: u32, b: u32, c: u32, d: u32, e: u32, s: Span, last: u32) -> u32 {
+    s.end - s.start + last
+}
+
+fn wide(a: u32, b: u32, c: u32, d: u32, e: u32, t: Token, last: u32) -> u32 {
+    t.span.end - t.span.start + last
+}
+
+fn main() -> i32 {
+    let span = Span { start = 10, end = 49 }
+    let token = Token { kind = 7, span, flags = 2 }
+    // After five scalars, the span straddles r9 and the stack.
+    if narrow(1, 2, 3, 4, 5, span, 3) != 42 { return 1 }
+    // The token's address fits in r9. The final argument moves one slot.
+    wide(1, 2, 3, 4, 5, token, 3) as i32
+}

@@ -1,0 +1,28 @@
+struct Span {
+    start: u32,
+    end: u32,
+}
+
+fn width(span: Span) -> u32 {
+    span.end - span.start
+}
+
+fn apply(f: fn(Span) -> u32, span: Span) -> u32 {
+    f(span)
+}
+
+fn contextual() -> u32 with (span: Span) {
+    width(span)
+}
+
+fn main() -> i32 {
+    const span = Span { start = 10, end = 52 }
+    // Compare a required calculation, a direct call and an indirect call.
+    const expected = width(span)
+    if width(span) != expected { return 1 }
+    if apply(width, span) != expected { return 2 }
+    // The provider reads the outer binding and supplies contextual's span.
+    with (let span = span) {
+        contextual() as i32
+    }
+}

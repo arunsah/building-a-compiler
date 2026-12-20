@@ -1,0 +1,14 @@
+struct Span {
+    start: u32,
+    end: u32,
+}
+
+fn width(span: Span) -> u32 {
+    span.end - span.start
+}
+
+fn main() -> i32 {
+    // Compare the constructor and the call with ../width.ava.
+    let span = Span { end = 52, start = 10 }
+    width(span) as i32
+}

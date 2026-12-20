@@ -1,0 +1,11 @@
+// The tuple stands in for Span. Evaluate the end first.
+fn width(span: (u32, u32)) -> u32 {
+    span.1 - span.0
+}
+
+fn main() -> i32 {
+    let end = 52u32
+    let start = 10u32
+    let span = (start, end)
+    width(span) as i32
+}

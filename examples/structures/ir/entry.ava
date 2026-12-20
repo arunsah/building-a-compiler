@@ -1,0 +1,22 @@
+struct Span {
+    start: u32,
+    end: u32,
+}
+
+struct Entry {
+    span: Span,
+    checked: (),
+    kind: u8,
+}
+
+fn validate() -> void {}
+
+fn main() -> i32 {
+    // Replace 10 with { return 7 }. Does the call to validate survive?
+    let entry = Entry {
+        kind = 7,
+        checked = validate(),
+        span = Span { end = 52, start = 10 },
+    }
+    entry.span.end as i32
+}

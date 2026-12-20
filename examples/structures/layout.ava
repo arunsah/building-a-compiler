@@ -1,0 +1,32 @@
+// Compare the byte offsets with "ava show layout" on x86_64-linux.
+struct Span {
+    start: u32,
+    end: u32,
+}
+
+struct Token {
+    kind: u8,
+    span: Span,
+    flags: u8,
+}
+
+// Keeping the two bytes together leaves only one gap before the span.
+struct Reordered {
+    kind: u8,
+    flags: u8,
+    span: Span,
+}
+
+struct Entry {
+    id: u16,
+    token: Token,
+    active: bool,
+}
+
+fn main() -> i32 {
+    let span = Span { start = 10, end = 52 }
+    let token = Token { kind = 7, span, flags = 2 }
+    let entry = Entry { id = 1, token, active = true }
+    // Add the offsets of token, span and end to locate this endpoint.
+    (entry.token.span.end - entry.token.span.start) as i32
+}

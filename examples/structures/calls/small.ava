@@ -1,0 +1,22 @@
+struct Marker {}
+
+struct Receipt {
+    marker: Marker,
+    checked: (),
+    code: u32,
+}
+
+fn mark(m: Marker) -> Marker { m }
+fn keep(r: Receipt) -> Receipt { r }
+
+fn main() -> i32 {
+    const marker = mark(Marker {})
+    var checks = 0
+    let r = keep(Receipt {
+        marker = mark(marker),
+        // The field carries no data. Its expression must still run once.
+        checked = { checks += 1; },
+        code = 41,
+    })
+    (r.code as i32) + checks
+}

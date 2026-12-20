@@ -842,4 +842,4 @@ Keep the [quotient and remainder](tuples/parts.ava) in one tuple, [select a nest
 
 ## Structures · Lesson 27
 
-Why can we count a [time interval](structures/meaning.ava) as 42 bytes? Give the two concepts [distinct types](structures/span.ava). The [walkthrough](structures/README.md) shows how to check field shorthand, defaults, callbacks and access across modules. At the end of Section 4, use `check` and `show typed` for the structure examples.
+Why can we count a [time interval](structures/meaning.ava) as 42 bytes? Give the two concepts [distinct types](structures/span.ava). Follow the [walkthrough](structures/README.md) to inspect [field offsets](structures/layout.ava), compare [tuple](structures/width.ava) and [structure](structures/ir/span.ava) code, and pass a [saved callback](structures/calls/job.ava) through a nested structure.

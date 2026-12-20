@@ -1,0 +1,12 @@
+struct Span {
+    start: u32,
+    end: u32,
+}
+
+// Follow both endpoints into keep and back to a fresh range in main.
+fn keep(span: Span) -> Span { span }
+
+fn main() -> i32 {
+    let span = keep(Span { end = 52, start = 10 })
+    (span.end - span.start) as i32
+}

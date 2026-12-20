@@ -1,0 +1,13 @@
+struct Span {
+    start: u32,
+    end: u32,
+}
+
+fn keep(span: Span) -> Span { span }
+
+fn main() -> i32 {
+    let first = keep(Span { start = 10, end = 52 })
+    let second = keep(Span { start = 20, end = 52 })
+    // If both results used the first input's cells, we would get 52.
+    (first.start + second.end - second.start) as i32
+}

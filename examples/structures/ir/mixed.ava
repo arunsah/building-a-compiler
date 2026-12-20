@@ -1,0 +1,20 @@
+struct Span {
+    start: u32,
+    end: u32,
+}
+
+struct Token {
+    kind: u8,
+    span: Span,
+    flags: u8,
+}
+
+fn main() -> i32 {
+    let token = Token {
+        span = Span { end = 52, start = 10 },
+        flags = 2,
+        kind = 7,
+    }
+    // Both selections use position 1, each in a different parent.
+    token.span.end as i32
+}

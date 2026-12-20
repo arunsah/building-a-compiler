@@ -3,8 +3,7 @@ import "./api" { ByteRange }
 
 fn main() -> i32 {
     // Both names refer to the same declaration, even through a folder import.
-    var span: ranges.Span = ByteRange { start = 9, end = 52 }
-    span.start += 1
+    let span: ranges.Span = ByteRange { start = 10, end = 52 }
     let c = ranges.cursor(span)
     // We can read c.position here. Only ranges.ava may read c.span.
     (span.end - c.position) as i32

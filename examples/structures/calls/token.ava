@@ -1,0 +1,20 @@
+struct Span {
+    start: u32,
+    end: u32,
+}
+
+struct Token {
+    kind: u8,
+    span: Span,
+    flags: u8,
+}
+
+// Four components. The caller supplies input and result addresses.
+fn keep(token: Token) -> Token { token }
+
+fn main() -> i32 {
+    let span = Span { start = 10, end = 52 }
+    let token = keep(Token { kind = 7, span, flags = 2 })
+    if token.kind != 7 or token.flags != 2 { return 1 }
+    (token.span.end - token.span.start) as i32
+}

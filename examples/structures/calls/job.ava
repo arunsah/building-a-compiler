@@ -1,0 +1,29 @@
+struct Job {
+    checked: (),
+    apply: fn(u32) -> u32,
+    input: (Span, u8),
+}
+
+struct Span {
+    start: u32,
+    end: u32,
+}
+
+const JOB: Job = Job {
+    checked = (),
+    apply = fn(n) { n * 2 },
+    input = (Span { start = 10, end = 31 }, 7),
+}
+
+fn execute(job: Job) -> u32 {
+    let span = job.input.0
+    job.apply(span.end - span.start)
+}
+
+fn main() -> i32 {
+    // The saved job must preserve both the nested span and the callback.
+    const before = execute(JOB)
+    let now = execute(JOB)
+    if before != now or JOB.input.1 != 7 { return 1 }
+    now as i32
+}

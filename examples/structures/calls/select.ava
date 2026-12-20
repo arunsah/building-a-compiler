@@ -1,0 +1,20 @@
+struct Span {
+    start: u32,
+    end: u32,
+}
+
+struct Token {
+    kind: u8,
+    span: Span,
+    flags: u8,
+}
+
+fn select(token: Token) -> Span { token.span }
+
+fn main() -> i32 {
+    let span = Span { start = 10, end = 52 }
+    let token = Token { kind = 7, span, flags = 2 }
+    // Change only let to const and look for select in the runtime IR.
+    let result = select(token)
+    (result.end - result.start) as i32
+}
