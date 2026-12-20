@@ -1,0 +1,15 @@
+fn main() -> i32 {
+    // The outer function uses scale to choose a body.
+    let outer = fn() -> (fn(i32) -> i32) with (scale: i32) {
+        if scale == 2 { fn(x) { x * 2 } } else { fn(x) { x } }
+    }
+
+    // Move with inside the parentheses and the returned function needs scale.
+    let inner = fn() -> (fn(i32) -> i32 with (scale: i32)) {
+        fn(x) with (scale) { x * scale }
+    }
+
+    let twice = outer() with (scale = 2)
+    let multiply = inner()
+    twice(21) + multiply(21) with (scale = 3) // 42 + 63
+}

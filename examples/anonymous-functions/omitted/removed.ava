@@ -1,0 +1,6 @@
+// Compared with changed.ava, only the old default function is gone.
+pub fn add_ten(x: i32) -> i32 { x + 10 }
+
+pub fn apply(op: fn(i32) -> i32 = add_ten) -> i32 {
+    op(21)
+}

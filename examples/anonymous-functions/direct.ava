@@ -1,0 +1,5 @@
+fn double(x: i32) -> i32 { x * 2 }
+
+fn main() -> i32 {
+    double(21) // Compare this direct call with the one in immediate.ava.
+}

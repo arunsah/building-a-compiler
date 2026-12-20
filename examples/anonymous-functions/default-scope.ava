@@ -1,0 +1,10 @@
+const scale = 2
+
+// The default is checked before apply's parameters enter scope.
+fn apply(scale: i32, op: fn(i32) -> i32 = fn(x: i32) -> i32 { x * scale }) -> i32 {
+    op(21)
+}
+
+fn main() -> i32 {
+    apply(3) // The literal reads the module constant, so 21 * 2 gives 42.
+}

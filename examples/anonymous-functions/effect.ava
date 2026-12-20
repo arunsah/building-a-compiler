@@ -1,0 +1,10 @@
+fn main() -> i32 {
+    var n = 20
+    let twice = fn(x: i32) { x + x }
+
+    // The block runs once. Both reads of x see 21.
+    twice({
+        n += 1
+        n
+    })
+}

@@ -817,4 +817,4 @@ Try [leaving out both annotations](anonymous-functions/inferred.ava) when the ca
 
 [Follow two saved addresses](anonymous-functions/compose.ava), [pass a private callback to C](anonymous-functions/c/main.ava) and [call two private functions across an Ava library boundary](anonymous-functions/library/main.ava). The [build instructions](anonymous-functions/README.md#which-object-supplies-the-address) keep generated interfaces in a temporary directory.
 
-[Relink a client after changing the default](anonymous-functions/README.md#who-chooses-the-default) and [reconstruct an integer from its quotient and remainder](anonymous-functions/decimal.ava).
+[Relink a client after changing or removing its default callback](anonymous-functions/README.md#who-chooses-the-default). Compare [direct and indirect calls](anonymous-functions/README.md#does-a-direct-call-save-work) in Appendix W, then [reconstruct an integer from its quotient and remainder](anonymous-functions/decimal.ava).

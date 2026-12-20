@@ -28,9 +28,12 @@ In [two.ava](two.ava) the parser finishes both literals before it finishes `main
 ./ava show typed "$dir/later.ava" --no-prelude
 ./ava run "$dir/later.ava" --no-prelude
 ./ava run "$dir/explicit.ava" --no-prelude
+./ava run "$dir/default-scope.ava" --no-prelude
 ```
 
 In [later.ava](later.ava) the body refers to the module constant `scale`, so the result is 42. Try moving `let scale = 3` above the literal. The nearer declaration now hides the constant and the checker reports a capture. [explicit.ava](explicit.ava) passes 3 as an argument instead. The result is 63.
+
+In [default-scope.ava](default-scope.ava), `apply(3)` still returns 42. The parameters of `apply` enter scope in its body. When the checker resolves `scale` in the default argument, it finds the module constant 2. Try changing only the argument 3, then only the constant.
 
 ## When does the call happen?
 
@@ -108,6 +111,7 @@ In [select.ava](select.ava) only `choose` reads the local constant. It selects o
 | Program | What to look for | Result |
 | --- | --- | ---: |
 | [scale.ava](scale.ava) | Change the provider of 5 where the function is created. Then change the provider of 2 at the call. Only the latter affects the answer. | 42 |
+| [grouped.ava](grouped.ava) | Follow the closing parenthesis of the result type. Outside it, `with` belongs to the factory. Inside it, `with` belongs to the returned function. | 105 |
 | [next.ava](next.ava) | The ordinary `var` parameter changes. The caller still owns 41. | 42 |
 | [copies.ava](copies.ava) | Each invocation increments its own copy of `scale`. Both products are 42 and the provider remains 1. | 85 |
 | [forwarding.ava](forwarding.ava) | The second call changes the provider while evaluating its ordinary argument. The three calls receive 1, 2 and 4. | 102 |
@@ -115,6 +119,7 @@ In [select.ava](select.ava) only `choose` reads the local constant. It selects o
 
 ```sh
 ./ava show typed "$dir/scale.ava" --no-prelude
+./ava run "$dir/grouped.ava" --no-prelude
 ./ava show ir "$dir/forwarding.ava" --no-prelude
 ```
 
@@ -237,6 +242,36 @@ cp "$dir/omitted/explicit.ava" "$out/named/"
 ./ava link "$out/explicit.o" "$out/changed/math.o" "$out/triple-relinked"
 chmod +x "$out/triple" "$out/triple-relinked"
 ```
+
+What if the library [removes `double`](omitted/removed.ava)? Try the same object that supplies its own callback.
+
+```sh
+mkdir "$out/removed"
+./ava emit obj "$dir/omitted/removed.ava" "$out/removed/math.o" \
+    --as-library --module acme.math --no-prelude
+./ava link "$out/explicit.o" "$out/removed/math.o" "$out/triple-removed"
+chmod +x "$out/triple-removed"
+```
+
+`$out/triple-removed` still returns 63. Now try `./ava link "$out/named/main.o" "$out/removed/math.o" "$out/missing"`. Expect a link error for `double`. The old client took its address when it supplied the default, even though the source only mentions `apply`.
+
+## Does a direct call save work?
+
+Compare [direct.ava](direct.ava), [immediate.ava](immediate.ava) and [saved.ava](saved.ava). All three double 21. Which versions put the address of the function in a stack slot?
+
+```sh
+for name in direct immediate saved
+do
+    ./ava show ir "$dir/$name.ava" --no-prelude
+    ./ava show asm "$dir/$name.ava" --no-prelude
+done
+./ava show ir "$dir/shared.ava" --no-prelude
+./ava run "$dir/effect.ava" --no-prelude
+```
+
+The named call goes straight to `double`. Both literal versions save the address and call through it. In [shared.ava](shared.ava), find both uses of `%0` in `main`. Even if we called the first operation directly, we would still need its address to pass to `apply`.
+
+[effect.ava](effect.ava) tests a different change. What if we substituted the argument wherever the body reads `x`? We would increment `n` twice and add 21 to 22. Evaluating the argument once gives the correct result of 42.
 
 ## Keeping two answers
 

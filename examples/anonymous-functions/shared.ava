@@ -1,0 +1,8 @@
+fn apply(op: fn(i32) -> i32, x: i32) -> i32 { op(x) }
+
+fn main() -> i32 {
+    let op = fn(x: i32) { x * 2 }
+    let a = op(10)
+    let b = apply(op, 11) // We still need the function value to pass it to apply.
+    a + b
+}
