@@ -1,0 +1,9 @@
+fn observe(q: i32, r: i32, last: i32) -> i32 {
+    q * 100 + r * 10 + last
+}
+
+fn main() -> i32 {
+    var p = (4, 3)
+    // Read both digits before changing the first one.
+    observe(p.0, p.1, { p.0 = 9; p.0 })
+}

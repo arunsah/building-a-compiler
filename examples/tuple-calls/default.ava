@@ -1,0 +1,6 @@
+fn calculate(job: (fn(u8) -> u8, u8) = (fn(x) { x + 10 }, 250)) -> u8 {
+    job.0(job.1)
+}
+fn main() -> i32 {
+    calculate() as i32 // Look for one default request for the whole tuple.
+}

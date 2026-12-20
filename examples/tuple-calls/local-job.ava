@@ -1,0 +1,4 @@
+fn main() -> i32 {
+    let job: (fn(u8) -> u8, u8) = (fn(x) { x + 10 }, 250)
+    job.0(job.1) as i32 // The addition wraps in u8 before the cast.
+}

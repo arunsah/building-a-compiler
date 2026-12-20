@@ -1,0 +1,9 @@
+fn main() -> i32 {
+    let choose = fn(flag: bool) {
+        if flag { return (250 + 10, 7u16) }
+        (9u8, 250 + 10) // The suffixes select u8 for field 0 and u16 for field 1.
+    }
+    let a = choose(true)
+    let b = choose(false)
+    (a.0 as i32) + (b.1 as i32)
+}

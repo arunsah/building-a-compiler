@@ -1,0 +1,7 @@
+fn apply(f: fn((u8, u8)) -> (u8, u8), p: (u8, u8)) -> (u8, u8) {
+    f(p) // One indirect call takes a pair and returns a pair.
+}
+fn main() -> i32 {
+    let pair = apply(fn(p) { (p.0 + 10, p.1) }, (250, 38))
+    (pair.0 as i32) + (pair.1 as i32)
+}

@@ -6139,13 +6139,6 @@ static bool is_c_result(const Compilation *c, TypeId type) {
     return type == TYPE_UNIT || is_c_value(c, type);
 }
 
-// A tuple can contain a callback. Passing a tuple itself needs a call layout.
-static bool check_call_type(const Compilation *c, TypeId type, Token at) {
-    if (!tuple_for(&c->types, type)) return true;
-    return declaration_error(&c->sources.items[at.source_id], at,
-                             "tuple parameters and results are not implemented yet");
-}
-
 // Resolve the children first. A syntax node belongs to the program and stays
 // valid while interning grows the separate table of checked types.
 static bool resolve_type(Compilation *c, TypeSyntaxIndex index, TypeId *id) {
@@ -6203,10 +6196,6 @@ static bool resolve_type(Compilation *c, TypeSyntaxIndex index, TypeId *id) {
             free_signature(&s);
             return false;
         }
-        if (!check_call_type(c, s.parameters[i], type_node(types, input.type)->first)) {
-            free_signature(&s);
-            return false;
-        }
         if (s.abi == ABI_C && !is_c_value(c, s.parameters[i])) {
             free_signature(&s);
             return declaration_error(source, type_node(types, input.type)->first,
@@ -6214,10 +6203,6 @@ static bool resolve_type(Compilation *c, TypeSyntaxIndex index, TypeId *id) {
         }
     }
     if (!resolve_type(c, node->child, &s.result)) {
-        free_signature(&s);
-        return false;
-    }
-    if (!check_call_type(c, s.result, type_node(types, node->child)->first)) {
         free_signature(&s);
         return false;
     }
@@ -6300,7 +6285,6 @@ static bool check_signature(Compilation *c, Function *function, TypeId expected)
                                                "the parameter type")) return false;
         }
 
-        if (!check_call_type(c, parameter->type_kind, name)) return false;
         if (i == function->ordinary_parameter_count) saw_default = false;
         if (parameter->has_default) {
             saw_default = true;
@@ -6319,8 +6303,7 @@ static bool check_signature(Compilation *c, Function *function, TypeId expected)
 
     if (!resolve_type(c, function->return_type, &function->result_kind)) return false;
     Token at = type_node(&c->program.types, function->return_type)->first;
-    return check_call_type(c, function->result_kind, at) &&
-           check_expected_type(c, at, result, function->result_kind, "the result type");
+    return check_expected_type(c, at, result, function->result_kind, "the result type");
 }
 
 static Token type_location(const TypeNodes *types, TypeSyntaxIndex index, Token fallback) {
@@ -7007,8 +6990,6 @@ static bool check_anonymous_function(const Function *parent, const ActiveBinding
     };
     bool infer = child->result_kind == TYPE_UNKNOWN;
     if (infer && !check_function(c, child, &link)) return false;
-    if (child->return_type == NO_TYPE_SYNTAX &&
-        !check_call_type(c, child->result_kind, child->name)) return false;
     if (child->abi == ABI_C && !check_c_signature(c, child)) return false;
     if (!record_signature(c, child)) return false;
     if (!infer && !check_function(c, child, &link)) return false;
@@ -8140,6 +8121,7 @@ static bool build_flow(const IrFunction *program, ControlFlow *flow) {
             }
         } else if (ir_tuple(program->owner, instruction.type)) {
             if (op != IR_TUPLE && op != IR_PROJECT && op != IR_LOAD && op != IR_STORE &&
+                op != IR_PARAM && op != IR_CALL && op != IR_CALL_INDIRECT && op != IR_DEFAULT &&
                 op != IR_BLOCK && op != IR_JUMP && op != IR_RETURN &&
                 op != IR_MODULE_CONST && op != IR_UNAVAILABLE) {
                 fprintf(stderr, "IR error at instruction %zu: invalid tuple operation\n", pc);
@@ -16428,6 +16410,18 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
     return ok;
 }
 
+// Temporary while we implement tuple transfers beyond the checker.
+static bool has_tuple_signature(const TypeTable *types) {
+    for (size_t i = 0; i < types->signature_count; i++) {
+        const Signature *s = &types->signatures[i];
+        if (tuple_for(types, s->result)) return true;
+        for (size_t j = 0; j < s->count; j++) {
+            if (tuple_for(types, s->parameters[j])) return true;
+        }
+    }
+    return false;
+}
+
 static int process_program(Compilation *compilation, ParsedAction action,
                            const char *output_path) {
     const Sources *sources = &compilation->sources;
@@ -16478,6 +16472,12 @@ static int process_program(Compilation *compilation, ParsedAction action,
             if (function->implementation != IMPL_SOURCE && !is_external_ava(function))
                 continue;
             if (!check_function(compilation, function, NULL)) return 1;
+        }
+        if (action != SHOW_CALLS && action != SHOW_EVAL_IR &&
+            has_tuple_signature(&compilation->types)) {
+            fputs("ava: tuple calls currently stop at evaluation IR. Try 'show eval-ir'.\n",
+                  stderr);
+            return 1;
         }
         if (action == SHOW_LINK_NAMES || action == SHOW_INTERFACE || needs_machine(action)) {
             if (!prepare_ava_symbols(compilation)) return 1;

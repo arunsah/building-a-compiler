@@ -1,0 +1,15 @@
+fn div_rem(n: i32, d: i32) -> (i32, i32) {
+    (n / d, n % d)
+}
+
+fn join(parts: (i32, i32)) -> i32 {
+    let (q, r) = parts
+    q * 10 + r
+}
+
+fn main() -> i32 {
+    let first = div_rem(43, 10)
+    // The first result must survive this second call.
+    let second = div_rem(62, 10)
+    join(first) + join(second)
+}

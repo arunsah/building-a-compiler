@@ -1,0 +1,11 @@
+fn observe(q: i32, r: i32, last: i32) -> i32 {
+    q * 100 + r * 10 + last
+}
+
+fn main() -> i32 {
+    var p = (4, 3)
+    // Save the pair now. Both projections below read this earlier value.
+    let saved = p
+    let last = { p.0 = 9; p.0 }
+    observe(saved.0, saved.1, last)
+}

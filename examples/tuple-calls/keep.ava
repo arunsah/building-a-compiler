@@ -1,0 +1,17 @@
+fn div_rem(n: i32, d: i32) -> (i32, i32) {
+    (n / d, n % d)
+}
+
+fn join(parts: (i32, i32)) -> i32 {
+    let (q, r) = parts
+    q * 10 + r
+}
+
+fn keep(mark: (), pair: ((), ()), digits: (i32, i32)) -> (i32, i32) {
+    // Three parameters, two numbered inputs and two integer components.
+    digits
+}
+
+fn main() -> i32 {
+    join(keep((), ((), ()), div_rem(43, 10)))
+}

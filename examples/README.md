@@ -826,3 +826,7 @@ Keep the [quotient and remainder](tuples/parts.ava) in one tuple, [select a nest
 [Update a nested field](tuples/compound.ava), [unpack a tuple](tuples/unpack.ava) and [advance two Fibonacci numbers together](tuples/fibonacci.ava). In [the comparison experiment](tuples/order.ava), find out why both assignments execute even though the first fields differ.
 
 [Count stack slots](tuples/frame.ava), [follow a pair through either branch](tuples/score.ava) and [exchange the digits while keeping a copy](tuples/decimal.ava). Would getting 43 back prove that the quotient and remainder are correct? Try [two different ways to get the wrong pair](tuples/remainder.ava), then [count how many wrong pairs still reconstruct the dividend](tuples/count.ava).
+
+## Passing and returning composite values · Lesson 26
+
+[Return a quotient and remainder](tuple-calls/decimal.ava), [save two results](tuple-calls/twice.ava) and [pass a pair through a callback](tuple-calls/callback.ava). The [walkthrough](tuple-calls/README.md) shows which examples run at this checkpoint and how to follow a tuple through the evaluation IR.

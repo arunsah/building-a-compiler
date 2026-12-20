@@ -1,0 +1,10 @@
+fn increment(var p: (i32, i32)) -> (i32, i32) {
+    p.0 += 1 // Only the parameter changes.
+    p
+}
+
+fn main() -> i32 {
+    let before = (4, 3)
+    let after = increment(before)
+    before.0 * 1000 + before.1 * 100 + after.0 * 10 + after.1
+}

@@ -1,0 +1,9 @@
+fn observe(parts: (i32, i32), last: i32) -> i32 {
+    parts.0 * 100 + parts.1 * 10 + last
+}
+
+fn main() -> i32 {
+    var p = (4, 3)
+    // Moving last to the front means parts receives (9, 3).
+    observe(last = { p.0 = 9; p.0 }, parts = p)
+}

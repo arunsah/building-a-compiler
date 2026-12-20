@@ -1,0 +1,6 @@
+fn calculate(job: (fn(u8) -> u8, u8)) -> u8 {
+    job.0(job.1)
+}
+fn main() -> i32 {
+    calculate(job = (fn(x) { x + 10 }, 250)) as i32 // The type of job supplies the type of x.
+}

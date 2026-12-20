@@ -1,0 +1,8 @@
+fn echo(p: ((), ())) -> ((), ()) { p }
+
+fn main() -> i32 {
+    var n = 0
+    // Both blocks run even though the pair holds no integers.
+    let result = echo(({ n += 1; }, { n += 2; }))
+    if result == ((), ()) { n } else { -1 }
+}

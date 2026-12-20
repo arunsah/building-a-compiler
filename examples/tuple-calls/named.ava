@@ -1,0 +1,9 @@
+fn observe(q: i32, r: i32, last: i32) -> i32 {
+    q * 100 + r * 10 + last
+}
+
+fn main() -> i32 {
+    var p = (4, 3)
+    // The expression for last runs first. Both last and q receive 9.
+    observe(last = { p.0 = 9; p.0 }, q = p.0, r = p.1)
+}
