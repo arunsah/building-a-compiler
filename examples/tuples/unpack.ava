@@ -1,0 +1,6 @@
+fn main() -> i32 {
+    let data = ((4, 3), (10,), (8, 9))
+    // Match the singleton with a comma and discard the entire last pair.
+    let ((tens, ones), (base,), _) = data
+    tens * base + ones
+}

@@ -1,0 +1,9 @@
+fn main() -> i32 {
+    const trace = {
+        var n = 0
+        // The same two effects as in order.ava now run during compilation.
+        let same = (4, { n = n * 10 + 1; () }) == (5, { n = n * 10 + 2; () })
+        if same { -1 } else { n }
+    }
+    trace
+}

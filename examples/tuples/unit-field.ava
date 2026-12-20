@@ -1,0 +1,10 @@
+fn validate(n: i32) -> void {
+    100 / n;
+}
+
+fn main() -> i32 {
+    var p = ((), 7)
+    // A unit field stores no bits. Its assignment still executes the call.
+    p.0 = validate({ p.1 += 1; p.1 })
+    p.1
+}

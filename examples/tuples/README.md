@@ -87,4 +87,72 @@ The initialiser in [shared.ava](shared.ava) calls `count` once. Each read of `PA
 | [runtime-job.ava](runtime-job.ava) | An indirect call to the function stored in `JOB` | 42 |
 | [computed-job.ava](computed-job.ava) | The same call evaluated while compiling `main` | 42 |
 
-At the end of Section 8, all these examples run in the interpreter. Native code generation still stops if a tuple survives in runtime IR. Try `show asm` on the last two examples to see why this distinction matters.
+Try `show asm` on the last two examples. At this checkpoint native code generation stops if a tuple survives in runtime IR. In `computed-job.ava` the compiler has already finished the calculation.
+
+## Which fields change during an update?
+
+Run [update.ava](update.ava) and read the answer as two pairs of digits. The saved pair is 43. The new pair is 98. What would the last digit be if we took both fields from the earlier copy?
+
+```sh
+./ava run examples/tuples/update.ava
+./ava show ir examples/tuples/compound.ava --no-prelude
+./ava run examples/tuples/compound.ava
+```
+
+| Try this file | What to follow | Result |
+| --- | --- | ---: |
+| [update.ava](update.ava) | Writing the first field preserves the change to the second. | 4398 |
+| [compound.ava](compound.ava) | The addition uses the saved 3 and the new 5. Change `+=` on `item.0.1` to `=` and try again. | 43785 |
+| [replace-job.ava](replace-job.ava) | Replacing a pair supplies a type for both a new callback and its argument. | 14 |
+| [unit-field.ava](unit-field.ava) | Assigning to a unit field still calls `validate`. | 8 |
+
+## When does a name come into scope?
+
+Compare `let (x, y) = (1, x)` with two consecutive declarations. The pattern introduces both names together, after the entire initialiser has run. Which `x` does each version read?
+
+```sh
+./ava run examples/tuples/scope.ava
+./ava show ir examples/tuples/constant-pattern.ava --no-prelude
+```
+
+| Try this file | What to follow | Result |
+| --- | --- | ---: |
+| [unpack.ava](unpack.ava) | A nested pair, a singleton and an ignored pair in one pattern | 43 |
+| [scope.ava](scope.ava) | The outer `x` remains visible while the ignored expression increments `n`. | 1541 |
+| [typed-pattern.ava](typed-pattern.ava) | A single annotation gives both fields their types. | 14 |
+| [constant-pattern.ava](constant-pattern.ava) | One required calculation supplies 1 and 3. The middle increment still runs. | 13 |
+
+## What if the names already exist?
+
+In [fibonacci.ava](fibonacci.ava), replace `(a, b) = (b, a + b)` with `a = b` followed by `b = a + b` on the next line. Which value of `a` reaches the addition? The modified loop gives 512.
+
+```sh
+./ava run examples/tuples/fibonacci.ava
+./ava run examples/tuples/interrupted.ava
+./ava show ir examples/tuples/destinations.ava --no-prelude
+```
+
+| Try this file | What to follow | Result |
+| --- | --- | ---: |
+| [fibonacci.ava](fibonacci.ava) | Return `b` instead of `a` to see the next number, 89. | 55 |
+| [exchange.ava](exchange.ava) | The call swaps two parameters. The caller still has its original `scale`. | 424 |
+| [interrupted.ava](interrupted.ava) | A `break` skips the final writes, preserving the earlier increment. Compare 37 with 43. | 3743 |
+| [destinations.ava](destinations.ava) | The destination supplies one width. The two branches supply the others. | 41 |
+
+## How soon can a comparison stop?
+
+In [order.ava](order.ava), find both stores to `n` after its initialisation. They precede the first `eq.i32`. Move the same calculation into a `const` and inspect the runtime instructions again.
+
+```sh
+./ava show ir examples/tuples/order.ava --no-prelude
+./ava show ir examples/tuples/required-comparison.ava --no-prelude
+./ava show ir examples/tuples/compare.ava --no-prelude
+./ava run examples/tuples/different.ava
+```
+
+| Try this file | What to follow | Result |
+| --- | --- | ---: |
+| [order.ava](order.ava) | Constructing the two unit fields records the evaluation order. | 12 |
+| [required-comparison.ava](required-comparison.ava) | Only the integer constant and the return remain in the runtime body. | 12 |
+| [compare.ava](compare.ava) | The IR contains three equality tests. Only the first executes. | 0 |
+| [different.ava](different.ava) | Change the first field on the right from 5 to 4. Both writes still execute, but the answer becomes 0. | 55 |

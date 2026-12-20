@@ -888,7 +888,10 @@ typedef struct {
     Token name;
     bool has_type;
     TypeSyntaxIndex type;
-    size_t target_index;
+    bool has_pattern;
+    size_t target_index; // A single assignment target or a pattern for either statement.
+    TypeId declared_type; // Type of the entire initialiser.
+    size_t calculation;   // One-based. Zero if no separate calculation is scheduled.
     Token assignment_operator;
     size_t value_index;
     size_t condition_index;
@@ -977,13 +980,16 @@ typedef struct {
     bool is_parameter;
     bool is_contextual;
     bool is_mutable;
-    bool inside_constant;
-    size_t initialiser_index;
+    size_t calculation; // Several names may share a single saved result.
+    size_t first;       // First scalar component within that result.
 } Binding;
 
 typedef struct {
     Binding *items;
     size_t count;
+    // Borrowed from the completed syntax tree, in checking order.
+    const Statement **initialisers;
+    size_t initialiser_count;
 } Bindings;
 
 typedef struct {
@@ -1361,6 +1367,7 @@ typedef struct {
     size_t count;
     ComponentRange *ranges; // Relative to the start of this tuple.
     size_t component_count;
+    size_t first_incomparable; // First field without equality, or count if all support it.
 } TupleType;
 
 typedef enum {
@@ -1541,6 +1548,7 @@ static void free_function(Function *function) {
     free(function->external_symbol);
     free(function->parameters);
     free(function->bindings.items);
+    free(function->bindings.initialisers);
     free(function->body.statements);
     free(function->expressions.nodes);
 }
@@ -2121,7 +2129,19 @@ static bool starts_provider(TokenKind kind) {
 
 static bool parse_anonymous_function(Parser *parser, size_t *index);
 
-static bool parse_parenthesised_expression(Parser *parser, size_t *index) {
+static bool parse_parenthesised_expression(Parser *parser, size_t *index, bool pattern);
+
+// Patterns share the tuple punctuation, but only names may appear at the leaves.
+static bool parse_element(Parser *parser, size_t *index, bool pattern, const char *message) {
+    if (!pattern) return parse_expression(parser, PREC_LOWEST, index, message);
+    if (parser->current.kind == TOKEN_LEFT_PAREN)
+        return parse_parenthesised_expression(parser, index, true);
+    Expression leaf = {.kind = EXPR_LEAF};
+    return take_token(parser, TOKEN_IDENTIFIER, "expected a name or tuple pattern", &leaf.token)
+        && append_expression(parser->expressions, leaf, index);
+}
+
+static bool parse_parenthesised_expression(Parser *parser, size_t *index, bool pattern) {
     Token open = parser->current;
     if (!advance_token(parser)) return false;
     if (parser->current.kind == TOKEN_RIGHT_PAREN) {
@@ -2130,7 +2150,7 @@ static bool parse_parenthesised_expression(Parser *parser, size_t *index) {
     }
 
     size_t first;
-    if (!parse_expression(parser, PREC_LOWEST, &first, "expected an expression after '('"))
+    if (!parse_element(parser, &first, pattern, "expected an expression after '('"))
         return false;
     if (parser->current.kind != TOKEN_COMMA) {
         *index = first;
@@ -2144,7 +2164,7 @@ static bool parse_parenthesised_expression(Parser *parser, size_t *index) {
         ok = advance_token(parser);
         if (!ok || parser->current.kind == TOKEN_RIGHT_PAREN) break;
         size_t next;
-        ok = parse_expression(parser, PREC_LOWEST, &next, "expected a tuple element")
+        ok = parse_element(parser, &next, pattern, "expected a tuple element")
           && append_tuple_element(&node.tuple, &capacity, next);
     }
 
@@ -2209,7 +2229,7 @@ static bool parse_primary(Parser *parser, size_t *index, const char *expected) {
         bool saved = parser->ignore_line_breaks;
         parser->ignore_line_breaks = true;
 
-        bool ok = parse_parenthesised_expression(parser, index);
+        bool ok = parse_parenthesised_expression(parser, index, false);
         parser->ignore_line_breaks = saved;
         return ok;
     }
@@ -2414,7 +2434,7 @@ static bool append_statement(Block *block, Statement statement) {
     return true;
 }
 
-static bool parse_declaration(Parser *parser, Statement *statement) {
+static bool parse_declaration(Parser *parser, Statement *statement, bool allow_pattern) {
     statement->kind = STMT_DECLARATION;
     statement->keyword = parser->current;
 
@@ -2422,8 +2442,12 @@ static bool parse_declaration(Parser *parser, Statement *statement) {
         return false;
     }
 
-    if (!take_token(parser, TOKEN_IDENTIFIER, "expected a name",
-                    &statement->name)) {
+    if (allow_pattern && parser->current.kind == TOKEN_LEFT_PAREN) {
+        if (!parse_parenthesised_expression(parser, &statement->target_index, true)) return false;
+        const Expression *target = &parser->expressions->nodes[statement->target_index];
+        statement->has_pattern = target->kind != EXPR_LEAF;
+        statement->name = target->token; // A grouped name is still a single binding.
+    } else if (!take_token(parser, TOKEN_IDENTIFIER, "expected a name", &statement->name)) {
         return false;
     }
 
@@ -2457,7 +2481,7 @@ static bool parse_providers(Parser *parser, Block *block) {
             return false;
         }
         Statement provider = {.is_contextual = true};
-        if (!parse_declaration(parser, &provider) || !append_statement(block, provider)) {
+        if (!parse_declaration(parser, &provider, false) || !append_statement(block, provider)) {
             return false;
         }
         block->provider_count++;
@@ -2503,6 +2527,23 @@ static bool is_assignment_operator(TokenKind kind) {
 
 // A closing brace takes priority over a line break. The last expression
 // supplies the block result even when the brace is on the following line.
+// We already parsed the left side as an expression. Only now do we know
+// that its parentheses describe destinations.
+static bool assignment_pattern(const Parser *parser, size_t index) {
+    const Expression *node = &parser->expressions->nodes[index];
+    if (node->kind == EXPR_UNIT) return true;
+    if (node->kind == EXPR_LEAF && node->token.kind == TOKEN_IDENTIFIER) return true;
+    if (node->kind != EXPR_TUPLE) {
+        const char *message = node->kind == EXPR_PROJECT
+            ? "cannot assign to a field in a pattern. Assign the whole tuple instead"
+            : "expected a name, '_' or nested pattern in assignment";
+        return declaration_error(parser->lexer.source, node->token, message);
+    }
+    for (size_t i = 0; i < node->tuple.count; i++)
+        if (!assignment_pattern(parser, node->tuple.elements[i])) return false;
+    return true;
+}
+
 static bool parse_expression_entry(Parser *parser, Statement *statement) {
     Token start = parser->current;
     size_t expression_index;
@@ -2553,12 +2594,22 @@ static bool parse_expression_entry(Parser *parser, Statement *statement) {
 
     const Expression *target = &parser->expressions->nodes[expression_index];
 
-    if (target->kind != EXPR_LEAF ||
-        target->token.kind != TOKEN_IDENTIFIER) {
-        fprintf(stderr,
-                "%s:%zu:%zu: expected a name on the left of an assignment\n",
-                parser->lexer.source->path, start.line, start.column);
-        return false;
+    if (target->kind == EXPR_TUPLE || target->kind == EXPR_UNIT) {
+        if (next.kind != TOKEN_ASSIGN)
+            return declaration_error(parser->lexer.source, next,
+                                     "an assignment pattern requires '='");
+        if (!assignment_pattern(parser, expression_index)) return false;
+        statement->has_pattern = true;
+    } else {
+        // A single field still updates the tuple at its root.
+        while (target->kind == EXPR_PROJECT)
+            target = &parser->expressions->nodes[target->base_index];
+        if (!is_name_expression(target)) {
+            fprintf(stderr,
+                    "%s:%zu:%zu: expected a name or a field of a binding on the left of an assignment\n",
+                    parser->lexer.source->path, start.line, start.column);
+            return false;
+        }
     }
 
     statement->kind = STMT_ASSIGNMENT;
@@ -2600,7 +2651,7 @@ static bool parse_statement(Parser *parser, Statement *statement) {
     case TOKEN_CONST:
     case TOKEN_LET:
     case TOKEN_VAR:
-        return parse_declaration(parser, statement);
+        return parse_declaration(parser, statement, true);
     case TOKEN_ELSE:
         fprintf(stderr, "%s:%zu:%zu: 'else' has no matching 'if' here\n",
                 parser->lexer.source->path, token.line, token.column);
@@ -3625,7 +3676,7 @@ static void print_modules(const Compilation *compilation) {
 // The caller has consumed any pub and left const as the current token.
 static bool parse_module_constant(Parser *parser, ModuleConstant *constant) {
     parser->expressions = &constant->scope.expressions;
-    if (!parse_declaration(parser, &constant->declaration)) return false;
+    if (!parse_declaration(parser, &constant->declaration, false)) return false;
     constant->scope.name = constant->declaration.name;
 
     Token next = parser->current;
@@ -3710,7 +3761,8 @@ typedef struct PendingResult {
 } PendingResult;
 
 typedef struct {
-    TypeId type; // Observed evidence, never a hint for an anonymous parameter.
+    Expression *target; // Only a destination can supply a context for a new function.
+    TypeId type;        // Type established at this position so far.
     Token first;
     size_t parent;
     size_t children;
@@ -3757,34 +3809,39 @@ static bool in_required_initialiser(const ActiveBindings *active) {
     return active->constant != NULL || active->default_owner != NULL;
 }
 
-static size_t count_declarations(const Block *block) {
+// Allow one place for each possible name, including discards. Even () needs
+// space in the initialiser list when it introduces no name.
+static size_t pattern_capacity(const Expressions *expressions, size_t index) {
+    const Expression *node = &expressions->nodes[index];
+    if (node->kind != EXPR_TUPLE) return 1;
     size_t count = 0;
+    for (size_t i = 0; i < node->tuple.count; i++)
+        count += pattern_capacity(expressions, node->tuple.elements[i]);
+    return count;
+}
 
+static size_t count_declarations(const Expressions *expressions, const Block *block) {
+    size_t count = 0;
     for (size_t i = 0; i < block->count; i++) {
-        if (block->statements[i].kind == STMT_DECLARATION) {
-            count++;
-        }
+        const Statement *s = &block->statements[i];
+        if (s->kind != STMT_DECLARATION) continue;
+        count += s->has_pattern ? pattern_capacity(expressions, s->target_index) : 1;
     }
-
     return count;
 }
 
 static size_t count_bindings(const Function *function) {
-    size_t count = function->parameter_count + count_declarations(&function->body);
     const Expressions *expressions = &function->expressions;
-
+    size_t count = function->parameter_count + count_declarations(expressions, &function->body);
     for (size_t i = 0; i < expressions->count; i++) {
         const Expression *node = &expressions->nodes[i];
-
-        if (node->kind == EXPR_BLOCK) {
-            count += count_declarations(&node->block);
-        }
+        if (node->kind == EXPR_BLOCK)
+            count += count_declarations(expressions, &node->block);
     }
-
     return count;
 }
 
-// Give each declaration a permanent index. Only the stack of visible indices
+// Give each binding a permanent index. Only the stack of visible indices
 // shrinks when a block ends, so resolved uses still identify the same binding.
 static size_t add_binding(Bindings *bindings, ActiveBindings *active, Binding binding) {
     size_t index = bindings->count;
@@ -3796,18 +3853,18 @@ static size_t add_binding(Bindings *bindings, ActiveBindings *active, Binding bi
     return index;
 }
 
-static void record_binding(Bindings *bindings, ActiveBindings *active,
-                           Statement *statement, TypeId type) {
+static size_t record_binding(Bindings *bindings, ActiveBindings *active,
+                             const Statement *statement, Token name, TypeId type, size_t first) {
     Binding binding = {
-        .name = statement->name,
+        .name = name,
         .keyword = statement->keyword,
         .is_contextual = statement->is_contextual,
         .type = type,
         .is_mutable = statement->keyword.kind == TOKEN_VAR,
-        .inside_constant = in_required_initialiser(active),
-        .initialiser_index = statement->value_index,
+        .calculation = statement->calculation,
+        .first = first
     };
-    statement->binding_index = add_binding(bindings, active, binding);
+    return add_binding(bindings, active, binding);
 }
 
 static void bind_parameters(Function *function, ActiveBindings *active) {
@@ -3915,9 +3972,8 @@ static bool check_declaration_name(const Source *source, const Bindings *binding
     return true;
 }
 
-static bool check_assignment_target(const Source *source, Function *function,
-                                    const ActiveBindings *active, size_t target_index) {
-    Expression *target = &function->expressions.nodes[target_index];
+static bool check_assignment_name(const Source *source, Function *function,
+                                  const ActiveBindings *active, Expression *target) {
     if (!resolve_name(source, function, active, target, USE_VALUE)) return false;
     if (target->is_function_ref)
         return declaration_error(source, target->token, "cannot assign to a function declaration");
@@ -4324,8 +4380,8 @@ static TypeId operand_value_type(const Function *function, size_t index) {
     return function->expressions.nodes[index].type;
 }
 
-static bool check_comparison(const Source *source, Function *function,
-                             ActiveBindings *active, Expression *node) {
+static bool check_comparison_operands(const Source *source, Function *function,
+                                      ActiveBindings *active, Expression *node) {
     size_t first = node->left;
     size_t second = node->right;
     if (needs_integer_type(function, first) && !needs_integer_type(function, second)) {
@@ -4342,24 +4398,6 @@ static bool check_comparison(const Source *source, Function *function,
                                    first_type, "a comparison operand")) {
         return false;
     }
-
-    Token op = node->token;
-    const TypeTable *types = &active->compilation->types;
-    TypeId second_type = operand_value_type(function, second);
-    if (signature_for(types, first_type) || signature_for(types, second_type))
-        return declaration_error(source, op, "function values cannot be compared");
-    if (tuple_for(types, first_type) || tuple_for(types, second_type))
-        return declaration_error(source, op, "tuple comparison is not implemented yet");
-    bool is_equality = op.kind == TOKEN_EQUAL || op.kind == TOKEN_NOT_EQUAL;
-    if (!is_equality) {
-        TypeId left = operand_value_type(function, node->left);
-        TypeId right = operand_value_type(function, node->right);
-        if (!check_integer_operands(source, op, left, right)) {
-            return false;
-        }
-    }
-
-    node->type = TYPE_BOOL;
     return true;
 }
 
@@ -4476,6 +4514,7 @@ static bool intern_tuple(TypeTable *table, TupleType candidate, TypeId *id) {
         *id = TYPE_UNIT;
         return true;
     }
+    candidate.first_incomparable = candidate.count;
     // A missing expectation cannot become part of a checked type.
     for (size_t i = 0; i < candidate.count; i++) {
         TypeId child = candidate.elements[i];
@@ -4484,6 +4523,11 @@ static bool intern_tuple(TypeTable *table, TupleType candidate, TypeId *id) {
             free(candidate.elements);
             return false;
         }
+        // The nested type already knows whether all its fields support equality.
+        const TupleType *nested = tuple_for(table, child);
+        if (candidate.first_incomparable == candidate.count &&
+            (signature_for(table, child) || (nested && nested->first_incomparable < nested->count)))
+            candidate.first_incomparable = i;
     }
     for (size_t i = 0; i < table->count; i++) {
         TypeId existing = FIRST_DYNAMIC + (TypeId)i;
@@ -5084,15 +5128,9 @@ static bool check_tuple(const Source *source, Function *function, ActiveBindings
     return intern_tuple(types, tuple, &node->type);
 }
 
-static bool check_projection(const Source *source, Function *function,
-                             ActiveBindings *active, Expression *node) {
-    size_t base = node->base_index;
-    if (!visit_expected_expression(source, function, active, base, TYPE_UNKNOWN,
-                                   "the base of a tuple selection")) return false;
-    if (expression_flow(function, base) == FLOW_EXITS) return true;
-
-    const Compilation *c = active->compilation;
-    TypeId type = function->expressions.nodes[base].type;
+// Reading and writing a field use the same position and type rules.
+static bool set_projection_type(const Source *source, const Compilation *c,
+                                TypeId type, Expression *node) {
     const TupleType *tuple = tuple_for(&c->types, type);
     if (!tuple || node->position >= tuple->count) {
         Token at = node->token;
@@ -5109,10 +5147,34 @@ static bool check_projection(const Source *source, Function *function,
     return true;
 }
 
-static bool infer_branches(const Source *source, Function *function,
-                           ActiveBindings *active, Expression *node);
+static bool check_projection(const Source *source, Function *function,
+                             ActiveBindings *active, Expression *node) {
+    size_t base = node->base_index;
+    if (!visit_expected_expression(source, function, active, base, TYPE_UNKNOWN,
+                                   "the base of a tuple selection")) return false;
+    if (expression_flow(function, base) == FLOW_EXITS) return true;
 
-// Follow only expressions that can supply the result of this branch.
+    return set_projection_type(source, active->compilation,
+                               function->expressions.nodes[base].type, node);
+}
+
+static bool check_assignment_target(const Source *source, Function *function,
+                                    const ActiveBindings *active, size_t target_index) {
+    Expression *target = &function->expressions.nodes[target_index];
+    if (target->kind != EXPR_PROJECT)
+        return check_assignment_name(source, function, active, target);
+
+    // Each step has its own type but writes to the same root binding.
+    if (!check_assignment_target(source, function, active, target->base_index)) return false;
+    const Expression *base = &function->expressions.nodes[target->base_index];
+    target->binding_index = base->binding_index;
+    return set_projection_type(source, active->compilation, base->type, target);
+}
+
+static bool infer_pair(const Source *source, Function *function, ActiveBindings *active,
+                       size_t first, size_t second, TypeId *type);
+
+// Follow only expressions that can supply the result of an operand or branch.
 static bool has_tuple_literal(const Function *function, size_t index) {
     const Expression *node = &function->expressions.nodes[index];
     if (node->kind == EXPR_BLOCK) {
@@ -5123,6 +5185,44 @@ static bool has_tuple_literal(const Function *function, size_t index) {
         return has_tuple_literal(function, node->then_index) ||
                has_tuple_literal(function, node->else_index);
     return node->kind == EXPR_TUPLE;
+}
+
+static bool check_comparison(const Source *source, Function *function,
+                             ActiveBindings *active, Expression *node) {
+    Token op = node->token;
+    bool equality = op.kind == TOKEN_EQUAL || op.kind == TOKEN_NOT_EQUAL;
+    TypeId type = TYPE_UNKNOWN;
+    const TypeTable *types = &active->compilation->types;
+    if (equality && (has_tuple_literal(function, node->left) ||
+                     has_tuple_literal(function, node->right))) {
+        // Each side may settle a different position before literals default.
+        if (!infer_pair(source, function, active, node->left, node->right, &type)) return false;
+    } else {
+        if (!check_comparison_operands(source, function, active, node)) return false;
+        TypeId left = operand_value_type(function, node->left);
+        TypeId right = operand_value_type(function, node->right);
+        type = left != TYPE_UNKNOWN ? left : right;
+    }
+
+    if (signature_for(types, type))
+        return declaration_error(source, op, "function values cannot be compared");
+    if (!equality && !check_integer_operands(source, op,
+            operand_value_type(function, node->left),
+            operand_value_type(function, node->right))) return false;
+    const TupleType *tuple = tuple_for(types, type);
+    if (tuple && tuple->first_incomparable < tuple->count) {
+        fprintf(stderr, "%s:%zu:%zu: error: cannot compare function at tuple position ",
+                source->path, op.line, op.column);
+        while (tuple) {
+            size_t i = tuple->first_incomparable;
+            fprintf(stderr, ".%zu", i);
+            tuple = tuple_for(types, tuple->elements[i]);
+        }
+        fputc('\n', stderr);
+        return false;
+    }
+    node->type = TYPE_BOOL;
+    return true;
 }
 
 static bool visit_expression(const Source *source, Function *function,
@@ -5320,7 +5420,7 @@ static bool visit_expression(const Source *source, Function *function,
 
         size_t second = node->else_index;
         if (expected == TYPE_UNKNOWN && has_tuple_literal(function, index))
-            return infer_branches(source, function, active, node);
+            return infer_pair(source, function, active, first, second, &node->type);
         if (needs_integer_type(function, first) && !needs_integer_type(function, second)) {
             first = node->else_index;
             second = node->then_index;
@@ -5332,7 +5432,8 @@ static bool visit_expression(const Source *source, Function *function,
         for (size_t i = 0; i < 2; i++) {
             size_t branch = branches[i];
             if (expression_flow(function, branch) == FLOW_EXITS) {
-                if (!visit_expression(source, function, active, branch, TYPE_UNKNOWN))
+                // An early field may execute before a later one leaves the branch.
+                if (!visit_expression(source, function, active, branch, expected))
                     return false;
                 continue;
             }
@@ -5376,6 +5477,11 @@ static bool visit_expected_expression(const Source *source, Function *function,
 }
 
 static void note_constant(const Source *source, Token name) {
+    if (name.kind == TOKEN_LEFT_PAREN) {
+        fprintf(stderr, "%s:%zu:%zu: note: while evaluating this const pattern\n",
+                source->path, name.line, name.column);
+        return;
+    }
     fprintf(stderr, "%s:%zu:%zu: note: while evaluating const '",
             source->path, name.line, name.column);
     fwrite(&source->bytes[name.start], 1, name.length, stderr);
@@ -5406,6 +5512,80 @@ static bool check_initialiser(const Source *source, Function *function, ActiveBi
     return ok;
 }
 
+static bool is_discard(const Source *source, const Expression *node) {
+    return node->kind == EXPR_LEAF && node->token.length == 1 &&
+           source->bytes[node->token.start] == '_';
+}
+
+// No expressions are checked here. The initialiser has already been resolved
+// in the enclosing scope. Only this pattern sees the pending names.
+static bool bind_pattern(const Source *source, Function *function, ActiveBindings *pending,
+                         size_t scope_start, const Statement *statement, size_t index,
+                         TypeId type, size_t first) {
+    Expression *node = &function->expressions.nodes[index];
+    node->type = type;
+    Token at = node->token;
+    if (is_discard(source, node)) return true;
+    if (node->kind == EXPR_LEAF) {
+        Bindings *bindings = &function->bindings;
+        if (!check_declaration_name(source, bindings, pending, scope_start, at)) return false;
+        node->binding_index = record_binding(bindings, pending, statement, at, type, first);
+        return true;
+    }
+
+    // An initialiser which always exits may supply no type at all.
+    const Compilation *c = pending->compilation;
+    if (node->kind == EXPR_UNIT && type == TYPE_UNIT) return true;
+    const TupleType *tuple = tuple_for(&c->types, type);
+    if (type != TYPE_UNKNOWN && (!tuple || tuple->count != node->tuple.count)) {
+        size_t count = node->tuple.count;
+        fprintf(stderr, "%s:%zu:%zu: error: pattern expects %zu element%s, found '",
+                source->path, at.line, at.column, count, count == 1 ? "" : "s");
+        write_checked_type(stderr, c, type);
+        fputs("'\n", stderr);
+        return false;
+    }
+    for (size_t i = 0; i < node->tuple.count; i++) {
+        TypeId field = tuple ? tuple->elements[i] : TYPE_UNKNOWN;
+        size_t offset = tuple ? tuple->ranges[i].first : 0;
+        if (!bind_pattern(source, function, pending, scope_start, statement,
+                          node->tuple.elements[i], field, first + offset)) return false;
+    }
+    return true;
+}
+
+static bool check_declaration(const Source *source, Function *function, ActiveBindings *active,
+                              size_t scope_start, Statement *statement) {
+    Bindings *bindings = &function->bindings;
+    if (!statement->has_pattern &&
+        !check_declaration_name(source, bindings, active, scope_start, statement->name))
+        return false;
+
+    TypeId type = TYPE_UNKNOWN;
+    if (statement->has_type && !resolve_type(active->compilation, statement->type, &type))
+        return false;
+    if (!check_initialiser(source, function, active, statement, &type)) return false;
+    statement->declared_type = type;
+
+    // A declaration can have several names or none. Schedule its calculation once.
+    if (statement->keyword.kind != TOKEN_VAR && !in_required_initialiser(active)) {
+        bindings->initialisers[bindings->initialiser_count++] = statement;
+        statement->calculation = bindings->initialiser_count;
+    }
+    if (!statement->has_pattern) {
+        statement->binding_index = record_binding(bindings, active, statement,
+                                                  statement->name, type, 0);
+        return true;
+    }
+
+    // Share the index array, but publish its new length only after the last field.
+    ActiveBindings pending = *active;
+    if (!bind_pattern(source, function, &pending, scope_start, statement,
+                      statement->target_index, type, 0)) return false;
+    active->count = pending.count;
+    return true;
+}
+
 // Keep indices across growth. Reserve all siblings before visiting a child.
 static size_t add_positions(ResultInference *r, size_t parent, size_t count) {
     if (count >= SIZE_MAX - r->count) return 0;
@@ -5430,7 +5610,8 @@ static void write_position(const ResultInference *r, size_t index) {
 
 static void note_position(const ActiveBindings *active, size_t index, Token at) {
     const ResultInference *r = &active->results;
-    name_location(&active->compilation->sources, at, "note: other result");
+    name_location(&active->compilation->sources, at,
+                  r->positions[index].target ? "note: assignment target" : "note: other result");
     if (r->positions[index].parent) {
         fputs(" for tuple position ", stderr);
         write_position(r, index);
@@ -5488,6 +5669,57 @@ static size_t tuple_positions(ActiveBindings *active, size_t index, Token at, si
     return first;
 }
 
+// Resolve all destinations in the old scope. Compare binding indices across
+// the whole pattern, including names in different nested tuples.
+static bool resolve_destinations(const Source *source, Function *function,
+                                 const ActiveBindings *active, size_t index,
+                                 const Expression **seen, size_t *count) {
+    Expression *node = &function->expressions.nodes[index];
+    if (is_discard(source, node)) return true;
+    if (node->kind == EXPR_UNIT) {
+        node->type = TYPE_UNIT;
+        return true;
+    }
+    if (node->kind == EXPR_TUPLE) {
+        for (size_t i = 0; i < node->tuple.count; i++)
+            if (!resolve_destinations(source, function, active, node->tuple.elements[i],
+                                      seen, count)) return false;
+        return true;
+    }
+
+    if (!check_assignment_target(source, function, active, index)) return false;
+    for (size_t i = 0; i < *count; i++) {
+        if (seen[i]->binding_index == node->binding_index) {
+            declaration_error(source, node->token, "duplicate assignment destination");
+            name_location(&active->compilation->sources, seen[i]->token,
+                          "note: first destination here\n");
+            return false;
+        }
+    }
+    seen[(*count)++] = node;
+    return true;
+}
+
+// A name can supply a whole type. Each discard leaves a separate open position.
+static bool expect_pattern(const Source *source, Function *function, ActiveBindings *active,
+                           Expression *node, size_t position) {
+    if (is_discard(source, node)) return true;
+    active->results.positions[position].target = node;
+    if (node->kind != EXPR_TUPLE)
+        return observe_type(active, position, node->token, node->type);
+
+    size_t first = tuple_positions(active, position, node->token, node->tuple.count);
+    if (!first) return false;
+    for (size_t i = 0; i < node->tuple.count; i++) {
+        Expression *child = &function->expressions.nodes[node->tuple.elements[i]];
+        if (!expect_pattern(source, function, active, child, first + i)) return false;
+    }
+    return true;
+}
+
+static bool check_exiting_pattern(const Source *source, Function *function,
+                                  ActiveBindings *active, Expression *target, Expression *node);
+
 // Each expression is pending at most once. Blocks and tuples also need the
 // completed type, but only integer literals need a deferred range check.
 static bool remember_result(Function *function, ResultInference *r, size_t index,
@@ -5510,8 +5742,16 @@ static bool collect_result(const Source *source, Function *function, ActiveBindi
                            size_t index, size_t position, bool negated) {
     Expression *node = &function->expressions.nodes[index];
     ResultInference *r = &active->results;
-    if (expression_flow(function, index) == FLOW_EXITS)
+    Expression *target = r->positions[position].target;
+    if (target && target->kind != EXPR_TUPLE)
+        return visit_expected_expression(source, function, active, index,
+                                         target->type, "the assigned value");
+    if (expression_flow(function, index) == FLOW_EXITS) {
+        if (target && (node->kind == EXPR_TUPLE || node->kind == EXPR_BLOCK ||
+                       (node->kind == EXPR_IF && node->has_else)))
+            return check_exiting_pattern(source, function, active, target, node);
         return visit_expression(source, function, active, index, TYPE_UNKNOWN);
+    }
 
     if (node->kind == EXPR_BLOCK) {
         if (!visit_block(source, function, active, &node->block, TYPE_UNKNOWN, position))
@@ -5585,6 +5825,7 @@ static bool finish_position(const Source *source, ActiveBindings *active, size_t
         note_position(active, index, p->first);
         return false;
     }
+    if (p->target) p->target->type = p->type;
     for (PendingResult *item = p->pending; item; item = item->next) {
         item->node->type = p->type;
         if (item->node->kind == EXPR_LEAF &&
@@ -5598,17 +5839,77 @@ static bool finish_position(const Source *source, ActiveBindings *active, size_t
     return true;
 }
 
-static bool infer_branches(const Source *source, Function *function,
-                           ActiveBindings *active, Expression *node) {
+// A field may run before the next one breaks or returns. Keep its destination
+// type, but isolate this path from the evidence of any branch that finishes.
+static bool check_exiting_pattern(const Source *source, Function *function,
+                                  ActiveBindings *active, Expression *target, Expression *node) {
+    size_t root = add_positions(&active->results, 0, 1);
+    if (!root || !expect_pattern(source, function, active, target, root)) return false;
+    if (node->kind == EXPR_TUPLE) {
+        size_t first = tuple_positions(active, root, node->token, node->tuple.count);
+        if (!first) return false;
+        for (size_t i = 0; i < node->tuple.count; i++) {
+            size_t child = node->tuple.elements[i];
+            if (!collect_result(source, function, active, child, first + i, false)) return false;
+            if (expression_flow(function, child) == FLOW_VALUE &&
+                !finish_position(source, active, first + i)) return false;
+        }
+        return true;
+    }
+
+    // Even unreachable expressions are checked. A completed tail can still
+    // need a type when an earlier statement or the condition always exits.
+    if (node->kind == EXPR_BLOCK) {
+        if (!visit_block(source, function, active, &node->block, TYPE_UNKNOWN, root))
+            return false;
+        const Statement *tail = block_result(&node->block);
+        if (!tail || expression_flow(function, tail->value_index) == FLOW_EXITS) return true;
+    } else {
+        if (!visit_expected_expression(source, function, active, node->condition_index,
+                                       TYPE_BOOL, "the if condition") ||
+            !collect_result(source, function, active, node->then_index, root, false) ||
+            !collect_result(source, function, active, node->else_index, root, false)) return false;
+        if (expression_flow(function, node->then_index) == FLOW_EXITS &&
+            expression_flow(function, node->else_index) == FLOW_EXITS) return true;
+    }
+    return finish_position(source, active, root);
+}
+
+static bool check_pattern_assignment(const Source *source, Function *function,
+                                     ActiveBindings *active, const Statement *statement) {
+    size_t target = statement->target_index;
+    size_t capacity = pattern_capacity(&function->expressions, target);
+    const Expression **seen = calloc(capacity, sizeof *seen);
+    if (!seen) {
+        perror("calloc");
+        return false;
+    }
+    size_t count = 0;
+    bool ok = resolve_destinations(source, function, active, target, seen, &count);
+    free(seen);
+    if (!ok) return false;
+
+    // Keep the function's result root separate. The right side may contain a return.
+    size_t root = add_positions(&active->results, 0, 1);
+    Expression *pattern = &function->expressions.nodes[target];
+    size_t value = statement->value_index;
+    if (!root || !expect_pattern(source, function, active, pattern, root) ||
+        !collect_result(source, function, active, value, root, false)) return false;
+    return expression_flow(function, value) == FLOW_EXITS ||
+           finish_position(source, active, root);
+}
+
+static bool infer_pair(const Source *source, Function *function, ActiveBindings *active,
+                       size_t first, size_t second, TypeId *type) {
     ResultInference *r = &active->results;
     size_t root = add_positions(r, 0, 1);
     if (!root ||
-        !collect_result(source, function, active, node->then_index, root, false) ||
-        !collect_result(source, function, active, node->else_index, root, false)) return false;
-    if (expression_flow(function, node->then_index) == FLOW_EXITS &&
-        expression_flow(function, node->else_index) == FLOW_EXITS) return true;
+        !collect_result(source, function, active, first, root, false) ||
+        !collect_result(source, function, active, second, root, false)) return false;
+    if (expression_flow(function, first) == FLOW_EXITS &&
+        expression_flow(function, second) == FLOW_EXITS) return true;
     if (!finish_position(source, active, root)) return false;
-    node->type = r->positions[root].type;
+    *type = r->positions[root].type;
     return true;
 }
 
@@ -5659,28 +5960,14 @@ static bool visit_block(const Source *source, Function *function,
             break;
         }
         switch (statement->kind) {
-        case STMT_DECLARATION: {
-            ok = check_declaration_name(source, &function->bindings, active,
-                                        scope_start, statement->name);
-            if (!ok) {
-                break;
-            }
-
-            TypeId type = TYPE_UNKNOWN;
-            if (statement->has_type &&
-                !resolve_type(active->compilation, statement->type, &type)) {
-                ok = false;
-                break;
-            }
-
-            ok = check_initialiser(source, function, active, statement, &type);
-            if (ok) {
-                // In let x = x + 1, the initialiser must still see the outer x.
-                record_binding(&function->bindings, active, statement, type);
-            }
+        case STMT_DECLARATION:
+            ok = check_declaration(source, function, active, scope_start, statement);
             break;
-        }
         case STMT_ASSIGNMENT: {
+            if (statement->has_pattern) {
+                ok = check_pattern_assignment(source, function, active, statement);
+                break;
+            }
             ok = check_assignment_target(source, function, active, statement->target_index);
             if (!ok) {
                 break;
@@ -6552,8 +6839,9 @@ static bool prepare_bindings(Function *scope, ActiveBindings *active) {
 
     Bindings *bindings = &scope->bindings;
     bindings->items = calloc(capacity, sizeof *bindings->items);
+    bindings->initialisers = calloc(capacity, sizeof *bindings->initialisers);
     active->indices = calloc(capacity, sizeof *active->indices);
-    if (bindings->items == NULL || active->indices == NULL) {
+    if (!bindings->items || !bindings->initialisers || !active->indices) {
         perror("calloc");
         free(active->indices);
         return false;
@@ -6892,14 +7180,24 @@ static void print_ir_name(const Sources *sources, size_t index, Token name) {
     print_spelling(&sources->items[name.source_id], name);
 }
 
-// Descend through the type, borrowing the same array for every nested tuple.
-static Value saved_element(const TypeTable *types, const Value *components,
-                           Value base, const TupleType *tuple, size_t index) {
-    TypeId type = tuple->elements[index];
-    size_t first = base.first + tuple->ranges[index].first;
+// A projected tuple borrows the components of the whole saved value.
+static Value saved_part(const TypeTable *types, const Value *components,
+                        TypeId type, size_t first) {
     if (type == TYPE_UNIT) return (Value){.type = TYPE_UNIT};
     if (tuple_for(types, type)) return (Value){.type = type, .first = first};
     return components[first];
+}
+
+static Value saved_element(const TypeTable *types, const Value *components,
+                           Value base, const TupleType *tuple, size_t index) {
+    return saved_part(types, components, tuple->elements[index],
+                      base.first + tuple->ranges[index].first);
+}
+
+static Value saved_binding(const TypeTable *types, const SavedValue *saved,
+                           const Binding *binding) {
+    if (!tuple_for(types, saved->value.type)) return saved->value;
+    return saved_part(types, saved->components, binding->type, binding->first);
 }
 
 static void print_checked_value(const Compilation *c, Value value, const Value *components) {
@@ -7103,6 +7401,47 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
     }
 }
 
+static void print_binding(const TreePrinter *printer, Token name, size_t index) {
+    print_spelling(printer->source, name);
+    if (!printer->checked) return;
+    const Binding *binding = &printer->function->bindings.items[index];
+    printf(" [binding %zu]", index);
+    if (binding->type != TYPE_UNKNOWN) {
+        fputs(" : ", stdout);
+        write_checked_type(stdout, printer->checked, binding->type);
+    } else {
+        fputs(" [type unknown]", stdout);
+    }
+    if (binding->keyword.kind != TOKEN_CONST) return;
+    if (!binding->calculation) {
+        fputs(" [evaluated with enclosing initialiser]", stdout);
+    } else if (!printer->constants) {
+        fputs(" [evaluated per visit]", stdout);
+    } else {
+        fputs(" = ", stdout);
+        const SavedValue *saved = &printer->constants[binding->calculation - 1];
+        Value value = saved_binding(&printer->checked->types, saved, binding);
+        print_checked_value(printer->checked, value, saved->components);
+    }
+}
+
+static void print_pattern(const TreePrinter *printer, size_t index) {
+    const Expression *node = &printer->function->expressions.nodes[index];
+    if (is_discard(printer->source, node)) {
+        putchar('_');
+    } else if (node->kind == EXPR_LEAF) {
+        print_binding(printer, node->token, node->binding_index);
+    } else {
+        putchar('(');
+        for (size_t i = 0; i < node->tuple.count; i++) {
+            if (i) fputs(", ", stdout);
+            print_pattern(printer, node->tuple.elements[i]);
+        }
+        if (node->tuple.count == 1) putchar(',');
+        putchar(')');
+    }
+}
+
 static void print_statement(const TreePrinter *printer, const Statement *statement,
                             int depth) {
     const Source *source = printer->source;
@@ -7125,7 +7464,13 @@ static void print_statement(const TreePrinter *printer, const Statement *stateme
         return;
     case STMT_ASSIGNMENT:
         print_named_token(source, depth, "assignment", statement->assignment_operator);
-        print_expression(printer, statement->target_index, depth + 1);
+        if (statement->has_pattern) {
+            print_indent(depth + 1);
+            print_pattern(printer, statement->target_index);
+            putchar('\n');
+        } else {
+            print_expression(printer, statement->target_index, depth + 1);
+        }
         break;
     case STMT_RETURN:
         print_indent(depth);
@@ -7144,29 +7489,8 @@ static void print_statement(const TreePrinter *printer, const Statement *stateme
         if (statement->is_contextual) fputs("provider ", stdout);
         print_spelling(source, statement->keyword);
         putchar(' ');
-        print_spelling(source, statement->name);
-        if (printer->checked) {
-            size_t index = statement->binding_index;
-            TypeId type = printer->function->bindings.items[index].type;
-            printf(" [binding %zu]", index);
-            if (type != TYPE_UNKNOWN) {
-                fputs(" : ", stdout);
-                write_checked_type(stdout, printer->checked, type);
-            } else {
-                fputs(" [type unknown]", stdout);
-            }
-            if (statement->keyword.kind == TOKEN_CONST) {
-                if (printer->function->bindings.items[index].inside_constant) {
-                    fputs(" [evaluated with enclosing initialiser]", stdout);
-                } else if (!printer->constants) {
-                    fputs(" [evaluated per visit]", stdout);
-                } else {
-                    fputs(" = ", stdout);
-                    const SavedValue *saved = &printer->constants[index];
-                    print_checked_value(printer->checked, saved->value, saved->components);
-                }
-            }
-        }
+        if (statement->has_pattern) print_pattern(printer, statement->target_index);
+        else print_binding(printer, statement->name, statement->binding_index);
         putchar('\n');
         if (!printer->checked && statement->has_type) {
             print_named_type(source, &printer->program->types, depth + 1, "type", statement->type);
@@ -7274,7 +7598,7 @@ typedef struct {
     struct IrCalculation *defaults; // Owned only by evaluation bodies.
     const Parameter *default_parameter; // Set only on a default calculation.
     const Statement *module_constant;   // Borrow the checked declaration.
-    SavedValue *constants; // One entry per binding when the body needs constants.
+    SavedValue *constants; // One owned result per scheduled initialiser.
     size_t constant_count;
     // Borrow the signature while the checked syntax tree is alive.
     TypeId signature_id;
@@ -7288,7 +7612,7 @@ typedef struct {
     const Parameter *parameters;
     size_t parameter_count;
     TypeId result_kind;
-    const Binding *initialiser; // Local binding or import condition.
+    const Statement *initialiser; // Local declaration or import condition.
     IrInstruction *instructions;
     size_t count;
     size_t capacity;
@@ -9242,10 +9566,12 @@ static bool lower_binding_read(Lowering *lowering, size_t index, Token at, size_
     const Binding *binding = &lowering->function->bindings.items[index];
     IrInstruction instruction = {.type = binding->type, .token = at};
     size_t location = lowering->locations[index];
-    if (location == SIZE_MAX && lowering->constants) {
-        const SavedValue *saved = &lowering->constants[index];
-        if (saved->value.type != TYPE_UNKNOWN)
-            return emit_saved(lowering->program, at, saved->value, saved->components, result);
+    if (location == SIZE_MAX && lowering->constants && binding->calculation) {
+        const SavedValue *saved = &lowering->constants[binding->calculation - 1];
+        if (saved->value.type != TYPE_UNKNOWN) {
+            Value value = saved_binding(lowering->program->owner->types, saved, binding);
+            return emit_saved(lowering->program, at, value, saved->components, result);
+        }
     }
     if (location == SIZE_MAX) {
         // Only an executed read requires the value.
@@ -9430,6 +9756,95 @@ static bool lower_tuple(Lowering *lowering, const Expression *node, size_t *resu
     return false;
 }
 
+static bool emit_projection(IrFunction *program, size_t base, size_t position,
+                            TypeId type, Token at, size_t *result) {
+    IrInstruction field = {
+        .opcode = IR_PROJECT, .type = type, .operand = base,
+        .position = position, .token = at
+    };
+    return emit_result(program, field, result);
+}
+
+typedef struct {
+    Token at;
+    size_t remaining;   // Scalar pairs still to compare.
+    size_t last_branch; // Linked through otherwise until the mismatch block exists.
+    size_t equal;       // The most recent Boolean result.
+} Equality;
+
+// Work on the two saved operands. Only matching pairs reach the next test.
+static bool compare_fields(Lowering *lowering, Equality *test, const TupleType *tuple,
+                           size_t left, size_t right) {
+    IrFunction *program = lowering->program;
+    for (size_t i = 0; i < tuple->count; i++) {
+        if (!tuple->ranges[i].count) continue;
+        TypeId type = tuple->elements[i];
+        size_t a, b;
+        if (!emit_projection(program, left, i, type, test->at, &a) ||
+            !emit_projection(program, right, i, type, test->at, &b)) return false;
+        const TupleType *child = ir_tuple(program->owner, type);
+        if (child) {
+            if (!compare_fields(lowering, test, child, a, b)) return false;
+            continue;
+        }
+
+        IrInstruction eq = {
+            .opcode = IR_EQ, .type = type, .left = a, .right = b, .token = test->at
+        };
+        if (!emit_result(program, eq, &test->equal)) return false;
+        if (--test->remaining == 0) return true;
+
+        size_t branch = program->count;
+        IrInstruction next = {
+            .opcode = IR_BRANCH, .operand = test->equal, .token = test->at,
+            .target = branch + 1, .otherwise = test->last_branch
+        };
+        if (!emit_ir(program, next) || !start_block(lowering, TYPE_UNKNOWN, NULL)) return false;
+        test->last_branch = branch;
+    }
+    return true;
+}
+
+static bool lower_tuple_equality(Lowering *lowering, const TupleType *tuple, Token op,
+                                 size_t left, size_t right, size_t *result) {
+    IrFunction *program = lowering->program;
+    Equality test = {.at = op, .remaining = tuple->component_count, .last_branch = SIZE_MAX};
+    IrInstruction known = {.opcode = IR_CONST, .type = TYPE_BOOL, .token = op};
+    if (!test.remaining) {
+        // Both operands finished. Every field is unit or made entirely of units.
+        known.literal = 1;
+        if (!emit_result(program, known, &test.equal)) return false;
+    } else if (!compare_fields(lowering, &test, tuple, left, right)) return false;
+
+    if (test.last_branch != SIZE_MAX) {
+        // The final comparison supplies the answer unless an earlier pair differed.
+        size_t last, mismatch;
+        if (!jump_to_join(lowering, TYPE_BOOL, test.equal, &last)) return false;
+        for (size_t i = test.last_branch; i != SIZE_MAX; ) {
+            size_t previous = program->instructions[i].otherwise;
+            program->instructions[i].otherwise = program->count;
+            i = previous;
+        }
+        known.literal = 0;
+        size_t different;
+        if (!start_block(lowering, TYPE_UNKNOWN, NULL) ||
+            !emit_result(program, known, &different) ||
+            !jump_to_join(lowering, TYPE_BOOL, different, &mismatch)) return false;
+        program->instructions[last].target = program->count;
+        program->instructions[mismatch].target = program->count;
+        if (!start_block(lowering, TYPE_BOOL, &test.equal)) return false;
+    }
+
+    if (op.kind == TOKEN_NOT_EQUAL) {
+        IrInstruction invert = {
+            .opcode = IR_NOT, .type = TYPE_BOOL, .operand = test.equal, .token = op
+        };
+        return emit_result(program, invert, result);
+    }
+    *result = test.equal;
+    return true;
+}
+
 static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
     const Source *source = lowering->source;
     const Expressions *expressions = &lowering->function->expressions;
@@ -9439,11 +9854,11 @@ static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
     if (node->kind == EXPR_TUPLE) return lower_tuple(lowering, node, result);
 
     if (node->kind == EXPR_PROJECT) {
-        instruction.opcode = IR_PROJECT;
-        instruction.position = node->position;
-        if (!lower_expression(lowering, node->base_index, &instruction.operand)) return false;
+        size_t base;
+        if (!lower_expression(lowering, node->base_index, &base)) return false;
         if (lowering->terminated) return true;
-        return emit_result(lowering->program, instruction, result);
+        return emit_projection(lowering->program, base, node->position, node->type,
+                               node->token, result);
     }
 
     if (node->kind == EXPR_UNIT) {
@@ -9537,6 +9952,11 @@ static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
         if (!lower_expression(lowering, node->right, &right)) return false;
         if (lowering->terminated) return true;
 
+        // A mismatch may skip later tests only after both operands finish.
+        const TupleType *tuple = ir_tuple(lowering->program->owner, instruction.type);
+        if (tuple)
+            return lower_tuple_equality(lowering, tuple, node->token, left, right, result);
+
         // Only == and != accept unit. Both operands have now finished.
         if (instruction.type == TYPE_UNIT) {
             IrInstruction known = {
@@ -9567,67 +9987,182 @@ static bool emit_store(IrFunction *program, size_t slot, size_t value, Token tok
     return emit_ir(program, store);
 }
 
+static bool lower_binding(Lowering *lowering, size_t index, size_t value) {
+    const Binding *binding = &lowering->function->bindings.items[index];
+    if (!binding->is_mutable || binding->type == TYPE_UNIT) {
+        lowering->locations[index] = value;
+        return true;
+    }
+    IrFunction *program = lowering->program;
+    size_t slot = program->local_count++;
+    program->local_types[slot] = binding->type;
+    lowering->locations[index] = slot;
+    return emit_store(program, slot, value, binding->keyword);
+}
+
+// In a required calculation the assignment must have access to every
+// destination, including a unit binding that needs no physical store.
+static bool pattern_available(const Lowering *lowering, size_t index) {
+    const Expression *node = &lowering->function->expressions.nodes[index];
+    if (is_discard(lowering->source, node)) return true;
+    if (node->kind == EXPR_LEAF)
+        return lowering->locations[node->binding_index] != SIZE_MAX;
+    for (size_t i = 0; i < node->tuple.count; i++)
+        if (!pattern_available(lowering, node->tuple.elements[i])) return false;
+    return true;
+}
+
+// The whole right side has run. Project from that saved value whether we
+// are creating bindings or writing into existing storage.
+static bool lower_pattern(Lowering *lowering, size_t index, size_t value, bool assign) {
+    const Expression *nodes = lowering->function->expressions.nodes;
+    const Expression *node = &nodes[index];
+    if (node->kind == EXPR_LEAF) {
+        size_t binding = node->binding_index;
+        if (!assign) return lower_binding(lowering, binding, value);
+        return node->type == TYPE_UNIT ||
+               emit_store(lowering->program, lowering->locations[binding], value, node->token);
+    }
+
+    for (size_t i = 0; i < node->tuple.count; i++) {
+        size_t child = node->tuple.elements[i];
+        const Expression *part = &nodes[child];
+        if (is_discard(lowering->source, part)) continue;
+        size_t field = LOWERED_UNIT;
+        if (part->type != TYPE_UNIT &&
+            !emit_projection(lowering->program, value, i, part->type, part->token, &field))
+            return false;
+        if (!lower_pattern(lowering, child, field, assign)) return false;
+    }
+    return true;
+}
+
 static bool lower_declaration(Lowering *lowering, const Statement *statement) {
     Token keyword = statement->keyword;
-    size_t binding = statement->binding_index;
-    const Binding *declaration = &lowering->function->bindings.items[binding];
-    // In an evaluation body even a top-level local const runs on each visit.
+    // A nested const still runs when its enclosing calculation reaches it.
     if (lowering->purpose != LOWER_EVALUATION &&
-        keyword.kind == TOKEN_CONST && !declaration->inside_constant) return true;
+        keyword.kind == TOKEN_CONST && statement->calculation) return true;
 
     size_t value;
-    if (!lower_expression(lowering, statement->value_index, &value)) {
-        return false;
-    }
+    if (!lower_expression(lowering, statement->value_index, &value)) return false;
     if (lowering->terminated) return true;
 
-    if (keyword.kind != TOKEN_VAR) {
-        lowering->locations[binding] = value;
-        return true;
-    }
-
-    IrFunction *program = lowering->program;
-    // A runtime block does not become a compile-time block just because
-    // we are trying to learn the value of its enclosing let.
-    if (probing_let(program)) {
+    // Probing a let cannot create private storage for a runtime variable.
+    if (keyword.kind == TOKEN_VAR && probing_let(lowering->program)) {
         IrInstruction unavailable = {.opcode = IR_UNAVAILABLE, .type = TYPE_BOOL, .token = keyword};
         size_t unused;
-        return emit_result(program, unavailable, &unused);
+        return emit_result(lowering->program, unavailable, &unused);
     }
-    // The initialiser has run and the binding is available here.
-    if (declaration->type == TYPE_UNIT) {
-        lowering->locations[binding] = LOWERED_UNIT;
-        return true;
+    if (statement->has_pattern)
+        return lower_pattern(lowering, statement->target_index, value, false);
+    return lower_binding(lowering, statement->binding_index, value);
+}
+
+// One step in a checked path such as p.0.1. The parent is an IR value number.
+typedef struct {
+    TypeId type;     // Type of the enclosing tuple.
+    size_t position; // Field to replace in that tuple.
+    size_t parent;   // Current value of the enclosing tuple.
+} FieldStep;
+
+static bool replace_field(IrFunction *program, FieldStep step, size_t replacement,
+                          Token at, size_t *result) {
+    const TupleType *type = ir_tuple(program->owner, step.type);
+    IrInstruction tuple = {
+        .opcode = IR_TUPLE, .type = step.type, .token = at,
+        .argument_count = type->count
+    };
+    tuple.arguments = calloc(type->count, sizeof *tuple.arguments);
+    if (!tuple.arguments) {
+        perror("calloc");
+        return false;
     }
-    size_t slot = program->local_count;
-    program->local_count++;
-    program->local_types[slot] = declaration->type;
-    lowering->locations[binding] = slot;
-    return emit_store(program, slot, value, keyword);
+
+    for (size_t i = 0; i < type->count; i++) {
+        size_t field = LOWERED_UNIT;
+        if (i == step.position) {
+            field = replacement;
+        } else if (type->elements[i] != TYPE_UNIT) {
+            if (!emit_projection(program, step.parent, i, type->elements[i], at, &field)) {
+                free(tuple.arguments);
+                return false;
+            }
+        }
+        tuple.arguments[i] = lowered_argument(field);
+    }
+    if (emit_result(program, tuple, result)) return true;
+    free(tuple.arguments);
+    return false;
+}
+
+// Read the current tuple only after the right side has finished. It may
+// have changed a sibling at any level or even replaced the entire root.
+static bool rebuild_tuple(Lowering *lowering, const Expression *target,
+                          size_t replacement, size_t *result) {
+    const Expression *nodes = lowering->function->expressions.nodes;
+    size_t depth = 0;
+    for (const Expression *p = target; p->kind == EXPR_PROJECT; p = &nodes[p->base_index])
+        depth++;
+
+    FieldStep *path = calloc(depth, sizeof *path);
+    if (!path) {
+        perror("calloc");
+        return false;
+    }
+
+    // The syntax tree leads back to the root. Put the outermost step first.
+    const Expression *root = target;
+    for (size_t i = depth; i > 0; i--) {
+        path[i - 1].position = root->position;
+        root = &nodes[root->base_index];
+        path[i - 1].type = root->type;
+    }
+
+    // One load, then a projection for each nested parent.
+    Token at = target->token;
+    bool ok = lower_binding_read(lowering, root->binding_index, root->token, &path[0].parent);
+    for (size_t i = 1; ok && i < depth; i++) {
+        FieldStep outer = path[i - 1];
+        ok = emit_projection(lowering->program, outer.parent, outer.position,
+                             path[i].type, at, &path[i].parent);
+    }
+
+    // Rebuild from the innermost tuple outwards. Only the root needs a store.
+    for (size_t i = depth; ok && i > 0; i--)
+        ok = replace_field(lowering->program, path[i - 1], replacement, at, &replacement);
+    free(path);
+    if (ok) *result = replacement;
+    return ok;
+}
+
+// The interpreter diagnoses the write only if this instruction is reached.
+static bool unavailable_assignment(Lowering *lowering, Token op, TypeId type) {
+    IrInstruction unavailable = {.opcode = IR_UNAVAILABLE, .type = type, .token = op};
+    size_t unused;
+    return emit_result(lowering->program, unavailable, &unused);
 }
 
 static bool lower_assignment(Lowering *lowering, const Statement *statement) {
     const Expression *target = &lowering->function->expressions.nodes[statement->target_index];
-    size_t slot = lowering->locations[target->binding_index];
     Token op = statement->assignment_operator;
     size_t value;
 
-    // Plain assignment evaluates the right side before touching the slot.
-    // It may even leave the block without performing a store.
+    // No destination stores until the entire right side has completed.
     if (op.kind == TOKEN_ASSIGN) {
         if (!lower_expression(lowering, statement->value_index, &value)) return false;
         if (lowering->terminated) return true;
+        if (statement->has_pattern) {
+            if (!pattern_available(lowering, statement->target_index))
+                return unavailable_assignment(lowering, op, target->type);
+            return lower_pattern(lowering, statement->target_index, value, true);
+        }
     }
 
-    if (slot == SIZE_MAX) {
-        // A skipped assignment never touches external storage.
-        IrInstruction unavailable = {.opcode = IR_UNAVAILABLE, .type = target->type, .token = op};
-        size_t unused;
-        return emit_result(lowering->program, unavailable, &unused);
-    }
+    size_t slot = lowering->locations[target->binding_index];
+    if (slot == SIZE_MAX) return unavailable_assignment(lowering, op, target->type);
 
-    // The right side still runs. Only the store disappears.
-    if (slot == LOWERED_UNIT) return true;
+    // A unit field has no payload. Its right side has already run.
+    if (target->type == TYPE_UNIT) return true;
 
     if (op.kind != TOKEN_ASSIGN) {
         // Read the old value before evaluating the right operand.
@@ -9647,6 +10182,8 @@ static bool lower_assignment(Lowering *lowering, const Statement *statement) {
             return false;
         }
     }
+    if (target->kind == EXPR_PROJECT &&
+        !rebuild_tuple(lowering, target, value, &value)) return false;
     return emit_store(lowering->program, slot, value, op);
 }
 
@@ -9668,7 +10205,7 @@ static bool emit_return(Lowering *lowering, size_t value) {
 static bool probe_exit(Lowering *lowering, Token keyword) {
     IrInstruction exit = {
         .opcode = IR_UNAVAILABLE,
-        .type = lowering->program->initialiser->type,
+        .type = lowering->program->result_kind,
         .token = keyword
     };
     size_t value;
@@ -9922,7 +10459,7 @@ static bool lower_function(const Source *source, const Function *function,
     size_t result;
     bool ok;
     if (purpose == LOWER_INITIALISER) {
-        ok = lower_expression(&lowering, program->initialiser->initialiser_index, &result);
+        ok = lower_expression(&lowering, program->initialiser->value_index, &result);
     } else if (purpose == LOWER_DEFAULT) {
         ok = lower_expression(&lowering, program->default_parameter->default_index, &result);
     } else if (purpose == LOWER_MODULE_CONSTANT) {
@@ -9983,29 +10520,23 @@ static bool evaluate_required(const Sources *sources, IrProgram *evaluation) {
 // Evaluation bodies keep their verified requests. When a later calculation
 // calls one of them, request_calculation can read the completed entries.
 
-// Resolve required constants in binding order. Probe earlier immutable bindings
-// for usable inputs. A failed probe leaves a let for runtime evaluation.
+// Schedule by declaration. The result belongs to the whole pattern, including
+// discarded positions. A failed probe leaves a let for runtime evaluation.
 static bool evaluate_constants(const Sources *sources, const Function *function,
                                const IrProgram *evaluation, SavedValue *constants) {
     const Source *source = &sources->items[function->name.source_id];
-    // Stop after the last const. Later bindings cannot supply any of its inputs.
-    size_t count = function->bindings.count;
-    const Binding *bindings = function->bindings.items;
-    while (count > 0 && bindings[count - 1].keyword.kind != TOKEN_CONST) count--;
+    size_t count = function->bindings.initialiser_count;
+    const Statement *const *initialisers = function->bindings.initialisers;
+    // Stop after the last const. Later declarations cannot supply any of its inputs.
+    while (count > 0 && initialisers[count - 1]->keyword.kind != TOKEN_CONST) count--;
 
-    // The checker records a binding after checking its initialiser.
     for (size_t i = 0; i < count; i++) {
-        const Binding *binding = &bindings[i];
-        // Arguments come from a call. There is no local initialiser to probe.
-        if (binding->is_parameter) continue;
-        // The enclosing calculation handles its own declarations in execution order.
-        if (binding->inside_constant || binding->keyword.kind == TOKEN_VAR) continue;
-        if (binding->keyword.kind == TOKEN_LET && binding->type == TYPE_UNKNOWN) continue;
-
+        const Statement *decl = initialisers[i];
+        if (decl->keyword.kind == TOKEN_LET && decl->declared_type == TYPE_UNKNOWN) continue;
         IrFunction calculation = {
             .owner = evaluation,
-            .initialiser = binding,
-            .result_kind = binding->type
+            .initialiser = decl,
+            .result_kind = decl->declared_type
         };
         bool ok = lower_function(source, function, LOWER_INITIALISER,
                                  evaluation, constants, &calculation)
@@ -10013,8 +10544,7 @@ static bool evaluate_constants(const Sources *sources, const Function *function,
                && execute_program(sources, &calculation, &constants[i]);
         free_ir_function(&calculation);
         if (!ok) {
-            if (probing_let(&calculation)) return false;
-            note_constant(source, binding->name);
+            if (decl->keyword.kind == TOKEN_CONST) note_constant(source, decl->name);
             return false;
         }
     }
@@ -15533,7 +16063,7 @@ static bool prepare_evaluation(const Sources *sources, const Program *program, I
 static bool prepare_runtime_body(const Sources *sources, const Function *function,
                                  const IrProgram *evaluation, IrFunction *body) {
     const Source *source = &sources->items[function->name.source_id];
-    size_t count = function->bindings.count;
+    size_t count = function->bindings.initialiser_count;
     if (count > 0) {
         body->constants = calloc(count, sizeof *body->constants);
         if (!body->constants) {
@@ -16193,10 +16723,10 @@ static bool evaluate_condition(Compilation *c, Parser *parser,
                                         TYPE_BOOL, "import condition");
     *result = false;
     if (ok && active) {
-        Binding binding = {.keyword = at, .initialiser_index = root, .type = TYPE_BOOL};
-        binding.keyword.kind = TOKEN_CONST;
+        Statement condition = {.keyword = at, .name = at, .value_index = root};
+        condition.keyword.kind = TOKEN_CONST;
         IrProgram empty = {0};
-        IrFunction unit = {.owner = &empty, .initialiser = &binding, .result_kind = TYPE_BOOL};
+        IrFunction unit = {.owner = &empty, .initialiser = &condition, .result_kind = TYPE_BOOL};
         SavedValue saved = {0};
         ok = lower_function(source, &scope, LOWER_INITIALISER, NULL, NULL, &unit)
           && verify_ir(&unit, IR_UNRESOLVED)

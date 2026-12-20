@@ -1,0 +1,5 @@
+fn main() -> i32 {
+    // The annotation describes the entire pattern. The second field wraps to 4.
+    let (apply, n): (fn(u8) -> u8, u8) = (fn(x) { x + 10 }, 250 + 10)
+    apply(n) as i32
+}

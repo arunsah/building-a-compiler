@@ -1,0 +1,9 @@
+fn main() -> i32 {
+    var p = (4, (3, ()))
+    // The left operand keeps its original value across both writes to p.
+    let different = p != (
+        5,
+        ({ p.0 += 1; 3 }, { p.1.0 += 2; () }),
+    )
+    if different { p.0 * 10 + p.1.0 } else { 0 }
+}

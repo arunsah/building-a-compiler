@@ -1,0 +1,16 @@
+fn update(stop: bool) -> i32 {
+    var (x, y) = (2, 3)
+    while true {
+        // The increment happens on both paths. A break skips both final stores.
+        (x, (_, y)) = (
+            y,
+            ({ x += 2; x }, { if stop { break }; x + y }),
+        )
+        break
+    }
+    x * 10 + y
+}
+
+fn main() -> i32 {
+    update(false) * 100 + update(true)
+}

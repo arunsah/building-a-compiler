@@ -1,0 +1,8 @@
+fn identity(x: u8) -> u8 { x }
+
+fn main() -> i32 {
+    var job = ((identity, 3u8), ())
+    // The old field type supplies both the parameter type and the addition width.
+    job.0 = (fn(x) { x + 10 }, 250 + 10)
+    job.0.0(job.0.1) as i32
+}

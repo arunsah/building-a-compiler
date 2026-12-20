@@ -822,3 +822,5 @@ Try [leaving out both annotations](anonymous-functions/inferred.ava) when the ca
 ## Keeping two values together · Lesson 25
 
 Keep the [quotient and remainder](tuples/parts.ava) in one tuple, [select a nested field](tuples/select.ava) and [call a function stored beside its argument](tuples/job.ava). Follow the [tuple walkthrough](tuples/README.md) to run the examples, trace a pair through two branches and compare the same call at compile time and at runtime.
+
+[Update a nested field](tuples/compound.ava), [unpack a tuple](tuples/unpack.ava) and [advance two Fibonacci numbers together](tuples/fibonacci.ava). In [the comparison experiment](tuples/order.ava), find out why both assignments execute even though the first fields differ.

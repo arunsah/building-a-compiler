@@ -1,0 +1,12 @@
+fn exchange(var x: i32) -> i32 with (var scale: i32) {
+    // Both parameters are mutable copies belonging to this call.
+    (x, scale) = (scale, x)
+    x * 10 + scale
+}
+
+fn main() -> i32 {
+    with (var scale = 4) {
+        let answer = exchange(2)
+        answer * 10 + scale
+    }
+}

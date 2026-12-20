@@ -1,0 +1,12 @@
+fn main() -> i32 {
+    let x = 4
+    var n = 0
+
+    let result = {
+        // The ignored field increments n. The outer x is still in scope for x + n.
+        let (x, (_, y)) = (1, ({ n += 1; n }, x + n))
+        x * 10 + y
+    }
+
+    result * 100 + x * 10 + n
+}

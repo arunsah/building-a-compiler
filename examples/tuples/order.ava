@@ -1,0 +1,7 @@
+fn main() -> i32 {
+    var n = 0
+    // Both unit fields run before the comparison discovers that 4 differs from 5.
+    let same = (4, { n = n * 10 + 1; () }) == (5, { n = n * 10 + 2; () })
+    if same { return -1 }
+    n
+}

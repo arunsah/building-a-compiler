@@ -1,0 +1,15 @@
+fn choose(flag: bool) -> i32 {
+    var n: u8 = 0
+
+    // Only n supplies a type. Each discarded position gets its width from a branch.
+    ((n, _), _) = if flag {
+        ((250 + 10, 65535 + 1), 7u8)
+    } else {
+        ((1, 7u16), 250 + 10)
+    }
+    n as i32
+}
+
+fn main() -> i32 {
+    choose(true) * 10 + choose(false)
+}

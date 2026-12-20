@@ -1,0 +1,14 @@
+fn main() -> i32 {
+    var p = (4, 3)
+    let old = p
+
+    p.0 = {
+        p.1 = 8
+        p.1 + 1
+    }
+
+    // Replacing field zero must keep the new 8. The earlier copy still ends in 3.
+    let before = old.0 * 10 + old.1
+    let after = p.0 * 10 + p.1
+    before * 100 + after
+}

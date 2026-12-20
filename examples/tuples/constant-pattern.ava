@@ -1,0 +1,8 @@
+fn main() -> i32 {
+    // One required calculation supplies both names, including the work at _.
+    const (first, _, last) = {
+        var n = 0
+        ({ n += 1; n }, { n += 1; n }, { n += 1; n })
+    }
+    first * 10 + last
+}

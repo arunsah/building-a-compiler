@@ -1,0 +1,10 @@
+fn main() -> i32 {
+    var (a, b) = (0, 1)
+    var steps = 0
+    while steps < 10 {
+        // Both reads in a + b see the pair from the beginning of this step.
+        (a, b) = (b, a + b)
+        steps += 1
+    }
+    a
+}
