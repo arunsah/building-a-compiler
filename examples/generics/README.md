@@ -87,9 +87,19 @@ In [transform](references/transform.ava), each occurrence of `identity` can sele
 
 Each of these four programs prints 42. Use `ava run` for full results. Linux exit statuses retain only the low byte.
 
+In [order.ava](references/order.ava), can we select `identity` before we know what value the second argument will produce?
+
+```sh
+./ava show calls examples/generics/references/order.ava --no-prelude
+./ava show ir examples/generics/references/order.ava --no-prelude
+./ava run examples/generics/references/order.ava --no-prelude
+```
+
+The block ends in `x`, so its type is `u16`. That is enough to select `identity[u16]`. In the IR, find the function address before the increment. The increment executes once, both calls return 21 and the sum is 42.
+
 ## How does a bound affect a method call?
 
-Compare [two calls with the same spelling](traits/scale.ava) and [two traits that define the same method](traits/bounds.ava). The [trait examples](traits/README.md) trace each call through specialisation and show how to resolve an ambiguous method.
+Compare [two calls with the same spelling](traits/scale.ava) and [two traits that define the same method](traits/bounds.ava). Then [require both traits on one type](traits/combined.ava). The [trait examples](traits/README.md) trace each call through specialisation and show how to resolve an ambiguous method.
 
 ## Which equality does the operator use?
 

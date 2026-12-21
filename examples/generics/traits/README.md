@@ -26,6 +26,17 @@ The program checks all three results and returns `a + b`, or 65. Look for `@f1.V
 
 [Shift](ops/add.ava) adds and [Scale](ops/multiply.ava) multiplies. In [bounds.ava](bounds.ava), `left` uses `T: Shift` and `right` uses `where T: Scale`. The three terms are 12, 20 and 10. Try replacing `right(10)` with `10.scale(2)`. The checker points to both candidates. Use `Shift.scale(10, 2)` to choose addition and get 34.
 
+## What if one function needs both operations?
+
+In [combined.ava](combined.ava), `T: Scale + Shift` requires both implementations. The two calls inside `both` name their traits explicitly.
+
+```sh
+./ava run examples/generics/traits/combined.ava --no-prelude
+./ava show calls examples/generics/traits/combined.ava --no-prelude
+```
+
+For 21, `Scale.scale` gives 42 and `Shift.scale` gives 23. The sum is 65. Try replacing the sum with `x.scale(2)`. Both methods still apply. Swapping the order of the bounds cannot resolve the ambiguity.
+
 ## More examples
 
 Each program in this table returns 42 except [field.ava](field.ava), which returns 65.

@@ -1,0 +1,16 @@
+fn identity[T](value: T) -> T { value }
+
+fn transform[Input, Output](op: fn(Input) -> Output, value: Input) -> Output {
+    op(value)
+}
+
+fn main() -> i32 {
+    var x = 20u16
+    // The block's type selects identity[u16]. Its increment runs only once.
+    let a = transform(identity, {
+        x += 1
+        x
+    })
+    let b = identity[u16](x)
+    (a + b) as i32
+}
