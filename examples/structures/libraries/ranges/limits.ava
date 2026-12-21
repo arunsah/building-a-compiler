@@ -1,0 +1,19 @@
+// Exercise copy semantics, empty spans and the upper limit of u32.
+import "./ranges.ava" { Span }
+
+fn main() -> i32 {
+    let s = Span.between(52, 9)
+    var copy = s
+    copy = copy.advanced()
+    if s.begin() != 9 or copy.begin() != 10 { return 1 }
+    if s.len() != 43 or copy.len() != 42 { return 2 }
+    let empty = s.prefix(0)
+    if empty.len() != 0 or empty.begin() != 9 { return 3 }
+    if Span.EMPTY.prefix(0).len() != 0 { return 4 }
+    let top = Span.between(4294967295u32, 4294967292u32)
+    if top.prefix(2).len() != 2 { return 5 }
+    if top.prefix(3).len() != 3 { return 6 }
+    if top.prefix(4294967295u32).len() != 3 { return 7 }
+    if top.advanced(4294967295u32).len() != 0 { return 8 }
+    copy.len() as i32
+}

@@ -1,0 +1,7 @@
+import "./spans.ava" { Span }
+
+fn main() -> i32 {
+    // With the bodies available, all three calls can run during compilation.
+    const n = Span.between(52, 9).advanced().len()
+    n as i32
+}

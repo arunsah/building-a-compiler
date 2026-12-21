@@ -1,0 +1,6 @@
+// Compare this call with chain.ava. Both pass the span as argument zero.
+import "./spans.ava" { Span }
+
+fn main() -> i32 {
+    Span.len(Span.advanced(Span.between(52, 9))) as i32
+}

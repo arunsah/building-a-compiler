@@ -1,0 +1,18 @@
+struct Span {
+    start: u32 = 0,
+    end: u32 = 10,
+}
+
+impl Span {
+    // Changing the default end affects Self {}. EMPTY still supplies both fields.
+    pub const EMPTY: Self = Self { start = 0, end = 0 }
+    pub fn pick(use_default: bool) -> Self {
+        if use_default { Self {} } else { Self.EMPTY }
+    }
+}
+
+fn main() -> i32 {
+    const a = Span.pick(true)
+    let b = Span.pick(false)
+    (a.end + b.end) as i32
+}

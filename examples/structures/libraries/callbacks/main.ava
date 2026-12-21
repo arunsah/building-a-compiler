@@ -1,0 +1,6 @@
+// The callback receives the entry that contains it.
+import "./math.ava" { Entry, count }
+
+fn answer(e: Entry) -> i32 { 42 }
+
+fn main() -> i32 { count(Entry { visit = answer }) }

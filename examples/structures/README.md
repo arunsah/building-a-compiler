@@ -143,3 +143,114 @@ Start with [the origin and two points](defaults.ava). In [the order example](def
 [The client](visibility/main.ava) constructs a `ByteRange` and stores it in a `ranges.Span`. The [folder import](visibility/api/exports.ava) gives the same declaration another name.
 
 Now replace `ranges.cursor(span)` with `ranges.Cursor {}`. Both fields have defaults in [ranges.ava](visibility/ranges.ava), but only the defining module may initialise the private field. Restore the call and try reading `c.span.start` in place of `c.position`. Which step in the path fails?
+
+## What does the dot supply?
+
+Use the compiler built beside `lib/` in the repository root. In a [factory](methods/associated/spans.ava), `Self` names the structure. In a [method](methods/receiver/spans.ava), `self` receives a value. Compare these two ways of supplying it.
+
+```sh
+methods=examples/structures/methods
+./ava run "$methods/associated/main.ava"
+./ava run "$methods/receiver/chain.ava"
+./ava show ir "$methods/receiver/chain.ava"
+./ava show ir "$methods/receiver/qualified.ava"
+```
+
+Both runs print 42. The two listings agree. The call to `advanced` receives the span first, then the default distance of one. Now try the following variations with `./ava run`.
+
+| Example | What to follow | Result |
+| --- | --- | ---: |
+| [A factory as a value](methods/associated/aliases.ava) | Two names for one type and an indirect call to its factory | 42 |
+| [Two empty literals](methods/associated/question.ava) | `Self {}` uses the field defaults. `Self.EMPTY` supplies both endpoints explicitly. | 10 |
+| [Receiver first](methods/receiver/order.ava) | Save the span before the argument replaces it with `Span.EMPTY`. | 42 |
+| [Stored method](methods/receiver/stored.ava) | `Span.len` still expects a receiver when called through `measure`. | 42 |
+| [Function field](methods/receiver/callback.ava) | `job.run(21)` passes just one integer. | 42 |
+| [Context and defaults](methods/receiver/context.ava) | Forward `bias`, then supply it explicitly. | 42 |
+| [Required evaluation](methods/receiver/required.ava) | Look for the disappearance of all three calls in `show ir`. | 42 |
+
+## Which library gives an integer a method?
+
+Open [integers.ava](../../lib/core/integers.ava). The selected core library supplies `i32.MAX` and `i32.max`. Keep automatic lookup enabled for the next commands.
+
+```sh
+numbers=examples/structures/methods/primitive
+./ava run "$numbers/main.ava"
+./ava run "$numbers/receivers.ava"
+./ava run "$numbers/receiver-expressions.ava"
+./ava run "$numbers/alias-receiver.ava"
+./ava run "$numbers/stored.ava"
+./ava run "$numbers/application.ava" --lib-root "$numbers/add"
+./ava run "$numbers/application.ava" --lib-root "$numbers/mul"
+```
+
+The first five runs print 42. Try a literal, a parameter and a mutable variable in [receivers.ava](methods/primitive/receivers.ava). In [alias-receiver.ava](methods/primitive/alias-receiver.ava), why does `i32.max(ten, 32)` give 42 while `ten.max(32)` gives 32? Follow the import to [numbers.ava](methods/primitive/numbers.ava).
+
+The last two commands use the same [application](methods/primitive/application.ava). One core [adds](methods/primitive/add/core/math.ava), the other [multiplies](methods/primitive/mul/core/math.ava). Expect 23 and 42. These two teaching libraries supply `adjust` only when selected.
+
+## What crosses a library boundary?
+
+Start with [the source client](libraries/ranges/main.ava) and [the library](libraries/ranges/ranges.ava). Then copy the client next to the generated interface in a fresh directory. The import string stays the same.
+
+```sh
+src=examples/structures/libraries/ranges
+out=$(mktemp -d)
+./ava run "$src/main.ava"
+./ava run "$src/required.ava"
+./ava emit obj "$src/ranges.ava" "$out/ranges.o" --as-library --module acme.ranges
+cp "$src/main.ava" "$out/main.ava"
+./ava check "$out/main.ava"
+./ava show ir "$out/main.ava"
+./ava emit obj "$out/main.ava" "$out/main.o"
+./ava link "$out/main.o" "$out/ranges.o" "$out/app"
+```
+
+Both source runs print 42. Open `"$out/ranges.ava"` and compare the value of `Span.EMPTY` with the declaration of `between`. In the client IR, count one call to `between`, one to `advanced` and three to `len`. To run the linked program on Linux x86-64, use `chmod +x "$out/app"`, then `"$out/app"` and immediately `echo $?`. Expect 42.
+
+Try `./ava run "$out/main.ava"` separately. The interpreter stops at the external call to `between`. If you copy [required.ava](libraries/ranges/required.ava) beside the generated interface, even `check` needs that body. Compare with the [private bounds example](libraries/privacy/main.ava) where `Window {}` can use a published constant at compile time.
+
+[Check a prefix](libraries/ranges/prefix.ava) by its length and beginning. [Compare two slices of the span](libraries/ranges/question.ava) and try [empty and oversized requests](libraries/ranges/limits.ava). These source programs return 30, 2 and 42 respectively.
+
+## Does renaming a type change its owner?
+
+```sh
+src=examples/structures/libraries/publication
+out=$(mktemp -d)
+./ava emit obj "$src/math.ava" "$out/math.o" --as-library --module acme.math
+cp "$src/view.ava" "$out/facade.ava"
+./ava show interface "$out/facade.ava" --as-library --module acme.view > "$out/view.ava"
+cp "$src/main.ava" "$out/main.ava"
+./ava build "$out/main.ava" "$out/math.o" "$out/app"
+```
+
+The [forwarding file](libraries/publication/view.ava) calls the type `Window`. The [client](libraries/publication/main.ava) calls it `Range`. Find `struct Span as Window` in the generated view. The implementation still comes from `acme.math`. The linked program returns 42.
+
+## Which changes require a new client?
+
+```sh
+src=examples/structures/libraries/contracts
+out=$(mktemp -d)
+./ava emit obj "$src/math.ava" "$out/math.o" --as-library --module acme.math
+cp "$src/main.ava" "$out/main.ava"
+./ava emit obj "$out/main.ava" "$out/main.o"
+./ava link "$out/main.o" "$out/math.o" "$out/original"
+./ava emit obj "$src/defaults.ava" "$out/defaults.o" --as-library --module acme.math
+cmp "$out/math.o" "$out/defaults.o"
+./ava link "$out/main.o" "$out/defaults.o" "$out/old-client"
+mkdir "$out/new"
+cp "$out/defaults.ava" "$out/new/math.ava"
+cp "$src/main.ava" "$out/new/main.ava"
+./ava build "$out/new/main.ava" "$out/defaults.o" "$out/new-client"
+```
+
+`cmp` is silent. The original and relinked clients return 42. The rebuilt client uses the [new defaults](libraries/contracts/defaults.ava) and returns 65. Repeat with [one explicit field](libraries/contracts/explicit.ava) in place of `main.ava` to get 84 and 126.
+
+Keep `"$out/main.o"`. Run these commands next. The last link should fail with `Factors.scale vs Factors.bias`.
+
+```sh
+./ava emit obj "$src/reordered.ava" "$out/reordered.o" --as-library --module acme.math
+./ava link "$out/main.o" "$out/reordered.o" "$out/stale"
+```
+
+Compare [reordered fields](libraries/contracts/reordered.ava), [an extra method](libraries/contracts/method.ava) and [a mistake in the formula](libraries/contracts/formula.ava). The last two still link and return 42 and 78 respectively.
+
+Finally, run `./ava show link-names examples/structures/libraries/callbacks/math.ava --as-library --module acme.math`. The [callback](libraries/callbacks/math.ava) mentions its owning type. Locate `b0` inside the first description of `Entry`, then [follow the call](libraries/callbacks/main.ava).

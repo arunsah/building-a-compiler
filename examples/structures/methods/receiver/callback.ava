@@ -1,0 +1,11 @@
+struct Job {
+    run: fn(i32) -> i32,
+}
+
+fn twice(n: i32) -> i32 { n * 2 }
+
+fn main() -> i32 {
+    let job = Job { run = twice }
+    // Here run is a field containing a function. Only 21 is passed.
+    job.run(21)
+}

@@ -1,0 +1,8 @@
+// Look up MAX and max in lib/core/integers.ava. Both calls use the same function.
+fn main() -> i32 {
+    let a = i32.max(42, 19)
+    let b = 42.max(19)
+    if a != b { return 1 }
+    if i32.MAX != 2147483647 { return 2 }
+    b
+}

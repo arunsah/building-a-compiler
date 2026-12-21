@@ -1,0 +1,9 @@
+// Only a new compilation of the caller picks up these defaults.
+pub struct Factors {
+    pub scale: i32 = 3,
+    pub bias: i32 = 8,
+}
+
+pub fn score(x: i32, factors: Factors) -> i32 {
+    x * factors.scale + factors.bias
+}

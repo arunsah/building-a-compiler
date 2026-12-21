@@ -1,0 +1,9 @@
+// The client supplies missing fields before calling score.
+pub struct Factors {
+    pub scale: i32 = 2,
+    pub bias: i32 = 4,
+}
+
+pub fn score(x: i32, factors: Factors) -> i32 {
+    x * factors.scale + factors.bias
+}

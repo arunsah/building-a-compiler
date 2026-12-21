@@ -1,0 +1,2 @@
+// Forward the published type under a different name.
+pub import "./math.ava" { Span as Window, length }

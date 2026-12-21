@@ -848,6 +848,7 @@ typedef enum {
 
 typedef struct {
     TypeSyntaxKind kind;
+    size_t self_impl; // Nonzero only for Self written inside an impl.
     Token first;
     Token last;
     TypeSyntaxIndex child; // Path prefix, enclosed type or function result.
@@ -961,6 +962,7 @@ typedef struct {
     size_t callee_index;   // Expression to the left of the argument list.
     bool is_function_ref;  // A name that resolves to a function declaration.
     bool is_indirect;      // A call through a value in callee_index.
+    bool has_receiver;     // A dot call supplies parameter zero from base_index.
     size_t function_index; // A function reference or direct call target.
     Argument *arguments;
     size_t argument_count;
@@ -1047,9 +1049,11 @@ enum {
 
 typedef struct {
     Token name; // The fn token for an anonymous function.
+    size_t impl_id; // Lexical owner, inherited by anonymous functions.
     size_t module_id;
     bool is_public;
     bool is_anonymous;
+    bool is_method; // The first ordinary parameter of an impl function is self.
     bool is_unsafe;
     ImplementationKind implementation;
     FunctionAbi abi;
@@ -1060,6 +1064,7 @@ typedef struct {
     Token external_module; // Quoted provider on an external Ava declaration.
     Token external_name;   // Original name before any local alias.
     char *external_symbol; // Owned link name of an external Ava declaration.
+    char *member_symbol; // Owned export of a source implementation member.
     IntrinsicKind intrinsic_kind;
     Token intrinsic_name;
     Token ellipsis;
@@ -1103,17 +1108,39 @@ typedef enum {
     STRUCT_COMPLETE
 } StructureState;
 
+// Only member names are shared. A primitive has no field list or aggregate layout.
+typedef struct {
+    struct ModuleName *items;
+    size_t count;
+    size_t capacity;
+} TypeMembers;
+
 typedef struct {
     Token name;
     bool is_public;
     size_t module_id;
     TypeId id;
+    // A published identity survives a change of file or local spelling.
+    Token external_module, external_name;
+    Token *aliases;
+    size_t alias_count, alias_capacity;
+    Token interface_name; // Spelling in the interface being written.
+    bool published, described;
     StructureState state; // Tracks containment by value, independent of defaults.
     Field *fields;
     size_t field_count;
     size_t field_capacity;
     Function defaults; // Own the expression trees, as for parameter defaults.
+    // Associated names never participate in field layout.
+    TypeMembers members;
 } Structure;
+
+typedef struct {
+    size_t module_id;
+    TypeSyntaxIndex target;
+    Token external_module;
+    const struct ModuleName *owner; // Borrowed once module name tables are complete.
+} ImplBlock;
 
 typedef struct {
     Function *functions;
@@ -1128,6 +1155,9 @@ typedef struct {
     Structure *structures;
     size_t structure_count;
     size_t structure_capacity;
+    ImplBlock *impls;
+    size_t impl_count;
+    size_t impl_capacity;
 } Program;
 
 typedef struct {
@@ -1197,10 +1227,15 @@ static bool append_file(FolderMembers *members, char *path) {
     return true;
 }
 
+static bool is_ava_filename(const char *name) {
+    size_t n = strlen(name);
+    return n >= 4 && strcmp(name + n - 4, ".ava") == 0;
+}
+
 static bool consider_entry(FolderMembers *members, const char *folder,
                            const char *name) {
+    if (!is_ava_filename(name)) return true;
     size_t n = strlen(name);
-    if (n < 4 || strcmp(name + (n - 4), ".ava") != 0) return true;
 
     size_t length = strlen(folder);
     if (length > SIZE_MAX - n - 2) {
@@ -1286,17 +1321,19 @@ typedef enum {
     NAME_FUNCTION,
     NAME_NAMESPACE,
     NAME_CONSTANT,
-    NAME_STRUCTURE
+    NAME_STRUCTURE,
+    NAME_PRIMITIVE // Used as a type qualifier, never inserted into module scope.
 } ModuleNameKind;
 
 static const char *const module_name_kinds[] = {
     [NAME_FUNCTION] = "function",
     [NAME_NAMESPACE] = "module",
     [NAME_CONSTANT] = "constant",
-    [NAME_STRUCTURE] = "structure"
+    [NAME_STRUCTURE] = "structure",
+    [NAME_PRIMITIVE] = "primitive"
 };
 
-typedef struct {
+typedef struct ModuleName {
     Token name;
     Token site;
     ModuleNameKind kind;
@@ -1304,6 +1341,11 @@ typedef struct {
     bool is_public;
     char *export_symbol; // Owned by this public binding in a library root.
 } ModuleName;
+
+typedef struct {
+    ModuleName qualifier;
+    TypeMembers members;
+} Primitive;
 
 typedef struct {
     ModuleKind kind;
@@ -1319,6 +1361,10 @@ typedef struct {
     size_t capacity;
     size_t next_dependency;
     FolderMembers members;
+
+    // All constants parsed in this file, including private impl members.
+    size_t first_constant;
+    size_t constant_count;
 
     // Both file and folder modules provide a namespace.
     ModuleName *names;
@@ -1519,7 +1565,8 @@ typedef enum {
 typedef enum {
     INTERFACE_SCALARS,
     INTERFACE_CALLBACKS,
-    INTERFACE_TUPLES
+    INTERFACE_TUPLES,
+    INTERFACE_STRUCTURES
 } InterfaceFormat;
 
 typedef struct {
@@ -1530,6 +1577,7 @@ typedef struct {
     bool no_prelude;
     bool has_core;
     size_t core_id;
+    Primitive primitives[FIRST_DYNAMIC];
     Program program;
     TypeTable types;
     InterfaceFormat interface_format;
@@ -1612,6 +1660,7 @@ static void free_function(Function *function) {
     }
 
     free(function->external_symbol);
+    free(function->member_symbol);
     free(function->parameters);
     free(function->bindings.items);
     free(function->bindings.initialisers);
@@ -1631,10 +1680,13 @@ static void free_program(Program *program) {
         free(program->types.nodes[i].tuple.elements);
     }
     for (size_t i = 0; i < program->structure_count; i++) {
+        free(program->structures[i].aliases);
         free(program->structures[i].fields);
+        free(program->structures[i].members.items);
         free_function(&program->structures[i].defaults);
     }
     free(program->structures);
+    free(program->impls);
     free(program->types.nodes);
     free(program->functions);
     free(program->constants);
@@ -1701,6 +1753,7 @@ typedef struct {
     Expressions *expressions;
     Program *program;
     size_t module_id;
+    size_t impl_id; // Zero outside an impl, otherwise the block index plus one.
 } Parser;
 
 // Skipping whitespace and comments may cross a line. Preserve that fact
@@ -1942,6 +1995,8 @@ static bool parse_type(Parser *parser, TypePosition position,
         ok = parse_function_type(parser, position, &node);
     } else {
         node.kind = TYPE_SYNTAX_NAME;
+        if (parser->impl_id && spelling_equals(parser->lexer.source, &first, "Self"))
+            node.self_impl = parser->impl_id;
         ok = expect_token(parser, TOKEN_IDENTIFIER, message);
         while (ok && parser->current.kind == TOKEN_DOT && !at_expression_boundary(parser)) {
             TypeSyntaxIndex prefix;
@@ -2430,7 +2485,8 @@ static bool parse_postfix_chain(Parser *parser, size_t *index, const char *expec
     if (!parse_primary(parser, index, expected)) return false;
     path = path && parser->expressions->nodes[*index].kind == EXPR_LEAF;
 
-    while (!at_expression_boundary(parser)) {
+    // A leading dot continues a chain. A new line starting with '(' does not.
+    while (!at_expression_boundary(parser) || parser->current.kind == TOKEN_DOT) {
         size_t left = *index;
         switch (parser->current.kind) {
         case TOKEN_DOT:
@@ -2913,7 +2969,7 @@ static bool append_parameter(Function *function, Parameter parameter) {
     return true;
 }
 
-static bool parse_parameter(Parser *parser, Function *function) {
+static bool parse_parameter(Parser *parser, Function *function, bool ordinary) {
     Parameter parameter = {0};
     if (parser->current.kind == TOKEN_VAR) {
         parameter.is_mutable = true;
@@ -2923,7 +2979,15 @@ static bool parse_parameter(Parser *parser, Function *function) {
     if (!take_token(parser, TOKEN_IDENTIFIER, "expected a parameter name", &parameter.name))
         return false;
 
-    if (function->is_anonymous && parser->current.kind != TOKEN_COLON) {
+    bool receiver = function->impl_id && !function->is_anonymous &&
+                    spelling_equals(parser->lexer.source, &parameter.name, "self");
+    if (receiver) {
+        if (!ordinary || function->parameter_count != 0)
+            return declaration_error(parser->lexer.source, parameter.name,
+                                     "self must be the first ordinary parameter");
+        function->is_method = true;
+    }
+    if ((receiver || function->is_anonymous) && parser->current.kind != TOKEN_COLON) {
         parameter.type = NO_TYPE_SYNTAX;
     } else if (!expect_token(parser, TOKEN_COLON, "expected ':' after parameter name") ||
                !parse_type(parser, TYPE_INDEPENDENT, "expected a parameter type", &parameter.type)) {
@@ -2931,6 +2995,9 @@ static bool parse_parameter(Parser *parser, Function *function) {
     }
 
     if (parser->current.kind == TOKEN_ASSIGN) {
+        if (receiver)
+            return declaration_error(parser->lexer.source, parser->current,
+                                     "self cannot have a default");
         if (function->is_anonymous)
             return declaration_error(parser->lexer.source, parser->current,
                                      "anonymous functions cannot declare parameter defaults");
@@ -2945,7 +3012,8 @@ static bool parse_parameter(Parser *parser, Function *function) {
     return append_parameter(function, parameter);
 }
 
-static bool parse_parameters(Parser *parser, Function *function, Token *ellipsis) {
+static bool parse_parameters(Parser *parser, Function *function, bool ordinary) {
+    Token *ellipsis = ordinary && !function->is_anonymous ? &function->ellipsis : NULL;
     if (!expect_token(parser, TOKEN_LEFT_PAREN, "expected '(' before parameters")) {
         return false;
     }
@@ -2962,7 +3030,7 @@ static bool parse_parameters(Parser *parser, Function *function, Token *ellipsis
             return expect_token(parser, TOKEN_RIGHT_PAREN, "expected ')' after '...'");
         }
 
-        if (!parse_parameter(parser, function)) return false;
+        if (!parse_parameter(parser, function, ordinary)) return false;
         if (parser->current.kind != TOKEN_COMMA) break;
         if (!advance_token(parser)) return false;
     }
@@ -2976,7 +3044,7 @@ static bool parse_context_parameters(Parser *parser, Function *function) {
     if (!at_with(parser)) return true;
 
     Token token = parser->current;
-    if (!advance_token(parser) || !parse_parameters(parser, function, NULL)) return false;
+    if (!advance_token(parser) || !parse_parameters(parser, function, false)) return false;
     if (function->parameter_count == function->ordinary_parameter_count) {
         fprintf(stderr, "%s:%zu:%zu: expected at least one contextual parameter\n",
                 parser->lexer.source->path, token.line, token.column);
@@ -3200,8 +3268,7 @@ static bool parse_function(Parser *parser, Function *function) {
         }
     }
 
-    Token *ellipsis = function->is_anonymous ? NULL : &function->ellipsis;
-    if (!parse_parameters(parser, function, ellipsis)) return false;
+    if (!parse_parameters(parser, function, true)) return false;
     if (function->is_anonymous && parser->current.kind != TOKEN_ARROW) {
         function->return_type = NO_TYPE_SYNTAX;
     } else if (!expect_token(parser, TOKEN_ARROW, "expected '->' before return type") ||
@@ -3235,7 +3302,8 @@ static bool parse_anonymous_function(Parser *parser, size_t *index) {
         return declaration_error(parser->lexer.source, parser->current,
                                  "anonymous functions are not allowed in import conditions");
 
-    Function function = {.module_id = parser->module_id, .is_anonymous = true};
+    Function function = {.module_id = parser->module_id, .is_anonymous = true,
+                         .impl_id = parser->impl_id};
     Expressions *outer = parser->expressions;
     bool saved = parser->ignore_line_breaks;
     parser->ignore_line_breaks = false;
@@ -3256,6 +3324,9 @@ static bool parse_anonymous_function(Parser *parser, size_t *index) {
     // The program owns the body even if appending the expression fails.
     return append_expression(outer, node, index);
 }
+
+static bool parse_structure(Parser *parser, bool is_public, Token module);
+static bool parse_impl(Parser *parser, const Function *external);
 
 static bool parse_ava_group(Parser *parser, Program *program, const Function *header) {
     const Source *source = parser->lexer.source;
@@ -3289,6 +3360,16 @@ static bool parse_ava_group(Parser *parser, Program *program, const Function *he
         };
         member.is_public = parser->current.kind == TOKEN_PUB;
         if (member.is_public && !advance_token(parser)) return false;
+        if (parser->current.kind == TOKEN_IDENTIFIER &&
+            spelling_equals(source, &parser->current, "struct")) {
+            if (!parse_structure(parser, member.is_public, module)) return false;
+            continue;
+        }
+        if (!member.is_public && parser->current.kind == TOKEN_IDENTIFIER &&
+            spelling_equals(source, &parser->current, "impl")) {
+            if (!parse_impl(parser, &member)) return false;
+            continue;
+        }
         member.is_unsafe = parser->current.kind == TOKEN_UNSAFE;
         if (member.is_unsafe && !advance_token(parser)) return false;
 
@@ -3486,6 +3567,8 @@ static bool configure_libraries(Compilation *compilation) {
 static void free_compilation(Compilation *compilation) {
     free(compilation->build.names);
     free_libraries(&compilation->libraries);
+    for (TypeId i = 1; i < FIRST_DYNAMIC; i++)
+        free(compilation->primitives[i].members.items);
     free_program(&compilation->program);
     free_type_table(&compilation->types);
     Modules *modules = &compilation->modules;
@@ -3550,7 +3633,8 @@ static bool read_header(Compilation *c, Module *module) {
 static const char *const interface_prefixes[] = {
     [INTERFACE_SCALARS]   = INTERFACE_PREFIX("1"),
     [INTERFACE_CALLBACKS] = INTERFACE_PREFIX("2"),
-    [INTERFACE_TUPLES]    = INTERFACE_PREFIX("3")
+    [INTERFACE_TUPLES]    = INTERFACE_PREFIX("3"),
+    [INTERFACE_STRUCTURES] = INTERFACE_PREFIX("4")
 };
 
 static bool check_interface_header(const Source *file, const Target *target) {
@@ -3852,7 +3936,8 @@ static bool parse_module_constant(Parser *parser, ModuleConstant *constant) {
 
     Token next = parser->current;
     if (next.kind == TOKEN_SEMICOLON) return advance_token(parser);
-    if (next.kind == TOKEN_EOF || parser->line_break_before) return true;
+    if (next.kind == TOKEN_EOF || parser->line_break_before ||
+        (parser->impl_id && next.kind == TOKEN_RIGHT_BRACE)) return true;
 
     fprintf(stderr, "%s:%zu:%zu: expected a newline or ';' after module constant\n",
             parser->lexer.source->path, next.line, next.column);
@@ -3860,7 +3945,7 @@ static bool parse_module_constant(Parser *parser, ModuleConstant *constant) {
 }
 
 // Publish the zeroed entry first. free_program owns even a partial declaration.
-static bool parse_structure(Parser *parser, bool is_public) {
+static bool parse_structure(Parser *parser, bool is_public, Token module) {
     Program *program = parser->program;
     if (program->structure_count == program->structure_capacity) {
         Structure *items = grow_type_array(program->structures,
@@ -3871,11 +3956,33 @@ static bool parse_structure(Parser *parser, bool is_public) {
     Structure *decl = &program->structures[program->structure_count++];
     *decl = (Structure){.module_id = parser->module_id, .is_public = is_public};
     if (!advance_token(parser) ||
-        !take_token(parser, TOKEN_IDENTIFIER, "expected a structure name", &decl->name) ||
-        !expect_token(parser, TOKEN_LEFT_BRACE, "expected '{' after structure name"))
+        !take_token(parser, TOKEN_IDENTIFIER, "expected a structure name", &decl->name))
+        return false;
+    if (module.length) {
+        decl->external_module = module;
+        decl->external_name = decl->name;
+        if (parser->current.kind == TOKEN_AS) {
+            if (!advance_token(parser) ||
+                !take_token(parser, TOKEN_IDENTIFIER, "expected a local type name", &decl->name))
+                return false;
+            while (parser->current.kind == TOKEN_COMMA) {
+                if (decl->alias_count == decl->alias_capacity) {
+                    Token *more = grow_type_array(decl->aliases, &decl->alias_capacity, sizeof *more);
+                    if (!more) return false;
+                    decl->aliases = more;
+                }
+                if (!advance_token(parser) ||
+                    !take_token(parser, TOKEN_IDENTIFIER, "expected another type name",
+                                &decl->aliases[decl->alias_count])) return false;
+                decl->alias_count++;
+            }
+        }
+    }
+    if (!expect_token(parser, TOKEN_LEFT_BRACE, "expected '{' after structure name"))
         return false;
 
     decl->defaults.module_id = parser->module_id;
+    decl->defaults.external_module = module;
     decl->defaults.name = decl->name;
     parser->expressions = &decl->defaults.expressions;
     while (parser->current.kind != TOKEN_RIGHT_BRACE) {
@@ -3903,8 +4010,87 @@ static bool parse_structure(Parser *parser, bool is_public) {
     return expect_token(parser, TOKEN_RIGHT_BRACE, "expected ',' or '}' after field declaration");
 }
 
+// Module and associated declarations share the same storage. An impl adds
+// an owner to each declaration, without creating another function index.
+static bool parse_definition(Parser *parser, bool is_public) {
+    Program *program = parser->program;
+    const Source *source = parser->lexer.source;
+    Token first = parser->current;
+    if (first.kind == TOKEN_CONST) {
+        ModuleConstant constant = {.is_public = is_public};
+        constant.scope.module_id = parser->module_id;
+        constant.scope.impl_id = parser->impl_id;
+        if (parser->impl_id)
+            constant.scope.external_module = program->impls[parser->impl_id - 1].external_module;
+        if (!parse_module_constant(parser, &constant) ||
+            !append_module_constant(program, &constant)) {
+            free_function(&constant.scope);
+            return false;
+        }
+        return true;
+    }
+    if (parser->impl_id && first.kind != TOKEN_FN && first.kind != TOKEN_UNSAFE)
+        return declaration_error(source, first, "expected 'const' or 'fn' in impl");
+    if (first.kind == TOKEN_LET || first.kind == TOKEN_VAR)
+        return declaration_error(source, first, "module bindings must use 'const'");
+
+    Function function = {.module_id = parser->module_id, .is_public = is_public,
+                         .impl_id = parser->impl_id};
+    if (!parse_function_prefix(parser, &function)) return false;
+    if (parser->impl_id && (function.implementation != IMPL_SOURCE || function.abi != ABI_AVA))
+        return declaration_error(source, first, "expected an Ava function body in impl");
+    if (is_external_ava(&function)) return parse_ava_group(parser, program, &function);
+    if (!parse_function(parser, &function) || !append_function(program, &function)) {
+        free_function(&function);
+        return false;
+    }
+    return true;
+}
+
+// An impl may precede its structure. Keep the written name until imports
+// and declarations have been collected, even for an empty block.
+static bool parse_impl(Parser *parser, const Function *external) {
+    Program *program = parser->program;
+    ImplBlock block = {.module_id = parser->module_id};
+    if (external) block.external_module = external->external_module;
+    if (!advance_token(parser) ||
+        !parse_type(parser, TYPE_INDEPENDENT, "expected a type after 'impl'", &block.target) ||
+        !expect_token(parser, TOKEN_LEFT_BRACE, "expected '{' after the impl type"))
+        return false;
+    if (program->impl_count == program->impl_capacity) {
+        ImplBlock *items = grow_type_array(program->impls, &program->impl_capacity, sizeof *items);
+        if (!items) return false;
+        program->impls = items;
+    }
+    program->impls[program->impl_count++] = block;
+    parser->impl_id = program->impl_count;
+    while (parser->current.kind != TOKEN_RIGHT_BRACE) {
+        if (parser->current.kind == TOKEN_EOF)
+            return declaration_error(parser->lexer.source, parser->current,
+                                     "expected '}' to close impl");
+        bool is_public = parser->current.kind == TOKEN_PUB;
+        if (is_public && !advance_token(parser)) return false;
+        if (!external || parser->current.kind == TOKEN_CONST) {
+            if (!parse_definition(parser, is_public)) return false;
+            continue;
+        }
+        Function fn = *external;
+        fn.impl_id = parser->impl_id;
+        fn.is_public = is_public;
+        fn.is_unsafe = parser->current.kind == TOKEN_UNSAFE;
+        if (fn.is_unsafe && !advance_token(parser)) return false;
+        if (!parse_function(parser, &fn) || !append_function(program, &fn)) {
+            free_function(&fn);
+            return false;
+        }
+    }
+    parser->impl_id = 0;
+    return advance_token(parser);
+}
+
 static bool parse_declarations(Compilation *compilation, size_t module_id) {
-    const Module *module = &compilation->modules.items[module_id];
+    Module *module = &compilation->modules.items[module_id];
+    module->first_constant = compilation->program.constant_count;
     const Sources *sources = &compilation->sources;
     Program *program = &compilation->program;
     const ResumePoint *resume = &module->resume;
@@ -3929,41 +4115,20 @@ static bool parse_declarations(Compilation *compilation, size_t module_id) {
         Token first = parser.current;
         if (first.kind == TOKEN_IDENTIFIER &&
             spelling_equals(parser.lexer.source, &first, "struct")) {
-            if (!parse_structure(&parser, is_public)) return false;
+            if (!parse_structure(&parser, is_public, (Token){0})) return false;
             continue;
         }
-        if (first.kind == TOKEN_CONST) {
-            ModuleConstant constant = {.is_public = is_public};
-            constant.scope.module_id = module_id;
-
-            if (!parse_module_constant(&parser, &constant) ||
-                !append_module_constant(program, &constant)) {
-                free_function(&constant.scope);
-                return false;
-            }
+        if (first.kind == TOKEN_IDENTIFIER &&
+            spelling_equals(parser.lexer.source, &first, "impl")) {
+            if (is_public)
+                return declaration_error(parser.lexer.source, first,
+                                         "put 'pub' on individual impl members");
+            if (!parse_impl(&parser, NULL)) return false;
             continue;
         }
-
-        if (first.kind == TOKEN_LET || first.kind == TOKEN_VAR) {
-            fprintf(stderr, "%s:%zu:%zu: module bindings must use 'const'\n",
-                    parser.lexer.source->path, first.line, first.column);
-            return false;
-        }
-
-        Function function = {.module_id = module_id, .is_public = is_public};
-        if (!parse_function_prefix(&parser, &function)) return false;
-        if (is_external_ava(&function)) {
-            if (!parse_ava_group(&parser, program, &function)) return false;
-            continue;
-        }
-
-        if (!parse_function(&parser, &function) ||
-            !append_function(program, &function)) {
-            free_function(&function);
-            return false;
-        }
+        if (!parse_definition(&parser, is_public)) return false;
     }
-
+    module->constant_count = program->constant_count - module->first_constant;
     return true;
 }
 
@@ -4133,7 +4298,7 @@ static bool find_binding(const Source *source, const Bindings *bindings,
 typedef enum {
     USE_VALUE,
     USE_CALLEE,
-    USE_NAMESPACE
+    USE_PREFIX
 } NameUse;
 
 static void name_location(const Sources *sources, Token at, const char *message);
@@ -4200,7 +4365,9 @@ static bool check_assignment_name(const Source *source, Function *function,
     if (target->is_module_constant) {
         const Compilation *c = active->compilation;
         const ModuleConstant *constant = &c->program.constants[target->constant_index];
-        name_location(&c->sources, target->token, "error: cannot assign to a module constant\n");
+        name_location(&c->sources, target->token, constant->scope.impl_id
+                      ? "error: cannot assign to an associated constant\n"
+                      : "error: cannot assign to a module constant\n");
         name_location(&c->sources, constant->declaration.name, "note: constant declared here\n");
         return false;
     }
@@ -4674,6 +4841,18 @@ static bool reserve_structures(Compilation *c) {
     TypeTable *table = &c->types;
     for (size_t i = 0; i < c->program.structure_count; i++) {
         Structure *decl = &c->program.structures[i];
+        // Keep both descriptions for comparison after resolving field types.
+        if (decl->external_module.length) {
+            for (size_t j = 0; j < i; j++) {
+                const Structure *older = &c->program.structures[j];
+                if (same_spelling(&c->sources, decl->external_module, older->external_module) &&
+                    same_spelling(&c->sources, decl->external_name, older->external_name)) {
+                    decl->id = older->id;
+                    break;
+                }
+            }
+            if (decl->id) continue;
+        }
         if (!reserve_type(table, KIND_STRUCTURE)) return false;
         decl->id = FIRST_DYNAMIC + (TypeId)table->count;
         table->entries[table->count++] = (TypeEntry){.kind = KIND_STRUCTURE, .index = (uint32_t)i};
@@ -4814,7 +4993,7 @@ static void write_checked_type(FILE *out, const Compilation *c, TypeId id) {
     }
     const Structure *decl = structure_for(c, id);
     if (decl) {
-        Token name = decl->name;
+        Token name = decl->interface_name.length ? decl->interface_name : decl->name;
         fwrite(c->sources.items[name.source_id].bytes + name.start, 1, name.length, out);
         return;
     }
@@ -4896,33 +5075,70 @@ static const ModuleName *visible_name(const Compilation *c, size_t module_id,
     return entry;
 }
 
-// Classify the prefix without evaluating any expression. Full lookup below
-// checks access and reports errors at the original source tokens.
-static bool namespace_path(const Function *scope, const ActiveBindings *active,
-                           const Expression *node, size_t *module_id) {
-    const Compilation *c = active->compilation;
-    size_t owner = scope->module_id;
-    bool qualified = node->kind == EXPR_MEMBER;
-    if (qualified) {
-        const Expression *left = &scope->expressions.nodes[node->base_index];
-        if (!namespace_path(scope, active, left, &owner)) return false;
-    } else {
-        if (node->kind != EXPR_LEAF || node->token.kind != TOKEN_IDENTIFIER) return false;
-        const Source *source = &c->sources.items[node->token.source_id];
-        size_t binding;
-        if (find_binding(source, &scope->bindings, active, node->token, &binding)) return false;
-    }
-    const ModuleName *entry = visible_name(c, owner, node->token, qualified);
-    if (!entry || entry->kind != NAME_NAMESPACE) return false;
-    *module_id = entry->target;
-    return true;
+static bool is_type_name(const ModuleName *entry) {
+    return entry->kind == NAME_STRUCTURE || entry->kind == NAME_PRIMITIVE;
 }
 
-static bool selects_field(const Function *scope, const ActiveBindings *active,
+static TypeId owner_type(const Compilation *c, const ModuleName *owner) {
+    if (owner->kind == NAME_PRIMITIVE) return (TypeId)owner->target;
+    return c->program.structures[owner->target].id;
+}
+
+static const ModuleName *associated_name(const Sources *sources, const TypeMembers *members,
+                                          Token name) {
+    for (size_t i = 0; i < members->count; i++) {
+        const ModuleName *member = &members->items[i];
+        if (same_spelling(sources, member->name, name)) return member;
+    }
+    return NULL;
+}
+
+static const ModuleName *type_member(const Compilation *c, TypeId type, Token name) {
+    if (type < FIRST_DYNAMIC)
+        return associated_name(&c->sources, &c->primitives[type].members, name);
+    const Structure *decl = structure_for(c, type);
+    return decl ? associated_name(&c->sources, &decl->members, name) : NULL;
+}
+
+// Self is local to the enclosing impl, including its nested function bodies.
+static const ModuleName *scope_name(const Compilation *c, const Function *scope, Token name) {
+    if (scope->impl_id && spelling_equals(&c->sources.items[name.source_id], &name, "Self"))
+        return c->program.impls[scope->impl_id - 1].owner;
+    return visible_name(c, scope->module_id, name, false);
+}
+
+// An existing module alias such as i32 keeps its meaning in expressions.
+static const ModuleName *qualifier_name(const Compilation *c, const Function *scope, Token name) {
+    const ModuleName *entry = scope_name(c, scope, name);
+    if (entry) return entry;
+    TypeId type = lookup_type(&c->sources.items[name.source_id], name);
+    return type == TYPE_UNKNOWN ? NULL : &c->primitives[type].qualifier;
+}
+
+// Classify a prefix without executing it. A namespace can lead to another
+// namespace or to a type. Selecting a constant from a type yields a value.
+static const ModuleName *name_prefix(const Function *scope, const ActiveBindings *active,
+                                     const Expression *node) {
+    const Compilation *c = active->compilation;
+    if (node->kind == EXPR_MEMBER) {
+        const Expression *left = &scope->expressions.nodes[node->base_index];
+        const ModuleName *prefix = name_prefix(scope, active, left);
+        if (!prefix || prefix->kind != NAME_NAMESPACE) return NULL;
+        return visible_name(c, prefix->target, node->token, true);
+    }
+    if (node->kind != EXPR_LEAF || node->token.kind != TOKEN_IDENTIFIER) return NULL;
+    const Source *source = &c->sources.items[node->token.source_id];
+    size_t binding;
+    if (find_binding(source, &scope->bindings, active, node->token, &binding)) return NULL;
+    return qualifier_name(c, scope, node->token);
+}
+
+static bool selects_from_value(const Function *scope, const ActiveBindings *active,
                           const Expression *node) {
     if (node->kind != EXPR_MEMBER) return false;
-    size_t module_id;
-    return !namespace_path(scope, active, &scope->expressions.nodes[node->base_index], &module_id);
+    const Expression *base = &scope->expressions.nodes[node->base_index];
+    const ModuleName *prefix = name_prefix(scope, active, base);
+    return !prefix || (prefix->kind != NAME_NAMESPACE && !is_type_name(prefix));
 }
 
 // Written types and literal heads follow the same path. A prefix must
@@ -4953,6 +5169,8 @@ static const ModuleName *type_step(const Compilation *c, size_t module_id, Token
 
 static const ModuleName *type_path(const Compilation *c, size_t module_id,
                                    const TypeSyntax *node) {
+    if (node->kind == TYPE_SYNTAX_NAME && node->self_impl)
+        return c->program.impls[node->self_impl - 1].owner;
     if (node->kind != TYPE_SYNTAX_QUALIFIED)
         return type_step(c, module_id, node->first, NULL, (Token){0});
     const TypeSyntax *left = type_node(&c->program.types, node->child);
@@ -4963,15 +5181,28 @@ static const ModuleName *type_path(const Compilation *c, size_t module_id,
 
 static const ModuleName *literal_path(const Compilation *c, const Function *scope,
                                       const Expression *node) {
-    if (node->kind == EXPR_LEAF)
-        return type_step(c, scope->module_id, node->token, NULL, (Token){0});
+    if (node->kind == EXPR_LEAF) {
+        const ModuleName *entry = scope_name(c, scope, node->token);
+        if (!entry) call_error(&c->sources, node->token, "unknown type", node->token);
+        return entry;
+    }
     const Expression *left = &scope->expressions.nodes[node->base_index];
     const ModuleName *prefix = literal_path(c, scope, left);
     if (!prefix) return NULL;
     return type_step(c, scope->module_id, node->token, prefix, left->token);
 }
 
-// Start in the enclosing module. Each dot crosses a public interface.
+// Several core files can contribute to a primitive. Privacy follows the
+// individual declaration, just as it does for a normal file module.
+static bool check_member_access(const Sources *sources, Token at, const ModuleName *entry) {
+    if (entry->is_public || at.source_id == entry->site.source_id) return true;
+    call_error(sources, at, "private associated name", at);
+    name_location(sources, entry->site, "note: member declared here\n");
+    return false;
+}
+
+// A namespace crosses a module boundary. Check access to each member
+// where it was declared, including a member reached through Self.
 static bool resolve_module_name(const Function *scope, const ActiveBindings *active,
                                 const Expression *node, NameUse use,
                                 const ModuleName **result) {
@@ -4984,19 +5215,25 @@ static bool resolve_module_name(const Function *scope, const ActiveBindings *act
     if (node->kind == EXPR_MEMBER) {
         const Expression *left = &scope->expressions.nodes[node->base_index];
         const ModuleName *base;
-        if (!resolve_module_name(scope, active, left, USE_NAMESPACE, &base)) return false;
-        entry = find_module_name(sources, &modules[base->target], name);
-        if (!entry) return call_error(sources, name, "unknown member", name);
-        if (!entry->is_public) {
-            call_error(sources, name, "private name", name);
-            name_location(sources, entry->site, "note: bound privately here\n");
-            return false;
+        if (!resolve_module_name(scope, active, left, USE_PREFIX, &base)) return false;
+        if (is_type_name(base)) {
+            entry = type_member(c, owner_type(c, base), name);
+            if (!entry) return call_error(sources, name, "unknown associated name", name);
+            if (!check_member_access(sources, name, entry)) return false;
+        } else {
+            entry = find_module_name(sources, &modules[base->target], name);
+            if (!entry) return call_error(sources, name, "unknown member", name);
+            if (!entry->is_public) {
+                call_error(sources, name, "private name", name);
+                name_location(sources, entry->site, "note: bound privately here\n");
+                return false;
+            }
         }
     } else if (node->kind == EXPR_LEAF && name.kind == TOKEN_IDENTIFIER) {
         const Source *source = &sources->items[name.source_id];
         size_t binding;
         // resolve_name already searched local bindings for values and calls.
-        if (use == USE_NAMESPACE &&
+        if (use == USE_PREFIX &&
             find_binding(source, &scope->bindings, active, name, &binding)) {
             call_error(sources, name, "cannot use local binding as a namespace", name);
             name_location(sources, scope->bindings.items[binding].name,
@@ -5005,7 +5242,7 @@ static bool resolve_module_name(const Function *scope, const ActiveBindings *act
         }
         if (!check_capture(active, name)) return false;
 
-        entry = visible_name(c, scope->module_id, name, false);
+        entry = use == USE_PREFIX ? qualifier_name(c, scope, name) : scope_name(c, scope, name);
         if (!entry) {
             // Parameters are absent from a default's scope. Use their names
             // only to explain a failed lookup after trying visible declarations.
@@ -5017,7 +5254,7 @@ static bool resolve_module_name(const Function *scope, const ActiveBindings *act
                 }
             }
             const char *message = "unknown name";
-            if (use == USE_NAMESPACE) message = "unknown namespace";
+            if (use == USE_PREFIX) message = "unknown namespace";
             if (use == USE_CALLEE) message = "unknown function";
             return call_error(sources, name, message, name);
         }
@@ -5027,12 +5264,18 @@ static bool resolve_module_name(const Function *scope, const ActiveBindings *act
         return call_error(sources, name, "expected a function or namespace name, found", name);
     }
 
-    if (entry->kind == NAME_STRUCTURE) {
-        const char *message = use == USE_CALLEE
-            ? "cannot call a structure, use braces to construct" : "expected a value, found type";
+    if (is_type_name(entry) && use == USE_PREFIX) {
+        *result = entry;
+        return true;
+    }
+    if (is_type_name(entry)) {
+        const char *message = "expected a value, found type";
+        if (use == USE_CALLEE)
+            message = entry->kind == NAME_STRUCTURE
+                ? "cannot call a structure, use braces to construct" : "cannot call a primitive type";
         return call_error(sources, name, message, name);
     }
-    if (use == USE_NAMESPACE && entry->kind != NAME_NAMESPACE) {
+    if (use == USE_PREFIX && entry->kind != NAME_NAMESPACE) {
         if (entry->kind == NAME_CONSTANT) {
             const ModuleConstant *constant = &c->program.constants[entry->target];
             call_error(sources, name, "cannot use module constant as a namespace", name);
@@ -5041,7 +5284,7 @@ static bool resolve_module_name(const Function *scope, const ActiveBindings *act
         }
         return call_error(sources, name, "cannot use function as a namespace", name);
     }
-    if (use != USE_NAMESPACE && entry->kind == NAME_NAMESPACE) {
+    if (use != USE_PREFIX && entry->kind == NAME_NAMESPACE) {
         const char *message = use == USE_CALLEE
             ? "cannot call namespace" : "cannot use namespace as a value";
         return call_error(sources, name, message, name);
@@ -5050,8 +5293,9 @@ static bool resolve_module_name(const Function *scope, const ActiveBindings *act
     return true;
 }
 
-// Only the first count arguments have been matched so far.
+// The receiver precedes the first count written arguments.
 static bool supplied(const Expression *call, size_t count, size_t parameter_index) {
+    if (call->has_receiver && parameter_index == 0) return true;
     for (size_t i = 0; i < count; i++) {
         if (call->arguments[i].parameter_index == parameter_index) return true;
     }
@@ -5223,7 +5467,7 @@ static bool check_direct_call(const Source *source, Function *caller,
     }
 
     size_t end = callee->ordinary_parameter_count;
-    size_t next = 0;
+    size_t next = call->has_receiver ? 1 : 0;
     bool saw_named = false;
     for (size_t i = 0; i < call->ordinary_argument_count; i++) {
         Argument *argument = &call->arguments[i];
@@ -5355,11 +5599,17 @@ static bool check_indirect_call(const Source *source, Function *caller,
     return check_context_arguments(source, caller, active, call, sig);
 }
 
+static bool check_projection(const Source *source, Function *function,
+                             ActiveBindings *active, Expression *node, Expression *call);
+
 // Resolve the expression before deciding which argument rules apply.
 static bool check_call(const Source *source, Function *caller,
                        ActiveBindings *active, Expression *call) {
     Expression *callee = &caller->expressions.nodes[call->callee_index];
-    if (is_name_expression(callee) && !selects_field(caller, active, callee)) {
+    if (selects_from_value(caller, active, callee)) {
+        if (!check_projection(source, caller, active, callee, call)) return false;
+        if (call->has_receiver) return check_direct_call(source, caller, active, call);
+    } else if (is_name_expression(callee)) {
         if (!check_named_expression(source, caller, active, callee, USE_CALLEE)) return false;
         if (callee->is_function_ref) {
             call->function_index = callee->function_index;
@@ -5485,8 +5735,13 @@ static bool check_structure_literal(const Source *source, Function *scope,
         return call_error(sources, node->token, "expected a structure, found", node->token);
     const Structure *decl = &c->program.structures[entry->target];
 
-    // A default supplies a value. It grants no access to a private field.
-    if (decl->module_id != scope->module_id) {
+    // Only a checked description in this exact external block can reconstruct
+    // the owner's value. A matching header or module spelling grants nothing.
+    Token owner = decl->external_module, context = scope->external_module;
+    bool same_block = owner.length && context.length &&
+                      owner.source_id == context.source_id && owner.start == context.start;
+    bool owned = owner.length ? same_block : decl->module_id == scope->module_id && !context.length;
+    if (!owned) {
         for (size_t i = 0; i < decl->field_count; i++) {
             const Field *field = &decl->fields[i];
             if (!field->is_public) {
@@ -5540,7 +5795,7 @@ static bool set_projection_type(const Source *source, const Compilation *c,
         if (index == SIZE_MAX)
             return call_error(&c->sources, node->token, "unknown field", node->token);
         const Field *field = &decl->fields[index];
-        if (!field->is_public && module_id != decl->module_id)
+        if (!field->is_public && (decl->external_module.length || module_id != decl->module_id))
             return private_field(&c->sources, node->token, field);
 
         // Preserve the written name while sharing a checked projection with tuples.
@@ -5566,21 +5821,53 @@ static bool set_projection_type(const Source *source, const Compilation *c,
     return true;
 }
 
+// Check the base once. The call, when present, determines whether
+// a noncallable field or a method of the same name is selected.
 static bool check_projection(const Source *source, Function *function,
-                             ActiveBindings *active, Expression *node) {
+                             ActiveBindings *active, Expression *node, Expression *call) {
     size_t base = node->base_index;
     if (!visit_expected_expression(source, function, active, base, TYPE_UNKNOWN,
                                    "the base of a field selection")) return false;
-    if (expression_flow(function, base) == FLOW_EXITS) return true;
+    if (!call && expression_flow(function, base) == FLOW_EXITS) return true;
 
-    return set_projection_type(source, active->compilation, function->module_id,
-                               function->expressions.nodes[base].type, node);
+    const Compilation *c = active->compilation;
+    TypeId type = function->expressions.nodes[base].type;
+    const Structure *decl = structure_for(c, type);
+    const ModuleName *entry = node->kind == EXPR_MEMBER ? type_member(c, type, node->token) : NULL;
+    if (!entry && call && type != TYPE_UNKNOWN && type < FIRST_DYNAMIC) {
+        name_location(&c->sources, node->token, "error: ");
+        fprintf(stderr, "type '%s' has no method '", type_names[type]);
+        const Token name = node->token;
+        fwrite(&source->bytes[name.start], 1, name.length, stderr);
+        fputs("'\n", stderr);
+        return false;
+    }
+    bool method = entry && entry->kind == NAME_FUNCTION &&
+                  c->program.functions[entry->target].is_method;
+    if (!method || !call) {
+        // Reading a field never binds a method to an instance.
+        if (!entry || (decl && field_index(&c->sources, decl, node->token) != SIZE_MAX))
+            return set_projection_type(source, c, function->module_id, type, node);
+    }
+    if (!check_member_access(&c->sources, node->token, entry))
+        return false;
+    if (!method)
+        return call_error(&c->sources, node->token, "use the type name to access", node->token);
+    if (!call) {
+        call_error(&c->sources, node->token, "cannot use a bound method as a value", node->token);
+        fputs("help: use the type name and pass the receiver explicitly\n", stderr);
+        return false;
+    }
+    call->has_receiver = true;
+    call->base_index = base;
+    call->function_index = entry->target;
+    return true;
 }
 
 static bool check_assignment_target(const Source *source, Function *function,
                                     const ActiveBindings *active, size_t target_index) {
     Expression *target = &function->expressions.nodes[target_index];
-    if (target->kind != EXPR_PROJECT && !selects_field(function, active, target))
+    if (target->kind != EXPR_PROJECT && !selects_from_value(function, active, target))
         return check_assignment_name(source, function, active, target);
 
     // Each step has its own type but writes to the same root binding.
@@ -5664,7 +5951,7 @@ static bool visit_expression(const Source *source, Function *function,
     case EXPR_TUPLE:
         return check_tuple(source, function, active, node, expected);
     case EXPR_PROJECT:
-        return check_projection(source, function, active, node);
+        return check_projection(source, function, active, node, NULL);
     case EXPR_UNIT:
         node->type = TYPE_UNIT;
         return true;
@@ -5676,8 +5963,8 @@ static bool visit_expression(const Source *source, Function *function,
         return check_call(source, function, active, node);
 
     case EXPR_MEMBER:
-        if (selects_field(function, active, node))
-            return check_projection(source, function, active, node);
+        if (selects_from_value(function, active, node))
+            return check_projection(source, function, active, node, NULL);
         return check_named_expression(source, function, active, node, USE_VALUE);
     case EXPR_LEAF:
         if (is_name_expression(node))
@@ -5735,6 +6022,10 @@ static bool visit_expression(const Source *source, Function *function,
         if (syntax->kind == TYPE_SYNTAX_FUNCTION || syntax->kind == TYPE_SYNTAX_TUPLE)
             return declaration_error(source, target, "'as' requires an integer target type");
         TypeId target_kind = type_from_syntax(source, syntax);
+        if (syntax->kind == TYPE_SYNTAX_NAME && syntax->self_impl) {
+            const ImplBlock *block = &active->compilation->program.impls[syntax->self_impl - 1];
+            target_kind = owner_type(active->compilation, block->owner);
+        }
         if (target_kind == TYPE_UNKNOWN) {
             fprintf(stderr, "%s:%zu:%zu: error: unknown type '",
                     source->path, target.line, target.column);
@@ -6602,9 +6893,9 @@ static bool resolve_type(Compilation *c, size_t module_id, TypeSyntaxIndex index
 
         const ModuleName *entry = type_path(c, module_id, node);
         if (!entry) return false;
-        if (entry->kind != NAME_STRUCTURE)
+        if (!is_type_name(entry))
             return call_error(&c->sources, node->last, "expected a type, found", node->last);
-        *id = c->program.structures[entry->target].id;
+        *id = owner_type(c, entry);
         return true;
     }
 
@@ -6705,23 +6996,23 @@ static bool check_containment(Compilation *c, TypeId id, const Embedding *path) 
 
 // Follow exposed type mentions, including the signature of a callback.
 // Named types form a boundary. Their private representation stays private.
-static bool public_field_type(const Compilation *c, TypeId id, Token at) {
+static bool public_value_type(const Compilation *c, TypeId id, Token at, const char *message) {
     const Structure *decl = structure_for(c, id);
-    if (decl && !decl->is_public) {
-        call_error(&c->sources, at, "public field exposes private type", decl->name);
+    if (decl && !decl->is_public && !decl->external_module.length) {
+        call_error(&c->sources, at, message, decl->name);
         name_location(&c->sources, decl->name, "note: private type declared here\n");
         return false;
     }
     const AggregateType *tuple = tuple_for(&c->types, id);
     if (tuple) {
         for (size_t i = 0; i < tuple->count; i++)
-            if (!public_field_type(c, tuple->elements[i], at)) return false;
+            if (!public_value_type(c, tuple->elements[i], at, message)) return false;
     }
     const Signature *sig = signature_for(&c->types, id);
     if (sig) {
         for (size_t i = 0; i < sig->count; i++)
-            if (!public_field_type(c, sig->parameters[i], at)) return false;
-        return public_field_type(c, sig->result, at);
+            if (!public_value_type(c, sig->parameters[i], at, message)) return false;
+        return public_value_type(c, sig->result, at, message);
     }
     return true;
 }
@@ -6774,9 +7065,30 @@ static bool resolve_structures(Compilation *c) {
                     return duplicate_name(source, "field", field->name, previous);
             }
             if (!resolve_type(c, decl->module_id, field->type, &field->type_kind)) return false;
-            if (field->is_public && !public_field_type(c, field->type_kind, field->name))
+            if (field->is_public && !public_value_type(c, field->type_kind, field->name,
+                                                       "public field exposes private type"))
                 return false;
         }
+    }
+
+    // Verify repeated external descriptions before planning storage.
+    for (size_t i = 0; i < program->structure_count; i++) {
+        const Structure *b = &program->structures[i], *a = structure_for(c, b->id);
+        if (a == b) continue;
+        size_t j = 0;
+        while (j < a->field_count && j < b->field_count) {
+            const Field *x = &a->fields[j], *y = &b->fields[j];
+            if (!same_spelling(&c->sources, x->name, y->name) ||
+                x->is_public != y->is_public || x->type_kind != y->type_kind ||
+                x->has_default != y->has_default) break;
+            j++;
+        }
+        if (j == a->field_count && j == b->field_count) continue;
+        Token here = j < b->field_count ? b->fields[j].name : b->name;
+        Token prior = j < a->field_count ? a->fields[j].name : a->name;
+        call_error(&c->sources, here, "conflicting field in external structure", b->external_name);
+        name_location(&c->sources, prior, "note: previous description here\n");
+        return false;
     }
 
     // All edges now refer to stable IDs. This walk adds no new types.
@@ -6941,7 +7253,10 @@ static bool check_signature(Compilation *c, Function *function, TypeId expected)
             }
         }
 
-        if (parameter->type == NO_TYPE_SYNTAX) {
+        if (i == 0 && function->is_method && parameter->type == NO_TYPE_SYNTAX) {
+            const ImplBlock *block = &c->program.impls[function->impl_id - 1];
+            parameter->type_kind = owner_type(c, block->owner);
+        } else if (parameter->type == NO_TYPE_SYNTAX) {
             if (!inputs) {
                 call_error(&c->sources, name, "cannot infer the type of parameter", name);
                 fputs("help: annotate the parameter or supply a function type\n", stderr);
@@ -7023,6 +7338,26 @@ static bool check_c_signature(const Compilation *c, const Function *fn) {
     return true;
 }
 
+// An accessor may share a name with a stored value, but two callable
+// declarations would make the meaning of value.name(...) ambiguous.
+static bool check_method(const Compilation *c, const Function *function) {
+    const ImplBlock *block = &c->program.impls[function->impl_id - 1];
+    TypeId type = owner_type(c, block->owner);
+    const Parameter *receiver = &function->parameters[0];
+    if (receiver->type_kind != type)
+        return check_expected_type(c, receiver->name, type, receiver->type_kind,
+                                   "the receiver");
+
+    const Structure *owner = structure_for(c, type);
+    if (!owner) return true;
+    size_t i = field_index(&c->sources, owner, function->name);
+    if (i == SIZE_MAX || !signature_for(&c->types, owner->fields[i].type_kind)) return true;
+    call_error(&c->sources, function->name, "method conflicts with callable field",
+               function->name);
+    name_location(&c->sources, owner->fields[i].name, "note: field declared here\n");
+    return false;
+}
+
 static bool collect_signatures(Compilation *compilation) {
     const Sources *sources = &compilation->sources;
     Program *program = &compilation->program;
@@ -7033,6 +7368,7 @@ static bool collect_signatures(Compilation *compilation) {
         const Source *source = &sources->items[name.source_id];
 
         if (!check_signature(compilation, function, TYPE_UNKNOWN)) return false;
+        if (function->is_method && !check_method(compilation, function)) return false;
         if (function->abi == ABI_C &&
             !check_c_signature(compilation, function))
             return false;
@@ -7051,6 +7387,46 @@ static bool collect_signatures(Compilation *compilation) {
 
 static const size_t NO_MAIN = SIZE_MAX;
 
+static bool append_type_member(TypeMembers *members, ModuleName member) {
+    if (members->count == members->capacity) {
+        ModuleName *items = grow_type_array(members->items, &members->capacity, sizeof *items);
+        if (!items) return false;
+        members->items = items;
+    }
+    members->items[members->count++] = member;
+    return true;
+}
+
+// Headers can come from different directories. Do not let import order
+// choose between conflicting declarations of the same method.
+static bool check_external_members(Compilation *c) {
+    const Program *p = &c->program;
+    for (size_t i = 0; i < p->structure_count; i++) {
+        const Structure *b = &p->structures[i];
+        Structure *a = &p->structures[type_entry(&c->types, b->id)->index];
+        if (a == b) continue;
+        for (size_t j = 0; j < b->members.count; j++) {
+            const ModuleName *y = &b->members.items[j];
+            const ModuleName *x = associated_name(&c->sources, &a->members, y->name);
+            if (!x) {
+                if (y->is_public && !append_type_member(&a->members, *y)) return false;
+                continue;
+            }
+            if (x->kind != y->kind || x->is_public != y->is_public)
+                return call_error(&c->sources, y->name, "conflicting external member", y->name);
+            if (x->kind == NAME_CONSTANT) continue; // Values are available after evaluation.
+            const Function *f = &p->functions[x->target], *g = &p->functions[y->target];
+            if (f->signature_id == g->signature_id && f->is_method == g->is_method &&
+                x->is_public == y->is_public &&
+                same_spelling(&c->sources, f->external_name, g->external_name)) continue;
+            call_error(&c->sources, y->name, "conflicting external method", y->name);
+            name_location(&c->sources, x->name, "note: previous description here\n");
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool select_entry(Compilation *compilation) {
     Program *program = &compilation->program;
     program->main_index = NO_MAIN;
@@ -7061,7 +7437,7 @@ static bool select_entry(Compilation *compilation) {
     const Source *entry_source = &compilation->sources.items[root->source_id];
     for (size_t i = 0; i < program->count; i++) {
         const Function *fn = &program->functions[i];
-        if (fn->is_anonymous) continue;
+        if (fn->is_anonymous || fn->impl_id) continue;
         if (fn->module_id == 0 && spelling_equals(entry_source, &fn->name, "main")) {
             program->main_index = i;
             break;
@@ -7381,12 +7757,13 @@ static bool bind_module_names(Compilation *compilation) {
     // on imported types, so assemble the namespaces before resolving them.
     for (size_t i = 0; i < program->count; i++) {
         const Function *function = &program->functions[i];
-        if (function->is_anonymous) continue;
+        if (function->is_anonymous || function->impl_id) continue;
         Token name = function->name;
         const Source *source = &sources->items[name.source_id];
         for (size_t j = 0; j < i; j++) {
             const Function *earlier = &program->functions[j];
-            if (earlier->is_anonymous || earlier->module_id != function->module_id) continue;
+            if (earlier->is_anonymous || earlier->impl_id ||
+                earlier->module_id != function->module_id) continue;
 
             Token previous = earlier->name;
             if (same_name(source, name, previous)) {
@@ -7404,6 +7781,7 @@ static bool bind_module_names(Compilation *compilation) {
 
     for (size_t i = 0; i < program->constant_count; i++) {
         const ModuleConstant *constant = &program->constants[i];
+        if (constant->scope.impl_id) continue;
         Module *module = &modules->items[constant->scope.module_id];
         Token name = constant->declaration.name;
         ModuleName entry = {
@@ -7419,7 +7797,12 @@ static bool bind_module_names(Compilation *compilation) {
             .name = decl->name, .site = decl->name, .kind = NAME_STRUCTURE,
             .target = i, .is_public = decl->is_public,
         };
-        if (!add_module_name(sources, &modules->items[decl->module_id], entry)) return false;
+        Module *module = &modules->items[decl->module_id];
+        if (!add_module_name(sources, module, entry)) return false;
+        for (size_t j = 0; j < decl->alias_count; j++) {
+            entry.name = entry.site = decl->aliases[j];
+            if (!add_module_name(sources, module, entry)) return false;
+        }
     }
 
     // At this point in the traversal each dependency has its re-exports too.
@@ -7434,6 +7817,98 @@ static bool bind_module_names(Compilation *compilation) {
             const Module *target = &modules->items[item->target_module];
             if (!bind_import(sources, module, target, item)) return false;
         }
+    }
+    return true;
+}
+
+// Members live in one table per declaration, independent of the number
+// of impl blocks or the spelling used by an importing module.
+static bool add_associated_name(Compilation *c, size_t impl_id, ModuleName member) {
+    const ModuleName *owner = c->program.impls[impl_id - 1].owner;
+    TypeMembers *members = owner->kind == NAME_PRIMITIVE
+        ? &c->primitives[owner->target].members : &c->program.structures[owner->target].members;
+    const ModuleName *earlier = associated_name(&c->sources, members, member.name);
+    if (earlier) {
+        // Functions and constants are collected separately. Report the
+        // later spelling even if we visited its declaration first.
+        Token first = earlier->name, second = member.name;
+        if (second.source_id == first.source_id && second.start < first.start) {
+            first = member.name;
+            second = earlier->name;
+        }
+        name_error(&c->sources, second, "error: duplicate associated name", second);
+        name_location(&c->sources, first, "note: other member declared here\n");
+        return false;
+    }
+    return append_type_member(members, member);
+}
+
+// Library roots and file paths are already canonical. Compare the complete
+// parent directory, independent of how the file entered the module graph.
+static bool is_core_source(const Compilation *c, size_t module_id) {
+    const char *root = find_library(&c->libraries, "core", 4);
+    const Module *module = &c->modules.items[module_id];
+    if (!root || module->kind != MODULE_FILE) return false;
+    const char *path = module->canonical_path;
+    const char *slash = strrchr(path, '/');
+    if (!slash) return false;
+    size_t parent = slash == path ? 1 : (size_t)(slash - path);
+    return strlen(root) == parent && memcmp(path, root, parent) == 0 &&
+           is_ava_filename(slash + 1);
+}
+
+// Module tables no longer grow, so their entries are stable. Do this before
+// resolving signatures and defaults that can mention Self or a later member.
+static bool bind_impls(Compilation *c) {
+    Program *program = &c->program;
+    for (TypeId type = 1; type < FIRST_DYNAMIC; type++) {
+        c->primitives[type].qualifier = (ModuleName){.kind = NAME_PRIMITIVE, .target = type};
+    }
+    for (size_t i = 0; i < program->impl_count; i++) {
+        ImplBlock *block = &program->impls[i];
+        const TypeSyntax *target = type_node(&program->types, block->target);
+        if (target->kind != TYPE_SYNTAX_NAME && target->kind != TYPE_SYNTAX_QUALIFIED)
+            return declaration_error(&c->sources.items[target->first.source_id], target->first,
+                                     "expected a structure or primitive type after impl");
+        TypeId type = type_from_syntax(&c->sources.items[target->first.source_id], target);
+        if (type != TYPE_UNKNOWN) {
+            if (block->external_module.length || !is_core_source(c, block->module_id))
+                return call_error(&c->sources, target->first,
+                                  "only a file directly inside the selected core library can implement",
+                                  target->first);
+            block->owner = &c->primitives[type].qualifier;
+            continue;
+        }
+        block->owner = type_path(c, block->module_id, target);
+        if (!block->owner) return false;
+        if (block->owner->kind != NAME_STRUCTURE)
+            return call_error(&c->sources, target->last, "expected a structure, found", target->last);
+        const Structure *decl = &program->structures[block->owner->target];
+        if ((decl->external_module.length || block->external_module.length) &&
+            !same_spelling(&c->sources, decl->external_module, block->external_module))
+            return declaration_error(&c->sources.items[target->last.source_id], target->last,
+                                     "impl and structure must have the same external owner");
+        if (decl->module_id != block->module_id) {
+            name_error(&c->sources, target->last,
+                       "error: impl belongs in the defining module of", target->last);
+            name_location(&c->sources, decl->name, "note: structure declared here\n");
+            return false;
+        }
+    }
+    for (size_t i = 0; i < program->count; i++) {
+        const Function *fn = &program->functions[i];
+        if (!fn->impl_id || fn->is_anonymous) continue;
+        ModuleName member = {.name = fn->name, .site = fn->name, .kind = NAME_FUNCTION,
+                             .target = i, .is_public = fn->is_public};
+        if (!add_associated_name(c, fn->impl_id, member)) return false;
+    }
+    for (size_t i = 0; i < program->constant_count; i++) {
+        const ModuleConstant *constant = &program->constants[i];
+        if (!constant->scope.impl_id) continue;
+        Token name = constant->declaration.name;
+        ModuleName member = {.name = name, .site = name, .kind = NAME_CONSTANT,
+                             .target = i, .is_public = constant->is_public};
+        if (!add_associated_name(c, constant->scope.impl_id, member)) return false;
     }
     return true;
 }
@@ -7477,15 +7952,49 @@ static bool select_c_exports(Compilation *compilation) {
     return true;
 }
 
+// A source declaration gets its owner when first published. Re-exporting
+// an external declaration changes only the name used in this interface.
+static bool publish_structure(Compilation *c, Structure *decl, const Module *root) {
+    if (decl != structure_for(c, decl->id)) return true;
+    const ModuleName *first = NULL, *another = NULL, *original = NULL;
+    Token preferred = decl->external_module.length ? decl->external_name : decl->name;
+    for (size_t j = 0; j < root->name_count; j++) {
+        const ModuleName *entry = &root->names[j];
+        if (!entry->is_public || entry->kind != NAME_STRUCTURE ||
+            owner_type(c, entry) != decl->id) continue;
+        if (!first) first = entry;
+        else another = entry;
+        if (same_spelling(&c->sources, entry->name, preferred)) original = entry;
+    }
+    if (!first) return true;
+    if (!decl->external_module.length && !original && another) {
+        call_error(&c->sources, another->site, "ambiguous first publication of", decl->name);
+        name_location(&c->sources, first->site, "note: another public alias here\n");
+        fputs("help: export the original name or choose one public name\n", stderr);
+        return false;
+    }
+    decl->published = true;
+    decl->interface_name = (original ? original : first)->name;
+    return true;
+}
+
 static bool select_ava_exports(Compilation *compilation) {
     if (!compilation->library_module) return true;
 
     const Module *root = &compilation->modules.items[0];
     const Sources *sources = &compilation->sources;
     bool found = false;
+    for (size_t i = 0; i < compilation->program.structure_count; i++) {
+        Structure *decl = &compilation->program.structures[i];
+        if (!publish_structure(compilation, decl, root)) return false;
+    }
     for (size_t i = 0; i < root->name_count; i++) {
         const ModuleName *entry = &root->names[i];
         if (!entry->is_public) continue;
+        if (entry->kind == NAME_STRUCTURE) {
+            found = true;
+            continue;
+        }
         if (entry->kind != NAME_FUNCTION) {
             name_error(sources, entry->site, "error: expected a public function, found", entry->name);
             return false;
@@ -7524,6 +8033,40 @@ static bool prepare_bindings(Function *scope, ActiveBindings *active) {
     return true;
 }
 
+// A distributed value is data. Check the resolved expression so that a
+// reference to a constant or function can be distinguished from a projection.
+static bool interface_data(const Compilation *c, const Function *scope, size_t index) {
+    if (!scope->external_module.length) return true;
+    const Expression *node = &scope->expressions.nodes[index];
+    switch (node->kind) {
+    case EXPR_UNIT:
+        return true;
+    case EXPR_LEAF:
+        if (node->token.kind == TOKEN_INTEGER || node->token.kind == TOKEN_TRUE ||
+            node->token.kind == TOKEN_FALSE) return true;
+        // fall through
+    case EXPR_MEMBER:
+        if (node->is_module_constant || node->is_function_ref) return true;
+        break;
+    case EXPR_UNARY:
+        if (node->token.kind == TOKEN_MINUS &&
+            scope->expressions.nodes[node->operand].token.kind == TOKEN_INTEGER) return true;
+        break;
+    case EXPR_TUPLE:
+        for (size_t i = 0; i < node->tuple.count; i++)
+            if (!interface_data(c, scope, node->tuple.elements[i])) return false;
+        return true;
+    case EXPR_STRUCT:
+        for (size_t i = 0; i < node->argument_count; i++)
+            if (!interface_data(c, scope, node->arguments[i].value_index)) return false;
+        return true;
+    default:
+        break;
+    }
+    return declaration_error(&c->sources.items[node->token.source_id], node->token,
+                             "expected data or a reference in an external initialiser");
+}
+
 enum { MAX_CONSTANT_DEPTH = 128 };
 
 static bool check_module_constant(Compilation *compilation,
@@ -7550,7 +8093,8 @@ static bool check_module_constant(Compilation *compilation,
         .constant_depth = depth + 1
     };
     if (!prepare_bindings(scope, &active)) return false;
-    bool ok = check_initialiser(source, scope, &active, decl, &scope->result_kind);
+    bool ok = check_initialiser(source, scope, &active, decl, &scope->result_kind) &&
+              interface_data(compilation, scope, decl->value_index);
     free_inference(&active.results);
     free(active.indices);
     if (!ok) return false;
@@ -7562,13 +8106,9 @@ static bool check_module_constant(Compilation *compilation,
 static bool check_module_initialisers(Compilation *compilation,
                                       size_t id, bool annotated) {
     const Module *module = &compilation->modules.items[id];
-    for (size_t i = 0; i < module->name_count; i++) {
-        const ModuleName *entry = &module->names[i];
-        if (entry->kind != NAME_CONSTANT) continue;
-
-        // Imports and re-exports belong to the defining module.
-        ModuleConstant *constant = &compilation->program.constants[entry->target];
-        if (constant->scope.module_id != id) continue;
+    // Check declarations, not the spellings visible through imports.
+    for (size_t i = 0; i < module->constant_count; i++) {
+        ModuleConstant *constant = &compilation->program.constants[module->first_constant + i];
         const Statement *decl = &constant->declaration;
         if (decl->has_type != annotated) continue;
         if (!check_module_constant(compilation, constant, decl->name, 0)) return false;
@@ -7600,6 +8140,35 @@ static bool check_module_constants(Compilation *compilation) {
     return true;
 }
 
+// Check the signature clients see independently of the storage a type needs.
+// A private implementation block may have members for use within its module.
+static bool public_owner(const Compilation *c, const Function *fn) {
+    if (!fn->impl_id) return true;
+    const ModuleName *owner = c->program.impls[fn->impl_id - 1].owner;
+    return owner->kind == NAME_PRIMITIVE || c->program.structures[owner->target].is_public;
+}
+
+static bool check_public_types(const Compilation *c) {
+    const Program *program = &c->program;
+    const char *message = "public declaration exposes private type";
+    for (size_t i = 0; i < program->count; i++) {
+        const Function *fn = &program->functions[i];
+        if (!fn->is_public || !public_owner(c, fn)) continue;
+        if (!public_value_type(c, fn->result_kind, fn->name, message)) return false;
+        for (size_t j = 0; j < fn->parameter_count; j++) {
+            const Parameter *p = &fn->parameters[j];
+            if (!public_value_type(c, p->type_kind, p->name, message)) return false;
+        }
+    }
+    for (size_t i = 0; i < program->constant_count; i++) {
+        const ModuleConstant *item = &program->constants[i];
+        if (item->is_public && public_owner(c, &item->scope) &&
+            !public_value_type(c, item->scope.result_kind, item->declaration.name, message))
+            return false;
+    }
+    return true;
+}
+
 // Each field default starts with an empty lexical scope in the declaring
 // module. Bindings have stable indices but are invisible to sibling defaults.
 static bool check_field_defaults(Compilation *c) {
@@ -7616,7 +8185,8 @@ static bool check_field_defaults(Compilation *c) {
                 .indices = storage.indices, .compilation = c, .default_owner = scope,
             };
             bool ok = visit_expected_expression(source, scope, &local, field->default_index,
-                                                field->type_kind, "the field default");
+                                                field->type_kind, "the field default") &&
+                      interface_data(c, scope, field->default_index);
             free_inference(&local.results);
             if (!ok) {
                 name_location(&c->sources, field->name, "note: while checking this field default\n");
@@ -7643,7 +8213,8 @@ static bool check_defaults(const Source *source, Function *function,
             .default_owner = function,
         };
         bool ok = visit_expected_expression(source, function, &local, parameter->default_index,
-                                            parameter->type_kind, "the parameter default");
+                                            parameter->type_kind, "the parameter default") &&
+                  interface_data(body->compilation, function, parameter->default_index);
         free_inference(&local.results);
         if (!ok) {
             Token name = parameter->name;
@@ -7786,6 +8357,31 @@ static void print_calls(const Compilation *compilation) {
     }
 }
 
+// Use the declaring type in listings even when the client uses an alias.
+static const Token *owner_name(const Program *program, const Function *scope) {
+    if (!scope->impl_id || scope->is_anonymous) return NULL;
+    const ImplBlock *block = &program->impls[scope->impl_id - 1];
+    if (block->owner->kind == NAME_PRIMITIVE)
+        return &type_node(&program->types, block->target)->first;
+    return &program->structures[block->owner->target].name;
+}
+
+static void print_owner(const Compilation *c, const Function *scope) {
+    const Token *name = owner_name(&c->program, scope);
+    if (!name) return;
+    print_spelling(&c->sources.items[name->source_id], *name);
+    putchar('.');
+}
+
+static void print_type_members(const Sources *sources, const TypeMembers *members) {
+    for (size_t i = 0; i < members->count; i++) {
+        const ModuleName *entry = &members->items[i];
+        fputs(entry->is_public ? "  pub " : "  ", stdout);
+        print_spelling(&sources->items[entry->name.source_id], entry->name);
+        printf(" -> %s %zu\n", module_name_kinds[entry->kind], entry->target);
+    }
+}
+
 static void print_module_names(const Compilation *compilation) {
     if (compilation->has_core) printf("automatic core: module %zu\n", compilation->core_id);
     const Sources *sources = &compilation->sources;
@@ -7800,6 +8396,20 @@ static void print_module_names(const Compilation *compilation) {
             const char *kind = module_name_kinds[entry->kind];
             printf(" -> %s %zu\n", kind, entry->target);
         }
+    }
+    for (size_t i = 0; i < compilation->program.structure_count; i++) {
+        const Structure *decl = &compilation->program.structures[i];
+        if (!decl->members.count) continue;
+        printf("impl [%zu] ", i);
+        print_spelling(&sources->items[decl->name.source_id], decl->name);
+        putchar('\n');
+        print_type_members(sources, &decl->members);
+    }
+    for (TypeId type = 1; type < FIRST_DYNAMIC; type++) {
+        const TypeMembers *members = &compilation->primitives[type].members;
+        if (!members->count) continue;
+        printf("impl %s\n", type_names[type]);
+        print_type_members(sources, members);
     }
 }
 
@@ -7902,6 +8512,7 @@ static void print_signatures(const Compilation *compilation) {
             putchar(' ');
         }
         fputs("fn ", stdout);
+        print_owner(compilation, function);
         print_spelling(source, function->name);
         size_t split = function->ordinary_parameter_count;
         print_parameters(compilation, function, 0, split);
@@ -7934,13 +8545,15 @@ static void print_named_token(const Source *source, int depth, const char *label
 }
 
 // The index identifies the function. The token identifies its spelling.
-static void print_ir_name(const Sources *sources, size_t index, Token name) {
+static void print_ir_name(const Compilation *c, size_t index, Token name) {
+    const Sources *sources = &c->sources;
     // The parser kept the fn token in place of an anonymous function's name.
     if (name.kind == TOKEN_FN) {
         printf("lambda.%zu", index);
         return;
     }
     if (sources->count > 1) printf("f%zu.", index);
+    print_owner(c, &c->program.functions[index]);
     print_spelling(&sources->items[name.source_id], name);
 }
 
@@ -7988,7 +8601,7 @@ static void print_checked_value(const Compilation *c, Value value, const Value *
         else fputs(shape->count == 1 ? ",)" : ")", stdout);
     } else if (signature_for(&c->types, value.type)) {
         putchar('@');
-        print_ir_name(&c->sources, value.bits, c->program.functions[value.bits].name);
+        print_ir_name(c, value.bits, c->program.functions[value.bits].name);
     } else if (value.type < FIRST_DYNAMIC) {
         print_value(value);
     } else {
@@ -8137,6 +8750,11 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
         break;
     }
     case EXPR_CALL:
+        if (printer->checked && node->has_receiver) {
+            print_indent(depth + 1);
+            fputs("receiver [parameter 0]\n", stdout);
+            print_expression(printer, node->base_index, depth + 2);
+        }
         // A direct call already identifies its declaration in the typed view.
         if (!printer->checked || node->is_indirect) {
             print_expression(printer, node->callee_index, depth + 1);
@@ -8404,6 +9022,7 @@ static const size_t IR_NO_VALUE = SIZE_MAX;
 typedef struct {
     const struct IrProgram *owner;
     struct IrCalculation *defaults; // Owned only by evaluation bodies.
+    const Token *associated_owner; // Qualify diagnostic names without changing the ABI.
     const Token *default_name; // Borrow the parameter or field name.
     size_t default_index; // Expression in the declaring scope.
     bool field_default;
@@ -8514,6 +9133,10 @@ static void print_function(const TreePrinter *parent, size_t index, int depth) {
         }
         putchar('\n');
     } else {
+        if (function->impl_id) {
+            const ImplBlock *block = &printer.program->impls[function->impl_id - 1];
+            print_named_type(source, types, depth, "impl", block->target);
+        }
         print_named_token(source, depth, function->is_unsafe ? "unsafe function" : "function",
                           function->name);
     }
@@ -8662,9 +9285,10 @@ static TypeId ir_result_type(const IrInstruction *op) {
     return is_comparison(op->opcode) ? TYPE_BOOL : op->type;
 }
 
-static void print_constant_name(const Sources *sources, size_t index, Token name) {
+static void print_constant_name(const Compilation *c, size_t index, Token name) {
     printf("@c%zu.", index);
-    print_spelling(&sources->items[name.source_id], name);
+    print_owner(c, &c->program.constants[index].scope);
+    print_spelling(&c->sources.items[name.source_id], name);
 }
 
 static void print_field_name(const Sources *sources, size_t index, const IrFunction *body) {
@@ -8750,7 +9374,7 @@ static void print_ir(const Compilation *c, size_t index, const IrFunction *progr
     };
     if (program->module_constant) {
         fputs("const ", stdout);
-        print_constant_name(sources, index, program->name);
+        print_constant_name(c, index, program->name);
     } else if (program->field_default) {
         fputs("field_default ", stdout);
         print_field_name(sources, index, program);
@@ -8758,7 +9382,7 @@ static void print_ir(const Compilation *c, size_t index, const IrFunction *progr
         if (program->implementation == IMPL_EXTERNAL)
             fputs(program->abi == ABI_C ? "extern \"c\" " : "extern \"ava\" ", stdout);
         fputs(program->default_name ? "default @" : "fn ", stdout);
-        print_ir_name(sources, index, program->name);
+        print_ir_name(c, index, program->name);
     }
     if (program->default_name && !program->field_default) {
         putchar('.');
@@ -8838,7 +9462,7 @@ static void print_ir(const Compilation *c, size_t index, const IrFunction *progr
             fputs("module_const.", stdout);
             write_checked_type(stdout, c, instruction.type);
             putchar(' ');
-            print_constant_name(sources, id, entry->calculation.name);
+            print_constant_name(c, id, entry->calculation.name);
             putchar('\n');
             break;
         }
@@ -8860,7 +9484,7 @@ static void print_ir(const Compilation *c, size_t index, const IrFunction *progr
         case IR_FUNCTION_REF: {
             size_t id = instruction.function_index;
             printf("    %%%zu = function @", instruction.result);
-            print_ir_name(sources, id, program->owner->functions[id].name);
+            print_ir_name(c, id, program->owner->functions[id].name);
             putchar('\n');
             break;
         }
@@ -8884,7 +9508,7 @@ static void print_ir(const Compilation *c, size_t index, const IrFunction *progr
             printf("%s.", op);
             write_checked_type(stdout, c, instruction.type);
             fputs(" @", stdout);
-            print_ir_name(sources, instruction.function_index, callee->name);
+            print_ir_name(c, instruction.function_index, callee->name);
             if (instruction.opcode == IR_DEFAULT) {
                 printf(", %zu\n", instruction.parameter_index);
                 break;
@@ -9875,9 +10499,17 @@ static void note_ava_provider(const Sources *sources, Token used, const Function
     fputc('\n', stderr);
 }
 
+static void write_body_name(const Sources *sources, const IrFunction *body) {
+    if (body->associated_owner) {
+        write_diagnostic_name(sources, *body->associated_owner);
+        fputc('.', stderr);
+    }
+    write_diagnostic_name(sources, body->name);
+}
+
 static void print_calculation_name(const Sources *sources, const IrCalculation *entry) {
     const IrFunction *body = &entry->calculation;
-    write_diagnostic_name(sources, body->name);
+    write_body_name(sources, body);
     if (body->default_name) {
         fputc('.', stderr);
         write_diagnostic_name(sources, *body->default_name);
@@ -10000,7 +10632,7 @@ static void print_call_trace(const Sources *sources, const Interpreter *vm) {
             continue;
         }
         fprintf(stderr, "%s:%zu:%zu: note: called '", source->path, at.line, at.column);
-        write_diagnostic_name(sources, name);
+        write_body_name(sources, frame->function);
         fputs("' here\n", stderr);
         shown++;
     }
@@ -10662,6 +11294,17 @@ static bool lower_call(Lowering *lowering, const Expression *node, size_t *resul
             perror("calloc");
             return false;
         }
+    }
+
+    // Save the receiver before an argument can replace the original binding.
+    if (node->has_receiver) {
+        size_t receiver;
+        bool ok = lower_expression(lowering, node->base_index, &receiver);
+        if (!ok || lowering->terminated) {
+            free(call.arguments);
+            return ok;
+        }
+        call.arguments[0] = lowered_argument(receiver);
     }
 
     // Visit expressions in source order. Only their results change places.
@@ -11701,6 +12344,7 @@ typedef struct {
     const Sources *sources; // Borrowed until machine code generation finishes.
     const TypeTable *types; // Same type identities as the verified IR.
     const Module *root; // Borrow the public bindings until emission finishes.
+    const Program *declarations; // Member exports belong to their named types.
     Diagnostic *diagnostics;
 } MachineProgram;
 
@@ -13689,6 +14333,15 @@ static bool valid_external_symbol(const Sources *sources, const Function *decl,
 // A binding can publish a local function under more than one name.
 // No binding may publish the instruction range of an external declaration.
 static bool verify_ava_exports(const MachineProgram *program, const IrProgram *ir) {
+    if (program->declarations->count != ir->function_count) return false;
+    for (size_t i = 0; i < ir->function_count; i++) {
+        const Function *decl = &program->declarations->functions[i];
+        const IrFunction *body = &ir->functions[i];
+        bool member = decl->impl_id && body->is_ava_export;
+        if (member != (decl->member_symbol != NULL)) return false;
+        if (member && (!decl->is_public || body->abi != ABI_AVA ||
+                       body_plan(body) != BODY_LOCAL || !body->count)) return false;
+    }
     const Module *root = program->root;
     for (size_t i = 0; i < root->name_count; i++) {
         const ModuleName *entry = &root->names[i];
@@ -14803,17 +15456,23 @@ static bool print_trace_table(const MachineProgram *program) {
 
 // Public labels share the local entry. A body ends at the next entry,
 // the first fault handler, or the end of the instruction list.
+static void print_export_label(const MachineFunction *fn, const char *name, size_t index) {
+    if (fn->begin == index)
+        printf(".global %s\n.type %s, @function\n%s:\n", name, name, name);
+    if (fn->end == index)
+        printf(".size %s, .-%s\n", name, name);
+}
+
 static void print_ava_labels(const MachineProgram *program, size_t index) {
     const Module *root = program->root;
     for (size_t i = 0; i < root->name_count; i++) {
         const ModuleName *entry = &root->names[i];
-        const char *name = entry->export_symbol;
-        if (!name) continue;
-        const MachineFunction *fn = &program->functions[entry->target];
-        if (fn->begin == index)
-            printf(".global %s\n.type %s, @function\n%s:\n", name, name, name);
-        if (fn->end == index)
-            printf(".size %s, .-%s\n", name, name);
+        if (entry->export_symbol)
+            print_export_label(&program->functions[entry->target], entry->export_symbol, index);
+    }
+    for (size_t i = 0; i < program->function_count; i++) {
+        const char *name = program->declarations->functions[i].member_symbol;
+        if (name) print_export_label(&program->functions[i], name, index);
     }
 }
 
@@ -15201,6 +15860,11 @@ static bool write_ava_exports(const MachineProgram *program, const EncodedProgra
         const MachineFunction *fn = &program->functions[entry->target];
         if (!write_function_symbol(tables, encoded, fn, entry->export_symbol,
                                    STB_GLOBAL)) return false;
+    }
+    for (size_t i = 0; i < program->function_count; i++) {
+        const char *name = program->declarations->functions[i].member_symbol;
+        if (name && !write_function_symbol(tables, encoded, &program->functions[i],
+                                           name, STB_GLOBAL)) return false;
     }
     return true;
 }
@@ -16017,6 +16681,8 @@ enum { MAX_LINK_NESTING = 64 };
 // the symbol, but we print it after the result in Ava source order.
 typedef struct {
     LinkField qualified_name; // Empty for a function used as a type.
+    bool associated;
+    const char *encoding; // Beginning of the signature, after the qualified name.
     bool is_c;
     bool is_unsafe;
     const char *ordinary;
@@ -16026,11 +16692,21 @@ typedef struct {
     const char *result;
 } LinkSignature;
 
-static bool read_link_signature(const char **p, LinkSignature *sig, size_t depth);
+// Read one symbol from left to right. Only the error path asks us to
+// locate the first differing byte within a chain of stored fields.
+typedef struct {
+    size_t definitions;
+    const char *difference;
+    LinkField owner;
+    LinkField fields[MAX_LINK_NESTING];
+} LinkScan;
+
+static void print_link_field(LinkField field);
+static bool read_link_signature(const char **p, LinkSignature *sig, size_t depth, LinkScan *scan);
 static void print_link_signature(const LinkSignature *sig);
 
 // Consume exactly one type. Only print after validating the entire symbol.
-static bool read_link_type(const char **p, size_t depth, bool print) {
+static bool read_link_type(const char **p, size_t depth, bool print, LinkScan *scan) {
     LinkField tag = next_link_field(p);
     if (tag.length && tag.start[0] == 't') {
         size_t count;
@@ -16039,10 +16715,62 @@ static bool read_link_type(const char **p, size_t depth, bool print) {
         if (print) fputc('(', stderr);
         for (size_t i = 0; i < count; i++) {
             if (print && i) fputs(", ", stderr);
-            if (!read_link_type(p, depth + 1, print)) return false;
+            if (!read_link_type(p, depth + 1, print, scan)) return false;
         }
         if (print && count == 1) fputc(',', stderr);
         if (print) fputc(')', stderr);
+        return true;
+    }
+    if (tag.length && tag.start[0] == 's') {
+        size_t number, modules, count;
+        if (depth >= MAX_LINK_NESTING || !field_count(tag, 's', &number)) return false;
+        if (scan) {
+            if (number != scan->definitions) return false;
+            scan->definitions++; // The current record is visible to its callback fields.
+        }
+        if (!link_count(p, 'm', &modules) || !modules) return false;
+        if (print) fprintf(stderr, "#%zu ", number);
+        for (size_t i = 0; i < modules; i++) {
+            LinkField module = next_link_field(p);
+            if (!module.start) return false;
+            if (print) {
+                print_link_field(module);
+                fputc('.', stderr);
+            }
+        }
+        LinkField name = next_link_field(p);
+        if (!name.start || !link_count(p, 'f', &count)) return false;
+        if (print) {
+            print_link_field(name);
+            fputs(" {", stderr);
+        }
+        for (size_t i = 0; i < count; i++) {
+            const char *start = *p;
+            LinkField access = next_link_field(p);
+            bool visible = field_equals(access, "pub");
+            if (!visible && !field_equals(access, "priv")) return false;
+            LinkField field = next_link_field(p);
+            if (!field.start) return false;
+            if (print) {
+                fputs(i ? ", " : " ", stderr);
+                if (visible) fputs("pub ", stderr);
+                print_link_field(field);
+                fputs(": ", stderr);
+            }
+            if (!read_link_type(p, depth + 1, print, scan)) return false;
+            if (scan && scan->difference && start <= scan->difference && scan->difference < *p) {
+                scan->owner = name;
+                scan->fields[depth] = field;
+            }
+        }
+        if (print) fputs(count ? " }" : "}", stderr);
+        return true;
+    }
+    if (tag.length && tag.start[0] == 'b' && !field_equals(tag, "bool")) {
+        size_t number;
+        if (depth >= MAX_LINK_NESTING || !field_count(tag, 'b', &number) ||
+            (scan && number >= scan->definitions)) return false;
+        if (print) fprintf(stderr, "#%zu", number);
         return true;
     }
     if (field_equals(tag, "fn")) {
@@ -16050,7 +16778,7 @@ static bool read_link_type(const char **p, size_t depth, bool print) {
         LinkField abi = next_link_field(p);
         LinkSignature nested = {.is_c = field_equals(abi, "c")};
         if (!nested.is_c && !field_equals(abi, "ava")) return false;
-        if (!read_link_signature(p, &nested, depth + 1)) return false;
+        if (!read_link_signature(p, &nested, depth + 1, scan)) return false;
         if (print) print_link_signature(&nested);
         return true;
     }
@@ -16063,7 +16791,7 @@ static bool read_link_type(const char **p, size_t depth, bool print) {
     return false;
 }
 
-static bool read_link_signature(const char **p, LinkSignature *sig, size_t depth) {
+static bool read_link_signature(const char **p, LinkSignature *sig, size_t depth, LinkScan *scan) {
     LinkField safety = next_link_field(p);
     sig->is_unsafe = field_equals(safety, "unsafe");
     if (!sig->is_unsafe && !field_equals(safety, "safe")) return false;
@@ -16071,18 +16799,18 @@ static bool read_link_signature(const char **p, LinkSignature *sig, size_t depth
     if (!link_count(p, 'p', &sig->ordinary_count)) return false;
     sig->ordinary = *p;
     for (size_t i = 0; i < sig->ordinary_count; i++) {
-        if (!read_link_type(p, depth, false)) return false;
+        if (!read_link_type(p, depth, false, scan)) return false;
     }
 
     if (!link_count(p, 'c', &sig->context_count)) return false;
     sig->context = *p;
     for (size_t i = 0; i < sig->context_count; i++) {
-        if (!next_link_field(p).start || !read_link_type(p, depth, false)) return false;
+        if (!next_link_field(p).start || !read_link_type(p, depth, false, scan)) return false;
     }
 
     if (!field_equals(next_link_field(p), "r")) return false;
     sig->result = *p;
-    return read_link_type(p, depth, false);
+    return read_link_type(p, depth, false, scan);
 }
 
 static bool decode_ava_symbol(const char *name, LinkSignature *sig) {
@@ -16090,16 +16818,19 @@ static bool decode_ava_symbol(const char *name, LinkSignature *sig) {
     if (strncmp(name, AVA_ABI_NAME, prefix) != 0) return false;
     const char *p = name + prefix;
     size_t modules;
-    if (!link_count(&p, 'm', &modules) || modules == 0) return false;
-
-    // Following the module components is exactly one function name.
+    LinkField prefix_field = next_link_field(&p);
+    bool associated = field_count(prefix_field, 'a', &modules);
+    if (!associated && !field_count(prefix_field, 'm', &modules)) return false;
+    if (!modules) return false;
     const char *start = p + 1;
-    for (size_t i = 0; i < modules; i++) {
+    for (size_t i = 0; i < modules; i++)
         if (!next_link_field(&p).start) return false;
-    }
+    if (associated && !next_link_field(&p).start) return false;
     if (!next_link_field(&p).start) return false;
-    *sig = (LinkSignature){.qualified_name = {start, (size_t)(p - start)}};
-    return read_link_signature(&p, sig, 0) && *p == '\0';
+    *sig = (LinkSignature){.qualified_name = {start, (size_t)(p - start)},
+                           .associated = associated, .encoding = p};
+    LinkScan scan = {0};
+    return read_link_signature(&p, sig, 0, &scan) && *p == '\0';
 }
 
 static void print_link_field(LinkField field) {
@@ -16118,13 +16849,13 @@ static void print_link_signature(const LinkSignature *sig) {
     const char *p = sig->ordinary;
     for (size_t i = 0; i < sig->ordinary_count; i++) {
         if (i) fputs(", ", stderr);
-        (void)read_link_type(&p, 0, true);
+        (void)read_link_type(&p, 0, true, NULL);
     }
     fputs(") -> ", stderr);
     p = sig->result;
     bool group = strncmp(p, ".fn.", 4) == 0;
     if (group) fputc('(', stderr);
-    (void)read_link_type(&p, 0, true);
+    (void)read_link_type(&p, 0, true, NULL);
     if (group) fputc(')', stderr);
     if (!sig->context_count) return;
 
@@ -16134,9 +16865,34 @@ static void print_link_signature(const LinkSignature *sig) {
         if (i) fputs(", ", stderr);
         print_link_field(next_link_field(&p));
         fputs(": ", stderr);
-        (void)read_link_type(&p, 0, true);
+        (void)read_link_type(&p, 0, true, NULL);
     }
     fputc(')', stderr);
+}
+
+static bool find_field_path(const char *signature, size_t offset, LinkScan *path) {
+    LinkSignature ignored = {0};
+    *path = (LinkScan){.difference = signature + offset};
+    return read_link_signature(&signature, &ignored, 0, path) && path->owner.start;
+}
+
+static bool same_field_path(const LinkScan *a, const LinkScan *b) {
+    if (a->owner.length != b->owner.length ||
+        memcmp(a->owner.start, b->owner.start, a->owner.length)) return false;
+    for (size_t i = 0; i < MAX_LINK_NESTING; i++) {
+        LinkField x = a->fields[i], y = b->fields[i];
+        if (x.length != y.length || (x.length && memcmp(x.start, y.start, x.length))) return false;
+    }
+    return true;
+}
+
+static void print_field_path(const LinkScan *path) {
+    print_link_field(path->owner);
+    for (size_t i = 0; i < MAX_LINK_NESTING; i++) {
+        if (!path->fields[i].start) continue;
+        fputc('.', stderr);
+        print_link_field(path->fields[i]);
+    }
 }
 
 // Called only after exact lookup fails. No candidate can satisfy the reference.
@@ -16155,12 +16911,26 @@ static void explain_undefined(const LinkObject *objects, const GlobalSymbols *gl
         LinkSignature available;
         if (!decode_ava_symbol(symbol->name, &available)) continue;
         LinkField other = available.qualified_name;
-        if (other.length != key.length) continue;
+        if (expected.associated != available.associated || other.length != key.length) continue;
         if (memcmp(other.start, key.start, key.length) != 0) continue;
 
         fputs("  provided: ", stderr);
         print_link_signature(&available);
         fprintf(stderr, " [%s]\n", objects[symbol->definition.object_index].file->path);
+        size_t offset = 0;
+        while (expected.encoding[offset] &&
+               expected.encoding[offset] == available.encoding[offset]) offset++;
+        LinkScan left, right;
+        if (find_field_path(expected.encoding, offset, &left)) {
+            fputs("  first differing field: ", stderr);
+            print_field_path(&left);
+            if (find_field_path(available.encoding, offset, &right) &&
+                !same_field_path(&left, &right)) {
+                fputs(" vs ", stderr);
+                print_field_path(&right);
+            }
+            fputc('\n', stderr);
+        }
         found = true;
     }
     if (!found) {
@@ -16952,10 +17722,51 @@ static bool symbol_count_field(ByteBuffer *out, char kind, size_t count) {
     return symbol_text(out, field);
 }
 
-static bool symbol_signature(ByteBuffer *out, const Compilation *c,
+// Ordinals belong to a single link name. Zero in numbers means unseen.
+typedef struct {
+    const Compilation *compilation;
+    ByteBuffer *out;
+    size_t *numbers;
+    size_t count;
+} SymbolWriter;
+
+static bool symbol_module(ByteBuffer *out, char tag, const unsigned char *module, size_t length) {
+    size_t components = 1;
+    for (size_t i = 0; i < length; i++)
+        if (module[i] == '.') components++;
+    if (!symbol_count_field(out, tag, components) || !emit_byte(out, '.')) return false;
+    for (size_t i = 0; i < length; i++)
+        if (!emit_byte(out, module[i])) return false;
+    return true;
+}
+
+static Token canonical_name(const Structure *decl) {
+    if (decl->external_module.length) return decl->external_name;
+    return decl->published ? decl->interface_name : decl->name;
+}
+
+static bool symbol_owner(ByteBuffer *out, const Compilation *c, const Structure *decl) {
+    Token owner = decl->external_module;
+    if (owner.length) {
+        const Source *src = &c->sources.items[owner.source_id];
+        if (!symbol_module(out, 'm', src->bytes + owner.start + 1, owner.length - 2)) return false;
+    } else {
+        if (!c->library_module) {
+            call_error(&c->sources, decl->name, "no published module for structure", decl->name);
+            return false;
+        }
+        if (!symbol_module(out, 'm', (const unsigned char *)c->library_module,
+                           strlen(c->library_module))) return false;
+    }
+    return emit_byte(out, '.') && symbol_token(out, &c->sources, canonical_name(decl));
+}
+
+static bool symbol_signature(SymbolWriter *writer,
                              const Signature *sig, size_t depth);
 
-static bool symbol_type(ByteBuffer *out, const Compilation *c, TypeId type, size_t depth) {
+static bool symbol_type(SymbolWriter *writer, TypeId type, size_t depth) {
+    const Compilation *c = writer->compilation;
+    ByteBuffer *out = writer->out;
     if (type == TYPE_UNKNOWN) return false;
     if (type < FIRST_DYNAMIC)
         return emit_byte(out, '.') && symbol_text(out, type_names[type]);
@@ -16965,60 +17776,86 @@ static bool symbol_type(ByteBuffer *out, const Compilation *c, TypeId type, size
         return false;
     }
 
-    if (structure_for(c, type)) {
-        fputs("ava: structure link names are not implemented yet\n", stderr);
-        return false;
+    const Structure *decl = structure_for(c, type);
+    if (decl) {
+        size_t index = type_entry(&c->types, type)->index;
+        if (!writer->numbers) {
+            writer->numbers = calloc(c->program.structure_count, sizeof *writer->numbers);
+            if (!writer->numbers) {
+                perror("calloc");
+                return false;
+            }
+        }
+        // Reserve before descent. A callback field can refer back to its owner.
+        if (writer->numbers[index])
+            return symbol_count_field(out, 'b', writer->numbers[index] - 1);
+        size_t number = writer->count++;
+        writer->numbers[index] = number + 1;
+        if (!symbol_count_field(out, 's', number) ||
+            !symbol_owner(out, c, decl) ||
+            !symbol_count_field(out, 'f', decl->field_count)) return false;
+        for (size_t i = 0; i < decl->field_count; i++) {
+            const Field *field = &decl->fields[i];
+            if (!symbol_text(out, field->is_public ? ".pub." : ".priv.") ||
+                !symbol_token(out, &c->sources, field->name) ||
+                !symbol_type(writer, field->type_kind, depth + 1)) return false;
+        }
+        return true;
     }
     // Count the immediate elements, including those that occupy no words.
     const AggregateType *tuple = tuple_for(&c->types, type);
     if (tuple) {
         if (!symbol_count_field(out, 't', tuple->count)) return false;
         for (size_t i = 0; i < tuple->count; i++) {
-            if (!symbol_type(out, c, tuple->elements[i], depth + 1)) return false;
+            if (!symbol_type(writer, tuple->elements[i], depth + 1)) return false;
         }
         return true;
     }
 
     const Signature *sig = signature_for(&c->types, type);
     return sig && symbol_text(out, sig->abi == ABI_C ? ".fn.c" : ".fn.ava") &&
-           symbol_signature(out, c, sig, depth + 1);
+           symbol_signature(writer, sig, depth + 1);
 }
 
 // Named functions and nested function types share this part of the spelling.
-static bool symbol_signature(ByteBuffer *out, const Compilation *c,
+static bool symbol_signature(SymbolWriter *writer,
                              const Signature *sig, size_t depth) {
+    const Compilation *c = writer->compilation;
+    ByteBuffer *out = writer->out;
     size_t split = sig->ordinary_count;
     if (!symbol_text(out, sig->is_unsafe ? ".unsafe" : ".safe") ||
         !symbol_count_field(out, 'p', split)) return false;
     for (size_t i = 0; i < split; i++) {
-        if (!symbol_type(out, c, sig->parameters[i], depth)) return false;
+        if (!symbol_type(writer, sig->parameters[i], depth)) return false;
     }
 
     if (!symbol_count_field(out, 'c', sig->count - split)) return false;
     for (size_t i = split; i < sig->count; i++) {
         if (!emit_byte(out, '.') || !symbol_token(out, &c->sources, sig->roles[i - split]) ||
-            !symbol_type(out, c, sig->parameters[i], depth)) return false;
+            !symbol_type(writer, sig->parameters[i], depth)) return false;
     }
-    return symbol_text(out, ".r") && symbol_type(out, c, sig->result, depth);
+    return symbol_text(out, ".r") && symbol_type(writer, sig->result, depth);
 }
 
 static bool encode_ava_symbol(ByteBuffer *out, const Compilation *c,
                               const unsigned char *module, size_t length,
                               Token name, const Function *fn) {
-    size_t components = 1;
-    for (size_t i = 0; i < length; i++) {
-        if (module[i] == '.') components++;
-    }
-
+    // An associated item has a separate name even when its signature
+    // matches a free function in a module named after the structure.
     if (!symbol_text(out, AVA_ABI_NAME) ||
-        !symbol_count_field(out, 'm', components) ||
-        !emit_byte(out, '.')) return false;
-    for (size_t i = 0; i < length; i++) {
-        if (!emit_byte(out, module[i])) return false;
+        !symbol_module(out, fn->impl_id ? 'a' : 'm', module, length)) return false;
+    if (fn->impl_id) {
+        const ModuleName *owner = c->program.impls[fn->impl_id - 1].owner;
+        const Structure *decl = structure_for(c, owner_type(c, owner));
+        if (!decl || !emit_byte(out, '.') ||
+            !symbol_token(out, &c->sources, canonical_name(decl))) return false;
     }
     const Signature *sig = signature_for(&c->types, fn->signature_id);
-    return sig && emit_byte(out, '.') && symbol_token(out, &c->sources, name) &&
-           symbol_signature(out, c, sig, 0) && emit_byte(out, 0);
+    SymbolWriter writer = {.compilation = c, .out = out};
+    bool ok = sig && emit_byte(out, '.') && symbol_token(out, &c->sources, name) &&
+              symbol_signature(&writer, sig, 0) && emit_byte(out, 0);
+    free(writer.numbers);
+    return ok;
 }
 
 // Transfer the completed string to the declaration or public binding.
@@ -17051,6 +17888,13 @@ static bool prepare_ava_symbols(Compilation *compilation) {
 
     if (!compilation->library_module) return true;
     const char *module = compilation->library_module;
+    for (size_t i = 0; i < program->count; i++) {
+        Function *fn = &program->functions[i];
+        if (!fn->impl_id || !fn->is_ava_export) continue;
+        fn->member_symbol = ava_link_name(compilation, (const unsigned char *)module,
+                                           strlen(module), fn->name, fn);
+        if (!fn->member_symbol) return false;
+    }
     Module *root = &compilation->modules.items[0];
     for (size_t i = 0; i < root->name_count; i++) {
         ModuleName *entry = &root->names[i];
@@ -17073,6 +17917,7 @@ static void print_link_names(const Compilation *compilation) {
     const Program *program = &compilation->program;
     for (size_t i = 0; i < program->count; i++) {
         const Function *fn = &program->functions[i];
+        if (fn->member_symbol) printf("export %s\n", fn->member_symbol);
         if (fn->external_symbol) printf("extern %s\n", fn->external_symbol);
     }
 }
@@ -17086,7 +17931,7 @@ static void write_interface_name(FILE *out, const Sources *sources, Token name) 
 
 // A calculated function index identifies a declaration in this compilation.
 // A client needs a name visible in the interface we are about to publish.
-static const Token *public_callback(const Compilation *c, const Parameter *p,
+static const Token *public_callback(const Compilation *c, Token at,
                                     const Expression *expr, Value value) {
     const Sources *sources = &c->sources;
     const Module *root = &c->modules.items[0];
@@ -17113,36 +17958,89 @@ static const Token *public_callback(const Compilation *c, const Parameter *p,
 
     if (ambiguous) {
         name_error(sources, expr->token,
-                   "error: multiple public names for the default of", p->name);
+                   "error: multiple public names for the default of", at);
         fputs("help: use the intended public name directly in the default\n", stderr);
     } else {
         name_error(sources, expr->token,
-                   "error: no public name for the default of", p->name);
+                   "error: no public name for the default of", at);
         fputs("help: export the callback or supply it inside a public wrapper\n", stderr);
     }
     return NULL;
 }
 
-// With no stream, validate exactly the same leaves before creating either file.
-// The saved value supplies the data. The expression can identify an explicit alias.
-static bool write_default_value(FILE *out, const Compilation *c, const Function *decl,
-                                const Parameter *p, const Expression *expr,
-                                Value value, const Value *components) {
-    const AggregateType *tuple = tuple_for(&c->types, value.type);
-    if (tuple) {
-        if (out) fputc('(', out);
-        for (size_t i = 0; i < tuple->count; i++) {
-            if (out && i) fputs(", ", out);
-            Value item = saved_element(&c->types, components, value, tuple, i);
-            const Expression *source = expr;
-            if (expr->kind == EXPR_TUPLE)
-                source = &decl->expressions.nodes[expr->tuple.elements[i]];
-            if (!write_default_value(out, c, decl, p, source, item, components)) return false;
+// A type with even one private field can only be copied by its clients.
+static bool open_structure(const Structure *decl) {
+    for (size_t i = 0; i < decl->field_count; i++)
+        if (!decl->fields[i].is_public) return false;
+    return true;
+}
+
+// Trace a component back to an explicit expression when one exists. A
+// computed value may have no such expression. Its saved data is authoritative.
+static const Expression *element_source(const Function *scope, const Expression *expr,
+                                        size_t index) {
+    if (expr->kind == EXPR_TUPLE && index < expr->tuple.count)
+        return &scope->expressions.nodes[expr->tuple.elements[index]];
+    if (expr->kind == EXPR_STRUCT) {
+        for (size_t i = 0; i < expr->argument_count; i++) {
+            const Argument *arg = &expr->arguments[i];
+            if (arg->parameter_index == index)
+                return &scope->expressions.nodes[arg->value_index];
         }
-        if (out && tuple->count == 1) fputc(',', out);
-        if (out) fputc(')', out);
-    } else if (signature_for(&c->types, value.type)) {
-        const Token *name = public_callback(c, p, expr, value);
+    }
+    return expr;
+}
+
+// With no stream, validate exactly the same leaves before creating either file.
+static bool write_default_value(FILE *out, const Compilation *c, const Function *scope,
+                                Token at, const Expression *expr, Value value,
+                                const Value *components) {
+    const Structure *record = structure_for(c, value.type);
+    const AggregateType *shape = aggregate_for(&c->types, value.type);
+    if (record && expr->is_module_constant && expr->type == value.type) {
+        const ModuleConstant *constant = &c->program.constants[expr->constant_index];
+        size_t impl = constant->scope.impl_id;
+        if (constant->is_public && impl && (record->is_public || record->external_module.length) &&
+            owner_type(c, c->program.impls[impl - 1].owner) == value.type) {
+            if (out) {
+                write_checked_type(out, c, value.type);
+                fputc('.', out);
+                write_interface_name(out, &c->sources, constant->declaration.name);
+            }
+            return true;
+        }
+    }
+    if (record && !open_structure(record) &&
+        !same_spelling(&c->sources, record->external_module, scope->external_module)) {
+        call_error(&c->sources, expr->token, "cannot publish a private value of", record->name);
+        fputs("help: use an associated public constant or provide a wrapper in the owning library\n", stderr);
+        return false;
+    }
+    if (shape) {
+        if (out) {
+            if (record) {
+                write_checked_type(out, c, value.type);
+                fputs(shape->count ? " { " : " {", out);
+            } else fputc('(', out);
+        }
+        for (size_t i = 0; i < shape->count; i++) {
+            if (out && i) fputs(", ", out);
+            if (out && record) {
+                write_interface_name(out, &c->sources, record->fields[i].name);
+                fputs(" = ", out);
+            }
+            Value item = saved_element(&c->types, components, value, shape, i);
+            const Expression *part = element_source(scope, expr, i);
+            if (!write_default_value(out, c, scope, at, part, item, components)) return false;
+        }
+        if (out) {
+            if (record) fputs(shape->count ? " }" : "}", out);
+            else fputs(shape->count == 1 ? ",)" : ")", out);
+        }
+        return true;
+    }
+    if (signature_for(&c->types, value.type)) {
+        const Token *name = public_callback(c, at, expr, value);
         if (!name) return false;
         if (out) write_interface_name(out, &c->sources, *name);
     } else if (out) {
@@ -17152,52 +18050,190 @@ static bool write_default_value(FILE *out, const Compilation *c, const Function 
     return true;
 }
 
-static bool interface_default(FILE *out, const Compilation *c, const Function *decl,
-                              const Parameter *p, const IrCalculation *entry) {
+static bool interface_value(FILE *out, const Compilation *c, const Function *scope,
+                            Token at, TypeId type, size_t index, const IrCalculation *entry) {
     const SavedValue *saved = &entry->saved;
-    if (entry->state != CALC_EVALUATED || saved->value.type != p->type_kind) {
-        fputs("ava: unresolved interface default\n", stderr);
+    if (entry->state != CALC_EVALUATED || saved->value.type != type) {
+        fputs("ava: unresolved interface value\n", stderr);
         return false;
     }
-    const Expression *expr = &decl->expressions.nodes[p->default_index];
-    return write_default_value(out, c, decl, p, expr, saved->value, saved->components);
+    return write_default_value(out, c, scope, at, &scope->expressions.nodes[index],
+                               saved->value, saved->components);
+}
+
+static bool interface_default(FILE *out, const Compilation *c, const Function *decl,
+                              const Parameter *p, const IrCalculation *entry) {
+    return interface_value(out, c, decl, p->name, p->type_kind, p->default_index, entry);
+}
+
+static bool interface_constant(FILE *out, const Compilation *c, const IrProgram *ir,
+                               size_t index) {
+    const ModuleConstant *item = &c->program.constants[index];
+    const Function *scope = &item->scope;
+    if (out) {
+        fputs("        pub const ", out);
+        write_interface_name(out, &c->sources, item->declaration.name);
+        fputs(": ", out);
+        write_checked_type(out, c, scope->result_kind);
+        fputs(" = ", out);
+    }
+    if (!interface_value(out, c, scope, item->declaration.name, scope->result_kind,
+                         item->declaration.value_index, &ir->module_constants[index])) return false;
+    if (out) fputc('\n', out);
+    return true;
+}
+
+// Never distribute the defaults for a closed constructor. A whole saved
+// value of that type can still appear in another declaration.
+static bool interface_field(FILE *out, const Compilation *c, const IrProgram *ir,
+                            const Structure *decl, size_t j, bool open) {
+    const Field *field = &decl->fields[j];
+    if (out) {
+        fputs(field->is_public ? "        pub " : "        ", out);
+        write_interface_name(out, &c->sources, field->name);
+        fputs(": ", out);
+        write_checked_type(out, c, field->type_kind);
+    }
+    if (open && field->has_default) {
+        if (out) fputs(" = ", out);
+        size_t i = (size_t)(decl - c->program.structures);
+        if (!interface_value(out, c, &decl->defaults, field->name, field->type_kind,
+                             field->default_index, &ir->field_defaults[i][j])) return false;
+    }
+    if (out) fputs(",\n", out);
+    return true;
 }
 
 // A tuple can be hidden inside the signature of a callback.
 // The exported function itself does not count as a callback.
-static InterfaceFormat type_format(const TypeTable *types, TypeId type) {
-    if (tuple_for(types, type)) return INTERFACE_TUPLES;
+static bool include_interface_type(Compilation *c, TypeId type);
 
-    const Signature *sig = signature_for(types, type);
-    if (!sig) return INTERFACE_SCALARS;
-    for (size_t i = 0; i < sig->count; i++) {
-        if (type_format(types, sig->parameters[i]) == INTERFACE_TUPLES)
-            return INTERFACE_TUPLES;
+static bool include_interface_function(Compilation *c, size_t index) {
+    Function *decl = &c->program.functions[index];
+    if (decl->impl_id && !is_external_ava(decl)) decl->is_ava_export = true;
+    if (!include_interface_type(c, decl->result_kind)) return false;
+    for (size_t j = 0; j < decl->parameter_count; j++)
+        if (!include_interface_type(c, decl->parameters[j].type_kind)) return false;
+    return true;
+}
+
+// A callback can lead back to its owning structure. Mark a type on discovery
+// and inspect its fields and members once, in the worklist below.
+static bool include_interface_type(Compilation *c, TypeId type) {
+    const TypeEntry *entry = type_entry(&c->types, type);
+    if (!entry) return true;
+    if (entry->kind == KIND_STRUCTURE) {
+        Structure *decl = &c->program.structures[entry->index];
+        c->interface_format = INTERFACE_STRUCTURES;
+        if (decl->interface_name.length) return true;
+        decl->interface_name = decl->name;
+        return true;
     }
-    if (type_format(types, sig->result) == INTERFACE_TUPLES) return INTERFACE_TUPLES;
-    return INTERFACE_CALLBACKS;
+    const AggregateType *tuple = tuple_for(&c->types, type);
+    if (tuple) {
+        if (c->interface_format < INTERFACE_TUPLES) c->interface_format = INTERFACE_TUPLES;
+        for (size_t i = 0; i < tuple->count; i++)
+            if (!include_interface_type(c, tuple->elements[i])) return false;
+        return true;
+    }
+    const Signature *sig = signature_for(&c->types, type);
+    if (!sig) return false;
+    if (c->interface_format < INTERFACE_CALLBACKS) c->interface_format = INTERFACE_CALLBACKS;
+    for (size_t i = 0; i < sig->count; i++)
+        if (!include_interface_type(c, sig->parameters[i])) return false;
+    return include_interface_type(c, sig->result);
 }
 
-static void include_interface_type(Compilation *c, TypeId type) {
-    InterfaceFormat needed = type_format(&c->types, type);
-    if (needed > c->interface_format) c->interface_format = needed;
-}
-
-// Validate the selected exports, including forwarded declarations, before
-// writing either output. Only this public surface determines the format.
-static bool prepare_interface(Compilation *c, const IrProgram *evaluation) {
+// A structure reached only through a result can still supply public methods.
+// Plan their exports before choosing runtime roots and encoding symbols.
+static bool plan_interface(Compilation *c) {
     const Module *root = &c->modules.items[0];
     for (size_t i = 0; i < root->name_count; i++) {
         const ModuleName *name = &root->names[i];
         if (!name->is_public) continue;
-        const Function *decl = &c->program.functions[name->target];
-        const IrFunction *fn = &evaluation->functions[name->target];
-        include_interface_type(c, decl->result_kind);
-        for (size_t j = 0; j < decl->parameter_count; j++) {
-            const Parameter *p = &decl->parameters[j];
-            include_interface_type(c, p->type_kind);
-            if (p->has_default && !interface_default(NULL, c, decl, p, &fn->defaults[j]))
-                return false;
+        if (name->kind == NAME_STRUCTURE) {
+            if (!include_interface_type(c, owner_type(c, name))) return false;
+        } else if (!include_interface_function(c, name->target)) return false;
+    }
+    bool changed;
+    do {
+        changed = false;
+        for (size_t i = 0; i < c->program.structure_count; i++) {
+            Structure *decl = &c->program.structures[i];
+            if (!decl->interface_name.length || decl->described) continue;
+            decl->described = true;
+            changed = true;
+            for (size_t j = 0; j < decl->field_count; j++) {
+                const Field *field = &decl->fields[j];
+                if (!include_interface_type(c, field->type_kind)) return false;
+            }
+            if (!decl->is_public && !decl->external_module.length) continue;
+            for (size_t j = 0; j < decl->members.count; j++) {
+                const ModuleName *member = &decl->members.items[j];
+                if (!member->is_public) continue;
+                if (member->kind == NAME_CONSTANT) {
+                    const ModuleConstant *item = &c->program.constants[member->target];
+                    if (!include_interface_type(c, item->scope.result_kind)) return false;
+                } else if (!include_interface_function(c, member->target)) return false;
+            }
+        }
+    } while (changed);
+    // Names from distinct source modules share a scope in the generated file.
+    // Refuse a collision instead of printing an ambiguous signature.
+    for (size_t i = 0; i < c->program.structure_count; i++) {
+        const Structure *a = &c->program.structures[i];
+        if (!a->described || a->published) continue;
+        const ModuleName *other = find_module_name(&c->sources, root, a->interface_name);
+        if (other && other->is_public) {
+            call_error(&c->sources, a->name, "interface type conflicts with public name",
+                       a->interface_name);
+            name_location(&c->sources, other->site, "note: public name introduced here\n");
+            return false;
+        }
+        for (size_t j = 0; j < i; j++) {
+            const Structure *b = &c->program.structures[j];
+            if (!b->described || !same_spelling(&c->sources, a->interface_name, b->interface_name))
+                continue;
+            call_error(&c->sources, a->name, "two types require the same interface name",
+                       a->interface_name);
+            name_location(&c->sources, b->name, "note: other type declared here\n");
+            return false;
+        }
+    }
+    return true;
+}
+
+// Validation still waits for the actual saved values, before creating files.
+static bool check_published_function(const Compilation *c, const IrProgram *ir, size_t index) {
+    const Function *fn = &c->program.functions[index];
+    for (size_t j = 0; j < fn->parameter_count; j++) {
+        const Parameter *p = &fn->parameters[j];
+        if (p->has_default &&
+            !interface_default(NULL, c, fn, p, &ir->functions[index].defaults[j])) return false;
+    }
+    return true;
+}
+
+static bool prepare_interface(const Compilation *c, const IrProgram *ir) {
+    const Module *root = &c->modules.items[0];
+    for (size_t i = 0; i < root->name_count; i++) {
+        const ModuleName *name = &root->names[i];
+        if (name->is_public && name->kind == NAME_FUNCTION &&
+            !check_published_function(c, ir, name->target)) return false;
+    }
+    for (size_t i = 0; i < c->program.structure_count; i++) {
+        const Structure *decl = &c->program.structures[i];
+        if (!decl->described) continue;
+        bool open = decl->is_public && open_structure(decl);
+        for (size_t j = 0; j < decl->field_count; j++)
+            if (!interface_field(NULL, c, ir, decl, j, open)) return false;
+        if (!decl->is_public && !decl->external_module.length) continue;
+        for (size_t j = 0; j < decl->members.count; j++) {
+            const ModuleName *member = &decl->members.items[j];
+            if (!member->is_public) continue;
+            if (member->kind == NAME_CONSTANT) {
+                if (!interface_constant(NULL, c, ir, member->target)) return false;
+            } else if (!check_published_function(c, ir, member->target)) return false;
         }
     }
     return true;
@@ -17264,6 +18300,7 @@ static bool write_interface_member(FILE *out, const Compilation *c,
     const IrFunction *fn = &evaluation->functions[entry->target];
     const Sources *sources = &c->sources;
 
+    if (decl->impl_id) fputs("    ", out);
     fputs(decl->is_unsafe ? "    pub unsafe fn " : "    pub fn ", out);
     if (is_external_ava(decl) &&
         !same_spelling(sources, decl->external_name, entry->name)) {
@@ -17274,26 +18311,86 @@ static bool write_interface_member(FILE *out, const Compilation *c,
     return write_interface_signature(out, c, decl, fn);
 }
 
+static bool write_interface_structure(FILE *out, const Compilation *c,
+                                      const IrProgram *ir, const Structure *decl) {
+    const Sources *src = &c->sources;
+    Token local = decl->interface_name;
+    Token canonical = decl->external_module.length ? decl->external_name : local;
+    fputs(decl->published ? "    pub struct " : "    struct ", out);
+    write_interface_name(out, src, canonical);
+    bool alias = !same_spelling(src, canonical, local);
+    if (alias) {
+        fputs(" as ", out);
+        write_interface_name(out, src, local);
+    }
+    const Module *root = &c->modules.items[0];
+    for (size_t i = 0; i < root->name_count; i++) {
+        const ModuleName *n = &root->names[i];
+        if (!n->is_public || n->kind != NAME_STRUCTURE || owner_type(c, n) != decl->id ||
+            same_spelling(src, n->name, local)) continue;
+        if (!alias) {
+            fputs(" as ", out);
+            write_interface_name(out, src, local);
+            alias = true;
+        }
+        fputs(", ", out);
+        write_interface_name(out, src, n->name);
+    }
+    fputs(" {\n", out);
+    bool open = decl->is_public && open_structure(decl);
+    for (size_t i = 0; i < decl->field_count; i++)
+        if (!interface_field(out, c, ir, decl, i, open)) return false;
+    fputs("    }\n", out);
+    if (!decl->is_public && !decl->external_module.length) return true;
+    bool opened = false;
+    for (size_t i = 0; i < decl->members.count; i++) {
+        const ModuleName *m = &decl->members.items[i];
+        if (!m->is_public) continue;
+        if (!opened) {
+            fputs("    impl ", out);
+            write_interface_name(out, src, local);
+            fputs(" {\n", out);
+            opened = true;
+        }
+        if (m->kind == NAME_CONSTANT) {
+            if (!interface_constant(out, c, ir, m->target)) return false;
+        } else if (!write_interface_member(out, c, ir, m)) return false;
+    }
+    if (opened) fputs("    }\n", out);
+    return true;
+}
+
+// Visit the collected structures first, followed by the public functions.
+// Zero length skips internal declarations, including aliases already emitted.
+static InterfaceModule provider_at(const Compilation *c, size_t index) {
+    if (index < c->program.structure_count) {
+        const Structure *decl = &c->program.structures[index];
+        if (!decl->described) return (InterfaceModule){0};
+        Token token = decl->external_module;
+        if (token.length)
+            return (InterfaceModule){c->sources.items[token.source_id].bytes + token.start + 1,
+                                     token.length - 2};
+        return (InterfaceModule){(const unsigned char *)c->library_module, strlen(c->library_module)};
+    }
+    const ModuleName *n = &c->modules.items[0].names[index - c->program.structure_count];
+    if (!n->is_public || n->kind != NAME_FUNCTION) return (InterfaceModule){0};
+    return interface_provider(c, &c->program.functions[n->target]);
+}
+
 static bool write_interface(FILE *out, const Compilation *c,
                             const IrProgram *evaluation) {
     const Module *root = &c->modules.items[0];
-    const Function *functions = c->program.functions;
+    size_t structures = c->program.structure_count;
+    size_t count = structures + root->name_count;
     bool first = true;
 
-    fprintf(out, "%s%s\n", interface_prefixes[c->interface_format],
-            c->target->name);
-
-    // The first public binding for a provider opens its group.
-    for (size_t i = 0; i < root->name_count; i++) {
-        const ModuleName *entry = &root->names[i];
-        if (!entry->is_public) continue;
-        InterfaceModule provider = interface_provider(c, &functions[entry->target]);
-
+    fprintf(out, "%s%s\n", interface_prefixes[c->interface_format], c->target->name);
+    for (size_t i = 0; i < count; i++) {
+        InterfaceModule provider = provider_at(c, i);
+        if (!provider.length) continue;
         bool seen = false;
         for (size_t j = 0; j < i; j++) {
-            const ModuleName *prior = &root->names[j];
-            if (!prior->is_public) continue;
-            if (same_provider(provider, interface_provider(c, &functions[prior->target]))) {
+            if (same_provider(provider, provider_at(c, j))) {
                 seen = true;
                 break;
             }
@@ -17305,13 +18402,13 @@ static bool write_interface(FILE *out, const Compilation *c,
         fputs("unsafe extern \"ava\" module \"", out);
         fwrite(provider.bytes, 1, provider.length, out);
         fputs("\" {\n", out);
-
-        for (size_t j = i; j < root->name_count; j++) {
-            const ModuleName *member = &root->names[j];
-            if (!member->is_public) continue;
-            const Function *fn = &functions[member->target];
-            if (!same_provider(provider, interface_provider(c, fn))) continue;
-            if (!write_interface_member(out, c, evaluation, member)) return false;
+        for (size_t j = i; j < count; j++) {
+            if (!same_provider(provider, provider_at(c, j))) continue;
+            if (j < structures) {
+                if (!write_interface_structure(out, c, evaluation, &c->program.structures[j]))
+                    return false;
+            } else if (!write_interface_member(out, c, evaluation, &root->names[j - structures]))
+                return false;
         }
         fputs("}\n", out);
     }
@@ -17541,7 +18638,7 @@ static bool output_bytes(const Compilation *c, const IrProgram *evaluation,
 }
 
 static bool prepare_signatures(const Program *program, IrProgram *ir) {
-    ir->functions = calloc(program->count, sizeof *ir->functions);
+    ir->functions = calloc(program->count ? program->count : 1, sizeof *ir->functions);
     if (!ir->functions) {
         perror("calloc");
         return false;
@@ -17556,6 +18653,7 @@ static bool prepare_signatures(const Program *program, IrProgram *ir) {
         target->owner = ir;
         target->signature_id = function->signature_id;
         target->name = function->name;
+        target->associated_owner = owner_name(program, function);
         if (is_external_ava(function)) target->external_ava = function;
         target->implementation = function->implementation;
         target->abi = function->abi;
@@ -17593,6 +18691,7 @@ static bool prepare_defaults(const Source *source, const Function *function, IrF
         IrFunction *calculation = &body->defaults[i].calculation;
         calculation->owner = body->owner;
         calculation->name = body->name;
+        calculation->associated_owner = body->associated_owner;
         calculation->default_name = &parameter->name;
         calculation->default_index = parameter->default_index;
         calculation->result_kind = parameter->type_kind;
@@ -17619,6 +18718,7 @@ static bool prepare_module_constants(const Program *program, IrProgram *ir) {
         IrFunction *body = &ir->module_constants[i].calculation;
         body->owner = ir;
         body->name = constant->declaration.name;
+        body->associated_owner = owner_name(program, &constant->scope);
         body->module_constant = &constant->declaration;
         body->result_kind = constant->scope.result_kind;
     }
@@ -17809,6 +18909,7 @@ static bool prepare_runtime(const Compilation *compilation,
     const Sources *sources = &compilation->sources;
     const Program *program = &compilation->program;
     if (!prepare_signatures(program, ir)) return false;
+    if (!ir->function_count) return ir->main_index == NO_MAIN;
     RuntimeRequest *queue = calloc(ir->function_count, sizeof *queue);
     bool *queued = calloc(ir->function_count, sizeof *queued);
     if (!queue || !queued) {
@@ -17920,7 +19021,8 @@ static bool process_ir(const Compilation *compilation, const IrProgram *ir,
 
     if (needs_machine(action)) {
         const Module *root = &compilation->modules.items[0];
-        MachineProgram machine = {.sources = sources, .types = ir->types, .root = root};
+        MachineProgram machine = {.sources = sources, .types = ir->types, .root = root,
+                                  .declarations = &compilation->program};
         bool ok = select_machine(ir, &machine) && verify_machine(compilation, &machine, ir);
         if (ok && needs_bytes(action)) {
             ok = output_bytes(compilation, evaluation, &machine, action, output_path);
@@ -17934,6 +19036,57 @@ static bool process_ir(const Compilation *compilation, const IrProgram *ir,
     return false;
 }
 
+// Compare the saved scalar leaves. Distinct function indices can denote
+// the same external symbol when two independently generated files meet.
+static bool same_saved_value(const Compilation *c, const SavedValue *a, const SavedValue *b) {
+    if (a->value.type != b->value.type) return false;
+    const AggregateType *shape = aggregate_for(&c->types, a->value.type);
+    size_t count = shape ? shape->component_count : 1;
+    for (size_t i = 0; i < count; i++) {
+        Value x = shape ? a->components[i] : a->value;
+        Value y = shape ? b->components[i] : b->value;
+        if (x.type != y.type) return false;
+        if (x.bits == y.bits) continue;
+        if (!signature_for(&c->types, x.type)) return false;
+        const Function *f = &c->program.functions[x.bits], *g = &c->program.functions[y.bits];
+        if (!is_external_ava(f) || !is_external_ava(g) ||
+            !same_spelling(&c->sources, f->external_module, g->external_module) ||
+            !same_spelling(&c->sources, f->external_name, g->external_name)) return false;
+        if (!!f->impl_id != !!g->impl_id) return false;
+        if (f->impl_id && owner_type(c, c->program.impls[f->impl_id - 1].owner) !=
+                          owner_type(c, c->program.impls[g->impl_id - 1].owner)) return false;
+    }
+    return true;
+}
+
+static bool check_interface_copies(const Compilation *c, const IrProgram *ir) {
+    for (size_t i = 0; i < c->program.structure_count; i++) {
+        const Structure *b = &c->program.structures[i];
+        size_t first = type_entry(&c->types, b->id)->index;
+        if (i == first) continue;
+        const Structure *a = &c->program.structures[first];
+        for (size_t j = 0; j < b->field_count; j++) {
+            if (!b->fields[j].has_default) continue;
+            if (same_saved_value(c, &ir->field_defaults[first][j].saved,
+                                  &ir->field_defaults[i][j].saved)) continue;
+            call_error(&c->sources, b->fields[j].name, "conflicting field default", b->fields[j].name);
+            name_location(&c->sources, a->fields[j].name, "note: previous default here\n");
+            return false;
+        }
+        for (size_t j = 0; j < b->members.count; j++) {
+            const ModuleName *y = &b->members.items[j];
+            if (y->kind != NAME_CONSTANT) continue;
+            const ModuleName *x = associated_name(&c->sources, &a->members, y->name);
+            if (!x || same_saved_value(c, &ir->module_constants[x->target].saved,
+                                        &ir->module_constants[y->target].saved)) continue;
+            call_error(&c->sources, y->name, "conflicting associated constant", y->name);
+            name_location(&c->sources, x->name, "note: previous value here\n");
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool process_bodies(Compilation *compilation, ParsedAction action,
                            const char *output_path) {
     const Sources *sources = &compilation->sources;
@@ -17945,7 +19098,7 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
         ok = process_ir(compilation, &evaluation, NULL, action, output_path);
     } else if (ok) {
         bool specialise = action == SHOW_TARGET_IR || needs_machine(action);
-        ok = evaluate_required(sources, &evaluation);
+        ok = evaluate_required(sources, &evaluation) && check_interface_copies(compilation, &evaluation);
         if (ok && compilation->library_module &&
             (action == CHECK_PROGRAM || action == SHOW_INTERFACE || action == EMIT_OBJ)) {
             ok = prepare_interface(compilation, &evaluation);
@@ -17959,6 +19112,18 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
             for (size_t i = 0; i < program->structure_count; i++)
                 print_structure(compilation, &program->structures[i],
                                 evaluation.field_defaults ? evaluation.field_defaults[i] : NULL, true);
+            for (size_t i = 0; i < program->constant_count; i++) {
+                const ModuleConstant *constant = &program->constants[i];
+                if (!constant->scope.impl_id) continue;
+                const SavedValue *saved = &evaluation.module_constants[i].saved;
+                fputs(constant->is_public ? "pub const " : "const ", stdout);
+                print_owner(compilation, &constant->scope);
+                Token name = constant->declaration.name;
+                print_spelling(&sources->items[name.source_id], name);
+                fputs(" = ", stdout);
+                print_checked_value(compilation, saved->value, saved->components);
+                putchar('\n');
+            }
             print_function_trees(compilation, true, &evaluation, &runtime);
         } else if (ok) {
             ok = process_ir(compilation, &runtime, &evaluation, action, output_path);
@@ -17996,14 +19161,19 @@ static int process_program(Compilation *compilation, ParsedAction action,
                 .program = program,
                 .function = &constant->scope
             };
+            if (constant->scope.impl_id) {
+                const ImplBlock *block = &program->impls[constant->scope.impl_id - 1];
+                print_named_type(printer.source, &program->types, 0, "impl", block->target);
+            }
             if (constant->is_public) fputs("pub ", stdout);
             print_statement(&printer, decl, 0);
         }
     } else {
         if (!reserve_structures(compilation)) return 1;
         if (!bind_module_names(compilation)) return 1;
+        if (!bind_impls(compilation)) return 1;
         if (!resolve_structures(compilation)) return 1;
-        if (!collect_signatures(compilation)) return 1;
+        if (!collect_signatures(compilation) || !check_external_members(compilation)) return 1;
         if (!select_entry(compilation)) return 1;
         if (!check_c_symbols(compilation)) return 1;
         if (action == SHOW_SIGNATURES) {
@@ -18017,6 +19187,7 @@ static int process_program(Compilation *compilation, ParsedAction action,
         if (!select_c_exports(compilation)) return 1;
         if (!select_ava_exports(compilation)) return 1;
         if (!check_module_constants(compilation)) return 1;
+        if (!check_public_types(compilation)) return 1;
         if (!check_field_defaults(compilation)) return 1;
         for (size_t i = 0; i < program->count; i++) {
             Function *function = &program->functions[i];
@@ -18030,13 +19201,8 @@ static int process_program(Compilation *compilation, ParsedAction action,
             print_layouts(compilation);
             return 0;
         }
-        if (program->structure_count && compilation->library_module) {
-            Token name = program->structures[0].name;
-            declaration_error(&sources->items[name.source_id], name,
-                              "structures in Ava library interfaces are not implemented yet");
-            return 1;
-        }
-        if (action == SHOW_LINK_NAMES || action == SHOW_INTERFACE || needs_machine(action)) {
+        if (compilation->library_module && !plan_interface(compilation)) return 1;
+        if (action == SHOW_LINK_NAMES || needs_machine(action) || action == SHOW_INTERFACE) {
             if (!prepare_ava_symbols(compilation)) return 1;
         }
         if (action == SHOW_LINK_NAMES) {

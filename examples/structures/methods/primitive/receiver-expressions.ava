@@ -1,0 +1,10 @@
+fn main() -> i32 {
+    var calls = 0
+    let selected = { calls += 1; 10 }.max(32)
+    if calls != 1 { return 1 }
+
+    // Each receiver is evaluated once, including the result of the preceding call.
+    let enabled = true
+    let n = (if enabled { 10 } else { 20 }).max(selected)
+    n.max(42).max(19)
+}

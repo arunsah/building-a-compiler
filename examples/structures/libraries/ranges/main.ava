@@ -1,0 +1,11 @@
+import "./ranges.ava" { Span }
+
+fn main() -> i32 {
+    // Import the same path beside the source or beside the generated interface.
+    const empty = Span.EMPTY
+    let original = Span.between(52, 9)
+    let shorter = original.advanced()
+    if empty.len() != 0 { return 1 }
+    if original.len() != 43 { return 2 }
+    shorter.len() as i32
+}

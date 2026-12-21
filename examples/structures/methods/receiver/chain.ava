@@ -1,0 +1,8 @@
+import "./spans.ava" { Span }
+
+fn main() -> i32 {
+    // Read from top to bottom. The omitted distance defaults to one.
+    Span.between(52, 9)
+        .advanced()
+        .len() as i32
+}

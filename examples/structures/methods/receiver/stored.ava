@@ -1,0 +1,9 @@
+import "./spans.ava" { Span }
+
+fn main() -> i32 {
+    // The stored method still expects its receiver.
+    let measure: fn(Span) -> u32 = Span.len
+    let s = Span.between(52, 10)
+    if s.len() != Span.len(s) { return 1 }
+    measure(s) as i32
+}

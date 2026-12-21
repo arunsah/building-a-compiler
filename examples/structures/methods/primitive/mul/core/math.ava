@@ -1,0 +1,3 @@
+impl i32 {
+    pub fn adjust(self, n: Self) -> Self { self * n }
+}

@@ -1,0 +1,46 @@
+struct Bounds {
+    start: u32 = 0,
+    end: u32 = 0,
+}
+
+pub struct Span {
+    bounds: Bounds = Bounds {},
+}
+
+impl Span {
+    pub const EMPTY: Self = Self {}
+
+    pub fn between(a: u32, b: u32) -> Self {
+        let bounds = if a <= b {
+            Bounds { start = a, end = b }
+        } else {
+            Bounds { start = b, end = a }
+        }
+        Self { bounds }
+    }
+
+    pub fn begin(self) -> u32 {
+        self.bounds.start
+    }
+
+    pub fn len(self) -> u32 {
+        self.bounds.end - self.bounds.start
+    }
+
+    pub fn advanced(var self, by: u32 = 1) -> Self {
+        if by >= self.len() {
+            self.bounds.start = self.bounds.end
+        } else {
+            self.bounds.start += by
+        }
+        self
+    }
+
+    // A request longer than the span returns the entire span.
+    pub fn prefix(var self, n: u32) -> Self {
+        if n < self.len() {
+            self.bounds.end = self.bounds.start + n
+        }
+        self
+    }
+}

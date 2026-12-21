@@ -1,0 +1,11 @@
+// Publish this file as acme.math. The client can also import its source.
+pub struct Span {
+    pub start: u32,
+    pub end: u32,
+}
+
+impl Span {
+    pub fn len(self) -> u32 { self.end - self.start }
+}
+
+pub fn length(s: Span) -> u32 { s.len() }

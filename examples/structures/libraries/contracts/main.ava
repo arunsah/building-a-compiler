@@ -1,0 +1,4 @@
+// Keep this client object and relink it with each version of math.
+import "./math.ava" { Factors, score }
+
+fn main() -> i32 { score(19, Factors {}) }

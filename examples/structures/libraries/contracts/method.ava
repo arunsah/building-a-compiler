@@ -1,0 +1,13 @@
+// Adding total leaves the existing symbol for score unchanged.
+pub struct Factors {
+    pub scale: i32 = 2,
+    pub bias: i32 = 4,
+}
+
+pub fn score(x: i32, factors: Factors) -> i32 {
+    x * factors.scale + factors.bias
+}
+
+impl Factors {
+    pub fn total(self) -> i32 { self.scale + self.bias }
+}

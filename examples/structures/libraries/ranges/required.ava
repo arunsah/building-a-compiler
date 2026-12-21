@@ -1,0 +1,11 @@
+import "./ranges.ava" { Span }
+
+fn main() -> i32 {
+    const empty = Span.EMPTY
+    // This call needs the implementation of between during compilation.
+    const original = Span.between(52, 9)
+    let shorter = original.advanced()
+    if empty.len() != 0 { return 1 }
+    if original.len() != 43 { return 2 }
+    shorter.len() as i32
+}

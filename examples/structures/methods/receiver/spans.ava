@@ -1,0 +1,31 @@
+pub struct Span {
+    start: u32 = 0,
+    end: u32 = 0,
+}
+
+impl Span {
+    pub const EMPTY: Self = Self {}
+
+    pub fn between(a: u32, b: u32) -> Self {
+        if a <= b {
+            Self { start = a, end = b }
+        } else {
+            Self { start = b, end = a }
+        }
+    }
+
+    pub fn len(self) -> u32 {
+        self.end - self.start
+    }
+
+    // The caller keeps its span when this method changes its own copy.
+    pub fn advanced(var self, by: u32 = 1) -> Self {
+        // Check the distance before adding, even at the upper limit of u32.
+        if by >= self.len() {
+            self.start = self.end
+        } else {
+            self.start += by
+        }
+        self
+    }
+}

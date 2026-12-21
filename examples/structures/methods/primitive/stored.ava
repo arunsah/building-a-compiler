@@ -1,0 +1,5 @@
+fn main() -> i32 {
+    // The type-qualified form lets us store the method without a receiver.
+    let choose: fn(i32, i32) -> i32 = i32.max
+    choose(19, 42)
+}

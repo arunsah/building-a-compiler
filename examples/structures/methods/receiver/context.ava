@@ -1,0 +1,16 @@
+struct Scale { n: i32, }
+
+impl Scale {
+    fn apply(self, x: i32 = 6) -> i32 with (bias: i32 = 1) {
+        self.n * x + bias
+    }
+}
+
+fn main() -> i32 {
+    let s = Scale { n = 6 }
+    // The first call forwards bias. The second supplies it explicitly.
+    let a = with (let bias = 6) { s.apply() }
+    let b = s.apply(x = 5) with (bias = 12)
+    if a != b { return 1 }
+    a
+}

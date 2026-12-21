@@ -1,0 +1,8 @@
+import "./math.ava" as math
+import "./view.ava" { Window as Range }
+
+fn main() -> i32 {
+    // The name changes twice. The declaration is still the one accepted by length.
+    let r = Range { start = 10, end = 52 }
+    math.length(r) as i32
+}

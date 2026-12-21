@@ -1,0 +1,8 @@
+import "./spans.ava" { Span }
+
+fn main() -> i32 {
+    // Only the type was imported. Its public operations travel with it.
+    let span = Span.between(52, 10)
+    let empty = Span.EMPTY
+    (Span.length(span) + Span.length(empty)) as i32
+}

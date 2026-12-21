@@ -1,0 +1,10 @@
+import "./ranges.ava" { Span, Window, length }
+
+fn main() -> i32 {
+    // Window picks SAMPLE. The omitted argument to length picks EMPTY.
+    const w = Window {}
+    let a = w.range.len()
+    let b = length()
+    let c = length(w.range)
+    (a + b + c) as i32
+}

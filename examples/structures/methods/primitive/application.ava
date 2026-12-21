@@ -1,0 +1,2 @@
+// Run with --lib-root pointing to add or mul beside this file.
+fn main() -> i32 { 21.adjust(2) }

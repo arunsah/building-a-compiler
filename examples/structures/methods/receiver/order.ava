@@ -1,0 +1,12 @@
+import "./spans.ava" { Span }
+
+fn main() -> i32 {
+    var s = Span.between(8, 52)
+    // The receiver is saved before evaluating by. The assignment changes only s.
+    let result = s.advanced(by = {
+        s = Span.EMPTY
+        2u32
+    })
+    if s.len() != 0 { return 1 }
+    result.len() as i32
+}

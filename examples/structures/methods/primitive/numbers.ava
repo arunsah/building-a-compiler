@@ -1,0 +1,4 @@
+// Deliberately add so we can see which declaration the compiler chose.
+pub const MAX: i32 = 100
+
+pub fn max(a: i32, b: i32) -> i32 { a + b }

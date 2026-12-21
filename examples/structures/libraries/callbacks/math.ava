@@ -1,0 +1,4 @@
+// Entry stores a function address. Its signature refers back to Entry.
+pub struct Entry { pub visit: fn(Entry) -> i32, }
+
+pub fn count(e: Entry) -> i32 { e.visit(e) }

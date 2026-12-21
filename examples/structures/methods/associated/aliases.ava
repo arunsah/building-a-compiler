@@ -1,0 +1,10 @@
+import "./spans.ava" as ranges
+import "./spans.ava" { Span as Window }
+
+fn main() -> i32 {
+    // A factory has no receiver. Store it as an ordinary function value.
+    let build: fn(u32, u32) -> Window = ranges.Span.between
+    let s = build(52, 10)
+    let empty = Window.EMPTY
+    (Window.length(s) + ranges.Span.length(empty)) as i32
+}

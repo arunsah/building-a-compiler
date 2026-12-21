@@ -1,0 +1,26 @@
+// Only the owner constructs Bounds. The interface carries the evaluated constants.
+struct Bounds {
+    start: u32 = 0,
+    end: u32 = 0,
+}
+
+pub struct Span {
+    bounds: Bounds = Bounds {},
+}
+
+impl Span {
+    pub const EMPTY: Self = Self {}
+    pub const SAMPLE: Self = Self { bounds = Bounds { start = 10, end = 52 } }
+
+    pub fn len(self) -> u32 {
+        self.bounds.end - self.bounds.start
+    }
+}
+
+pub struct Window {
+    pub range: Span = Span.SAMPLE,
+}
+
+pub fn length(span: Span = Span.EMPTY) -> u32 {
+    span.len()
+}

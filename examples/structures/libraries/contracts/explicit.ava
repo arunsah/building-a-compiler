@@ -1,0 +1,8 @@
+import "./math.ava" { Factors, score }
+
+fn main() -> i32 {
+    // Only the first literal uses the default bias. Both use the default scale.
+    let a = score(19, Factors {})
+    let b = score(19, Factors { bias = 4 })
+    a + b
+}

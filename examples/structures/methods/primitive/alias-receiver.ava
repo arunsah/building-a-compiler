@@ -1,0 +1,11 @@
+// numbers.max deliberately adds, so a namespace and a receiver are distinguishable.
+import "./numbers.ava" as i32
+
+fn main() -> i32 {
+    let ten: i32 = 10
+    let qualified = i32.max(ten, 32)
+    let method = ten.max(32)
+    if method != 10.max(32) { return 1 }
+    if method != 32 { return 2 }
+    qualified
+}

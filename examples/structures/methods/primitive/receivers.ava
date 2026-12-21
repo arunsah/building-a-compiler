@@ -1,0 +1,42 @@
+// With core loaded, max belongs to the receiver's type.
+struct Reading { value: i32, }
+
+fn read() -> i32 { 10 }
+
+fn raise(n: i32) -> i32 {
+    // A parameter supplies the receiver just like a local binding.
+    n.max(32)
+}
+
+fn main() -> i32 {
+    let typed: i32 = 10
+    let inferred = 10
+    var current = 10
+    const fixed = 10
+    let reading = Reading { value = 10 }
+    let pair = (10, 20)
+
+    // Explicit and inferred bindings select the same method as a literal.
+    if 10.max(32) != 32 { return 1 }
+    if typed.max(32) != 32 { return 2 }
+    if inferred.max(32) != 32 { return 3 }
+    if raise(typed) != 32 { return 4 }
+
+    // Changing a binding changes the value supplied by the next call.
+    let before = current.max(32)
+    current = 42
+    let after = current.max(32)
+    if before != 32 or after != 42 { return 5 }
+
+    // A field, tuple element, call or arithmetic expression also produces an i32.
+    if reading.value.max(32) != 32 { return 6 }
+    if pair.0.max(32) != 32 { return 7 }
+    if read().max(32) != 32 { return 8 }
+    if (typed + 32).max(32) != 42 { return 9 }
+    if (-5).max(2) != 2 { return 10 }
+
+    // The receiver's type selects max. The const declaration requires evaluation.
+    const threshold = fixed.max(32)
+    if threshold != i32.max(typed, 32) { return 11 }
+    current.max(other = threshold)
+}

@@ -1,0 +1,23 @@
+pub struct Span {
+    start: u32 = 0,
+    end: u32 = 0,
+}
+
+impl Span {
+    pub const EMPTY: Self = Self {}
+
+    // The fields stay private. The factory puts the smaller endpoint first.
+    pub fn between(a: u32, b: u32) -> Self {
+        if a <= b {
+            Self { start = a, end = b }
+        } else {
+            Self { start = b, end = a }
+        }
+    }
+}
+
+impl Span {
+    pub fn length(span: Self) -> u32 {
+        span.end - span.start
+    }
+}

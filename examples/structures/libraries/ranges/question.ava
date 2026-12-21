@@ -1,0 +1,12 @@
+// Compare the two lengths first, then compare their starting positions.
+import "./ranges.ava" { Span }
+
+fn main() -> i32 {
+    let s = Span.between(10, 52)
+    let a = s.prefix(30).advanced(12)
+    let b = s.advanced(24)
+
+    if a.len() != b.len() { return 1 }
+    if a.begin() != b.begin() { return 2 }
+    0
+}
