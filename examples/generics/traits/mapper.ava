@@ -1,0 +1,11 @@
+trait Mapper {
+    fn map(self, op: fn(Self) -> Self = fn(x) { x }) -> Self
+}
+impl Mapper for i32 {
+    fn map(self, op: fn(Self) -> Self) -> Self { op(self) }
+}
+impl Mapper for u8 {
+    fn map(self, op: fn(Self) -> Self) -> Self { op(self) }
+}
+// The same default identity function must work at both integer widths.
+fn main() -> i32 { 20i32.map() + (22u8.map() as i32) }

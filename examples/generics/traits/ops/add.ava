@@ -1,0 +1,4 @@
+pub trait Shift { fn scale(self, by: i32) -> i32 }
+impl Shift for i32 {
+    fn scale(self, by: i32) -> i32 { self + by }
+}

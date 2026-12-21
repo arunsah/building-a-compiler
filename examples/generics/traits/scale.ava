@@ -1,0 +1,26 @@
+struct Value { n: i32 }
+
+impl Value {
+    fn scale(self, by: i32) -> i32 { self.n + by }
+}
+
+trait Scale {
+    fn scale(self, by: i32) -> i32
+}
+
+impl Scale for Value {
+    fn scale(self, by: i32) -> i32 { self.n * by }
+}
+
+fn twice[T: Scale](x: T) -> i32 {
+    x.scale(2)
+}
+
+fn main() -> i32 {
+    let x = Value { n = 21 }
+    let a = x.scale(2)
+    let b = twice(x)
+    let c = Scale[Self = Value].scale(x, 2)
+    if a != 23 or b != 42 or c != 42 { return 1 }
+    a + b
+}

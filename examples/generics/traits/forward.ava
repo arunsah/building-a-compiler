@@ -1,0 +1,22 @@
+trait Apply {
+    fn apply(self, x: i32 = 6) -> i32 with (bias: i32 = 1)
+}
+
+struct Score { value: i32 }
+
+impl Apply for Score {
+    fn apply(var self, x: i32) -> i32 with (bias: i32) {
+        self.value *= x
+        self.value + bias
+    }
+}
+
+// Only forward declares a provider. The plain call uses the trait default.
+fn plain[T: Apply](s: T) -> i32 { s.apply() }
+fn forward[T](s: T) -> i32 with (bias: i32) where T: Apply { s.apply() }
+
+fn main() -> i32 {
+    let s = Score { value = 6 }
+    if plain(s) != 37 { return 1 }
+    forward(s) with (bias = 6)
+}

@@ -1,0 +1,5 @@
+trait Zero { fn zero() -> Self }
+impl Zero for i32 { fn zero() -> i32 { 0 } }
+// The bound supplies an associated function even without a receiver.
+fn initial[T: Zero]() -> T { T.zero() }
+fn main() -> i32 { initial[i32]() + 42 }

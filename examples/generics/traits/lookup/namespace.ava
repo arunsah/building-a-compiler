@@ -1,0 +1,3 @@
+import "../ops" as ops
+// Qualify the trait through the folder namespace.
+fn main() -> i32 { ops.Scale.scale(21, 2) }

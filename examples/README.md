@@ -850,10 +850,12 @@ Why can we count a [time interval](structures/meaning.ava) as 42 bytes? Give the
 
 Why does [a client that uses only the defaults](structures/libraries/contracts/constant-only.ava) still work after the fields trade places? Then [compare two implementations of `prefix`](structures/README.md#which-30-bytes-did-we-keep). Both return 30 bytes. Only one keeps the first byte.
 
-## Generic functions · Lesson 28
+## Generic functions and traits · Lesson 28
 
 [Choose between two values](generics/choose.ava), [select a span and a predicate](generics/spans.ava) and [supply type arguments by name](generics/ordered.ava). The [walkthrough](generics/README.md) shows why three calls can share two implementations.
 
 [Swap two types on each recursive call](generics/phases.ava). One call in `main` becomes a constant. Why does the executable still need both specialisations?
 
 [Infer a callback's integer width](generics/inference/widths.ava), [combine defaults with contextual arguments](generics/inference/context.ava) and [save a generic function as a concrete value](generics/references/saved.ava). The [inference examples](generics/README.md#which-argument-determines-the-type) show when a result annotation changes arithmetic.
+
+[Choose a method through a trait bound](generics/traits/bounds.ava) and [follow a default across modules](generics/traits/ownership/main.ava). The [trait walkthrough](generics/traits/README.md) compares fields, inherent methods and trait methods.

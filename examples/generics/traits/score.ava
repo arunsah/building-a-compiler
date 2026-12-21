@@ -1,0 +1,22 @@
+struct Span { start: u32, end: u32 }
+
+trait Measured {
+    fn length(self) -> u32
+}
+
+impl Measured for Span {
+    fn length(self) -> u32 { self.end - self.start }
+}
+
+fn score[T: Measured](item: T, factor: i32 = 2) -> i32 with (bonus: i32 = 0) {
+    (item.length() as i32) * factor + bonus
+}
+
+fn main() -> i32 {
+    let a = Span { start = 22, end = 40 }
+    let b = Span { start = 34, end = 52 }
+    let x = score(a) with (bonus = 6)
+    let y = with (let bonus = 6) { score[T = Span](b, factor = 2) }
+    if x != y { return 1 }
+    x
+}

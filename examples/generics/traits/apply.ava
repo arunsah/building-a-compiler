@@ -1,0 +1,24 @@
+pub trait Apply {
+    fn apply(self, x: i32 = 6) -> i32 with (bias: i32 = 1)
+}
+
+struct Score { value: i32 }
+
+impl Apply for Score {
+    fn apply(var self, x: i32) -> i32 with (bias: i32) {
+        self.value *= x
+        self.value + bias
+    }
+}
+
+fn main() -> i32 {
+    let s = Score { value = 6 }
+    let a = s.apply()
+    let b = with (let bias = 6) { s.apply() }
+    let c = s.apply(x = 5) with (bias = 12)
+    let f = Apply[Self = Score].apply
+    let d = f(s, 5) with (bias = 12)
+    if a != 37 or b != 42 or c != 42 or d != 42 { return 1 }
+    if s.value != 6 { return 2 }
+    d
+}

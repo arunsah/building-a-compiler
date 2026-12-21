@@ -1,0 +1,6 @@
+const FACTOR = 6
+const BIAS = 1
+
+pub trait Apply {
+    fn apply(self, x: i32 = FACTOR) -> i32 with (bias: i32 = BIAS)
+}

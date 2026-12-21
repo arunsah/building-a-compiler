@@ -1,0 +1,15 @@
+import "./ops" { Scale, Shift }
+
+fn left[T: Shift](x: T) -> i32 { x.scale(2) }
+
+fn right[T](x: T) -> i32 where T: Scale {
+    x.scale(2)
+}
+
+fn main() -> i32 {
+    // The bounds choose addition for left and multiplication for right.
+    let a = left(10)
+    let b = right(10)
+    let c = Scale.scale(5, 2)
+    a + b + c
+}

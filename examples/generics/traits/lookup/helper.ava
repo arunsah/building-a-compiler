@@ -1,0 +1,3 @@
+import "../ops/multiply.ava" { twice }
+// The imported function uses its own bound even though we only imported twice.
+fn main() -> i32 { twice(21) }

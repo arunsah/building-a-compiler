@@ -1,0 +1,4 @@
+import "../ops/multiply.ava" { Scale }
+import "../ops/add.ava" { Shift }
+// Both traits offer scale. Name the intended trait at each call.
+fn main() -> i32 { Scale.scale(21, 2) + Shift[Self = i32].scale(21, 2) }

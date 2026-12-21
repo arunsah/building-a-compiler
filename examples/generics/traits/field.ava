@@ -1,0 +1,11 @@
+struct Value { scale: fn(i32) -> i32 }
+trait Scale { fn scale(self, by: i32) -> i32 }
+impl Scale for Value {
+    fn scale(self, by: i32) -> i32 { 21 * by }
+}
+fn twice[T](x: T) -> i32 where T: Scale { x.scale(2) }
+fn main() -> i32 {
+    let x = Value { scale = fn(by) { 21 + by } }
+    // The field adds 2. Inside twice the bound selects multiplication.
+    x.scale(2) + twice(x)
+}

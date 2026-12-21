@@ -86,3 +86,7 @@ In [transform](references/transform.ava), each occurrence of `identity` can sele
 - [Compare two identical references](references/share.ava). Run `./ava show ir examples/generics/references/share.ava --no-prelude`. Change both `let` bindings to `const` and repeat. Only `main` remains, including the addition.
 
 Each of these four programs prints 42. Use `ava run` for full results. Linux exit statuses retain only the low byte.
+
+## How does a bound affect a method call?
+
+Compare [two calls with the same spelling](traits/scale.ava) and [two traits that define the same method](traits/bounds.ava). The [trait examples](traits/README.md) trace each call through specialisation and show how to resolve an ambiguous method.

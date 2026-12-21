@@ -1,0 +1,5 @@
+pub trait Scale { fn scale(self, by: i32) -> i32 }
+impl Scale for i32 {
+    fn scale(self, by: i32) -> i32 { self * by }
+}
+pub fn twice[T: Scale](value: T) -> i32 { value.scale(2) }

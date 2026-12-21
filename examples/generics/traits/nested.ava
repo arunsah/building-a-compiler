@@ -1,0 +1,16 @@
+trait Visit {
+    fn visit(self, op: fn(Self) -> (Self, i32)) -> (Self, i32) with (other: Self)
+}
+struct Score { value: i32 }
+impl Visit for Score {
+    fn visit(self, op: fn(Score) -> (Score, i32)) -> (Score, i32) with (other: Score) {
+        // Self occurs in the callback, its tuple result and the contextual parameter.
+    let pair = op(self)
+        (other, pair.1)
+    }
+}
+fn main() -> i32 {
+    let s = Score { value = 19 }
+    let p = s.visit(fn(x) { (x, x.value) }) with (other = Score { value = 23 })
+    p.0.value + p.1
+}

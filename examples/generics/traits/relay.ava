@@ -1,0 +1,11 @@
+import "./ops" { Scale }
+
+fn twice[T: Scale](x: T) -> i32 { x.scale(2) }
+
+fn relay[U: Scale](x: U) -> i32 {
+    // The bound on U meets the requirement on twice when we save it.
+    let f: fn(U) -> i32 = twice
+    f(x)
+}
+
+fn main() -> i32 { relay(21) }
