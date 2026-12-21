@@ -1,0 +1,7 @@
+import "./math.ava" { Factors }
+
+fn main() -> i32 {
+    // The interface supplies the defaults. There is no call to score.
+    const w = Factors {}
+    19 * w.scale + w.bias
+}

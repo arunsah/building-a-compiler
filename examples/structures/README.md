@@ -1,4 +1,4 @@
-# Structures
+# Structures and methods
 
 Run these commands from the repository root after building the compiler.
 
@@ -43,12 +43,15 @@ From the repository root, compare [width.ava](width.ava) and [ir/span.ava](ir/sp
 out=$(mktemp -d)
 ./ava show eval-ir examples/structures/width.ava --no-prelude
 ./ava show eval-ir examples/structures/ir/span.ava --no-prelude
+./ava emit obj examples/structures/width.ava "$out/tuple.o" --no-prelude
+./ava emit obj examples/structures/ir/span.ava "$out/span.o" --no-prelude
+cmp "$out/tuple.o" "$out/span.o"
 ./ava build examples/structures/width.ava "$out/tuple" --no-prelude
 ./ava build examples/structures/ir/span.ava "$out/span" --no-prelude
 cmp "$out/tuple" "$out/span"
 ```
 
-For this pair `cmp` succeeds silently. To execute the generated file on Linux x86-64, run `chmod +x "$out/span"` and then `"$out/span"`. Inspect `echo $?` immediately afterwards for exit status 42. On either host, `./ava run examples/structures/ir/span.ava --no-prelude` prints 42.
+Both comparisons succeed silently. Comparing the object files first checks information the linker might discard. To execute the generated file on Linux x86-64, run `chmod +x "$out/span"` and then `"$out/span"`. Inspect `echo $?` immediately afterwards for exit status 42. On either host, `./ava run examples/structures/ir/span.ava --no-prelude` prints 42.
 
 Try `show eval-ir` on these variations.
 
@@ -244,13 +247,75 @@ cp "$src/main.ava" "$out/new/main.ava"
 
 `cmp` is silent. The original and relinked clients return 42. The rebuilt client uses the [new defaults](libraries/contracts/defaults.ava) and returns 65. Repeat with [one explicit field](libraries/contracts/explicit.ava) in place of `main.ava` to get 84 and 126.
 
-Keep `"$out/main.o"`. Run these commands next. The last link should fail with `Factors.scale vs Factors.bias`.
+Keep `"$out/main.o"`. Now compile [a second client](libraries/contracts/constant-only.ava) against the same original interface. It reads the defaults and does the multiplication itself. Does it need the provider at all?
 
 ```sh
+cp "$src/constant-only.ava" "$out/"
+./ava show ir "$out/constant-only.ava"
+./ava emit obj "$out/constant-only.ava" "$out/local.o"
+./ava link "$out/local.o" "$out/alone"
 ./ava emit obj "$src/reordered.ava" "$out/reordered.o" --as-library --module acme.math
+./ava link "$out/local.o" "$out/reordered.o" "$out/local"
+```
+
+Both links succeed. The second client returns 42 either way. Look for the operands 2 and 4 in the IR. No call to `score` remains for the linker to resolve. Now try the original caller against the same reordered library. This command should fail with `Factors.scale vs Factors.bias`.
+
+```sh
 ./ava link "$out/main.o" "$out/reordered.o" "$out/stale"
 ```
 
 Compare [reordered fields](libraries/contracts/reordered.ava), [an extra method](libraries/contracts/method.ava) and [a mistake in the formula](libraries/contracts/formula.ava). The last two still link and return 42 and 78 respectively.
 
 Finally, run `./ava show link-names examples/structures/libraries/callbacks/math.ava --as-library --module acme.math`. The [callback](libraries/callbacks/math.ava) mentions its owning type. Locate `b0` inside the first description of `Entry`, then [follow the call](libraries/callbacks/main.ava).
+
+## Which 30 bytes did we keep?
+
+Start again at the repository root. Compare [the original library](libraries/ranges/ranges.ava) with [one changed assignment](libraries/ranges/reversed.ava). Both implementations of `prefix(30)` return 30 bytes from the span `[10, 52)`. Can the caller tell which one it received?
+
+Try both with the interpreter. Each copy of a client imports `"./ranges.ava"` from its own directory.
+
+```sh
+src=examples/structures/libraries/ranges
+out=$(mktemp -d)
+cp "$src/reversed.ava" "$out/ranges.ava"
+for name in length-only prefix question limits
+do
+    cp "$src/$name.ava" "$out/"
+    ./ava run "$src/$name.ava"
+    ./ava run "$out/$name.ava"
+done
+```
+
+| Client | Original | Changed | What did we observe? |
+|---|---:|---:|---|
+| [Length alone](libraries/ranges/length-only.ava) | 30 | 30 | Both `[10, 40)` and `[22, 52)` have length 30. |
+| [Length and beginning](libraries/ranges/prefix.ava) | 30 | 2 | The suffix begins at 22. We asked for a prefix beginning at 10. |
+| [Compare two spans](libraries/ranges/question.ava) | 2 | 0 | With the changed library both calculations give `[34, 52)`. Zero means the beginnings agree. |
+| [Boundary cases](libraries/ranges/limits.ava) | 42 | 3 | The changed library puts the empty prefix at the wrong end and returns before the large requests. |
+
+Now keep the caller fixed. In the same shell, compile the two libraries under the same module name and compare their generated interfaces. Compile [the second client](libraries/ranges/prefix.ava) just once.
+
+```sh
+mkdir "$out/first" "$out/last"
+./ava emit obj "$src/ranges.ava" "$out/first/ranges.o" --as-library --module acme.ranges
+./ava emit obj "$src/reversed.ava" "$out/last/ranges.o" --as-library --module acme.ranges
+cmp "$out/first/ranges.ava" "$out/last/ranges.ava"
+cp "$src/prefix.ava" "$out/first/"
+./ava emit obj "$out/first/prefix.ava" "$out/prefix.o"
+./ava link "$out/prefix.o" "$out/first/ranges.o" "$out/first/app"
+./ava link "$out/prefix.o" "$out/last/ranges.o" "$out/last/app"
+```
+
+The interfaces compare equal and both links succeed. On Linux x86-64, check the two exit statuses.
+
+```sh
+for app in "$out/first/app" "$out/last/app"
+do
+    chmod +x "$app"
+    code=0
+    "$app" || code=$?
+    echo "$code"
+done
+```
+
+The same client gives 30 and 2. The signature tells the linker how to pass the span. Only the caller's check tells us whether the result begins at the requested byte.

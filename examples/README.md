@@ -840,10 +840,12 @@ Keep the [quotient and remainder](tuples/parts.ava) in one tuple, [select a nest
 
 [Compile a tuple library](tuple-calls/libraries/README.md), change a [callback default](tuple-calls/libraries/jobs/replacement.ava) and relink an existing client. Then [pass a pair between three object files](tuple-calls/libraries/division/main.ava). Can a [wrong pair still give 43](tuple-calls/libraries/README.md#can-a-wrong-pair-still-give-43)? [Check both fields](tuple-calls/verify.ava) over 65,280 divisions and see [what can change behind an identical interface](tuple-calls/libraries/README.md#what-can-change-behind-an-identical-interface).
 
-## Structures · Lesson 27
+## Structures and methods · Lesson 27
 
 Why can we count a [time interval](structures/meaning.ava) as 42 bytes? Give the two concepts [distinct types](structures/span.ava). Follow the [walkthrough](structures/README.md) to inspect [field offsets](structures/layout.ava), compare [tuple](structures/width.ava) and [structure](structures/ir/span.ava) code, and pass a [saved callback](structures/calls/job.ava) through a nested structure.
 
 [Update a nested endpoint](structures/updates/nested.ava) while replacing the entire row. [Omit a field or explicitly supply zero](structures/defaults/price/main.ava), then [copy a default span and callback](structures/defaults/job.ava). Compare `show eval-ir` and `show ir` to see when the default becomes a value.
 
 [Chain methods](structures/methods/receiver/chain.ava), [save a receiver before an argument changes it](structures/methods/receiver/order.ava) and [call `max` on an integer variable](structures/methods/primitive/receivers.ava). [Compile a span library](structures/README.md#what-crosses-a-library-boundary) and [relink a client after changing field order or defaults](structures/README.md#which-changes-require-a-new-client).
+
+Why does [a client that uses only the defaults](structures/libraries/contracts/constant-only.ava) still work after the fields trade places? Then [compare two implementations of `prefix`](structures/README.md#which-30-bytes-did-we-keep). Both return 30 bytes. Only one keeps the first byte.

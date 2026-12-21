@@ -1,0 +1,9 @@
+import "./ranges.ava" { Span }
+
+fn main() -> i32 {
+    let s = Span.between(10, 52)
+    let part = s.prefix(30)
+    // This check cannot tell which end of the span we kept.
+    if part.len() != 30 { return 1 }
+    part.len() as i32
+}
