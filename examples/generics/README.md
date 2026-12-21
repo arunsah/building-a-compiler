@@ -56,3 +56,33 @@ Try the same experiment with `flag` in [repeat.ava](repeat.ava). Only `repeat[bo
 | [rotate.ava](rotate.ava) | Swapping the types twice returns to the first specialisation. | 3 |
 | [mutual.ava](mutual.ava) | `even[i32]` and `odd[i32]` call each other. | 42 |
 | [fixed.ava](fixed.ava) | The type changes once from `i32` to `(i32,)` and stays there. | 0 |
+
+## Which argument determines the type?
+
+Start with [widths.ava](inference/widths.ava). Both callbacks add 10 to 250. The first input fixes the width to a byte, so the sum wraps to 4. The second result is annotated `u16`, giving 260. The interpreter prints 264.
+
+```sh
+./ava show calls examples/generics/inference/widths.ava --no-prelude
+./ava show ir examples/generics/inference/order.ava --no-prelude
+./ava run examples/generics/inference/context.ava --no-prelude
+```
+
+| Program | What to follow | Result |
+| --- | --- | ---: |
+| [compose](inference/compose.ava) | The second callback converts a byte to the first callback's input type. | 42 |
+| [swap](inference/swap.ava) | The expected tuple fixes the input widths in reverse order. | 264 |
+| [order](inference/order.ava) | The checker can learn the type from `ones` first. Execution still increments `x` in `tens` before reading it for `ones`. | 42 |
+| [partial](inference/partial.ava) | Compare positional, named and mixed type arguments. All three calls select function 2. | 42 |
+| [results](inference/results.ava) | The outputs are `bool`, `u8` and `u16`. Only the middle call needs the default. | 301 |
+| [context](inference/context.ava) | The provider supplies 300. The two overrides give 4 and 260. Remove the annotation on `c` to get 308 in total. | 564 |
+
+## When does a function value acquire its type?
+
+In [transform](references/transform.ava), each occurrence of `identity` can select a different type. Its input and result share one type parameter. In [saved](references/saved.ava), `let f = identity` fixes `f` to `fn(u8) -> u8`. The program prints 264. Replacing the second call's `identity` with `f` produces a type error.
+
+- [Specify just the output](references/partial.ava). The annotation on `convert` supplies the missing input type.
+- [Save a function under one provider](references/providers.ava). Observe that the calls receive 19 and 23, even though 5 was in scope when the function was saved.
+- [Return an anonymous function](references/relay.ava). Follow the enclosing type through `make`, `relay` and `transform`.
+- [Compare two identical references](references/share.ava). Run `./ava show ir examples/generics/references/share.ava --no-prelude`. Change both `let` bindings to `const` and repeat. Only `main` remains, including the addition.
+
+Each of these four programs prints 42. Use `ava run` for full results. Linux exit statuses retain only the low byte.

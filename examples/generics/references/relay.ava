@@ -1,0 +1,18 @@
+fn identity[T](value: T) -> T { value }
+
+fn transform[Input, Output](op: fn(Input) -> Output, value: Input) -> Output {
+    op(value)
+}
+
+fn relay[T](x: T) -> T { transform(identity, x) }
+
+fn make[T]() -> fn(T) -> T {
+    fn(n: T) -> T { relay(n) }
+}
+
+fn main() -> i32 {
+    // Each returned function uses the enclosing type without capturing a local value.
+    let f = make[u16]()
+    let g = make[bool]()
+    if g(true) { f(42) as i32 } else { 0 }
+}

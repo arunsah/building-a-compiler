@@ -1,0 +1,9 @@
+fn compose[A, B, C](g: fn(B) -> C, f: fn(A) -> B, x: A) -> C {
+    g(f(x))
+}
+
+fn main() -> i32 {
+    // Start at 40u8. The second callback gives the first callback an i32 input.
+    let result = compose(fn(n) { n + 2 }, fn(x) { x as i32 }, 40u8)
+    result
+}

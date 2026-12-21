@@ -1,0 +1,14 @@
+fn digits[T](ones: T, tens: T) -> (T, T) { (tens, ones) }
+
+fn main() -> i32 {
+    var x = 1u8
+    // The tens argument runs first, so ones reads 2. The byte addition wraps to 4.
+    let pair = digits(
+        tens = {
+            x += 1
+            250 + 10
+        },
+        ones = x,
+    )
+    (pair.0 as i32) * 10 + (pair.1 as i32)
+}

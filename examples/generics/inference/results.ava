@@ -1,0 +1,11 @@
+fn transform[Input, Output = Input](op: fn(Input) -> Output, value: Input) -> Output {
+    op(value)
+}
+
+fn main() -> i32 {
+    // The Boolean result wins over the default. Only small needs Output = Input.
+    let positive = transform(fn(n) { n > 0 }, 200u8)
+    let small = transform(fn(n) { if n > 0 { 1 } else { 0 } }, 200u8)
+    let wide: u16 = transform(fn(n) { if n > 0 { 300 } else { 0 } }, 200u8)
+    if positive { (small as i32) + (wide as i32) } else { 0 }
+}

@@ -1,0 +1,9 @@
+fn transform[Input, Output](op: fn(Input) -> Output, value: Input) -> Output {
+    op(value)
+}
+
+fn main() -> i32 {
+    // Supply Output by name and infer Input from the type of convert.
+    let convert: fn(fn(u8) -> u16, u8) -> u16 = transform[Output = u16]
+    convert(fn(x) { (x as u16) * 2 }, 21) as i32
+}

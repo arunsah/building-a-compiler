@@ -1,0 +1,10 @@
+fn apply[T](op: fn(T) -> T, value: T) -> T {
+    op(value)
+}
+
+fn main() -> i32 {
+    // The first input fixes u8. The second result fixes u16 before checking n + 10.
+    let a = apply(fn(n) { n + 10 }, 250u8)
+    let b: u16 = apply(fn(n) { n + 10 }, 250)
+    (a as i32) + (b as i32)
+}

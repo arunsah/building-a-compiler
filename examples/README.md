@@ -855,3 +855,5 @@ Why does [a client that uses only the defaults](structures/libraries/contracts/c
 [Choose between two values](generics/choose.ava), [select a span and a predicate](generics/spans.ava) and [supply type arguments by name](generics/ordered.ava). The [walkthrough](generics/README.md) shows why three calls can share two implementations.
 
 [Swap two types on each recursive call](generics/phases.ava). One call in `main` becomes a constant. Why does the executable still need both specialisations?
+
+[Infer a callback's integer width](generics/inference/widths.ava), [combine defaults with contextual arguments](generics/inference/context.ava) and [save a generic function as a concrete value](generics/references/saved.ava). The [inference examples](generics/README.md#which-argument-determines-the-type) show when a result annotation changes arithmetic.

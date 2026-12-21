@@ -873,6 +873,7 @@ typedef struct {
 typedef struct {
     Token name;
     TypeSyntaxIndex default_type; // NO_TYPE_SYNTAX when omitted.
+    TypeId fallback; // Checked once, in terms of earlier parameters.
 } TypeParameter;
 
 typedef struct {
@@ -4567,7 +4568,11 @@ static bool resolve_name(const Source *source, Function *scope,
         const Program *program = &active->compilation->program;
         size_t index = entry->target;
         if (program->functions[index].type_parameter_count) {
-            if (!request_instance(active->compilation, scope, node, entry->target, &index))
+            // A partial list needs the call's arguments or the expected
+            // type at this occurrence of the function name.
+            size_t required = program->functions[index].type_parameter_count;
+            if (node->type_argument_count >= required &&
+                !request_instance(active->compilation, scope, node, entry->target, &index))
                 return false;
         } else {
             if (node->type_argument_count) return reject_type_arguments(source, node);
@@ -5624,9 +5629,9 @@ static void note_context_requirement(const Compilation *c, const Function *calle
     }
 }
 
-// The two call forms share the same role names and parameter positions.
-// Keep a copy of the signature header while checking argument expressions.
-static bool check_context_arguments(const Source *source, Function *caller,
+// Select each override or provider once, using only names and positions.
+// During inference their types supply evidence for the eventual signature.
+static bool match_context_arguments(const Source *source, Function *caller,
                                     ActiveBindings *active, Expression *call, Signature sig) {
     const Compilation *c = active->compilation;
     const Sources *sources = &c->sources;
@@ -5664,8 +5669,6 @@ static bool check_context_arguments(const Source *source, Function *caller,
         if (supplied(call, i, slot))
             return call_error(sources, at, "duplicate argument for", sig.roles[slot - first]);
         arg->parameter_index = slot;
-        if (!visit_expected_expression(source, caller, active, arg->value_index,
-                                       sig.parameters[slot], "the argument")) return false;
     }
 
     // Record the provider's binding now. Lowering will read it after all
@@ -5684,16 +5687,6 @@ static bool check_context_arguments(const Source *source, Function *caller,
             return false;
         }
 
-        const Binding *binding = &caller->bindings.items[index];
-        if (binding->type != sig.parameters[slot]) {
-            call_error(sources, call->token, "incompatible context for", role);
-            fprintf(stderr, "%s:%zu:%zu: note: provider has type '",
-                    source->path, binding->name.line, binding->name.column);
-            write_checked_type(stderr, c, binding->type);
-            fputs("'\n", stderr);
-            note_context_requirement(c, caller, call, slot, sig.parameters[slot]);
-            return false;
-        }
         if (!call->forwarded) {
             call->forwarded = calloc(sig.count - first, sizeof *call->forwarded);
             if (!call->forwarded) {
@@ -5708,31 +5701,41 @@ static bool check_context_arguments(const Source *source, Function *caller,
     return true;
 }
 
-static bool check_direct_call(const Source *source, Function *caller,
-                              ActiveBindings *active, Expression *call) {
-    const Sources *sources = &active->compilation->sources;
-    const Function *callee = checked_function(&active->compilation->program, call->function_index);
-
-    // For an abstract call the declaration supplies labels and defaults,
-    // while the reference supplies the signature after substitution.
-    Signature applied = {0};
-    if (is_template(callee)) {
-        TypeId type = caller->expressions.nodes[call->callee_index].type;
-        const Signature *sig = signature_for(&active->compilation->types, type);
-        if (!sig) return declaration_error(source, call->token, "missing generic signature");
-        applied = *sig; // A nested argument can grow the signature table.
+// Fixed signatures already tell us the type required at each position.
+static bool check_context_arguments(const Source *source, Function *caller,
+                                    ActiveBindings *active, Expression *call, Signature sig) {
+    if (!match_context_arguments(source, caller, active, call, sig)) return false;
+    const Compilation *c = active->compilation;
+    const Sources *sources = &c->sources;
+    for (size_t i = call->ordinary_argument_count; i < call->argument_count; i++) {
+        Argument arg = call->arguments[i];
+        if (!visit_expected_expression(source, caller, active, arg.value_index,
+                                       sig.parameters[arg.parameter_index], "the argument"))
+            return false;
     }
-    call->type = is_template(callee) ? applied.result : callee->result_kind;
-    if (callee->is_unsafe && !active->allow_unsafe) {
-        call_error(sources, call->token, "call to unsafe function", call->token);
-        Token name = callee->name;
-        fprintf(stderr, "%s:%zu:%zu: note: function declared unsafe here\n",
-                sources->items[name.source_id].path, name.line, name.column);
-        fputs("help: verify the safety requirements before using an unsafe block\n",
-              stderr);
-        return false;
+    for (size_t i = 0; i < call->forwarded_count; i++) {
+        ForwardedArgument arg = call->forwarded[i];
+        size_t slot = arg.parameter_index;
+        Token role = sig.roles[slot - sig.ordinary_count];
+        const Binding *binding = &caller->bindings.items[arg.binding_index];
+        if (binding->type != sig.parameters[slot]) {
+            call_error(sources, call->token, "incompatible context for", role);
+            fprintf(stderr, "%s:%zu:%zu: note: provider has type '",
+                    source->path, binding->name.line, binding->name.column);
+            write_checked_type(stderr, c, binding->type);
+            fputs("'\n", stderr);
+            note_context_requirement(c, caller, call, slot, sig.parameters[slot]);
+            return false;
+        }
     }
+    return true;
+}
 
+// Match positions and labels without checking expressions or reordering them.
+static bool match_ordinary_arguments(const Function *caller,
+                                     const Compilation *c, Expression *call,
+                                     const Function *callee) {
+    const Sources *sources = &c->sources;
     size_t end = callee->ordinary_parameter_count;
     size_t next = call->has_receiver ? 1 : 0;
     bool saw_named = false;
@@ -5759,7 +5762,6 @@ static bool check_direct_call(const Source *source, Function *caller,
                                       call->token);
                 }
                 argument->parameter_index = SIZE_MAX;
-                if (!check_syscall_word(source, caller, active, argument)) return false;
                 continue;
             }
             if (next == end) return call_error(sources, at, "too many arguments for", call->token);
@@ -5771,17 +5773,66 @@ static bool check_direct_call(const Source *source, Function *caller,
             return call_error(sources, at, "duplicate argument for", parameter->name);
         }
         argument->parameter_index = slot;
-        TypeId expected = is_template(callee) ? applied.parameters[slot] : parameter->type_kind;
-        if (!visit_expected_expression(source, caller, active, argument->value_index,
-                                       expected, "the argument")) {
-            return false;
-        }
     }
 
     for (size_t i = 0; i < end; i++) {
         const Parameter *parameter = &callee->parameters[i];
         if (!supplied(call, call->ordinary_argument_count, i) && !parameter->has_default)
             return call_error(sources, call->token, "missing argument for", parameter->name);
+    }
+    return true;
+}
+
+static bool infer_call(const Source *source, Function *caller, ActiveBindings *active,
+                       Expression *call, TypeId expected);
+
+static bool check_direct_call(const Source *source, Function *caller,
+                              ActiveBindings *active, Expression *call, TypeId expected) {
+    Compilation *c = active->compilation;
+    const Sources *sources = &c->sources;
+    const Function *callee = checked_function(&c->program, call->function_index);
+    if (callee->is_unsafe && !active->allow_unsafe) {
+        call_error(sources, call->token, "call to unsafe function", call->token);
+        Token name = callee->name;
+        fprintf(stderr, "%s:%zu:%zu: note: function declared unsafe here\n",
+                sources->items[name.source_id].path, name.line, name.column);
+        fputs("help: verify the safety requirements before using an unsafe block\n",
+              stderr);
+        return false;
+    }
+
+    if (!match_ordinary_arguments(caller, c, call, callee)) return false;
+    Expression *name = &caller->expressions.nodes[call->callee_index];
+    bool infer = is_template(callee) && name->type_argument_count < callee->type_parameter_count;
+    if (infer) {
+        if (!infer_call(source, caller, active, call, expected)) return false;
+        callee = checked_function(&c->program, call->function_index);
+    }
+
+    // For an abstract call the declaration supplies labels and defaults,
+    // while the reference supplies the signature after substitution.
+    Signature applied = {0};
+    if (is_template(callee)) {
+        TypeId type = caller->expressions.nodes[call->callee_index].type;
+        const Signature *sig = signature_for(&active->compilation->types, type);
+        if (!sig) return declaration_error(source, call->token, "missing generic signature");
+        applied = *sig; // A nested argument can grow the signature table.
+    }
+    call->type = is_template(callee) ? applied.result : callee->result_kind;
+    // Inference has already checked both lists and selected the providers.
+    if (infer) return true;
+    size_t end = callee->ordinary_parameter_count;
+    for (size_t i = 0; i < call->ordinary_argument_count; i++) {
+        Argument *arg = &call->arguments[i];
+        size_t slot = arg->parameter_index;
+        if (slot == SIZE_MAX) {
+            if (!check_syscall_word(source, caller, active, arg)) return false;
+            continue;
+        }
+        TypeId type = is_template(callee) ? applied.parameters[slot]
+                                          : callee->parameters[slot].type_kind;
+        if (!visit_expected_expression(source, caller, active, arg->value_index,
+                                       type, "the argument")) return false;
     }
 
     // A variadic builtin has no fixed signature and takes no context.
@@ -5803,13 +5854,20 @@ static bool check_direct_call(const Source *source, Function *caller,
 static bool check_module_constant(Compilation *compilation,
                                   ModuleConstant *constant, Token use, size_t depth);
 
+static bool infer_reference(Compilation *c, const Function *caller,
+                            Expression *name, TypeId expected);
+
 // A named function can be called directly or used as a value. A module
 // constant has to be checked before we know whether its value is callable.
 static bool check_named_expression(const Source *source, Function *scope,
-                                   ActiveBindings *active, Expression *node, NameUse use) {
+                                   ActiveBindings *active, Expression *node, NameUse use,
+                                   TypeId expected) {
     if (!resolve_name(source, scope, active, node, use)) return false;
     Compilation *c = active->compilation;
     if (node->is_function_ref && use == USE_VALUE) {
+        const Function *decl = checked_function(&c->program, node->function_index);
+        if (node->type_argument_count < decl->type_parameter_count &&
+            !infer_reference(c, scope, node, expected)) return false;
         if (node->type == TYPE_UNKNOWN) {
             call_error(&c->sources, node->token,
                        "cannot take a function value of variadic builtin", node->token);
@@ -5874,16 +5932,16 @@ static bool check_projection(const Source *source, Function *function,
 
 // Resolve the expression before deciding which argument rules apply.
 static bool check_call(const Source *source, Function *caller,
-                       ActiveBindings *active, Expression *call) {
+                       ActiveBindings *active, Expression *call, TypeId expected) {
     Expression *callee = &caller->expressions.nodes[call->callee_index];
     if (selects_from_value(caller, active, callee)) {
         if (!check_projection(source, caller, active, callee, call)) return false;
-        if (call->has_receiver) return check_direct_call(source, caller, active, call);
+        if (call->has_receiver) return check_direct_call(source, caller, active, call, expected);
     } else if (is_name_expression(callee)) {
-        if (!check_named_expression(source, caller, active, callee, USE_CALLEE)) return false;
+        if (!check_named_expression(source, caller, active, callee, USE_CALLEE, TYPE_UNKNOWN)) return false;
         if (callee->is_function_ref) {
             call->function_index = callee->function_index;
-            return check_direct_call(source, caller, active, call);
+            return check_direct_call(source, caller, active, call, expected);
         }
     } else if (!visit_expected_expression(source, caller, active, call->callee_index,
                                           TYPE_UNKNOWN, "the callee")) {
@@ -5936,7 +5994,7 @@ static bool check_expected_type(const Compilation *c, Token at, TypeId expected,
 }
 
 static bool check_anonymous_function(const Function *parent, const ActiveBindings *active,
-                                     Expression *node, TypeId expected);
+                                     Expression *node, const Signature *expected);
 
 static bool check_tuple(const Source *source, Function *function, ActiveBindings *active,
                         Expression *node, TypeId expected) {
@@ -6232,7 +6290,8 @@ static bool visit_expression(const Source *source, Function *function,
 
     switch (node->kind) {
     case EXPR_ANONYMOUS_FUNCTION:
-        return check_anonymous_function(function, active, node, expected);
+        return check_anonymous_function(function, active, node,
+                                        signature_for(&active->compilation->types, expected));
     case EXPR_TUPLE:
         return check_tuple(source, function, active, node, expected);
     case EXPR_PROJECT:
@@ -6245,15 +6304,15 @@ static bool visit_expression(const Source *source, Function *function,
         return check_structure_literal(source, function, active, node);
 
     case EXPR_CALL:
-        return check_call(source, function, active, node);
+        return check_call(source, function, active, node, expected);
 
     case EXPR_MEMBER:
         if (selects_from_value(function, active, node))
             return check_projection(source, function, active, node, NULL);
-        return check_named_expression(source, function, active, node, USE_VALUE);
+        return check_named_expression(source, function, active, node, USE_VALUE, expected);
     case EXPR_LEAF:
         if (is_name_expression(node))
-            return check_named_expression(source, function, active, node, USE_VALUE);
+            return check_named_expression(source, function, active, node, USE_VALUE, expected);
         if (node->token.kind == TOKEN_TRUE || node->token.kind == TOKEN_FALSE) {
             node->type = TYPE_BOOL;
         } else if (node->token.kind == TOKEN_INTEGER) {
@@ -6449,9 +6508,9 @@ static bool visit_expression(const Source *source, Function *function,
                 continue;
             }
 
-            // A sibling can settle an integer width. Pass an enclosing
-            // tuple or function expectation into both branches.
-            TypeId hint = expected >= FIRST_DYNAMIC ? expected : TYPE_UNKNOWN;
+            // A generic call in either branch can use the enclosing result
+            // type. A previous branch can also settle the integer width.
+            TypeId hint = expected;
             if (is_integer(result_type)) hint = result_type;
             if (!visit_expected_expression(source, function, active, branch,
                                            hint, "a branch of 'if'")) return false;
@@ -7537,8 +7596,8 @@ static bool check_literal_shape(const Compilation *c, const Function *fn,
     return true;
 }
 
-static bool check_signature(Compilation *c, Function *function, TypeId expected) {
-    const Signature *sig = signature_for(&c->types, expected);
+// A callback can have known inputs while its result still needs a body.
+static bool check_signature(Compilation *c, Function *function, const Signature *sig) {
     if (sig && !check_literal_shape(c, function, sig)) return false;
 
     // Resolving a written type can grow the type table. The input
@@ -7687,8 +7746,9 @@ static bool declare_type_parameters(Compilation *c, Function *fn) {
             if (same_name(source, name, previous))
                 return duplicate_name(source, "type parameter", name, previous);
         }
-        if (parameter->default_type != NO_TYPE_SYNTAX)
-            return declaration_error(source, name, "type parameter defaults are not checked yet");
+        if (i && parameter->default_type == NO_TYPE_SYNTAX &&
+            fn->type_parameters[i - 1].default_type != NO_TYPE_SYNTAX)
+            return declaration_error(source, name, "required type parameter after a default");
         if (!reserve_type(table, KIND_PARAMETER)) return false;
         if (i == 0) scope.first = FIRST_DYNAMIC + (TypeId)table->count;
         table->entries[table->count++] = (TypeEntry){.kind = KIND_PARAMETER, .parameter = parameter};
@@ -7771,7 +7831,7 @@ static bool abstract_signature(Compilation *c, const Function *fn, TypeId *argum
     view.type_scope.arguments = arguments;
     view.parameters = checked_records(fn->parameters, fn->parameter_count, sizeof(Parameter));
     if (fn->parameter_count && !view.parameters) return false;
-    bool ok = check_signature(c, &view, TYPE_UNKNOWN) && record_signature(c, &view);
+    bool ok = check_signature(c, &view, NULL) && record_signature(c, &view);
     if (ok) *result = view.signature_id;
     free(view.parameters);
     return ok;
@@ -7816,7 +7876,7 @@ failed:
 // Resolve the written types in the caller's module. Only their positions in
 // the declaration determine the key, even if the caller wrote named types.
 static bool explicit_types(Compilation *c, const Function *caller, const Expression *name,
-                           const Function *fn, TypeId *arguments) {
+                           const Function *fn, TypeId *arguments, Token *origins) {
     const Sources *sources = &c->sources;
     const Source *source = &sources->items[name->token.source_id];
     bool named = false;
@@ -7836,35 +7896,22 @@ static bool explicit_types(Compilation *c, const Function *caller, const Express
             Token at = type_node(&c->program.types, arg.type)->first;
             return declaration_error(source, at, "positional type argument after named argument");
         }
+        if (origins) origins[slot] = type_node(&c->program.types, arg.type)->first;
         if (!resolve_type(c, caller->module_id, caller->type_scope, arg.type, &arguments[slot]))
             return false;
     }
     return true;
 }
 
-static bool request_instance(Compilation *c, const Function *caller,
-                             Expression *name, size_t declaration, size_t *index) {
+// Both written and inferred arguments arrive in declaration order.
+// This function consumes the array on every path.
+static bool specialise(Compilation *c, const Function *caller, Expression *name,
+                       size_t declaration, size_t *index, TypeId *arguments) {
     Program *p = &c->program;
     const Function *fn = &p->functions[declaration];
     size_t count = fn->type_parameter_count;
     Token at = name->token;
     const Source *source = &c->sources.items[at.source_id];
-    if (name->type_argument_count != count) {
-        fprintf(stderr, "%s:%zu:%zu: error: expected %zu type argument%s, found %zu\n",
-                source->path, at.line, at.column, count, count == 1 ? "" : "s",
-                name->type_argument_count);
-        name_location(&c->sources, fn->name, "note: generic function declared here\n");
-        return false;
-    }
-    TypeId *arguments = calloc(count, sizeof *arguments);
-    if (!arguments) {
-        perror("calloc");
-        return false;
-    }
-    if (!explicit_types(c, caller, name, fn, arguments)) {
-        free(arguments);
-        return false;
-    }
     // An existing key always wins, even if its body is still being checked.
     if (!is_template(caller)) {
         for (size_t i = 0; i < p->instance_count; i++) {
@@ -7924,12 +7971,583 @@ static bool request_instance(Compilation *c, const Function *caller,
     Function *body = queue_instance(c, declaration, at, substitution, index);
     if (!body) return false;
     p->instances[*index - p->count].dependencies = edge;
-    if (check_signature(c, body, TYPE_UNKNOWN) && record_signature(c, body)) {
+    if (check_signature(c, body, NULL) && record_signature(c, body)) {
         name->type = body->signature_id;
         return true;
     }
     name_location(&c->sources, at, "note: specialisation requested here\n");
     return false;
+}
+
+static bool request_instance(Compilation *c, const Function *caller,
+                             Expression *name, size_t declaration, size_t *index) {
+    Program *p = &c->program;
+    const Function *fn = &p->functions[declaration];
+    size_t count = fn->type_parameter_count;
+    Token at = name->token;
+    const Source *source = &c->sources.items[at.source_id];
+    if (name->type_argument_count != count) {
+        fprintf(stderr, "%s:%zu:%zu: error: expected %zu type argument%s, found %zu\n",
+                source->path, at.line, at.column, count, count == 1 ? "" : "s",
+                name->type_argument_count);
+        name_location(&c->sources, fn->name, "note: generic function declared here\n");
+        return false;
+    }
+    TypeId *arguments = calloc(count, sizeof *arguments);
+    if (!arguments) {
+        perror("calloc");
+        return false;
+    }
+    if (!explicit_types(c, caller, name, fn, arguments, NULL)) {
+        free(arguments);
+        return false;
+    }
+    return specialise(c, caller, name, declaration, index, arguments);
+}
+
+// The formal type belongs to the declaration. A type supplied by the caller
+// is already complete, even if it names one of the caller's own parameters.
+typedef struct {
+    size_t value;
+    TypeId formal;
+    TypeSyntaxIndex syntax;
+    bool checked;
+    struct CallInference *reference; // One set of answers for this occurrence.
+} InferenceInput;
+
+typedef struct CallInference {
+    Compilation *c;
+    const Function *fn;
+    TypeScope scope;
+    Token *origins;
+    bool changed;
+    InferenceInput *inputs;
+    size_t count;
+    size_t capacity;
+} CallInference;
+
+static bool inference_slot(TypeScope scope, TypeId type) {
+    return type >= scope.first && type - scope.first < scope.count;
+}
+
+static bool match_type(CallInference *m, TypeId formal, TypeId actual, Token at) {
+    Compilation *c = m->c;
+    if (actual == TYPE_UNKNOWN) return true;
+    if (inference_slot(m->scope, formal)) {
+        size_t i = formal - m->scope.first;
+        TypeId previous = m->scope.arguments[i];
+        if (!previous) {
+            m->changed = true;
+            m->scope.arguments[i] = actual;
+            m->origins[i] = at;
+            return true;
+        }
+        if (previous == actual) return true;
+        check_expected_type(c, at, previous, actual, "the type argument");
+        name_location(&c->sources, m->origins[i], "note: type first determined here\n");
+        return false;
+    }
+
+    const AggregateType *tuple = tuple_for(&c->types, formal);
+    const AggregateType *value = tuple_for(&c->types, actual);
+    if (tuple && value && tuple->count == value->count) {
+        for (size_t i = 0; i < tuple->count; i++)
+            if (!match_type(m, tuple->elements[i], value->elements[i], at)) return false;
+        return true;
+    }
+    const Signature *a = signature_for(&c->types, formal);
+    const Signature *b = signature_for(&c->types, actual);
+    if (a && b && a->abi == b->abi && a->is_unsafe == b->is_unsafe &&
+        a->count == b->count && a->ordinary_count == b->ordinary_count) {
+        for (size_t i = 0; i < a->count; i++) {
+            if (i >= a->ordinary_count) {
+                size_t role = i - a->ordinary_count;
+                if (!same_spelling(&c->sources, a->roles[role], b->roles[role]))
+                    return call_error(&c->sources, at, "expected contextual parameter", a->roles[role]);
+            }
+            if (!match_type(m, a->parameters[i], b->parameters[i], at)) return false;
+        }
+        return match_type(m, a->result, b->result, at);
+    }
+    return check_expected_type(c, at, formal, actual, "the declared type");
+}
+
+// Only resolve a composite type once all its parts are known. A hole in a
+// callback's result stays in this call, outside the table of complete types.
+static bool type_ready(const CallInference *m, TypeId type) {
+    if (inference_slot(m->scope, type))
+        return m->scope.arguments && m->scope.arguments[type - m->scope.first] != 0;
+    const AggregateType *tuple = tuple_for(&m->c->types, type);
+    if (tuple) {
+        for (size_t i = 0; i < tuple->count; i++)
+            if (!type_ready(m, tuple->elements[i])) return false;
+    }
+    const Signature *sig = signature_for(&m->c->types, type);
+    if (sig) {
+        for (size_t i = 0; i < sig->count; i++)
+            if (!type_ready(m, sig->parameters[i])) return false;
+        return type_ready(m, sig->result);
+    }
+    return true;
+}
+
+// Leave exactly the specified range unavailable. The same walk finds
+// references inside both tuples and callback types.
+static bool mentions_parameters(Compilation *c, TypeId type, TypeId first, size_t count) {
+    CallInference excluded = {.c = c, .scope = {.first = first, .count = count}};
+    return !type_ready(&excluded, type);
+}
+
+// All slots have IDs, including those to the right of this default.
+// Resolve in the defining module, even for an unused declaration.
+static bool check_type_defaults(Compilation *c, Function *fn) {
+    TypeScope scope = fn->type_scope;
+    for (size_t i = 0; i < scope.count; i++) {
+        TypeParameter *p = &fn->type_parameters[i];
+        if (p->default_type == NO_TYPE_SYNTAX) continue;
+        if (!resolve_type(c, fn->module_id, scope, p->default_type, &p->fallback)) return false;
+        if (mentions_parameters(c, p->fallback, scope.first + (TypeId)i, scope.count - i)) {
+            Token at = type_node(&c->program.types, p->default_type)->first;
+            return declaration_error(&c->sources.items[at.source_id], at,
+                                     "a type default can refer only to earlier parameters");
+        }
+    }
+    return true;
+}
+
+// Prefer a default that unlocks a callback. If a literal can settle its
+// input, give the body a chance to determine the output before defaulting it.
+static bool waiting_result(CallInference *m, Function *caller, TypeId slot) {
+    for (size_t i = 0; i < m->count; i++) {
+        InferenceInput *in = &m->inputs[i];
+        if (in->checked || caller->expressions.nodes[in->value].kind != EXPR_ANONYMOUS_FUNCTION)
+            continue;
+        const Signature *sig = signature_for(&m->c->types, in->formal);
+        if (!sig || !mentions_parameters(m->c, sig->result, slot, 1)) continue;
+        bool blocked = false, needed = false;
+        for (size_t j = 0; j < sig->count; j++) {
+            blocked |= !type_ready(m, sig->parameters[j]);
+            needed |= mentions_parameters(m->c, sig->parameters[j], slot, 1);
+        }
+        if (blocked && !needed) return true;
+    }
+    return false;
+}
+
+// Choose just one fallback, then reconsider every waiting expression.
+static bool apply_type_default(CallInference *m, Function *caller, bool pending_integer,
+                               bool *changed) {
+    size_t slot = SIZE_MAX;
+    for (size_t i = 0; i < m->scope.count; i++) {
+        const TypeParameter *p = &m->fn->type_parameters[i];
+        if (m->scope.arguments[i] || !p->fallback || !type_ready(m, p->fallback)) continue;
+        if (!waiting_result(m, caller, m->scope.first + (TypeId)i)) {
+            slot = i;
+            break;
+        }
+        // Two callbacks can each supply the other's input. With no other
+        // way to proceed, start with the first available declaration default.
+        if (!pending_integer && slot == SIZE_MAX) slot = i;
+    }
+    *changed = slot != SIZE_MAX;
+    if (!*changed) return true;
+    TypeSyntaxIndex syntax = m->fn->type_parameters[slot].default_type;
+    m->origins[slot] = type_node(&m->c->program.types, syntax)->first;
+    return resolve_type(m->c, m->fn->module_id, m->scope, syntax, &m->scope.arguments[slot]);
+}
+
+static bool input_hint(CallInference *m, TypeId type, TypeSyntaxIndex syntax, TypeId *hint) {
+    *hint = TYPE_UNKNOWN;
+    if (!type_ready(m, type)) return true;
+    return resolve_type(m->c, m->fn->module_id, m->scope, syntax, hint);
+}
+
+// Parameter and result annotations are available before the body. They
+// belong to the caller's scope, including inside another generic function.
+static bool callback_annotations(CallInference *m, const Function *caller,
+                                 const Function *child, Signature sig) {
+    if (!check_literal_shape(m->c, child, &sig)) return false;
+    for (size_t i = 0; i <= sig.count; i++) {
+        TypeSyntaxIndex syntax = i == sig.count ? child->return_type : child->parameters[i].type;
+        if (syntax == NO_TYPE_SYNTAX) continue;
+        TypeId actual;
+        if (!resolve_type(m->c, caller->module_id, caller->type_scope, syntax, &actual))
+            return false;
+        TypeId formal = i == sig.count ? sig.result : sig.parameters[i];
+        if (!match_type(m, formal, actual, type_node(&m->c->program.types, syntax)->first))
+            return false;
+    }
+    return true;
+}
+
+// A tuple literal can give us one field while another is still waiting.
+// Keep its children in the work list and finish the parent after substitution.
+static bool plan_input(CallInference *m, Function *caller, size_t value,
+                       TypeId formal, TypeSyntaxIndex syntax) {
+    Expression *node = &caller->expressions.nodes[value];
+    const AggregateType *tuple = tuple_for(&m->c->types, formal);
+    const Signature *sig = signature_for(&m->c->types, formal);
+    bool split = tuple && node->kind == EXPR_TUPLE;
+    if (split) {
+        const TypeSyntax *t = ungroup_type(&m->c->program.types, syntax);
+        if (tuple->count != node->tuple.count)
+            return declaration_error(&m->c->sources.items[node->token.source_id],
+                                     node->token, "incompatible tuple arity");
+        const TypeId *elements = tuple->elements;
+        for (size_t i = 0; i < node->tuple.count; i++)
+            if (!plan_input(m, caller, node->tuple.elements[i], elements[i],
+                            t->tuple.elements[i])) return false;
+    } else if (sig && node->kind == EXPR_ANONYMOUS_FUNCTION) {
+        const Function *child = &m->c->program.functions[node->function_index];
+        if (!callback_annotations(m, caller, child, *sig)) return false;
+    }
+    if (m->count == m->capacity) {
+        InferenceInput *items = grow_type_array(m->inputs, &m->capacity, sizeof *items);
+        if (!items) return false;
+        m->inputs = items;
+    }
+    m->inputs[m->count++] = (InferenceInput){value, formal, syntax, split, NULL};
+    return true;
+}
+
+// All inputs are known at this point. The result can still come from the
+// body. Copy the header before resolving any type that might grow the table.
+static bool infer_callback(CallInference *m, Function *caller, ActiveBindings *active,
+                           Expression *node, const InferenceInput *input, Signature sig) {
+    const TypeSyntax *t = ungroup_type(&m->c->program.types, input->syntax);
+    const TypeId *formals = sig.parameters;
+    sig.parameters = sig.count ? calloc(sig.count, sizeof *sig.parameters) : NULL;
+    if (sig.count && !sig.parameters) {
+        perror("calloc");
+        return false;
+    }
+    bool ok = true;
+    for (size_t i = 0; ok && i < sig.count; i++)
+        ok = input_hint(m, formals[i], t->inputs[i].type, &sig.parameters[i]);
+    if (ok) ok = input_hint(m, sig.result, t->child, &sig.result);
+    if (ok) ok = check_anonymous_function(caller, active, node, &sig);
+    free(sig.parameters);
+    return ok;
+}
+
+// A nested call such as identity(1) may settle on i32 if checked alone.
+// Give arguments with already typed values a chance to set its result first.
+static bool only_integer_arguments(Function *caller, const Expression *call) {
+    for (size_t i = 0; i < call->argument_count; i++)
+        if (!needs_integer_type(caller, call->arguments[i].value_index)) return false;
+    return call->argument_count != 0;
+}
+
+typedef enum { READY_VALUE, NESTED_CALL, READY_BODY, INTEGER_FALLBACK, WAIT_INPUT } InputStage;
+
+static InputStage input_stage(const CallInference *m, Function *caller, const InferenceInput *in) {
+    Expression *node = &caller->expressions.nodes[in->value];
+    if (node->kind == EXPR_ANONYMOUS_FUNCTION) {
+        Function *child = &m->c->program.functions[node->function_index];
+        const Signature *sig = signature_for(&m->c->types, in->formal);
+        if (!sig) {
+            if (!type_ready(m, in->formal)) {
+                for (size_t i = 0; i < child->parameter_count; i++)
+                    if (child->parameters[i].type == NO_TYPE_SYNTAX) return WAIT_INPUT;
+            }
+            return READY_BODY;
+        }
+        for (size_t i = 0; i < sig->count; i++)
+            if (!type_ready(m, sig->parameters[i])) return WAIT_INPUT;
+
+        // Another callback may still supply the width of a literal result.
+        const Statement *result = block_result(&child->body);
+        if (child->body.count == 1 && result && !type_ready(m, sig->result) &&
+            needs_integer_type(child, result->value_index)) return INTEGER_FALLBACK;
+        return READY_BODY;
+    }
+    if (!type_ready(m, in->formal) && (needs_integer_type(caller, in->value) ||
+        (node->kind == EXPR_CALL && only_integer_arguments(caller, node))))
+        return INTEGER_FALLBACK;
+    return node->kind == EXPR_CALL ? NESTED_CALL : READY_VALUE;
+}
+
+// The declaration owns the syntax. Every call or incomplete reference
+// gets fresh slots, even if two arguments name the same declaration.
+static bool start_inference(CallInference *m, Compilation *c, const Function *caller,
+                            Expression *name) {
+    const Function *fn = &c->program.functions[name->function_index];
+    *m = (CallInference){.c = c, .fn = fn, .scope = fn->type_scope};
+    m->scope.arguments = calloc(m->scope.count, sizeof *m->scope.arguments);
+    m->origins = calloc(m->scope.count, sizeof *m->origins);
+    if (!m->scope.arguments || !m->origins) {
+        perror("calloc");
+        return false;
+    }
+    return explicit_types(c, caller, name, fn, m->scope.arguments, m->origins);
+}
+
+static void free_inference_inputs(CallInference *m) {
+    for (size_t i = 0; i < m->count; i++) {
+        CallInference *ref = m->inputs[i].reference;
+        if (ref) {
+            free_inference_inputs(ref);
+            free(ref);
+        }
+    }
+    free(m->inputs);
+    free(m->origins);
+    free(m->scope.arguments);
+}
+
+static bool complete_arguments(const CallInference *m, Token at) {
+    for (size_t i = 0; i < m->scope.count; i++) {
+        if (m->scope.arguments[i]) continue;
+        Token name = m->fn->type_parameters[i].name;
+        call_error(&m->c->sources, at, "cannot infer type argument for", name);
+        name_location(&m->c->sources, name, "note: type parameter declared here\n");
+        fputs("help: supply type arguments or annotate the expected type\n", stderr);
+        return false;
+    }
+    return true;
+}
+
+static bool finish_inference(CallInference *m, const Function *caller, Expression *name) {
+    TypeId *arguments = m->scope.arguments;
+    m->scope.arguments = NULL; // specialise consumes the array, including on failure.
+    return specialise(m->c, caller, name, name->function_index, &name->function_index, arguments);
+}
+
+// An ordinary binding has only its own annotation and the declared defaults.
+// Calling the saved value later cannot change its signature.
+static bool infer_reference(Compilation *c, const Function *caller,
+                            Expression *name, TypeId expected) {
+    CallInference m;
+    bool ok = start_inference(&m, c, caller, name);
+    if (ok) ok = match_type(&m, m.fn->signature_id, expected, name->token);
+    bool changed = true;
+    while (ok && changed) ok = apply_type_default(&m, NULL, false, &changed);
+    if (ok) ok = complete_arguments(&m, name->token) && finish_inference(&m, caller, name);
+    free_inference_inputs(&m);
+    return ok;
+}
+
+// Classify a possible reference without treating a shadowing local or a
+// field as a module function. Normal lookup still enforces visibility.
+static bool prepare_references(CallInference *m, const Source *source, Function *caller,
+                               ActiveBindings *active) {
+    for (size_t i = 0; i < m->count; i++) {
+        InferenceInput *in = &m->inputs[i];
+        Expression *node = &caller->expressions.nodes[in->value];
+        if (in->checked || !is_name_expression(node)) continue;
+        const ModuleName *entry = name_prefix(caller, active, node);
+        if (!entry || entry->kind != NAME_FUNCTION) continue;
+        const Function *fn = &m->c->program.functions[entry->target];
+        if (node->type_argument_count >= fn->type_parameter_count) continue;
+        if (!resolve_name(source, caller, active, node, USE_VALUE)) return false;
+        in->reference = malloc(sizeof *in->reference);
+        if (!in->reference) {
+            perror("malloc");
+            return false;
+        }
+        if (!start_inference(in->reference, m->c, caller, node)) return false;
+    }
+    return true;
+}
+
+// Pair one component of the expected signature with its counterpart in
+// the referenced declaration. Only a complete type crosses between scopes.
+static bool connect_types(CallInference *a, TypeId left, TypeSyntaxIndex lsyntax,
+                          CallInference *b, TypeId right, TypeSyntaxIndex rsyntax, Token at) {
+    TypeId known;
+    if (!input_hint(a, left, lsyntax, &known)) return false;
+    if (known) {
+        if (inference_slot(a->scope, left)) at = a->origins[left - a->scope.first];
+        return match_type(b, right, known, at);
+    }
+    if (!input_hint(b, right, rsyntax, &known)) return false;
+    if (known) return match_type(a, left, known, at);
+
+    // Neither side is complete. A nested tuple or callback can still
+    // contribute evidence at one position. Copy headers across interning.
+    const TypeTable *types = &a->c->types;
+    const TypeNodes *nodes = &a->c->program.types;
+    const TypeSyntax *l = ungroup_type(nodes, lsyntax);
+    const TypeSyntax *r = ungroup_type(nodes, rsyntax);
+    const AggregateType *x = tuple_for(types, left);
+    const AggregateType *y = tuple_for(types, right);
+    if (x && y && x->count == y->count) {
+        const TypeId *xs = x->elements, *ys = y->elements;
+        size_t count = x->count;
+        for (size_t i = 0; i < count; i++)
+            if (!connect_types(a, xs[i], l->tuple.elements[i],
+                               b, ys[i], r->tuple.elements[i], at)) return false;
+    }
+    const Signature *f = signature_for(types, left);
+    const Signature *g = signature_for(types, right);
+    if (f && g && f->count == g->count) {
+        Signature p = *f, q = *g;
+        for (size_t i = 0; i < p.count; i++)
+            if (!connect_types(a, p.parameters[i], l->inputs[i].type,
+                               b, q.parameters[i], r->inputs[i].type, at)) return false;
+        return connect_types(a, p.result, l->child, b, q.result, r->child, at);
+    }
+    return true;
+}
+
+static bool connect_reference(CallInference *m, InferenceInput *in, Function *caller) {
+    CallInference *ref = in->reference;
+    const Function *fn = ref->fn;
+    Expression *node = &caller->expressions.nodes[in->value];
+    const Signature *sig = signature_for(&m->c->types, in->formal);
+    if (sig) {
+        Signature expected = *sig;
+        if (!check_literal_shape(m->c, fn, &expected)) return false;
+        const TypeSyntax *t = ungroup_type(&m->c->program.types, in->syntax);
+        for (size_t i = 0; i <= expected.count; i++) {
+            bool result = i == expected.count;
+            TypeId left = result ? expected.result : expected.parameters[i];
+            TypeId right = result ? fn->result_kind : fn->parameters[i].type_kind;
+            TypeSyntaxIndex l = result ? t->child : t->inputs[i].type;
+            TypeSyntaxIndex r = result ? fn->return_type : fn->parameters[i].type;
+            if (!connect_types(m, left, l, ref, right, r, node->token)) {
+                name_location(&m->c->sources, node->token, "note: while matching this function value\n");
+                if (result && inference_slot(ref->scope, right)) {
+                    for (size_t j = 0; j < fn->parameter_count; j++) {
+                        if (fn->parameters[j].type_kind != right) continue;
+                        Token at = type_node(&m->c->program.types, fn->parameters[j].type)->first;
+                        name_location(&m->c->sources, at, "note: input uses the same type parameter\n");
+                        break;
+                    }
+                }
+                name_location(&m->c->sources, type_node(&m->c->program.types, r)->first,
+                              result ? "note: declared result type here\n"
+                                     : "note: declared input type here\n");
+                return false;
+            }
+        }
+    } else {
+        TypeId expected;
+        if (!input_hint(m, in->formal, in->syntax, &expected) ||
+            !match_type(ref, fn->signature_id, expected, node->token)) return false;
+    }
+    for (size_t i = 0; i < ref->scope.count; i++)
+        if (!ref->scope.arguments[i]) return true;
+    if (!finish_inference(ref, caller, node)) return false;
+    in->checked = true;
+    return match_type(m, in->formal, node->type, node->token);
+}
+
+// Evidence can travel backwards from a known result or through a second
+// callback. Each successful change fills a previously empty slot.
+static bool propagate_references(CallInference *m, Function *caller) {
+    do {
+        m->changed = false;
+        for (size_t i = 0; i < m->count; i++) {
+            InferenceInput *in = &m->inputs[i];
+            if (in->checked || !in->reference) continue;
+            in->reference->changed = false;
+            if (!connect_reference(m, in, caller)) return false;
+            m->changed |= in->reference->changed;
+        }
+    } while (m->changed);
+    return true;
+}
+
+// Revisit blocked inputs after each new fact. A checked expression is
+// never visited again. The order in the source argument array stays intact.
+static bool solve_inputs(CallInference *m, const Source *source, Function *caller,
+                         ActiveBindings *active, Expression *call) {
+    bool linked = false;
+    for (;;) {
+        InferenceInput *next = NULL;
+        InputStage best = WAIT_INPUT;
+        for (size_t i = 0; i < m->count; i++) {
+            InferenceInput *in = &m->inputs[i];
+            if (in->checked || in->reference) continue;
+            InputStage stage = input_stage(m, caller, in);
+            if (stage < best) {
+                next = in;
+                best = stage;
+                if (best == READY_VALUE) break;
+            }
+        }
+        // Gather typed operands first, then connect callback signatures
+        // before checking bodies or choosing any fallback.
+        if (best != READY_VALUE && !linked) {
+            if (!propagate_references(m, caller)) return false;
+            linked = true;
+            continue;
+        }
+        linked = false;
+        if (best == INTEGER_FALLBACK || best == WAIT_INPUT) {
+            bool changed;
+            if (!apply_type_default(m, caller, best == INTEGER_FALLBACK, &changed)) return false;
+            if (changed) continue;
+            for (size_t i = 0; i < m->count && !changed; i++) {
+                InferenceInput *in = &m->inputs[i];
+                if (in->reference && !in->checked &&
+                    !apply_type_default(in->reference, caller, false, &changed)) return false;
+            }
+            if (changed) continue;
+        }
+        if (!next) break;
+
+        Expression *node = &caller->expressions.nodes[next->value];
+        const Signature *sig = signature_for(&m->c->types, next->formal);
+        if (sig && node->kind == EXPR_ANONYMOUS_FUNCTION) {
+            if (!infer_callback(m, caller, active, node, next, *sig)) return false;
+        } else {
+            TypeId hint;
+            if (!input_hint(m, next->formal, next->syntax, &hint)) return false;
+            if (needs_integer_type(caller, next->value))
+                supply_integer_type(caller, next->value, is_integer(hint) ? hint : TYPE_I32);
+            if (!visit_expression(source, caller, active, next->value, hint)) return false;
+        }
+        if (expression_flow(caller, next->value) != FLOW_EXITS &&
+            !match_type(m, next->formal, node->type, node->token)) return false;
+        next->checked = true;
+    }
+
+    if (!complete_arguments(m, call->token)) return false;
+    for (size_t i = 0; i < m->count; i++) {
+        InferenceInput *in = &m->inputs[i];
+        Expression *node = &caller->expressions.nodes[in->value];
+        if (in->reference && !in->checked) return complete_arguments(in->reference, node->token);
+        if (node->kind == EXPR_TUPLE && tuple_for(&m->c->types, in->formal) &&
+            expression_flow(caller, in->value) != FLOW_EXITS &&
+            !input_hint(m, in->formal, in->syntax, &node->type)) return false;
+    }
+    return true;
+}
+
+static bool infer_call(const Source *source, Function *caller, ActiveBindings *active,
+                       Expression *call, TypeId expected) {
+    Compilation *c = active->compilation;
+    const Function *fn = &c->program.functions[call->function_index];
+    Expression *name = &caller->expressions.nodes[call->callee_index];
+    CallInference m;
+    bool ok = start_inference(&m, c, caller, name);
+    if (ok && expected != TYPE_UNKNOWN &&
+        expression_flow(caller, (size_t)(call - caller->expressions.nodes)) != FLOW_EXITS)
+        ok = match_type(&m, fn->result_kind, expected, call->token);
+    if (ok) {
+        const Signature *sig = signature_for(&c->types, fn->signature_id);
+        ok = match_context_arguments(source, caller, active, call, *sig);
+    }
+    for (size_t i = 0; ok && i < call->forwarded_count; i++) {
+        ForwardedArgument arg = call->forwarded[i];
+        const Binding *binding = &caller->bindings.items[arg.binding_index];
+        TypeId formal = fn->parameters[arg.parameter_index].type_kind;
+        ok = match_type(&m, formal, binding->type, binding->name);
+    }
+    for (size_t i = 0; ok && i < call->argument_count; i++) {
+        Argument arg = call->arguments[i];
+        const Parameter *p = &fn->parameters[arg.parameter_index];
+        ok = plan_input(&m, caller, arg.value_index, p->type_kind, p->type);
+    }
+    if (ok) ok = prepare_references(&m, source, caller, active) &&
+                 solve_inputs(&m, source, caller, active, call);
+    if (ok) ok = finish_inference(&m, caller, name);
+    free_inference_inputs(&m);
+    if (!ok) return false;
+    call->function_index = name->function_index;
+    return true;
 }
 
 static bool collect_signatures(Compilation *compilation) {
@@ -7941,9 +8559,10 @@ static bool collect_signatures(Compilation *compilation) {
         Token name = function->name;
         const Source *source = &sources->items[name.source_id];
 
-        if (function->type_parameter_count && !declare_type_parameters(compilation, function))
-            return false;
-        if (!check_signature(compilation, function, TYPE_UNKNOWN)) return false;
+        if (function->type_parameter_count &&
+            (!declare_type_parameters(compilation, function) ||
+             !check_type_defaults(compilation, function))) return false;
+        if (!check_signature(compilation, function, NULL)) return false;
         if (function->is_method && !check_method(compilation, function)) return false;
         if (function->abi == ABI_C &&
             !check_c_signature(compilation, function))
@@ -8849,7 +9468,7 @@ static bool check_function(Compilation *compilation, Function *function,
 }
 
 static bool check_anonymous_function(const Function *parent, const ActiveBindings *active,
-                                     Expression *node, TypeId expected) {
+                                     Expression *node, const Signature *expected) {
     Compilation *c = active->compilation;
     Function *child = &c->program.functions[node->function_index];
     if (is_template(parent)) {

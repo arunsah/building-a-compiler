@@ -1,0 +1,12 @@
+fn identity[T = u8](value: T) -> T { value }
+
+fn transform[Input, Output](op: fn(Input) -> Output, value: Input) -> Output {
+    op(value)
+}
+
+fn main() -> i32 {
+    // Each occurrence of identity gets its own T, linked to both Input and Output.
+    let a = transform(identity, 42u16)
+    let b = transform(identity, true)
+    if b { a as i32 } else { 0 }
+}

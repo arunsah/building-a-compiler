@@ -1,0 +1,9 @@
+fn second[T, U](x: T, y: U) -> U { y }
+
+fn main() -> i32 {
+    // Each call fills the same two slots. Compare the indices in show calls.
+    let a = second[bool](false, 19)
+    let b = second[U = i32](true, 23)
+    let c = second[bool, U = i32](true, 0)
+    a + b + c
+}

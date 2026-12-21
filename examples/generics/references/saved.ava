@@ -1,0 +1,13 @@
+fn identity[T = u8](value: T) -> T { value }
+
+fn transform[Input, Output](op: fn(Input) -> Output, value: Input) -> Output {
+    op(value)
+}
+
+fn main() -> i32 {
+    // The binding fixes f to fn(u8) -> u8. Try using f in the second call too.
+    let f = identity
+    let a = transform(f, 250 + 10)
+    let b: u16 = transform(identity, 250 + 10)
+    (a as i32) + (b as i32)
+}

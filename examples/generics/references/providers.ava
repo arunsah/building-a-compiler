@@ -1,0 +1,15 @@
+fn current[T]() -> T with (value: T) { value }
+
+fn read[T](get: fn() -> T with (value: T)) -> T with (value: T) {
+    get()
+}
+
+fn main() -> i32 {
+    // Saving the function fixes the width. The later calls supply 19 and 23.
+    let f = with (let value = 5u8) { current[u8] }
+    with (let value = 19u8) {
+        let a = read(f)
+        let b = read(current) with (value = 23u8)
+        (a + b) as i32
+    }
+}

@@ -1,0 +1,11 @@
+fn current[T = u8]() -> T with (value: T) { value }
+
+fn main() -> i32 {
+    with (let value = 300u16) {
+        // The provider supplies a. Both explicit arguments replace it, even without a suffix.
+        let a = current()
+        let b = current() with (value = 250 + 10)
+        let c: u16 = current() with (value = 250 + 10)
+        (a as i32) + (b as i32) + (c as i32)
+    }
+}

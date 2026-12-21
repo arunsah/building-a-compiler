@@ -1,0 +1,12 @@
+fn identity[T = u8](value: T) -> T { value }
+
+fn transform[Input, Output](op: fn(Input) -> Output, value: Input) -> Output {
+    op(value)
+}
+
+fn main() -> i32 {
+    // Change both let bindings to const and compare the runtime IR.
+    let a = transform(identity, 21u16)
+    let b = transform(identity, 21u16)
+    (a + b) as i32
+}
