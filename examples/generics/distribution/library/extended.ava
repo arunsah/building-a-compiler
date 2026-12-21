@@ -1,0 +1,10 @@
+import "./helpers.ava" { identity }
+
+pub fn keep(value: i32) -> i32 {
+    identity(value)
+}
+
+// The second specialisation leaves the original entry point unchanged.
+pub fn keep_flag(flag: bool) -> bool {
+    identity(flag)
+}

@@ -1,0 +1,2 @@
+// Public here so imported.ava can use it. The library root chooses its exports.
+pub fn identity[T](value: T) -> T { value }

@@ -8292,8 +8292,6 @@ static bool declare_type_parameters(Compilation *c, Function *fn) {
     if ((fn->implementation != IMPL_SOURCE && !is_layout_query(fn->intrinsic_kind)) ||
         fn->abi != ABI_AVA || fn->impl_id || fn->requests_c_export)
         return declaration_error(source, fn->name, "expected an ordinary generic Ava function");
-    if (c->library_module && fn->is_public && !is_layout_query(fn->intrinsic_kind))
-        return declaration_error(source, fn->name, "generic library exports are unavailable");
     TypeTable *table = &c->types;
     TypeScope scope = {.count = fn->type_parameter_count};
     for (size_t i = 0; i < scope.count; i++) {
@@ -10229,11 +10227,25 @@ static bool select_ava_exports(Compilation *compilation) {
             found = true;
             continue;
         }
+        if (entry->kind == NAME_TRAIT) {
+            name_error(sources, entry->site, "error: cannot publish trait",
+                       entry->name);
+            return false;
+        }
         if (entry->kind != NAME_FUNCTION) {
             name_error(sources, entry->site, "error: expected a public function, found", entry->name);
             return false;
         }
         Function *fn = &compilation->program.functions[entry->target];
+        // A dependency may publish a template to source clients. Only the
+        // public names of this root must fit the generated interface.
+        if (is_template(fn)) {
+            name_error(sources, entry->site, "error: cannot publish generic function",
+                       entry->name);
+            name_location(sources, fn->name,
+                          "note: distribute the source or export a concrete wrapper\n");
+            return false;
+        }
         // Forwarded declarations have no body to retain in this object.
         if (is_external_ava(fn)) continue;
         if (fn->implementation != IMPL_SOURCE || fn->abi != ABI_AVA) {

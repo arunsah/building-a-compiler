@@ -1,0 +1,4 @@
+// Try the same relative import beside the source and beside the generated interface.
+import "./wrapper.ava" { keep }
+
+fn main() -> i32 { keep(42) }

@@ -1,0 +1,6 @@
+fn identity[T](value: T) -> T { value }
+
+// Source clients and binary clients can both call this concrete entry point.
+pub fn keep(value: i32) -> i32 {
+    identity(value)
+}

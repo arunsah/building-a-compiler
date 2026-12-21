@@ -1,0 +1,2 @@
+// The folder and file imports share the same trait and function declarations.
+pub import "./ops" { Measure as Rated, score as points_for }

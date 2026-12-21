@@ -145,3 +145,68 @@ The `const` call to `stride[Packet]` disappears from runtime IR. In [stride.ava]
 | [alias](layout/alias.ava) | Does a local `end` affect the path `.end`? | 42 |
 | [ordinary](layout/ordinary.ava) | Which `size_of` is the [core query](../../lib/core/layout.ava)? | 42 |
 | [visible](layout/access/visible.ava) | Can you traverse the [private header](layout/access/types.ava) to read a public field offset? Try `.header.count`. | 12 before the edit |
+
+## What must a library client receive?
+
+[The client](distribution/source/main.ava) imports `score` from a file. A [second route](distribution/source/api.ava) re-exports the function as `points_for` and its trait as `Rated` through a folder. Try these commands from the repository root.
+
+```sh
+src=examples/generics/distribution/source
+./ava show names "$src/main.ava" --no-prelude
+./ava show calls "$src/main.ava" --no-prelude
+./ava run "$src/main.ava" --no-prelude
+```
+
+Both calls select function 5, `score[Ticket]`. The client's `Ticket.points` supplies 18 and 22. The [private helper](distribution/source/ops/score.ava) adds one to each value, giving 42. The client's own `adjust` would have given 240.
+
+Now run [client.ava](distribution/library/client.ava) beside the [source implementation](distribution/library/wrapper.ava). Copy the same file beside the generated interface in a fresh directory and compile it once.
+
+```sh
+src=examples/generics/distribution/library
+out=$(mktemp -d)
+./ava run "$src/client.ava" --no-prelude
+cp "$src/client.ava" "$out/"
+for name in wrapper imported extended; do
+    ./ava emit obj "$src/$name.ava" "$out/$name.o" --as-library --module acme.wrapper --no-prelude
+done
+cmp "$out/wrapper.ava" "$out/imported.ava"
+cat "$out/extended.ava"
+./ava emit obj "$out/client.ava" "$out/client.o" --no-prelude
+for name in wrapper imported extended; do
+    ./ava link "$out/client.o" "$out/$name.o" "$out/app-$name"
+done
+```
+
+[imported.ava](distribution/library/imported.ava) takes `identity` from [helpers.ava](distribution/library/helpers.ava). The ordinary import keeps it out of the public interface, so `cmp` prints nothing. [extended.ava](distribution/library/extended.ava) adds `keep_flag`. It needs `identity[bool]` as well as `identity[i32]`. The interface still names only the concrete functions. On x86-64 Linux, each executable exits with status 42.
+
+```sh
+for app in "$out"/app-*; do
+    chmod +x "$app"
+    status=0
+    "$app" || status=$?
+    echo "$app returned $status"
+done
+```
+
+Try `./ava run "$out/client.ava" --no-prelude`. The interpreter reaches an external call and reports that it requires native execution. Run [constant.ava](distribution/library/constant.ava) beside the original source to get 42. Copy it into `"$out"` and check it again. The same missing body now matters during compilation.
+
+## When does the last scoring body disappear?
+
+[Two spans](scores.ava) have different endpoints but equal lengths. Leave automatic lookup enabled so `@derive(Equal)` can find the core trait.
+
+```sh
+./ava run examples/generics/scores.ava
+./ava show calls examples/generics/scores.ava
+./ava show eval-ir examples/generics/scores.ava
+./ava show ir examples/generics/scores.ava
+```
+
+The result is 42. The direct comparison uses `same[Span]`. The function type of `same_length` selects `same[u32]`, which the program calls indirectly. Both scores use `score[Span]`. Try one edit at a time in a copy.
+
+| Change | Result | What happened? |
+| --- | ---: | --- |
+| Give `b` the same endpoints as `a` | 1 | The first comparison returned true. |
+| Set only `b.end` to 53 | 2 | The saved function compared 18 and 19. |
+| Change only the lexical bonus to 7 | 3 | The second score became 43. |
+| Make only `x` a `const` | 42 | One call to `score[Span]` remains in runtime IR. |
+| Make both `x` and `y` constants | 42 | Both calls remain in evaluation IR. The scoring body disappears from runtime IR. |

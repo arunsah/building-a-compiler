@@ -1,0 +1,6 @@
+// A private import keeps the template out of the generated interface.
+import "./helpers.ava" { identity }
+
+pub fn keep(value: i32) -> i32 {
+    identity(value)
+}

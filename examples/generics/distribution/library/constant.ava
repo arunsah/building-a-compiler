@@ -1,0 +1,7 @@
+import "./wrapper.ava" { keep }
+
+fn main() -> i32 {
+    // Evaluating keep now requires its body. Run this client beside the source.
+    const answer = keep(42)
+    answer
+}

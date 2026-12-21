@@ -1,0 +1,16 @@
+import "./ops/score.ava" { score }
+import "./api.ava" { Rated, points_for }
+
+struct Ticket { price: i32 }
+
+impl Rated for Ticket {
+    fn points(self) -> i32 { self.price }
+}
+
+fn adjust(n: i32) -> i32 { n + 100 }  // The generic body never calls this function.
+
+fn main() -> i32 {
+    let a = score(Ticket { price = 18 })
+    let b = points_for[Ticket](Ticket { price = 22 })
+    a + b
+}
