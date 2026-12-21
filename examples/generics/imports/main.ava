@@ -1,0 +1,9 @@
+import "./ops.ava" { choose, choose as pick }
+
+fn main() -> i32 {
+    // Both names refer to the same declaration. Only one choose[i32] is needed.
+    let f = pick[i32]
+    let a = f(false, 0, 40)
+    let b = choose[T = i32](true, 2, 0)
+    a + b
+}

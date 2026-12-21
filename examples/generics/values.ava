@@ -1,0 +1,13 @@
+fn choose[T](first: bool, a: T, b: T) -> T {
+    if first { a } else { b }
+}
+
+fn twice(x: i32) -> i32 { x * 2 }
+fn add_ten(x: i32) -> i32 { x + 10 }
+
+fn main() -> i32 {
+    let pair = choose[(i32, i32)](false, (1, 2), (16, 5))
+    let op = choose[fn(i32) -> i32](true, twice, add_ten)
+    // The chosen callback doubles the sum of the chosen pair.
+    op(pair.0 + pair.1)
+}

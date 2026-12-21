@@ -315,6 +315,8 @@ typedef enum {
     TOKEN_DOT,
     TOKEN_ELLIPSIS,
     TOKEN_RIGHT_PAREN,
+    TOKEN_LEFT_BRACKET,
+    TOKEN_RIGHT_BRACKET,
     TOKEN_LEFT_BRACE,
     TOKEN_RIGHT_BRACE,
     TOKEN_ARROW,
@@ -661,6 +663,7 @@ static bool skip_comment(Lexer *lexer) {
 
 static const FixedSpelling symbols[] = {
     {"(", TOKEN_LEFT_PAREN},   {")", TOKEN_RIGHT_PAREN},
+    {"[", TOKEN_LEFT_BRACKET}, {"]", TOKEN_RIGHT_BRACKET},
     {"{", TOKEN_LEFT_BRACE},   {"}", TOKEN_RIGHT_BRACE},
     {"-", TOKEN_MINUS},        {"->", TOKEN_ARROW},
     {"+", TOKEN_PLUS},         {"+=", TOKEN_PLUS_ASSIGN},
@@ -866,6 +869,17 @@ typedef struct {
     size_t capacity;
 } TypeNodes;
 
+// A declaration introduces names. Each use supplies written types in source order.
+typedef struct {
+    Token name;
+    TypeSyntaxIndex default_type; // NO_TYPE_SYNTAX when omitted.
+} TypeParameter;
+
+typedef struct {
+    Token label; // Empty for a positional type argument.
+    TypeSyntaxIndex type;
+} TypeArgument;
+
 // Borrow a node only while the array is stable. Keep indices across parsing.
 static const TypeSyntax *type_node(const TypeNodes *types, TypeSyntaxIndex index) {
     return &types->nodes[index];
@@ -938,6 +952,13 @@ typedef struct {
     size_t binding_index;   // Source in the caller.
 } ForwardedArgument;
 
+// An abstract use can carry a caller's type parameter into a callee slot.
+// Zero means no dependency was recorded. Otherwise use a one-based slot.
+typedef struct {
+    size_t slot;
+    bool wrapped;
+} TypeDependency;
+
 typedef struct {
     ExpressionKind kind;
     TypeId type;
@@ -959,6 +980,9 @@ typedef struct {
     TupleSyntax tuple;
     size_t position;       // Tuple position or checked structure field index.
     size_t base_index;     // Left of a dot or the path introducing a literal.
+    TypeArgument *type_arguments; // On a name or member, even without a call.
+    TypeDependency *dependencies; // Owned by the abstract check, in declaration order.
+    size_t type_argument_count;
     size_t callee_index;   // Expression to the left of the argument list.
     bool is_function_ref;  // A name that resolves to a function declaration.
     bool is_indirect;      // A call through a value in callee_index.
@@ -1048,6 +1072,15 @@ enum {
 };
 
 typedef struct {
+    TypeId first; // Consecutive abstract IDs belonging to one declaration.
+    size_t count;
+    TypeId *arguments; // Substitutions in declaration order. May still mention an outer type.
+} TypeScope;
+
+typedef struct Function {
+    struct Function *syntax; // Owned by the abstract check, borrowed by its instances.
+    size_t template_index; // Source declaration of a concrete instance.
+    TypeScope type_scope; // Also visible to nested anonymous functions.
     Token name; // The fn token for an anonymous function.
     size_t impl_id; // Lexical owner, inherited by anonymous functions.
     size_t module_id;
@@ -1067,6 +1100,8 @@ typedef struct {
     char *member_symbol; // Owned export of a source implementation member.
     IntrinsicKind intrinsic_kind;
     Token intrinsic_name;
+    TypeParameter *type_parameters;
+    size_t type_parameter_count;
     Token ellipsis;
     Parameter *parameters;
     size_t parameter_count;
@@ -1079,6 +1114,19 @@ typedef struct {
     Expressions expressions;
     Bindings bindings;
 } Function;
+
+static bool is_template(const Function *fn) {
+    return fn->type_scope.count && !fn->type_scope.arguments;
+}
+
+// Keep the body at a stable address while the list of requests grows.
+typedef struct {
+    size_t declaration;
+    Token site;
+    size_t parent; // One-based queue index, zero for a root request.
+    const TypeDependency *dependencies; // Borrowed from the abstract call site.
+    Function *body;
+} Instance;
 
 typedef enum {
     INIT_UNCHECKED,
@@ -1148,6 +1196,10 @@ typedef struct {
     size_t capacity;
     size_t main_index;
 
+    Instance *instances;
+    size_t instance_count;
+    size_t checking_instance; // One-based queue cursor, zero outside the work list.
+    size_t instance_capacity;
     TypeNodes types;
     ModuleConstant *constants;
     size_t constant_count;
@@ -1452,7 +1504,8 @@ typedef struct {
 typedef enum {
     KIND_FUNCTION,
     KIND_TUPLE,
-    KIND_STRUCTURE
+    KIND_STRUCTURE,
+    KIND_PARAMETER
 } TypeKind;
 
 typedef struct {
@@ -1464,6 +1517,7 @@ typedef struct {
 typedef struct {
     TypeKind kind;
     uint32_t index; // Position in the description array for this kind.
+    const TypeParameter *parameter; // Borrowed from the declaration for KIND_PARAMETER.
     ObjectLayout layout;
 } TypeEntry;
 
@@ -1649,10 +1703,12 @@ static Import *begin_import(Module *module) {
 static void free_function(Function *function) {
     for (size_t i = 0; i < function->expressions.count; i++) {
         Expression *node = &function->expressions.nodes[i];
+        free(node->dependencies);
+        if (!function->syntax) free(node->type_arguments);
         if (node->kind == EXPR_BLOCK) {
             free(node->block.statements);
         } else if (node->kind == EXPR_TUPLE) {
-            free(node->tuple.elements);
+            if (!function->syntax) free(node->tuple.elements);
         } else if (node->kind == EXPR_CALL || node->kind == EXPR_STRUCT) {
             free(node->arguments);
             free(node->forwarded);
@@ -1661,6 +1717,15 @@ static void free_function(Function *function) {
 
     free(function->external_symbol);
     free(function->member_symbol);
+    if (function->type_scope.arguments) {
+        // Only the enclosing concrete function owns the argument array.
+        if (!function->is_anonymous) free(function->type_scope.arguments);
+    } else if (function->syntax) {
+        free_function(function->syntax);
+        free(function->syntax);
+    } else {
+        free(function->type_parameters);
+    }
     free(function->parameters);
     free(function->bindings.items);
     free(function->bindings.initialisers);
@@ -1668,9 +1733,92 @@ static void free_function(Function *function) {
     free(function->expressions.nodes);
 }
 
+// Input arrays already exist at this size. Keep each original index in
+// the checked view, including indices in a block and in a call's arguments.
+static void *checked_records(const void *items, size_t count, size_t size) {
+    if (!count) return NULL;
+    void *copy = calloc(count, size);
+    if (!copy) {
+        perror("calloc");
+        return NULL;
+    }
+    return memcpy(copy, items, count * size);
+}
+
+static bool checked_block(Block *block, const Block *syntax) {
+    block->capacity = syntax->count;
+    block->statements = checked_records(syntax->statements, syntax->count, sizeof(Statement));
+    return !syntax->count || block->statements;
+}
+
+// Each check starts from the original indices and owns its writable records.
+static bool make_checked_view(Function *fn, Function *syntax, TypeScope scope) {
+    *fn = *syntax;
+    fn->syntax = syntax;
+    fn->type_scope = scope;
+    fn->external_symbol = fn->member_symbol = NULL;
+    fn->bindings = (Bindings){0};
+    fn->expressions = (Expressions){0};
+    fn->body.statements = NULL;
+    fn->parameter_capacity = syntax->parameter_count;
+    fn->parameters = checked_records(syntax->parameters, syntax->parameter_count, sizeof(Parameter));
+    if (fn->parameter_count && !fn->parameters) return false;
+    if (!checked_block(&fn->body, &syntax->body)) return false;
+
+    size_t count = syntax->expressions.count;
+    if (!count) return true;
+    fn->expressions.nodes = calloc(count, sizeof(Expression));
+    if (!fn->expressions.nodes) {
+        perror("calloc");
+        return false;
+    }
+    fn->expressions.capacity = count;
+    for (size_t i = 0; i < count; i++) {
+        const Expression *src = &syntax->expressions.nodes[i];
+        Expression *dst = &fn->expressions.nodes[i];
+        *dst = *src;
+        fn->expressions.count++; // Cleanup includes this record if allocation fails.
+        if (src->kind == EXPR_BLOCK) {
+            if (!checked_block(&dst->block, &src->block)) return false;
+        } else if (src->kind == EXPR_CALL || src->kind == EXPR_STRUCT) {
+            dst->forwarded = NULL;
+            dst->forwarded_count = 0;
+            dst->arguments = checked_records(src->arguments, src->argument_count, sizeof(Argument));
+            if (src->argument_count && !dst->arguments) return false;
+        }
+    }
+    return true;
+}
+
+static bool begin_abstract_check(Function *fn, TypeScope scope) {
+    Function *syntax = malloc(sizeof *syntax);
+    if (!syntax) {
+        perror("malloc");
+        return false;
+    }
+    *syntax = *fn;
+    return make_checked_view(fn, syntax, scope);
+}
+
+// A successful move into Program.functions zeroes its source. The same
+// cleanup therefore handles failure before, during or after the moves.
+static void free_instances(Program *p) {
+    // Release a nested lambda before the function lending its type arguments.
+    for (size_t i = p->instance_count; i > 0; i--) {
+        Function *body = p->instances[i - 1].body;
+        free_function(body);
+        free(body);
+    }
+    free(p->instances);
+    p->instances = NULL;
+    p->instance_count = p->instance_capacity = 0;
+}
+
 static void free_program(Program *program) {
-    for (size_t i = 0; i < program->count; i++) {
-        free_function(&program->functions[i]);
+    free_instances(program);
+    // The appended instances borrow syntax from earlier declarations.
+    for (size_t i = program->count; i > 0; i--) {
+        free_function(&program->functions[i - 1]);
     }
     for (size_t i = 0; i < program->constant_count; i++) {
         free_function(&program->constants[i].scope);
@@ -2183,28 +2331,27 @@ static bool parse_if(Parser *parser, size_t *index) {
     return append_expression(parser->expressions, node, index);
 }
 
-static bool parse_argument(Parser *parser, Argument *argument) {
-    if (parser->current.kind == TOKEN_IDENTIFIER) {
-        // The lexer is already positioned just after the current name.
-        Lexer lookahead = parser->lexer;
-        Token next;
-        if (!next_token(&lookahead, &next)) return false;
-
-        if (next.kind == TOKEN_COLON) {
-            fprintf(stderr, "%s:%zu:%zu: use '=' instead of ':' after an argument name\n",
-                    parser->lexer.source->path, next.line, next.column);
-            return false;
-        }
-        if (next.kind == TOKEN_ASSIGN) {
-            argument->named = true;
-            argument->label = parser->current;
-            if (!advance_token(parser) ||
-                !expect_token(parser, TOKEN_ASSIGN, "expected '=' after argument name")) {
-                return false;
-            }
-        }
+// A name followed by '=' labels either kind of argument. Look ahead on
+// a copy so that an unlabelled name still begins the type or expression.
+static bool parse_argument_label(Parser *parser, Token *label) {
+    if (parser->current.kind != TOKEN_IDENTIFIER) return true;
+    Lexer lookahead = parser->lexer;
+    Token next;
+    if (!next_token(&lookahead, &next)) return false;
+    if (next.kind == TOKEN_COLON) {
+        fprintf(stderr, "%s:%zu:%zu: use '=' instead of ':' after an argument name\n",
+                parser->lexer.source->path, next.line, next.column);
+        return false;
     }
+    if (next.kind != TOKEN_ASSIGN) return true;
+    *label = parser->current;
+    return advance_token(parser) &&
+           expect_token(parser, TOKEN_ASSIGN, "expected '=' after argument name");
+}
 
+static bool parse_argument(Parser *parser, Argument *argument) {
+    if (!parse_argument_label(parser, &argument->label)) return false;
+    argument->named = argument->label.length != 0;
     return parse_expression(parser, PREC_LOWEST, &argument->value_index,
                             "expected an argument expression");
 }
@@ -2249,6 +2396,65 @@ static bool parse_arguments(Parser *parser, Expression *call, size_t *capacity) 
 static bool is_name_expression(const Expression *node) {
     return node->kind == EXPR_MEMBER ||
            (node->kind == EXPR_LEAF && node->token.kind == TOKEN_IDENTIFIER);
+}
+
+// In choose[T] we declare T. In choose[i32] we supply a type for that slot.
+// The declaration and reference own their lists, including partially parsed
+// ones on failure. Only the type indices refer into the program's type nodes.
+static bool parse_type_parameters(Parser *parser, Function *function) {
+    if (function->is_anonymous)
+        return declaration_error(parser->lexer.source, parser->current,
+                                 "only named functions can declare type parameters");
+    if (!advance_token(parser)) return false;
+    size_t capacity = 0;
+    for (;;) {
+        TypeParameter parameter = {.default_type = NO_TYPE_SYNTAX};
+        if (!take_token(parser, TOKEN_IDENTIFIER, "expected a type parameter name",
+                        &parameter.name)) return false;
+        if (parser->current.kind == TOKEN_ASSIGN) {
+            if (!advance_token(parser) ||
+                !parse_type(parser, TYPE_INDEPENDENT, "expected a default type",
+                            &parameter.default_type)) return false;
+        }
+        if (function->type_parameter_count == capacity) {
+            TypeParameter *items = grow_type_array(function->type_parameters, &capacity,
+                                                   sizeof *items);
+            if (!items) return false;
+            function->type_parameters = items;
+        }
+        function->type_parameters[function->type_parameter_count++] = parameter;
+        if (parser->current.kind != TOKEN_COMMA) break;
+        if (!advance_token(parser)) return false;
+        if (parser->current.kind == TOKEN_RIGHT_BRACKET) break;
+    }
+    return expect_token(parser, TOKEN_RIGHT_BRACKET, "expected ',' or ']' after type parameter");
+}
+
+static bool parse_type_arguments(Parser *parser, Expression *name) {
+    if (parser->in_condition)
+        return declaration_error(parser->lexer.source, parser->current,
+                                 "type arguments are unavailable in import conditions");
+    if (!is_name_expression(name) || name->type_argument_count)
+        return declaration_error(parser->lexer.source, parser->current,
+                                 "expected a name without type arguments before '['");
+    if (!advance_token(parser)) return false;
+    size_t capacity = 0;
+    for (;;) {
+        TypeArgument argument = {0};
+        if (!parse_argument_label(parser, &argument.label) ||
+            !parse_type(parser, TYPE_INDEPENDENT, "expected a type argument",
+                        &argument.type)) return false;
+        if (name->type_argument_count == capacity) {
+            TypeArgument *items = grow_type_array(name->type_arguments, &capacity, sizeof *items);
+            if (!items) return false;
+            name->type_arguments = items;
+        }
+        name->type_arguments[name->type_argument_count++] = argument;
+        if (parser->current.kind != TOKEN_COMMA) break;
+        if (!advance_token(parser)) return false;
+        if (parser->current.kind == TOKEN_RIGHT_BRACKET) break;
+    }
+    return expect_token(parser, TOKEN_RIGHT_BRACKET, "expected ',' or ']' after type argument");
 }
 
 static bool parse_call(Parser *parser, size_t callee, size_t *index) {
@@ -2493,6 +2699,16 @@ static bool parse_postfix_chain(Parser *parser, size_t *index, const char *expec
             if (!parse_member(parser, left, index)) return false;
             if (parser->expressions->nodes[*index].kind != EXPR_MEMBER) path = false;
             break;
+        case TOKEN_LEFT_BRACKET: {
+            // Parsing types can grow TypeNodes but never the expression array.
+            bool saved = parser->ignore_line_breaks;
+            parser->ignore_line_breaks = true;
+            bool ok = parse_type_arguments(parser, &parser->expressions->nodes[left]);
+            parser->ignore_line_breaks = saved;
+            if (!ok) return false;
+            path = false;
+            break;
+        }
         case TOKEN_LEFT_PAREN:
             if (!parse_call(parser, left, index)) return false;
             path = false;
@@ -3268,6 +3484,13 @@ static bool parse_function(Parser *parser, Function *function) {
         }
     }
 
+    if (parser->current.kind == TOKEN_LEFT_BRACKET) {
+        bool saved = parser->ignore_line_breaks;
+        parser->ignore_line_breaks = true;
+        bool ok = parse_type_parameters(parser, function);
+        parser->ignore_line_breaks = saved;
+        if (!ok) return false;
+    }
     if (!parse_parameters(parser, function, true)) return false;
     if (function->is_anonymous && parser->current.kind != TOKEN_ARROW) {
         function->return_type = NO_TYPE_SYNTAX;
@@ -4306,12 +4529,27 @@ static bool resolve_module_name(const Function *scope, const ActiveBindings *act
                                 const Expression *node, NameUse use,
                                 const ModuleName **result);
 
+// Until checking finishes, the queue occupies the indices immediately
+// following the parsed functions. No checker holds a pointer across append.
+static const Function *checked_function(const Program *p, size_t index) {
+    if (index < p->count) return &p->functions[index];
+    return p->instances[index - p->count].body;
+}
+
+static bool request_instance(Compilation *c, const Function *caller,
+                             Expression *name, size_t declaration, size_t *index);
+
+static bool reject_type_arguments(const Source *source, const Expression *name) {
+    return declaration_error(source, name->token, "only generic functions take type arguments");
+}
+
 static bool resolve_name(const Source *source, Function *scope,
                          const ActiveBindings *active, Expression *node, NameUse use) {
     Token name = node->token;
     if (node->kind == EXPR_LEAF) {
         const Bindings *bindings = &scope->bindings;
         if (find_binding(source, bindings, active, name, &node->binding_index)) {
+            if (node->type_argument_count) return reject_type_arguments(source, node);
             node->type = bindings->items[node->binding_index].type;
             if (node->type != TYPE_UNKNOWN) return true;
 
@@ -4327,10 +4565,18 @@ static bool resolve_name(const Source *source, Function *scope,
     if (!resolve_module_name(scope, active, node, use, &entry)) return false;
     if (entry->kind == NAME_FUNCTION) {
         const Program *program = &active->compilation->program;
+        size_t index = entry->target;
+        if (program->functions[index].type_parameter_count) {
+            if (!request_instance(active->compilation, scope, node, entry->target, &index))
+                return false;
+        } else {
+            if (node->type_argument_count) return reject_type_arguments(source, node);
+            node->type = program->functions[index].signature_id;
+        }
         node->is_function_ref = true;
-        node->function_index = entry->target;
-        node->type = program->functions[entry->target].signature_id;
+        node->function_index = index;
     } else {
+        if (node->type_argument_count) return reject_type_arguments(source, node);
         node->is_module_constant = true;
         node->constant_index = entry->target;
     }
@@ -4897,6 +5143,7 @@ static bool plan_components(TypeTable *table, AggregateType *shape) {
     for (size_t i = 0; i < shape->count; i++) {
         const TypeEntry *entry = type_entry(table, shape->elements[i]);
         if (!entry || entry->kind == KIND_FUNCTION) continue;
+        if (entry->kind == KIND_PARAMETER) return true; // Shape awaits substitution.
         if (entry->kind == KIND_STRUCTURE && !table->structure_shapes) return true;
         AggregateType *child = entry->kind == KIND_STRUCTURE
             ? &table->structure_shapes[entry->index] : &table->tuples[entry->index];
@@ -4945,7 +5192,8 @@ static bool intern_tuple(TypeTable *table, AggregateType candidate, TypeId *id) 
         const AggregateType *nested = tuple_for(table, child);
         const TypeEntry *entry = type_entry(table, child);
         if (candidate.first_incomparable == candidate.count &&
-            ((entry && entry->kind == KIND_STRUCTURE) || signature_for(table, child) ||
+            ((entry && (entry->kind == KIND_STRUCTURE || entry->kind == KIND_PARAMETER)) ||
+             signature_for(table, child) ||
              (nested && nested->first_incomparable < nested->count)))
             candidate.first_incomparable = i;
     }
@@ -4989,6 +5237,12 @@ static void write_result_type(FILE *out, const Compilation *c, TypeId id,
 static void write_checked_type(FILE *out, const Compilation *c, TypeId id) {
     if (id > TYPE_UNKNOWN && id < FIRST_DYNAMIC) {
         fputs(type_names[id], out);
+        return;
+    }
+    const TypeEntry *entry = type_entry(&c->types, id);
+    if (entry && entry->kind == KIND_PARAMETER) {
+        Token name = entry->parameter->name;
+        fwrite(c->sources.items[name.source_id].bytes + name.start, 1, name.length, out);
         return;
     }
     const Structure *decl = structure_for(c, id);
@@ -5264,6 +5518,8 @@ static bool resolve_module_name(const Function *scope, const ActiveBindings *act
         return call_error(sources, name, "expected a function or namespace name, found", name);
     }
 
+    if (use == USE_PREFIX && node->type_argument_count)
+        return reject_type_arguments(&sources->items[name.source_id], node);
     if (is_type_name(entry) && use == USE_PREFIX) {
         *result = entry;
         return true;
@@ -5354,15 +5610,17 @@ static bool check_syscall_word(const Source *source, Function *caller,
 // The role tokens in a shared signature can come from another file.
 // Only a direct call has a particular declaration to point to.
 static void note_context_requirement(const Compilation *c, const Function *caller,
-                                     const Expression *call, size_t slot) {
+                                     const Expression *call, size_t slot, TypeId required) {
     if (call->is_indirect) {
         TypeId type = caller->expressions.nodes[call->callee_index].type;
         name_location(&c->sources, call->token, "note: function value has type '");
         write_checked_type(stderr, c, type);
         fputs("'\n", stderr);
     } else {
-        const Function *fn = &c->program.functions[call->function_index];
-        note_context_parameter(c, &fn->parameters[slot]);
+        const Function *fn = checked_function(&c->program, call->function_index);
+        Parameter parameter = fn->parameters[slot];
+        parameter.type_kind = required; // The caller may have substituted another type.
+        note_context_parameter(c, &parameter);
     }
 }
 
@@ -5418,11 +5676,11 @@ static bool check_context_arguments(const Source *source, Function *caller,
         size_t index;
         if (!find_provider(caller, active, role, &index)) {
             if (!call->is_indirect) {
-                const Function *fn = &c->program.functions[call->function_index];
+                const Function *fn = checked_function(&c->program, call->function_index);
                 if (fn->parameters[slot].has_default) continue;
             }
             call_error(sources, call->token, "missing contextual argument for", role);
-            note_context_requirement(c, caller, call, slot);
+            note_context_requirement(c, caller, call, slot, sig.parameters[slot]);
             return false;
         }
 
@@ -5433,7 +5691,7 @@ static bool check_context_arguments(const Source *source, Function *caller,
                     source->path, binding->name.line, binding->name.column);
             write_checked_type(stderr, c, binding->type);
             fputs("'\n", stderr);
-            note_context_requirement(c, caller, call, slot);
+            note_context_requirement(c, caller, call, slot, sig.parameters[slot]);
             return false;
         }
         if (!call->forwarded) {
@@ -5453,9 +5711,18 @@ static bool check_context_arguments(const Source *source, Function *caller,
 static bool check_direct_call(const Source *source, Function *caller,
                               ActiveBindings *active, Expression *call) {
     const Sources *sources = &active->compilation->sources;
-    const Function *callee = &active->compilation->program.functions[call->function_index];
+    const Function *callee = checked_function(&active->compilation->program, call->function_index);
 
-    call->type = callee->result_kind;
+    // For an abstract call the declaration supplies labels and defaults,
+    // while the reference supplies the signature after substitution.
+    Signature applied = {0};
+    if (is_template(callee)) {
+        TypeId type = caller->expressions.nodes[call->callee_index].type;
+        const Signature *sig = signature_for(&active->compilation->types, type);
+        if (!sig) return declaration_error(source, call->token, "missing generic signature");
+        applied = *sig; // A nested argument can grow the signature table.
+    }
+    call->type = is_template(callee) ? applied.result : callee->result_kind;
     if (callee->is_unsafe && !active->allow_unsafe) {
         call_error(sources, call->token, "call to unsafe function", call->token);
         Token name = callee->name;
@@ -5504,8 +5771,9 @@ static bool check_direct_call(const Source *source, Function *caller,
             return call_error(sources, at, "duplicate argument for", parameter->name);
         }
         argument->parameter_index = slot;
+        TypeId expected = is_template(callee) ? applied.parameters[slot] : parameter->type_kind;
         if (!visit_expected_expression(source, caller, active, argument->value_index,
-                                       parameter->type_kind, "the argument")) {
+                                       expected, "the argument")) {
             return false;
         }
     }
@@ -5525,6 +5793,8 @@ static bool check_direct_call(const Source *source, Function *caller,
         Token at = caller->expressions.nodes[arg->value_index].token;
         return call_error(sources, at, "too many contextual arguments for", call->token);
     }
+    if (is_template(callee))
+        return check_context_arguments(source, caller, active, call, applied);
     const Signature *sig = signature_for(&active->compilation->types, callee->signature_id);
     if (!sig) return declaration_error(source, call->token, "missing function signature");
     return check_context_arguments(source, caller, active, call, *sig);
@@ -5546,7 +5816,7 @@ static bool check_named_expression(const Source *source, Function *scope,
             fputs("help: wrap the operation in a function with a fixed signature\n", stderr);
             return false;
         }
-        const Function *fn = &c->program.functions[node->function_index];
+        const Function *fn = checked_function(&c->program, node->function_index);
         BodyPlan plan = implementation_plan(fn->implementation, fn->intrinsic_kind);
         if (plan != BODY_LOCAL && plan != BODY_EXTERNAL)
             return call_error(&c->sources, node->token,
@@ -5825,6 +6095,7 @@ static bool set_projection_type(const Source *source, const Compilation *c,
 // a noncallable field or a method of the same name is selected.
 static bool check_projection(const Source *source, Function *function,
                              ActiveBindings *active, Expression *node, Expression *call) {
+    if (node->type_argument_count) return reject_type_arguments(source, node);
     size_t base = node->base_index;
     if (!visit_expected_expression(source, function, active, base, TYPE_UNKNOWN,
                                    "the base of a field selection")) return false;
@@ -5867,6 +6138,7 @@ static bool check_projection(const Source *source, Function *function,
 static bool check_assignment_target(const Source *source, Function *function,
                                     const ActiveBindings *active, size_t target_index) {
     Expression *target = &function->expressions.nodes[target_index];
+    if (target->type_argument_count) return reject_type_arguments(source, target);
     if (target->kind != EXPR_PROJECT && !selects_from_value(function, active, target))
         return check_assignment_name(source, function, active, target);
 
@@ -5911,6 +6183,18 @@ static bool check_comparison(const Source *source, Function *function,
         type = left != TYPE_UNKNOWN ? left : right;
     }
 
+    const TypeEntry *entry = type_entry(types, type);
+    if (entry && entry->kind == KIND_PARAMETER) {
+        const Sources *sources = &active->compilation->sources;
+        Token parameter = entry->parameter->name;
+        name_location(sources, op, "error: operator '");
+        fwrite(source->bytes + op.start, 1, op.length, stderr);
+        fputs("' is unavailable for unconstrained type '", stderr);
+        write_checked_type(stderr, active->compilation, type);
+        fputs("'\n", stderr);
+        name_location(sources, parameter, "note: type parameter declared here\n");
+        return false;
+    }
     if (structure_for(active->compilation, type))
         return declaration_error(source, op, "structure values cannot be compared");
     if (signature_for(types, type))
@@ -5926,7 +6210,8 @@ static bool check_comparison(const Source *source, Function *function,
             leaf = nested->elements[nested->first_incomparable];
             nested = tuple_for(types, leaf);
         } while (nested);
-        const char *kind = structure_for(active->compilation, leaf) ? "structure" : "function";
+        const char *kind = structure_for(active->compilation, leaf) ? "structure"
+                         : signature_for(types, leaf) ? "function" : "unconstrained type";
         fprintf(stderr, "%s:%zu:%zu: error: cannot compare %s at tuple position ",
                 source->path, op.line, op.column, kind);
         while (tuple) {
@@ -6214,7 +6499,8 @@ static void note_constant(const Source *source, Token name) {
     fputs("'\n", stderr);
 }
 
-static bool resolve_type(Compilation *c, size_t module_id, TypeSyntaxIndex index, TypeId *id);
+static bool resolve_type(Compilation *c, size_t module_id, TypeScope scope,
+                         TypeSyntaxIndex index, TypeId *id);
 
 // On entry, type holds the annotation or TYPE_UNKNOWN. On success it
 // holds the declaration's type, inferred from the initialiser if necessary.
@@ -6289,7 +6575,8 @@ static bool check_declaration(const Source *source, Function *function, ActiveBi
 
     TypeId type = TYPE_UNKNOWN;
     if (statement->has_type &&
-        !resolve_type(active->compilation, function->module_id, statement->type, &type))
+        !resolve_type(active->compilation, function->module_id, function->type_scope,
+                      statement->type, &type))
         return false;
     if (!check_initialiser(source, function, active, statement, &type)) return false;
     statement->declared_type = type;
@@ -6868,10 +7155,21 @@ static bool is_c_result(const Compilation *c, TypeId type) {
 
 // Resolve the children first. A syntax node belongs to the program and stays
 // valid while interning grows the separate table of checked types.
-static bool resolve_type(Compilation *c, size_t module_id, TypeSyntaxIndex index, TypeId *id) {
+static bool resolve_type(Compilation *c, size_t module_id, TypeScope scope,
+                         TypeSyntaxIndex index, TypeId *id) {
     const TypeNodes *types = &c->program.types;
     const TypeSyntax *node = ungroup_type(types, index);
     const Source *source = &c->sources.items[node->first.source_id];
+    if (node->kind == TYPE_SYNTAX_NAME) {
+        for (size_t i = 0; i < scope.count; i++) {
+            TypeId candidate = scope.first + (TypeId)i;
+            const TypeEntry *entry = type_entry(&c->types, candidate);
+            if (same_spelling(&c->sources, node->first, entry->parameter->name)) {
+                *id = scope.arguments ? scope.arguments[i] : candidate;
+                return true;
+            }
+        }
+    }
     if (node->kind == TYPE_SYNTAX_TUPLE) {
         AggregateType tuple = {.count = node->tuple.count};
         tuple.elements = calloc(tuple.count, sizeof *tuple.elements);
@@ -6880,7 +7178,7 @@ static bool resolve_type(Compilation *c, size_t module_id, TypeSyntaxIndex index
             return false;
         }
         for (size_t i = 0; i < tuple.count; i++) {
-            if (!resolve_type(c, module_id, node->tuple.elements[i], &tuple.elements[i])) {
+            if (!resolve_type(c, module_id, scope, node->tuple.elements[i], &tuple.elements[i])) {
                 free(tuple.elements);
                 return false;
             }
@@ -6919,7 +7217,7 @@ static bool resolve_type(Compilation *c, size_t module_id, TypeSyntaxIndex index
             }
             s.roles[role] = input.role;
         }
-        if (!resolve_type(c, module_id, input.type, &s.parameters[i])) {
+        if (!resolve_type(c, module_id, scope, input.type, &s.parameters[i])) {
             free_signature(&s);
             return false;
         }
@@ -6929,7 +7227,7 @@ static bool resolve_type(Compilation *c, size_t module_id, TypeSyntaxIndex index
                                      "unsupported C parameter type");
         }
     }
-    if (!resolve_type(c, module_id, node->child, &s.result)) {
+    if (!resolve_type(c, module_id, scope, node->child, &s.result)) {
         free_signature(&s);
         return false;
     }
@@ -7064,7 +7362,8 @@ static bool resolve_structures(Compilation *c) {
                 if (same_name(source, field->name, previous))
                     return duplicate_name(source, "field", field->name, previous);
             }
-            if (!resolve_type(c, decl->module_id, field->type, &field->type_kind)) return false;
+            if (!resolve_type(c, decl->module_id, (TypeScope){0},
+                              field->type, &field->type_kind)) return false;
             if (field->is_public && !public_value_type(c, field->type_kind, field->name,
                                                        "public field exposes private type"))
                 return false;
@@ -7187,9 +7486,16 @@ static bool layout_of(Compilation *c, TypeId id, ObjectLayout *out) {
     return true;
 }
 
+static bool needs_layout(const TypeTable *types, const TypeEntry *entry) {
+    if (entry->kind == KIND_STRUCTURE) return true;
+    if (entry->kind != KIND_TUPLE) return false;
+    const AggregateType *tuple = &types->tuples[entry->index];
+    return !tuple->count || tuple->ranges;
+}
+
 static bool plan_layouts(Compilation *c) {
     for (size_t i = 0; i < c->types.count; i++) {
-        if (c->types.entries[i].kind == KIND_FUNCTION) continue;
+        if (!needs_layout(&c->types, &c->types.entries[i])) continue;
         ObjectLayout layout;
         if (!layout_of(c, FIRST_DYNAMIC + (TypeId)i, &layout)) return false;
     }
@@ -7264,7 +7570,8 @@ static bool check_signature(Compilation *c, Function *function, TypeId expected)
             }
             parameter->type_kind = inputs[i];
         } else {
-            if (!resolve_type(c, function->module_id, parameter->type, &parameter->type_kind))
+            if (!resolve_type(c, function->module_id, function->type_scope,
+                              parameter->type, &parameter->type_kind))
                 return false;
             Token at = type_node(&c->program.types, parameter->type)->first;
             if (inputs && !check_expected_type(c, at, inputs[i], parameter->type_kind,
@@ -7287,7 +7594,8 @@ static bool check_signature(Compilation *c, Function *function, TypeId expected)
         return true;
     }
 
-    if (!resolve_type(c, function->module_id, function->return_type, &function->result_kind))
+    if (!resolve_type(c, function->module_id, function->type_scope,
+                      function->return_type, &function->result_kind))
         return false;
     Token at = type_node(&c->program.types, function->return_type)->first;
     return check_expected_type(c, at, result, function->result_kind, "the result type");
@@ -7358,6 +7666,272 @@ static bool check_method(const Compilation *c, const Function *function) {
     return false;
 }
 
+// Allocate the whole list before interning a tuple or function containing T.
+// A fresh slot makes the type rigid even if another declaration also says T.
+static bool declare_type_parameters(Compilation *c, Function *fn) {
+    const Source *source = &c->sources.items[fn->name.source_id];
+    if (fn->implementation != IMPL_SOURCE || fn->abi != ABI_AVA || fn->impl_id ||
+        fn->requests_c_export)
+        return declaration_error(source, fn->name, "expected an ordinary generic Ava function");
+    if (c->library_module && fn->is_public)
+        return declaration_error(source, fn->name, "generic library exports are unavailable");
+    TypeTable *table = &c->types;
+    TypeScope scope = {.count = fn->type_parameter_count};
+    for (size_t i = 0; i < scope.count; i++) {
+        const TypeParameter *parameter = &fn->type_parameters[i];
+        Token name = parameter->name;
+        if (lookup_type(source, name) != TYPE_UNKNOWN)
+            return declaration_error(source, name, "a type parameter cannot name a primitive type");
+        for (size_t j = 0; j < i; j++) {
+            Token previous = fn->type_parameters[j].name;
+            if (same_name(source, name, previous))
+                return duplicate_name(source, "type parameter", name, previous);
+        }
+        if (parameter->default_type != NO_TYPE_SYNTAX)
+            return declaration_error(source, name, "type parameter defaults are not checked yet");
+        if (!reserve_type(table, KIND_PARAMETER)) return false;
+        if (i == 0) scope.first = FIRST_DYNAMIC + (TypeId)table->count;
+        table->entries[table->count++] = (TypeEntry){.kind = KIND_PARAMETER, .parameter = parameter};
+    }
+    return begin_abstract_check(fn, scope);
+}
+
+// These are budgets for this compiler, independent of interpreter execution.
+enum {
+    MAX_INSTANCES = 4096,
+    MAX_INSTANCE_DEPTH = 128,
+    MAX_ARGUMENT_NODES = 4096,
+    MAX_ARGUMENT_DEPTH = 128
+};
+
+// Count the expanded type, even when siblings share an interned type ID.
+// Record one definite path to a parameter. A missing path proves nothing.
+static bool inspect_argument(const TypeTable *types, TypeId id, TypeScope caller,
+                             size_t depth, size_t *remaining, TypeDependency *dependency) {
+    if (depth > MAX_ARGUMENT_DEPTH || !*remaining) return false;
+    (*remaining)--;
+    const TypeEntry *entry = type_entry(types, id);
+    if (!entry || entry->kind == KIND_STRUCTURE) return true;
+    if (entry->kind == KIND_PARAMETER) {
+        if (dependency && !dependency->slot && id >= caller.first &&
+            id - caller.first < caller.count) {
+            dependency->slot = id - caller.first + 1;
+            dependency->wrapped = depth != 0;
+        }
+        return true;
+    }
+    const Signature *sig = signature_for(types, id);
+    const AggregateType *tuple = tuple_for(types, id);
+    size_t count = sig ? sig->count : tuple->count;
+    const TypeId *inputs = sig ? sig->parameters : tuple->elements;
+    for (size_t i = 0; i < count; i++) {
+        if (!inspect_argument(types, inputs[i], caller, depth + 1, remaining, dependency))
+            return false;
+    }
+    return !sig || inspect_argument(types, sig->result, caller, depth + 1, remaining, dependency);
+}
+
+// Follow an argument back through the requests that created the current
+// body. A return to the same declaration and slot under a constructor
+// establishes growth. Merely permuting slots or supplying a fixed type does not.
+static bool expanding_request(const Program *p, size_t declaration,
+                              const TypeDependency *edge, size_t count) {
+    for (size_t start = 1; start <= count; start++) {
+        size_t slot = start;
+        bool wrapped = false;
+        const TypeDependency *path = edge;
+        for (size_t id = p->checking_instance; id && path; ) {
+            TypeDependency step = path[slot - 1];
+            if (!step.slot) break;
+            wrapped |= step.wrapped;
+            slot = step.slot;
+            const Instance *parent = &p->instances[id - 1];
+            if (parent->declaration == declaration && slot == start && wrapped) return true;
+            path = parent->dependencies;
+            id = parent->parent;
+        }
+    }
+    return false;
+}
+
+static void trace_requests(const Compilation *c) {
+    const Program *p = &c->program;
+    for (size_t id = p->checking_instance; id; ) {
+        const Instance *item = &p->instances[id - 1];
+        name_location(&c->sources, item->site, "note: specialisation requested here\n");
+        id = item->parent;
+    }
+}
+
+// Resolve just a signature in the caller's type vocabulary. Nothing in
+// this path can enqueue a function or begin checking another body.
+static bool abstract_signature(Compilation *c, const Function *fn, TypeId *arguments,
+                               TypeId *result) {
+    Function view = *fn;
+    view.type_scope.arguments = arguments;
+    view.parameters = checked_records(fn->parameters, fn->parameter_count, sizeof(Parameter));
+    if (fn->parameter_count && !view.parameters) return false;
+    bool ok = check_signature(c, &view, TYPE_UNKNOWN) && record_signature(c, &view);
+    if (ok) *result = view.signature_id;
+    free(view.parameters);
+    return ok;
+}
+
+// Reserve an index and give the queue ownership of the new checked view.
+// Nested lambdas borrow their enclosing substitution and have their own index.
+static Function *queue_instance(Compilation *c, size_t declaration, Token site,
+                                TypeScope scope, size_t *index) {
+    Program *p = &c->program;
+    Function *syntax = p->functions[declaration].syntax;
+    if (p->instance_count >= MAX_INSTANCES) {
+        declaration_error(&c->sources.items[site.source_id], site,
+                          "compiler specialisation count limit reached");
+        goto failed;
+    }
+    if (p->instance_count == p->instance_capacity) {
+        Instance *items = grow_type_array(p->instances, &p->instance_capacity, sizeof *items);
+        if (!items) goto failed;
+        p->instances = items;
+    }
+    Function *body = malloc(sizeof *body);
+    if (!body) {
+        perror("malloc");
+        goto failed;
+    }
+    *index = p->count + p->instance_count;
+    p->instances[p->instance_count++] = (Instance){
+        .declaration = declaration, .site = site, .body = body, .parent = p->checking_instance
+    };
+    if (!make_checked_view(body, syntax, scope)) return NULL;
+    body->template_index = declaration;
+    body->is_public = false;
+    body->type_parameter_count = 0;
+    return body;
+
+failed:
+    if (!syntax->is_anonymous) free(scope.arguments);
+    return NULL;
+}
+
+// Resolve the written types in the caller's module. Only their positions in
+// the declaration determine the key, even if the caller wrote named types.
+static bool explicit_types(Compilation *c, const Function *caller, const Expression *name,
+                           const Function *fn, TypeId *arguments) {
+    const Sources *sources = &c->sources;
+    const Source *source = &sources->items[name->token.source_id];
+    bool named = false;
+    for (size_t i = 0; i < name->type_argument_count; i++) {
+        TypeArgument arg = name->type_arguments[i];
+        size_t slot = i;
+        if (arg.label.length) {
+            named = true;
+            slot = 0;
+            while (slot < fn->type_parameter_count &&
+                   !same_spelling(sources, fn->type_parameters[slot].name, arg.label)) slot++;
+            if (slot == fn->type_parameter_count)
+                return call_error(sources, arg.label, "unknown type parameter", arg.label);
+            if (arguments[slot])
+                return call_error(sources, arg.label, "duplicate type argument for", arg.label);
+        } else if (named) {
+            Token at = type_node(&c->program.types, arg.type)->first;
+            return declaration_error(source, at, "positional type argument after named argument");
+        }
+        if (!resolve_type(c, caller->module_id, caller->type_scope, arg.type, &arguments[slot]))
+            return false;
+    }
+    return true;
+}
+
+static bool request_instance(Compilation *c, const Function *caller,
+                             Expression *name, size_t declaration, size_t *index) {
+    Program *p = &c->program;
+    const Function *fn = &p->functions[declaration];
+    size_t count = fn->type_parameter_count;
+    Token at = name->token;
+    const Source *source = &c->sources.items[at.source_id];
+    if (name->type_argument_count != count) {
+        fprintf(stderr, "%s:%zu:%zu: error: expected %zu type argument%s, found %zu\n",
+                source->path, at.line, at.column, count, count == 1 ? "" : "s",
+                name->type_argument_count);
+        name_location(&c->sources, fn->name, "note: generic function declared here\n");
+        return false;
+    }
+    TypeId *arguments = calloc(count, sizeof *arguments);
+    if (!arguments) {
+        perror("calloc");
+        return false;
+    }
+    if (!explicit_types(c, caller, name, fn, arguments)) {
+        free(arguments);
+        return false;
+    }
+    // An existing key always wins, even if its body is still being checked.
+    if (!is_template(caller)) {
+        for (size_t i = 0; i < p->instance_count; i++) {
+            const Instance *item = &p->instances[i];
+            if (item->declaration != declaration) continue;
+            TypeScope prior = item->body->type_scope;
+            if (prior.count == count &&
+                memcmp(prior.arguments, arguments, count * sizeof *arguments) == 0) {
+                free(arguments);
+                name->type = item->body->signature_id;
+                *index = p->count + i;
+                return true;
+            }
+        }
+    } else {
+        name->dependencies = calloc(count, sizeof *name->dependencies);
+        if (!name->dependencies) {
+            perror("calloc");
+            free(arguments);
+            return false;
+        }
+    }
+    size_t remaining = MAX_ARGUMENT_NODES;
+    for (size_t i = 0; i < count; i++) {
+        TypeDependency *dep = name->dependencies ? &name->dependencies[i] : NULL;
+        if (!inspect_argument(&c->types, arguments[i], caller->type_scope, 0, &remaining, dep)) {
+            free(arguments);
+            return declaration_error(source, at, "compiler type argument complexity limit reached");
+        }
+    }
+    if (is_template(caller)) {
+        bool ok = abstract_signature(c, fn, arguments, &name->type);
+        free(arguments);
+        return ok;
+    }
+
+    const TypeDependency *edge = NULL;
+    if (caller->type_scope.arguments) {
+        const Function *pattern = &p->functions[caller->template_index];
+        size_t position = (size_t)(name - caller->expressions.nodes);
+        edge = pattern->expressions.nodes[position].dependencies;
+    }
+    if (expanding_request(p, declaration, edge, count)) {
+        free(arguments);
+        return declaration_error(source, at, "recursive specialisation expands a type argument");
+    }
+    size_t depth = 1;
+    for (size_t id = p->checking_instance; id; id = p->instances[id - 1].parent) depth++;
+    if (depth > MAX_INSTANCE_DEPTH) {
+        free(arguments);
+        return declaration_error(source, at, "compiler specialisation depth limit reached");
+    }
+
+    // The caller needs the signature immediately. The body can wait.
+    TypeScope substitution = fn->type_scope;
+    substitution.arguments = arguments;
+    Function *body = queue_instance(c, declaration, at, substitution, index);
+    if (!body) return false;
+    p->instances[*index - p->count].dependencies = edge;
+    if (check_signature(c, body, TYPE_UNKNOWN) && record_signature(c, body)) {
+        name->type = body->signature_id;
+        return true;
+    }
+    name_location(&c->sources, at, "note: specialisation requested here\n");
+    return false;
+}
+
 static bool collect_signatures(Compilation *compilation) {
     const Sources *sources = &compilation->sources;
     Program *program = &compilation->program;
@@ -7367,6 +7941,8 @@ static bool collect_signatures(Compilation *compilation) {
         Token name = function->name;
         const Source *source = &sources->items[name.source_id];
 
+        if (function->type_parameter_count && !declare_type_parameters(compilation, function))
+            return false;
         if (!check_signature(compilation, function, TYPE_UNKNOWN)) return false;
         if (function->is_method && !check_method(compilation, function)) return false;
         if (function->abi == ABI_C &&
@@ -7450,6 +8026,8 @@ static bool select_entry(Compilation *compilation) {
     }
 
     const Function *entry = &program->functions[program->main_index];
+    if (entry->type_parameter_count)
+        return declaration_error(entry_source, entry->name, "main cannot be generic");
     if (is_external_ava(entry))
         return declaration_error(entry_source, entry->name, "main needs an Ava body");
     if (entry->is_unsafe) {
@@ -8125,7 +8703,7 @@ static bool check_module_constants(Compilation *compilation) {
         ModuleConstant *constant = &program->constants[i];
         const Statement *decl = &constant->declaration;
         if (!decl->has_type) continue;
-        if (!resolve_type(compilation, constant->scope.module_id, decl->type,
+        if (!resolve_type(compilation, constant->scope.module_id, (TypeScope){0}, decl->type,
                           &constant->scope.result_kind))
             return false;
     }
@@ -8274,6 +8852,13 @@ static bool check_anonymous_function(const Function *parent, const ActiveBinding
                                      Expression *node, TypeId expected) {
     Compilation *c = active->compilation;
     Function *child = &c->program.functions[node->function_index];
+    if (is_template(parent)) {
+        if (!begin_abstract_check(child, parent->type_scope)) return false;
+    } else if (parent->type_scope.arguments) {
+        child = queue_instance(c, node->function_index, node->token,
+                               parent->type_scope, &node->function_index);
+        if (!child) return false;
+    }
     if (!check_signature(c, child, expected)) return false;
 
     ScopeLink link = {
@@ -8287,6 +8872,28 @@ static bool check_anonymous_function(const Function *parent, const ActiveBinding
     if (!record_signature(c, child)) return false;
     if (!infer && !check_function(c, child, &link)) return false;
     node->type = child->signature_id;
+    return true;
+}
+
+// A request can append further requests. Keep the cursor and the stable
+// body pointer across a check, never a pointer into the growable queue.
+static bool complete_instances(Compilation *c) {
+    Program *p = &c->program;
+    for (size_t i = 0; i < p->instance_count; i++) {
+        Function *body = p->instances[i].body;
+        if (body->is_anonymous) continue; // Already checked in its enclosing scope.
+        p->checking_instance = i + 1;
+        bool ok = check_function(c, body, NULL);
+        if (!ok) trace_requests(c);
+        p->checking_instance = 0;
+        if (!ok) return false;
+    }
+    // No visitor is active. Append in reservation order so each provisional
+    // function index is exactly the index that lowering will see.
+    for (size_t i = 0; i < p->instance_count; i++) {
+        if (!append_function(p, p->instances[i].body)) return false;
+    }
+    free_instances(p);
     return true;
 }
 
@@ -8313,7 +8920,19 @@ static void print_external_ava(const Source *source, const Function *fn) {
     putchar(')');
 }
 
+static void print_type_arguments(const Compilation *c, const Function *fn) {
+    TypeScope scope = fn->type_scope;
+    if (!scope.arguments || fn->is_anonymous) return;
+    putchar('[');
+    for (size_t i = 0; i < scope.count; i++) {
+        if (i) fputs(", ", stdout);
+        write_checked_type(stdout, c, scope.arguments[i]);
+    }
+    putchar(']');
+}
+
 static void print_scope_calls(const Compilation *compilation, const Function *caller) {
+    if (is_template(caller)) return; // Only concrete calls have an executable target.
     const Expressions *expressions = &caller->expressions;
     for (size_t j = 0; j < expressions->count; j++) {
         const Expression *call = &expressions->nodes[j];
@@ -8332,6 +8951,11 @@ static void print_scope_calls(const Compilation *compilation, const Function *ca
         print_spelling(file, at);
         printf(" -> function %zu", call->function_index);
         const Function *callee = &compilation->program.functions[call->function_index];
+        if (callee->type_scope.arguments) {
+            putchar(' ');
+            print_spelling(&compilation->sources.items[callee->name.source_id], callee->name);
+            print_type_arguments(compilation, callee);
+        }
         if (is_external_c(callee)) {
             fputs(" (C symbol ", stdout);
             print_spelling(&compilation->sources.items[callee->name.source_id], callee->name);
@@ -8435,7 +9059,7 @@ static void print_layouts(const Compilation *c) {
     printf("target %s (bytes)\n", c->target->name);
     for (size_t i = 0; i < c->types.count; i++) {
         const TypeEntry *entry = &c->types.entries[i];
-        if (entry->kind == KIND_FUNCTION) continue;
+        if (!needs_layout(&c->types, entry)) continue;
         TypeId id = FIRST_DYNAMIC + (TypeId)i;
         const Structure *decl = structure_for(c, id);
         const AggregateType *shape = aggregate_for(&c->types, id);
@@ -8555,6 +9179,7 @@ static void print_ir_name(const Compilation *c, size_t index, Token name) {
     if (sources->count > 1) printf("f%zu.", index);
     print_owner(c, &c->program.functions[index]);
     print_spelling(&sources->items[name.source_id], name);
+    print_type_arguments(c, &c->program.functions[index]);
 }
 
 // A projected aggregate borrows the components of the whole saved value.
@@ -8717,6 +9342,18 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
         }
     }
     putchar('\n');
+
+    for (size_t i = 0; i < node->type_argument_count; i++) {
+        const TypeArgument *arg = &node->type_arguments[i];
+        print_indent(depth + 1);
+        fputs("type argument ", stdout);
+        if (arg->label.length) {
+            print_spelling(printer->source, arg->label);
+            fputs(" = ", stdout);
+        }
+        write_type(stdout, printer->source, &printer->program->types, arg->type);
+        putchar('\n');
+    }
 
     switch (node->kind) {
     case EXPR_TUPLE:
@@ -9114,10 +9751,28 @@ typedef struct IrCalculation {
 } IrCalculation;
 
 // Print a literal at its use, switching to its own expression and binding indices.
+// An instance keeps the declaration's tokens. Print the substituted
+// types beside its checked body so T is never mistaken for a local name.
+static void print_function_type(const TreePrinter *printer, int depth, const char *label,
+                                TypeSyntaxIndex syntax, TypeId checked) {
+    if (printer->function->type_scope.arguments) {
+        print_indent(depth);
+        printf("%s ", label);
+        write_checked_type(stdout, printer->checked, checked);
+        putchar('\n');
+    } else if (syntax != NO_TYPE_SYNTAX) {
+        print_named_type(printer->source, &printer->program->types, depth, label, syntax);
+    }
+}
+
 static void print_function(const TreePrinter *parent, size_t index, int depth) {
     TreePrinter printer = *parent;
     const Function *function = &printer.program->functions[index];
     printer.function = function;
+    if (is_template(function)) {
+        printer.runtime = printer.evaluation = NULL;
+        printer.constants = NULL;
+    }
     if (printer.runtime) printer.constants = printer.runtime->functions[index].constants;
     const Source *source = printer.source;
     const TypeNodes *types = &printer.program->types;
@@ -9137,8 +9792,22 @@ static void print_function(const TreePrinter *parent, size_t index, int depth) {
             const ImplBlock *block = &printer.program->impls[function->impl_id - 1];
             print_named_type(source, types, depth, "impl", block->target);
         }
-        print_named_token(source, depth, function->is_unsafe ? "unsafe function" : "function",
-                          function->name);
+        if (function->type_scope.arguments) {
+            print_indent(depth);
+            fputs(function->is_unsafe ? "unsafe function " : "function ", stdout);
+            print_spelling(source, function->name);
+            print_type_arguments(printer.checked, function);
+            putchar('\n');
+        } else {
+            print_named_token(source, depth, function->is_unsafe ? "unsafe function" : "function",
+                              function->name);
+        }
+    }
+    for (size_t i = 0; i < function->type_parameter_count; i++) {
+        const TypeParameter *parameter = &function->type_parameters[i];
+        print_named_token(source, depth + 1, "type parameter", parameter->name);
+        if (parameter->default_type != NO_TYPE_SYNTAX)
+            print_named_type(source, types, depth + 2, "default type", parameter->default_type);
     }
     for (size_t i = 0; i < function->parameter_count; i++) {
         const Parameter *parameter = &function->parameters[i];
@@ -9147,8 +9816,7 @@ static void print_function(const TreePrinter *parent, size_t index, int depth) {
             label = parameter->is_mutable ? "contextual var parameter" : "contextual parameter";
         }
         print_named_token(source, depth + 1, label, parameter->name);
-        if (parameter->type != NO_TYPE_SYNTAX)
-            print_named_type(source, types, depth + 2, "type", parameter->type);
+        print_function_type(&printer, depth + 2, "type", parameter->type, parameter->type_kind);
         if (parameter->has_default) {
             print_indent(depth + 2);
             if (printer.evaluation) {
@@ -9166,8 +9834,8 @@ static void print_function(const TreePrinter *parent, size_t index, int depth) {
     if (function->ellipsis.kind == TOKEN_ELLIPSIS) {
         print_named_token(source, depth + 1, "variadic tail", function->ellipsis);
     }
-    if (function->return_type != NO_TYPE_SYNTAX)
-        print_named_type(source, types, depth + 1, "return type", function->return_type);
+    print_function_type(&printer, depth + 1, "return type", function->return_type,
+                        function->result_kind);
     if (function->implementation == IMPL_EXTERNAL) {
         print_named_token(source, depth + 1, "extern", function->abi_name);
         if (is_external_ava(function)) {
@@ -18651,6 +19319,7 @@ static bool prepare_signatures(const Program *program, IrProgram *ir) {
         const Function *function = &program->functions[i];
         IrFunction *target = &ir->functions[i];
         target->owner = ir;
+        if (is_template(function)) continue; // Preserve the index, omit the template.
         target->signature_id = function->signature_id;
         target->name = function->name;
         target->associated_owner = owner_name(program, function);
@@ -18780,6 +19449,7 @@ static bool prepare_evaluation(const Sources *sources, const Program *program, I
     for (size_t i = 0; i < ir->function_count; i++) {
         IrFunction *body = &ir->functions[i];
         const Function *function = &program->functions[i];
+        if (is_template(function)) continue;
         const Source *source = &sources->items[function->name.source_id];
         if (body_plan(body) == BODY_LOCAL) {
             if (!lower_function(source, function, LOWER_EVALUATION, NULL, NULL, body) ||
@@ -19189,13 +19859,19 @@ static int process_program(Compilation *compilation, ParsedAction action,
         if (!check_module_constants(compilation)) return 1;
         if (!check_public_types(compilation)) return 1;
         if (!check_field_defaults(compilation)) return 1;
+        // Check the contract of every generic body, even an uncalled one.
+        for (size_t i = 0; i < program->count; i++) {
+            Function *fn = &program->functions[i];
+            if (fn->type_parameter_count && !check_function(compilation, fn, NULL)) return 1;
+        }
         for (size_t i = 0; i < program->count; i++) {
             Function *function = &program->functions[i];
-            if (function->is_anonymous) continue;
+            if (function->is_anonymous || function->type_parameter_count) continue;
             if (function->implementation != IMPL_SOURCE && !is_external_ava(function))
                 continue;
             if (!check_function(compilation, function, NULL)) return 1;
         }
+        if (!complete_instances(compilation)) return 1;
         if (!plan_layouts(compilation)) return 1;
         if (action == SHOW_LAYOUT) {
             print_layouts(compilation);

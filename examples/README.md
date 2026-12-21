@@ -849,3 +849,9 @@ Why can we count a [time interval](structures/meaning.ava) as 42 bytes? Give the
 [Chain methods](structures/methods/receiver/chain.ava), [save a receiver before an argument changes it](structures/methods/receiver/order.ava) and [call `max` on an integer variable](structures/methods/primitive/receivers.ava). [Compile a span library](structures/README.md#what-crosses-a-library-boundary) and [relink a client after changing field order or defaults](structures/README.md#which-changes-require-a-new-client).
 
 Why does [a client that uses only the defaults](structures/libraries/contracts/constant-only.ava) still work after the fields trade places? Then [compare two implementations of `prefix`](structures/README.md#which-30-bytes-did-we-keep). Both return 30 bytes. Only one keeps the first byte.
+
+## Generic functions · Lesson 28
+
+[Choose between two values](generics/choose.ava), [select a span and a predicate](generics/spans.ava) and [supply type arguments by name](generics/ordered.ava). The [walkthrough](generics/README.md) shows why three calls can share two implementations.
+
+[Swap two types on each recursive call](generics/phases.ava). One call in `main` becomes a constant. Why does the executable still need both specialisations?

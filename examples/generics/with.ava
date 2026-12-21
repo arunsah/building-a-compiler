@@ -1,0 +1,10 @@
+fn select[T](first: bool, a: T) -> T with (b: T) {
+    if first { a } else { b }
+}
+
+fn main() -> i32 {
+    let a = with (let b = 40) { select[i32](false, 0) }
+    // Supply the same contextual parameter explicitly this time.
+    let b = select[T = i32](false, 0) with (b = 2)
+    a + b
+}

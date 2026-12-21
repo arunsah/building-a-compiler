@@ -1,0 +1,22 @@
+import "../structures/libraries/ranges/ranges.ava" { Span }
+
+fn same_length(a: Span, b: Span) -> bool { a.len() == b.len() }
+
+fn same_span(a: Span, b: Span) -> bool {
+    a.begin() == b.begin() and a.len() == b.len()
+}
+
+fn choose[T](first: bool, a: T, b: T) -> T {
+    if first { a } else { b }
+}
+
+fn main() -> i32 {
+    let s = Span.between(10, 52)
+    let a = s.prefix(30).advanced(12)
+    let b = s.advanced(24)
+
+    // Both spans have length 18. Change the predicate to compare their endpoints.
+    let selected = choose[Span](true, a, b)
+    let test = choose[fn(Span, Span) -> bool](true, same_length, same_span)
+    choose[i32](test(selected, b), 42, 0)
+}

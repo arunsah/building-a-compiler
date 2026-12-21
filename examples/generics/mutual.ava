@@ -1,0 +1,12 @@
+fn even[T](x: T, n: i32) -> T {
+    if n == 0 { x } else { odd[T](x, n - 1) }
+}
+
+fn odd[T](x: T, n: i32) -> T {
+    if n == 0 { x } else { even[T](x, n - 1) }
+}
+
+fn main() -> i32 {
+    // When odd calls back into even, the compiler already knows even[i32].
+    even[i32](42, 3)
+}

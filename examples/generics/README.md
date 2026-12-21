@@ -1,0 +1,58 @@
+# Generic functions
+
+Run these commands from the repository root. Use `--no-prelude` to reproduce the function indices in the lesson.
+
+```sh
+./ava run examples/generics/choose.ava --no-prelude
+./ava show calls examples/generics/ordered.ava --no-prelude
+./ava show ir examples/generics/ordered.ava --no-prelude
+```
+
+[choose.ava](choose.ava) prints 42. It selects `false`, then 40 and 2. The two integer calls share a body even though their arguments differ.
+
+## What identifies a specialisation?
+
+In [ordered.ava](ordered.ava), read the type arguments in the order `[T, U]` from the declaration of `second`.
+
+| Call | T | U | Function index | Result |
+| --- | --- | --- | --- | --- |
+| `second[bool, i32](false, 19)` | `bool` | `i32` | 2 | 19 |
+| `second[U = i32, T = bool](true, 23)` | `bool` | `i32` | 2 | 23 |
+| `second[i32, bool](1, true)` | `i32` | `bool` | 3 | `true` |
+
+The first two rows refer to the same declaration with the same ordered types. Check the runtime IR for three calls and two definitions of `second`.
+
+[Import the same declaration under two names](imports/main.ava). Save `pick[i32]` in `f` and call `choose[T = i32]` directly. Look for one indirect call, one direct call and a single definition of `choose[i32]`.
+
+## What can take the place of T?
+
+- [spans.ava](spans.ava) chooses a `Span`, a predicate and an integer. The spans `[22, 40)` and `[34, 52)` have the same length. Change `true` to `false` in the choice between `same_length` and `same_span`. The result changes from 42 to 0.
+- [values.ava](values.ava) selects `(16, 5)` and `twice`. The callback receives 21.
+- [with.ava](with.ava) gets 40 from a lexical provider and 2 from an explicit contextual argument. Both calls use `select[i32]`.
+
+In [unused.ava](unused.ava), nobody calls `apply[T, U]`. Try replacing `op(x)` with `x`. The checker still has to justify the result for every allowed pair of types. It reports `expected 'U' as the function result, found 'T'`. Compare that with passing `false` in place of `1` to `choose[i32]` in [choose.ava](choose.ava). This time the mistake is in the caller.
+
+## How often does a recursive function run?
+
+```sh
+./ava run examples/generics/phases.ava --no-prelude
+./ava show eval-ir examples/generics/phases.ava --no-prelude
+./ava show ir examples/generics/phases.ava --no-prelude
+```
+
+[phases.ava](phases.ava) prints 5. Follow `n` down to zero, counting the last invocation too.
+
+| Binding | First call | Values of `n` | Result |
+| --- | --- | --- | --- |
+| `const a` | `rotate[i32, bool]` | 3, 2, 1, 0 | 3 |
+| `let b` | `rotate[bool, i32]` | 2, 1, 0 | 2 |
+
+Compare `main` in the two listings. The first call becomes `const.i32 3`. Why do both specialisations survive? The call for `b` swaps the type arguments on its first recursive step and needs `rotate[i32, bool]` again. Change `let b` to `const b` and check that both definitions disappear from runtime IR.
+
+Try the same experiment with `flag` in [repeat.ava](repeat.ava). Only `repeat[bool]` disappears. The two integer calls still need `repeat[i32]`.
+
+| Program | Follow the recursive calls | Result |
+| --- | --- | --- |
+| [rotate.ava](rotate.ava) | Swapping the types twice returns to the first specialisation. | 3 |
+| [mutual.ava](mutual.ava) | `even[i32]` and `odd[i32]` call each other. | 42 |
+| [fixed.ava](fixed.ava) | The type changes once from `i32` to `(i32,)` and stays there. | 0 |

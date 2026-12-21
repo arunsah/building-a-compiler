@@ -1,0 +1,11 @@
+fn choose[T](first: bool, a: T, b: T) -> T {
+    if first { a } else { b }
+}
+
+fn main() -> i32 {
+    let flag: bool = choose[bool](true, false, true)
+    // The next two calls share one implementation of choose[i32].
+    let a: i32 = choose[i32](flag, 1, 40)
+    let b: i32 = choose[i32](true, 2, 10)
+    a + b
+}

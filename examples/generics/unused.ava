@@ -1,0 +1,6 @@
+fn apply[T, U](op: fn(T) -> U, x: T) -> U {
+    // Try returning x here. Even with no callers, T cannot stand in for U.
+    op(x)
+}
+
+fn main() -> i32 { 42 }

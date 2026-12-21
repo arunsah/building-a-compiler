@@ -1,0 +1,10 @@
+fn rotate[A, B](x: A, y: B, n: i32) -> i32 {
+    if n == 0 { 0 } else { 1 + rotate[B, A](y, x, n - 1) }
+}
+
+fn main() -> i32 {
+    // Count the base case too. The two calls take four and three invocations.
+    const a = rotate[i32, bool](7, true, 3)
+    let b = rotate[bool, i32](false, 9, 2)
+    a + b
+}

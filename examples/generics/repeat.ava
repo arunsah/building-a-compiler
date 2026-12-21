@@ -1,0 +1,11 @@
+fn repeat[T](value: T, n: i32) -> T {
+    if n == 0 { value } else { repeat[T](value, n - 1) }
+}
+
+fn main() -> i32 {
+    let a: i32 = repeat[i32](19, 3)
+    let b: i32 = repeat[i32](23, 1)
+    // Change let to const and look for repeat[bool] in the runtime IR.
+    let flag: bool = repeat[bool](true, 2)
+    if flag { a + b } else { 0 }
+}

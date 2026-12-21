@@ -1,0 +1,8 @@
+fn fixed[T](x: T, n: i32) -> i32 {
+    if n == 0 { 0 } else { fixed[(i32,)]((7,), n - 1) }
+}
+
+fn main() -> i32 {
+    // The recursive call always requests (i32,), even when T is already (i32,).
+    fixed[i32](7, 3)
+}

@@ -1,0 +1,3 @@
+pub fn choose[T](first: bool, a: T, b: T) -> T {
+    if first { a } else { b }
+}

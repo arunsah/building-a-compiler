@@ -1,0 +1,9 @@
+fn second[T, U](x: T, y: U) -> U { y }
+
+fn main() -> i32 {
+    let a = second[bool, i32](false, 19)
+    // The labels put bool in the T slot and i32 in the U slot again.
+    let b = second[U = i32, T = bool](true, 23)
+    let c = second[i32, bool](1, true)
+    if c { a + b } else { 0 }
+}
