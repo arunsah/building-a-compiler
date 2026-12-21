@@ -1,0 +1,8 @@
+import "core" as platform
+
+fn size_of[T]() -> usize { 38 }
+
+fn main() -> i32 {
+    // The local function returns 38. The qualified query contributes 4.
+    (size_of[u32]() + platform.size_of[u32]()) as i32
+}

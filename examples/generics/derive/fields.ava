@@ -1,0 +1,15 @@
+struct Marker {}
+struct Pair { a: u8, b: u32, }
+impl Equal for Marker {
+    fn equal(self, other: Self) -> bool { true }
+}
+impl Equal for Pair {
+    fn equal(self, other: Self) -> bool { self.b == other.b }
+}
+fn main() -> i32 {
+    let x = Pair { a = 1, b = 42 }
+    let y = Pair { a = 2, b = 42 }
+    let m = Marker {}
+    // Each tuple element gets its own comparison, even the empty marker.
+    if (x, m) == (y, m) { 42 } else { 0 }
+}

@@ -1,0 +1,25 @@
+// This generates the endpoint comparison from equality/span.ava.
+@derive(Equal)
+struct Span { start: u32, end: u32 }
+
+impl Span {
+    fn length(self) -> u32 { self.end - self.start }
+    fn equal(self, other: Self) -> bool {
+        self.length() == other.length()
+    }
+}
+
+fn same[T](a: T, b: T) -> bool where T: Equal {
+    a == b
+}
+
+fn main() -> i32 {
+    let a = Span { start = 22, end = 40 }
+    let b = Span { start = 34, end = 52 }
+    if not a.equal(b) { return 1 }
+    if Equal.equal(a, b) { return 2 }
+    if a == b { return 3 }
+    if same(a, b) { return 4 }
+    if not same(a.length(), b.length()) { return 5 }
+    if a != b { 42 } else { 0 }
+}

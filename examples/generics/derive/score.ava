@@ -1,0 +1,21 @@
+struct Key { id: i32, seen: i32 }
+
+impl Equal for Key {
+    fn equal(self, other: Self) -> bool { self.id == other.id }
+}
+
+@derive(Equal)
+struct Entry { key: Key, active: bool }
+
+fn main() -> i32 {
+    let a = Entry { key = Key { id = 7, seen = 10 }, active = true }
+    let b = Entry { key = Key { id = 7, seen = 20 }, active = false }
+    let c = Entry { key = Key { id = 8, seen = 10 }, active = true }
+
+    // The second and third tests succeed. Try setting b.active to true.
+    var score = 0
+    if a == b { score += 1 }
+    if a != c { score += 2 }
+    if (a.key, b.active) == (b.key, false) { score += 4 }
+    score
+}

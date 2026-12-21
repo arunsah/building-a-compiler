@@ -1,0 +1,19 @@
+struct Guard { divisor: i32 }
+
+impl Equal for Guard {
+    fn equal(self, other: Self) -> bool {
+        10 / self.divisor == 10 / other.divisor
+    }
+}
+
+@derive(Equal)
+struct Row { id: i32, guard: Guard }
+
+fn main() -> i32 {
+    var n = 0
+    let a = Row { id = 1, guard = Guard { divisor = 0 } }
+    let b = Row { id = 2, guard = Guard { divisor = 0 } }
+    // Both blocks run. The ids differ, so the division in Guard.equal never runs.
+    let different = ({ n += 1; a }) != ({ n *= 2; b })
+    if different { 40 + n } else { 0 }
+}

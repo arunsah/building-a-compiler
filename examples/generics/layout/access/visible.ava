@@ -1,0 +1,6 @@
+import "./types.ava" { Packet }
+
+fn main() -> i32 {
+    // Try .header.count instead. The first step must also be public.
+    offset_of[Packet](.visible.count) as i32
+}

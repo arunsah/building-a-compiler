@@ -1,0 +1,20 @@
+struct Header {
+    kind: u8,
+    count: u32,
+}
+
+struct Packet {
+    tag: u8,
+    header: Header,
+    active: bool,
+}
+
+fn stride[T]() -> usize { size_of[T]() }
+
+fn main() -> i32 {
+    // Move active just after tag. The size falls from 16 to 12, but count stays at byte 8.
+    const a = stride[Packet]()
+    let b = offset_of[Packet](.header.count)
+    let c = align_of[Packet]()
+    (a + b + c) as i32
+}

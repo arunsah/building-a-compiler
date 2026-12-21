@@ -1,0 +1,23 @@
+struct Key { id: i32, seen: i32 }
+
+impl Key {
+    fn equal(self, other: Self) -> bool { self.seen == other.seen }
+}
+
+impl Equal for Key {
+    fn equal(self, other: Self) -> bool { self.id == other.id }
+}
+
+fn same[T: Equal](a: T, b: T) -> bool { a == b }
+
+fn main() -> i32 {
+    const a = Key { id = 7, seen = 10 }
+    const b = Key { id = 7, seen = 20 }
+    const hit = same(a, b)
+    // Only the generic test succeeds. Change the second id to 8 and try again.
+    var score = 0
+    if a.equal(b) { score += 1 }
+    if hit { score += 2 }
+    if a != b { score += 4 }
+    score
+}

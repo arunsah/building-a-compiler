@@ -1,0 +1,12 @@
+import "core" { Equal as Eq }
+
+@derive(Eq)
+pub struct Item {
+    pub id: i32,
+    // Private fields participate in derived equality too.
+    stamp: i32,
+}
+
+pub fn item(id: i32, stamp: i32) -> Item {
+    Item { id, stamp }
+}

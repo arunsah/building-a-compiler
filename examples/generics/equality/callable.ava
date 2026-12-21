@@ -1,0 +1,11 @@
+import "core" { Equal as Eq }
+
+fn same[T: Eq](a: T, b: T) -> bool { a.equal(b) }
+
+fn main() -> i32 {
+    // The expected function type selects integer equality.
+    let test: fn(i32, i32) -> bool = Eq.equal
+    if not test(21, 21) { return 1 }
+    if Eq.equal((), ()) and same(true, true) and
+       Eq.equal((1, ((), 2)), (1, ((), 2))) { 42 } else { 0 }
+}

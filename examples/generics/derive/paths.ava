@@ -1,0 +1,15 @@
+import "core" as ops
+
+@derive(ops.Equal)
+struct Span { start: u32, end: u32 }
+
+fn same[T: ops.Equal](a: T, b: T) -> bool { a == b }
+
+fn main() -> i32 {
+    const a = Span { start = 22, end = 40 }
+    const b = Span { start = 34, end = 52 }
+    const different = not same(a, b)
+    // The same derived method also works as a function value.
+    let test: fn(Span, Span) -> bool = ops.Equal.equal
+    if different and test(a, a) and same(a, a) and a != b { 42 } else { 0 }
+}

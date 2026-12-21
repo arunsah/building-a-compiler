@@ -1,1 +1,5 @@
 // Public declarations here are available through automatic lookup.
+
+pub builtin "ops.equal" trait Equal {
+    fn equal(self, other: Self) -> bool
+}

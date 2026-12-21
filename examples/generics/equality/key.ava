@@ -1,0 +1,19 @@
+struct Key { id: i32, seen: i32 }
+
+impl Equal for Key {
+    fn equal(self, other: Self) -> bool {
+        self.id == other.id
+    }
+}
+
+fn same[T: Equal](a: T, b: T) -> bool { a == b }
+
+fn main() -> i32 {
+    const a = Key { id = 7, seen = 10 }
+    const b = Key { id = 7, seen = 20 }
+    // The two observations belong to the same key. Evaluate that decision now.
+    const hit = same(a, b)
+    if not hit { return 1 }
+    if a != b { return 2 }
+    a.seen + b.seen + 12
+}

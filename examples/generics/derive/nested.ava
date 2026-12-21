@@ -1,0 +1,24 @@
+struct Key {
+    id: u32,
+    last_used: u32,
+}
+
+impl Equal for Key {
+    fn equal(self, other: Self) -> bool {
+        self.id == other.id
+    }
+}
+
+// Entry compares keys by id, then checks active if the ids match.
+@derive(Equal)
+struct Entry {
+    key: Key,
+    active: bool,
+}
+
+fn main() -> i32 {
+    let a = Entry { key = Key { id = 7, last_used = 10 }, active = true }
+    let b = Entry { key = Key { id = 7, last_used = 20 }, active = true }
+    let c = Entry { key = Key { id = 7, last_used = 20 }, active = false }
+    if a == b and a != c { 42 } else { 0 }
+}

@@ -1,0 +1,36 @@
+// Compare the byte offsets with "ava show layout" on x86_64-linux.
+struct Span {
+    start: u32,
+    end: u32,
+}
+
+struct Token {
+    kind: u8,
+    span: Span,
+    flags: u8,
+}
+
+// Keeping the two bytes together leaves only one gap before the span.
+struct Reordered {
+    kind: u8,
+    flags: u8,
+    span: Span,
+}
+
+struct Entry {
+    id: u16,
+    token: Token,
+    active: bool,
+}
+
+const bytes = size_of[Token]()
+const alignment = align_of[Token]()
+const endpoint = offset_of[Token](.span.end)
+
+fn main() -> i32 {
+    if bytes != 16 or alignment != 4 or endpoint != 8 { return 1 }
+    if size_of[Reordered]() != 12 { return 2 }
+    if offset_of[Reordered](.span.end) != 8 { return 3 }
+    if offset_of[Entry](.token.span.end) != 12 { return 4 }
+    42
+}

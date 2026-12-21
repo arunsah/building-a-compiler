@@ -1,0 +1,8 @@
+import "./item.ava" { item }
+
+fn main() -> i32 {
+    let a = item(7, 10)
+    let b = item(7, 20)
+    // We can observe that the items differ without reading their stamps.
+    if a.id == b.id and a != b { 42 } else { 0 }
+}

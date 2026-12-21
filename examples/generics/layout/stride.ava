@@ -1,0 +1,8 @@
+fn stride[T]() -> usize { size_of[T]() }
+
+fn main() -> i32 {
+    // Inspect show ir. Each specialisation returns a different byte count.
+    let a = stride[u8]()
+    let b = stride[u32]()
+    (a * 10 + b) as i32
+}

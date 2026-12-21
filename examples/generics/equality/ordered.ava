@@ -1,0 +1,12 @@
+struct Step { n: i32 }
+
+impl Equal for Step {
+    fn equal(self, other: Self) -> bool { self.n == other.n }
+}
+
+fn main() -> i32 {
+    var n = 0
+    // The left operand makes n = 1. The right doubles it before equal runs.
+    let different = Step { n = { n += 1; n } } != Step { n = { n *= 2; n } }
+    if different { 40 + n } else { 0 }
+}

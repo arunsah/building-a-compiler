@@ -1,0 +1,5 @@
+fn main() -> i32 {
+    // Try --no-prelude. All elements have built-in equality.
+    let p = (42u8, (true, ()))
+    if p == (42, (true, ())) and () == () and 1 != 2 { 42 } else { 0 }
+}

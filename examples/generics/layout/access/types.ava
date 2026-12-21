@@ -1,0 +1,11 @@
+pub struct Header {
+    pub count: u32,
+    stamp: u32,
+}
+
+pub struct Packet {
+    pub tag: u8,
+    // This private header still occupies eight bytes before visible.
+    header: Header,
+    pub visible: Header,
+}

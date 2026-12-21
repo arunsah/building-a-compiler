@@ -1,0 +1,8 @@
+import "./ranges.ava" { Span }
+
+fn main() -> i32 {
+    let a = Span { start = 22, end = 40 }
+    let b = Span { start = 34, end = 52 }
+    // Only Span was imported here. The operator still finds its implementation.
+    if a != b { 42 } else { 0 }
+}

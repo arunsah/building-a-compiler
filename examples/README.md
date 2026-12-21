@@ -859,3 +859,5 @@ Why does [a client that uses only the defaults](structures/libraries/contracts/c
 [Infer a callback's integer width](generics/inference/widths.ava), [combine defaults with contextual arguments](generics/inference/context.ava) and [save a generic function as a concrete value](generics/references/saved.ava). The [inference examples](generics/README.md#which-argument-determines-the-type) show when a result annotation changes arithmetic.
 
 [Choose a method through a trait bound](generics/traits/bounds.ava) and [follow a default across modules](generics/traits/ownership/main.ava). The [trait walkthrough](generics/traits/README.md) compares fields, inherent methods and trait methods.
+
+[Compare spans by length or by endpoints](generics/equality/span.ava), [derive equality for a nested structure](generics/derive/nested.ava) and [measure a packet](generics/layout/packet.ava). The [walkthrough](generics/README.md#which-equality-does-the-operator-use) shows why moving one Boolean saves four bytes.

@@ -90,3 +90,58 @@ Each of these four programs prints 42. Use `ava run` for full results. Linux exi
 ## How does a bound affect a method call?
 
 Compare [two calls with the same spelling](traits/scale.ava) and [two traits that define the same method](traits/bounds.ava). The [trait examples](traits/README.md) trace each call through specialisation and show how to resolve an ambiguous method.
+
+## Which equality does the operator use?
+
+Build the compiler beside `lib/` and leave automatic core lookup enabled for the following examples unless a command disables it.
+
+```sh
+./ava run examples/generics/equality/span.ava
+./ava show calls examples/generics/equality/span.ava
+./ava run examples/generics/equality/aliases/main.ava --no-prelude
+```
+
+In [span.ava](equality/span.ava), both spans have length 18. The inherent method `a.equal(b)` returns true. Follow `==` and `!=` in the call listing. Both select the implementation of `Equal`, which compares the endpoints. The generic `same` uses that rule for spans and integer equality for their lengths. Both programs above return 42.
+
+| Try | What to look for |
+| --- | --- |
+| [key](equality/key.ava) and [score](equality/score.ava) | The key ignores `seen`. The first program returns 42. The second scores 2, then 4 if you change the second id to 8. |
+| [ordered](equality/ordered.ava) | Each operand runs once, left to right. Negating the comparison leaves `n` at 2. |
+| [bounded](equality/bounded.ava) and [callable](equality/callable.ava) | Compare unit, integers, Booleans and tuples. Save `Eq.equal` as a function with an integer signature. |
+| [aliases](equality/aliases/ranges.ava) and [standalone](equality/standalone.ava) | Try `--no-prelude`. The first module explicitly imports `Equal` as `Eq`. The second uses only built-in comparisons. |
+
+## What does @derive(Equal) generate?
+
+Compare the [handwritten implementation](equality/span.ava) with [the derived one](derive/span.ava). Both return 42. The compiler generates one trait method that compares fields in declaration order. In [nested.ava](derive/nested.ava), the generated method calls the handwritten comparison for `Key`. Two entries can be equal even when their keys were last used at different times.
+
+```sh
+./ava run examples/generics/derive/score.ava
+./ava show ir examples/generics/derive/paths.ava --no-prelude
+```
+
+[Score the three comparisons](derive/score.ava). The program returns 6. Set `b.active` to `true` and it returns 3. In [paths.ava](derive/paths.ava), find the same generated method behind a saved function and a generic call.
+
+- [Skip a division by zero](derive/skip.ava). Both operands run, but the first unequal field ends the comparison. Give both rows the same id to reach the division.
+- [Compare empty markers](derive/empty.ava) and [a tuple containing a marker](derive/fields.ava). Count the effects of evaluating the operands even when a field occupies no space.
+- [Compare private stamps](derive/private/main.ava). The [defining module](derive/private/item.ava) can read both stamps.
+- [Compare tasks by id](derive/callback.ava). The outer structure can derive equality because `Task` supplies its own rule for comparing jobs that carry callbacks.
+
+## How much space does a packet need?
+
+```sh
+./ava show layout examples/generics/layout/packet.ava
+./ava show ir examples/generics/layout/packet.ava
+./ava run examples/generics/layout/packet.ava
+```
+
+In [packet.ava](layout/packet.ava), `header` starts at byte 4 and `count` starts four bytes into the header. The path `.header.count` therefore gives 8. The target lays out the packet in 16 bytes with alignment 4. The program returns `16 + 8 + 4 = 28`. Move `active` just after `tag` so it fits in the padding. The header stays put and the result falls to 24.
+
+The `const` call to `stride[Packet]` disappears from runtime IR. In [stride.ava](layout/stride.ava), both ordinary calls remain. Look inside their bodies for the constants 1 and 4. The program returns 14.
+
+| Try | Question | Result |
+| --- | --- | ---: |
+| [token](layout/token.ava) | How does the offset change when the token sits inside an entry? | 42 |
+| [values](layout/values.ava) | What alignment does an empty value need? How large is a function value? | 42 |
+| [alias](layout/alias.ava) | Does a local `end` affect the path `.end`? | 42 |
+| [ordinary](layout/ordinary.ava) | Which `size_of` is the [core query](../../lib/core/layout.ava)? | 42 |
+| [visible](layout/access/visible.ava) | Can you traverse the [private header](layout/access/types.ava) to read a public field offset? Try `.header.count`. | 12 before the edit |

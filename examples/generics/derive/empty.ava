@@ -1,0 +1,9 @@
+@derive(Equal)
+struct Marker {}
+
+fn main() -> i32 {
+    var n = 0
+    // Both operands run even though Marker has no fields to compare.
+    let equal = ({ n += 1; Marker {} }) == ({ n += 1; Marker {} })
+    if equal { 40 + n } else { 0 }
+}

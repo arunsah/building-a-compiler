@@ -1,0 +1,7 @@
+fn same[T](a: T, b: T) -> bool where T: Equal { a == b }
+
+fn main() -> i32 {
+    // A tuple satisfies the bound when every element does.
+    if same((), ()) and same(true, true) and
+       same((21u8, 42), (21u8, 42)) and not same(1, 2) { 42 } else { 0 }
+}

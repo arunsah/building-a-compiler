@@ -1,0 +1,10 @@
+import "core" { Equal as Eq }
+
+pub struct Span { pub start: u32, pub end: u32 }
+
+// Renaming the trait leaves its identity intact.
+impl Eq for Span {
+    fn equal(self, other: Self) -> bool {
+        self.start == other.start and self.end == other.end
+    }
+}

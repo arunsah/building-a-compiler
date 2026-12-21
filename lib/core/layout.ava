@@ -1,0 +1,4 @@
+// The path starts at T. It names fields and supplies no runtime value.
+pub builtin "layout.size" fn size_of[T]() -> usize
+pub builtin "layout.align" fn align_of[T]() -> usize
+pub builtin "layout.offset" fn offset_of[T](.path) -> usize

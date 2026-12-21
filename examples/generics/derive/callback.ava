@@ -1,0 +1,17 @@
+@derive(Equal)
+struct Work { job: (u8, Task) }
+
+struct Task { id: i32, run: fn(i32) -> i32 }
+
+// A task keeps its identity even if its callback changes.
+impl Equal for Task {
+    fn equal(self, other: Self) -> bool { self.id == other.id }
+}
+
+fn main() -> i32 {
+    let a = Task { id = 7, run = fn(x) { x + 1 } }
+    let b = Task { id = 7, run = fn(x) { x + 2 } }
+    let first = Work { job = (1, a) }
+    let second = Work { job = (1, b) }
+    if first == second { 42 } else { 0 }
+}

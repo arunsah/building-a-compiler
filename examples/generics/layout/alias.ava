@@ -1,0 +1,9 @@
+import "core" { size_of as bytes, offset_of as position }
+
+struct Span { start: u32, end: u32 }
+
+fn main() -> i32 {
+    // The path .end names a field even with a local called end.
+    let end = 99
+    (bytes[Span]() + position[Span](.end) + 30) as i32
+}

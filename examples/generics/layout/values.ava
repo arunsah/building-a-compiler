@@ -1,0 +1,15 @@
+struct Empty {}
+
+fn describe[T]() -> (usize, usize) {
+    (size_of[T](), align_of[T]())
+}
+
+fn main() -> i32 {
+    // A zero-byte value still has an alignment.
+    if describe[()]() != (0, 1) { return 1 }
+    if describe[Empty]() != (0, 1) { return 2 }
+    if describe[bool]() != (1, 1) { return 3 }
+    if describe[(u8, u32)]() != (8, 4) { return 4 }
+    if describe[fn(i32) -> i32]() != (8, 8) { return 5 }
+    42
+}
