@@ -1,0 +1,14 @@
+// Every permitted type supplies zero. An explicit field overrides the value.
+trait Zero { fn zero() -> Self }
+
+impl Zero for u8 { fn zero() -> u8 { 0 } }
+impl Zero for u16 { fn zero() -> u16 { 0 } }
+
+struct Counter[T: Zero = u8] { value: T = T.zero() }
+
+fn main() -> i32 {
+    let a = Counter {}
+    let b: Counter[u16] = .{}
+    let c = Counter { value = 42u16 }
+    (a.value as i32) + (b.value as i32) + (c.value as i32)
+}

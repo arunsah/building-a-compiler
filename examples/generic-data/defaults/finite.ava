@@ -1,0 +1,9 @@
+// The inner literal supplies n directly. Omit it to request the unfinished default.
+struct Marker[T] {
+    n: i32 = Marker[T] { n = 6 }.n,
+}
+
+fn main() -> i32 {
+    let marker = Marker[u8] {}
+    marker.n
+}

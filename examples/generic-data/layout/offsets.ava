@@ -1,0 +1,13 @@
+struct Span { start: u32, end: u32 }
+struct Entry[T] { item: T, score: i32 = 0 }
+
+fn score_offset[T](e: Entry[T]) -> usize {
+    // Check the field name now. Calculate the padding for each concrete T.
+    offset_of[Entry[T]](.score)
+}
+
+fn main() -> i32 {
+    let byte = Entry { item = 7u8 }
+    let span = Entry { item = Span { start = 22, end = 40 } }
+    (score_offset(byte) * 10 + score_offset(span)) as i32
+}

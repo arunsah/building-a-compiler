@@ -1,0 +1,18 @@
+// Try constructing b without an annotation. Compare the item values and entry sizes.
+struct Entry[T = u8] {
+    item: T,
+    score: i32 = 0,
+}
+
+struct Round[T] {
+    left: T,
+    right: T,
+    entry_bytes: usize = size_of[T](),
+}
+
+fn main() -> i32 {
+    let a = Entry { item = 250 + 10 }
+    let b: Entry[u16] = .{ item = 250 + 10 }
+    let r = Round { left = b, right = b }
+    (a.item as i32) + (r.left.item as i32) + (r.entry_bytes as i32)
+}

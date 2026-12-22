@@ -1,0 +1,17 @@
+// Exchange the two round declarations. The entry sizes must still be 12 and 8.
+struct Span { start: u32, end: u32 }
+struct Entry[T] { item: T, score: i32 = 0 }
+
+struct Round[T] {
+    left: T,
+    right: T,
+    entry_bytes: usize = size_of[T](),
+}
+
+fn main() -> i32 {
+    let a = Entry { item = Span { start = 22, end = 40 } }
+    let b = Entry { item = 7u8 }
+    let spans = Round { left = a, right = a }
+    let bytes = Round { left = b, right = b }
+    (spans.entry_bytes * 10 + bytes.entry_bytes) as i32
+}

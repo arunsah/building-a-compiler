@@ -1,0 +1,23 @@
+// Read 20 and 22. The caller keeps its original counter after both steps.
+struct Counter { current: i32 }
+
+impl Counter {
+    fn next(var self) -> (i32, Self) {
+        let value = self.current
+        self.current += 2
+        (value, self)
+    }
+}
+
+fn take_two[I, T](cursor: I, step: fn(I) -> (T, I)) -> (T, T) {
+    let first = step(cursor)
+    let second = step(first.1)
+    (first.0, second.0)
+}
+
+fn main() -> i32 {
+    let c = Counter { current = 20 }
+    let pair = take_two(c, Counter.next)
+    if c.current != 20 { return 1 }
+    pair.0 + pair.1
+}

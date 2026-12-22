@@ -1,0 +1,13 @@
+// The second field supplies the input type. The comparison supplies the output type.
+struct Convert[Input = u8, Output = Input] {
+    operation: fn(Input) -> Output,
+    value: Input,
+}
+
+fn main() -> i32 {
+    let c = Convert {
+        operation = fn(n) { n > 0 },
+        value = 200u16,
+    }
+    if c.operation(c.value) { 42 } else { 0 }
+}

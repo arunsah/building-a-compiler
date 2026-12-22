@@ -1,0 +1,11 @@
+struct Convert[Input = u8, Output = Input] {
+    operation: fn(Input) -> Output,
+    value: Input,
+}
+
+fn main() -> i32 {
+    // Supply the input type in the first literal and the output type in the second.
+    let a = Convert[u16] { operation = fn(n) { n > 0 }, value = 200 }
+    let b = Convert[Output = bool] { operation = fn(n) { n > 0 }, value = 200u16 }
+    if a.operation(a.value) and b.operation(b.value) { 42 } else { 0 }
+}

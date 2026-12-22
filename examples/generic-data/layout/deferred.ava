@@ -1,0 +1,14 @@
+// Storing next takes one word. Step[u64] takes 16 bytes and its callback returns a 24-byte step.
+struct Step[T] {
+    value: T,
+    next: fn() -> Step[(T, T)],
+}
+
+fn first(step: Step[u64]) -> u64 {
+    // Calling next requires the immediate result layout, even in an unused body.
+    step.next().value.0
+}
+
+fn main() -> i32 {
+    size_of[Step[u64]]() as i32
+}

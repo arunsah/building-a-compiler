@@ -1,0 +1,14 @@
+import "./cards.ava" as cards
+import "./cards.ava" { Entry as Card }
+
+const INITIAL = 100
+
+fn read(e: cards.Entry[u8]) -> i32 {
+    (e.item as i32) + e.score
+}
+
+fn main() -> i32 {
+    // Both paths refer to the same declaration. The default still sees 2.
+    let entry = Card[T = u8] { item = 40 }
+    read(entry)
+}

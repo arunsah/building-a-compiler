@@ -842,9 +842,15 @@ typedef struct {
     TypeSyntaxIndex type;
 } TypeInput;
 
+typedef struct {
+    Token label; // Empty for a positional type argument.
+    TypeSyntaxIndex type;
+} TypeArgument;
+
 typedef enum {
     TYPE_SYNTAX_NAME,
     TYPE_SYNTAX_QUALIFIED,
+    TYPE_SYNTAX_APPLY,
     TYPE_SYNTAX_UNIT,
     TYPE_SYNTAX_GROUP,
     TYPE_SYNTAX_TUPLE,
@@ -857,6 +863,8 @@ typedef struct {
     Token first;
     Token last;
     TypeSyntaxIndex child; // Path prefix, enclosed type or function result.
+    TypeArgument *arguments;
+    size_t argument_count;
     TupleSyntax tuple;
     FunctionAbi abi;
     bool is_unsafe;
@@ -887,11 +895,6 @@ typedef struct {
     size_t bound_count, bound_capacity;
     TypeId fallback; // Checked once, in terms of earlier parameters.
 } TypeParameter;
-
-typedef struct {
-    Token label; // Empty for a positional type argument.
-    TypeSyntaxIndex type;
-} TypeArgument;
 
 // Borrow a node only while the array is stable. Keep indices across parsing.
 static const TypeSyntax *type_node(const TypeNodes *types, TypeSyntaxIndex index) {
@@ -1102,6 +1105,7 @@ typedef struct {
 
 typedef struct Function {
     struct Function *syntax; // Owned by the abstract check, borrowed by its instances.
+    const struct Function *field_template; // A field scope lives outside Program.functions.
     size_t template_index; // Source declaration of a concrete instance.
     TypeScope type_scope; // Also visible to nested anonymous functions.
     Token name; // The fn token for an anonymous function.
@@ -1196,8 +1200,21 @@ typedef struct {
     size_t capacity;
 } TypeMembers;
 
+// A summary keeps one field path witnessing each embedded parameter.
+typedef struct {
+    size_t owner;
+    Token field;
+} FieldStep;
+
+typedef struct {
+    FieldStep *steps;
+    size_t count;
+} InlinePath;
+
 typedef struct Structure {
     Token name;
+    TypeParameter *type_parameters;
+    size_t type_parameter_count;
     bool is_public;
     size_t module_id;
     TypeId id;
@@ -1208,6 +1225,8 @@ typedef struct Structure {
     Token interface_name; // Spelling in the interface being written.
     bool published, described;
     StructureState state; // Tracks containment by value, independent of defaults.
+    TypeScope scope;
+    InlinePath *embedded;
     Field *fields;
     size_t field_count;
     size_t field_capacity;
@@ -1578,6 +1597,12 @@ typedef struct {
     uint32_t index; // Position in the description array for this kind.
     const TypeParameter *parameter; // Borrowed from the declaration for KIND_PARAMETER.
     const ImplBlock *equality; // Stable once all implementation heads are bound.
+    TypeId *arguments; // Owned for KIND_STRUCTURE, in parameter order.
+    size_t argument_count;
+    size_t default_row;
+    Function *defaults; // Checked concrete view, owned by the type entry.
+    AggregateType *application; // Separate storage survives growth of entries.
+    StructureState planning;
     ObjectLayout layout;
 } TypeEntry;
 
@@ -1593,6 +1618,10 @@ typedef struct {
     size_t tuple_count;
     size_t tuple_capacity;
     AggregateType *structure_shapes; // Indexed by declaration, independent of tuple interning.
+    size_t application_depth;
+    TypeId *default_owners;
+    size_t default_count, default_capacity;
+    bool resolving_fields; // Signatures can mention a type without demanding its layout.
     size_t structure_count;
 } TypeTable;
 
@@ -1622,6 +1651,8 @@ static bool allocate_inputs(Signature *s, size_t ordinary, size_t count) {
     return true;
 }
 
+static void free_function(Function *function);
+
 static void free_type_table(TypeTable *table) {
     for (size_t i = 0; i < table->signature_count; i++)
         free_signature(&table->signatures[i]);
@@ -1633,10 +1664,24 @@ static void free_type_table(TypeTable *table) {
         free(table->structure_shapes[i].elements);
         free(table->structure_shapes[i].ranges);
     }
+    free(table->default_owners);
     free(table->structure_shapes);
     free(table->signatures);
     free(table->tuples);
-    for (size_t i = 0; i < table->count; i++) free(table->entries[i].layout.offsets);
+    for (size_t i = 0; i < table->count; i++) {
+        if (table->entries[i].defaults) {
+            free_function(table->entries[i].defaults);
+            free(table->entries[i].defaults);
+        }
+        AggregateType *shape = table->entries[i].application;
+        if (shape) {
+            free(shape->elements);
+            free(shape->ranges);
+            free(shape);
+        }
+        free(table->entries[i].arguments);
+        free(table->entries[i].layout.offsets);
+    }
     free(table->entries);
 }
 
@@ -1668,6 +1713,7 @@ static const AggregateType *aggregate_for(const TypeTable *table, TypeId id) {
     if (entry->kind == KIND_TUPLE) return tuple_for(table, id);
     if (entry->kind != KIND_STRUCTURE || entry->index >= table->structure_count)
         return NULL;
+    if (entry->argument_count) return entry->application;
     return &table->structure_shapes[entry->index];
 }
 
@@ -1891,10 +1937,19 @@ static void free_program(Program *program) {
         free_function(&program->constants[i].scope);
     }
     for (size_t i = 0; i < program->types.count; i++) {
+        free(program->types.nodes[i].arguments);
         free(program->types.nodes[i].inputs);
         free(program->types.nodes[i].tuple.elements);
     }
     for (size_t i = 0; i < program->structure_count; i++) {
+        for (size_t j = 0; j < program->structures[i].type_parameter_count; j++)
+            free(program->structures[i].type_parameters[j].bounds);
+        if (program->structures[i].embedded) {
+            for (size_t j = 0; j < program->structures[i].type_parameter_count; j++)
+                free(program->structures[i].embedded[j].steps);
+            free(program->structures[i].embedded);
+        }
+        free(program->structures[i].type_parameters);
         free(program->structures[i].aliases);
         free(program->structures[i].fields);
         free(program->structures[i].members.items);
@@ -2111,6 +2166,8 @@ typedef enum {
     TYPE_AFTER_ARROW
 } TypePosition;
 
+static bool parse_type_argument_list(Parser *parser, TypeArgument **args, size_t *count);
+
 static bool parse_type(Parser *parser, TypePosition position,
                        const char *message, TypeSyntaxIndex *index);
 
@@ -2228,10 +2285,18 @@ static bool parse_type(Parser *parser, TypePosition position,
             ok = advance_token(parser) &&
                  take_token(parser, TOKEN_IDENTIFIER, "expected a type name after '.'", &node.last);
         }
+        if (ok && parser->current.kind == TOKEN_LEFT_BRACKET && !at_expression_boundary(parser)) {
+            TypeSyntaxIndex owner;
+            if (!append_type(&parser->program->types, node, &owner)) return false;
+            node = (TypeSyntax){.kind = TYPE_SYNTAX_APPLY, .first = first,
+                                .last = node.last, .child = owner};
+            ok = parse_type_argument_list(parser, &node.arguments, &node.argument_count);
+        }
     }
 
     // Completed children belong to the collection even if the parent fails.
     if (ok && append_type(&parser->program->types, node, index)) return true;
+    free(node.arguments);
     free(node.tuple.elements);
     free(node.inputs);
     return false;
@@ -2423,12 +2488,19 @@ static bool parse_argument_label(Parser *parser, Token *label) {
            expect_token(parser, TOKEN_ASSIGN, "expected '=' after argument name");
 }
 
+static bool starts_inferred_literal(const Parser *parser) {
+    if (parser->in_condition || parser->current.kind != TOKEN_DOT) return false;
+    Lexer lookahead = parser->lexer;
+    Token next;
+    return next_token(&lookahead, &next) && next.kind == TOKEN_LEFT_BRACE;
+}
+
 static bool parse_argument(Parser *parser, Argument *argument) {
     if (!parse_argument_label(parser, &argument->label)) return false;
     argument->named = argument->label.length != 0;
     // Keep a leading-dot path separate from an expression like span.end.
     // Conditional imports already use .name for a different purpose.
-    if (!parser->in_condition && parser->current.kind == TOKEN_DOT) {
+    if (!parser->in_condition && parser->current.kind == TOKEN_DOT && !starts_inferred_literal(parser)) {
         Expression path = {.kind = EXPR_LEAF, .token = parser->current};
         if (!advance_token(parser)) return false;
         if (parser->current.kind != TOKEN_IDENTIFIER)
@@ -2529,24 +2601,20 @@ static bool parse_where(Parser *parser, Function *fn) {
 
 // The declaration and reference own their lists, including partially parsed
 // ones on failure. Only the type indices refer into the program's type nodes.
-static bool parse_type_parameters(Parser *parser, Function *function) {
-    if (function->is_anonymous)
-        return declaration_error(parser->lexer.source, parser->current,
-                                 "only named functions can declare type parameters");
+static bool parse_type_parameter_list(Parser *parser, TypeParameter **params, size_t *count) {
     if (!advance_token(parser)) return false;
     size_t capacity = 0;
     for (;;) {
         TypeParameter parameter = {.default_type = NO_TYPE_SYNTAX};
         if (!take_token(parser, TOKEN_IDENTIFIER, "expected a type parameter name",
                         &parameter.name)) return false;
-        if (function->type_parameter_count == capacity) {
-            TypeParameter *items = grow_type_array(function->type_parameters, &capacity,
-                                                   sizeof *items);
+        if (*count == capacity) {
+            TypeParameter *items = grow_type_array(*params, &capacity, sizeof *items);
             if (!items) return false;
-            function->type_parameters = items;
+            *params = items;
         }
-        function->type_parameters[function->type_parameter_count++] = parameter;
-        TypeParameter *slot = &function->type_parameters[function->type_parameter_count - 1];
+        (*params)[(*count)++] = parameter;
+        TypeParameter *slot = &(*params)[(*count) - 1];
         if (parser->current.kind == TOKEN_COLON && !parse_bounds(parser, slot)) return false;
         if (parser->current.kind == TOKEN_ASSIGN) {
             if (!advance_token(parser) ||
@@ -2560,13 +2628,15 @@ static bool parse_type_parameters(Parser *parser, Function *function) {
     return expect_token(parser, TOKEN_RIGHT_BRACKET, "expected ',' or ']' after type parameter");
 }
 
-static bool parse_type_arguments(Parser *parser, Expression *name) {
-    if (parser->in_condition)
+static bool parse_type_parameters(Parser *parser, Function *function) {
+    if (function->is_anonymous)
         return declaration_error(parser->lexer.source, parser->current,
-                                 "type arguments are unavailable in import conditions");
-    if (!is_name_expression(name) || name->type_argument_count)
-        return declaration_error(parser->lexer.source, parser->current,
-                                 "expected a name without type arguments before '['");
+                                 "anonymous functions cannot declare type parameters");
+    return parse_type_parameter_list(parser, &function->type_parameters,
+                                     &function->type_parameter_count);
+}
+
+static bool parse_type_argument_list(Parser *parser, TypeArgument **args, size_t *count) {
     if (!advance_token(parser)) return false;
     size_t capacity = 0;
     for (;;) {
@@ -2574,17 +2644,27 @@ static bool parse_type_arguments(Parser *parser, Expression *name) {
         if (!parse_argument_label(parser, &argument.label) ||
             !parse_type(parser, TYPE_INDEPENDENT, "expected a type argument",
                         &argument.type)) return false;
-        if (name->type_argument_count == capacity) {
-            TypeArgument *items = grow_type_array(name->type_arguments, &capacity, sizeof *items);
+        if (*count == capacity) {
+            TypeArgument *items = grow_type_array(*args, &capacity, sizeof *items);
             if (!items) return false;
-            name->type_arguments = items;
+            *args = items;
         }
-        name->type_arguments[name->type_argument_count++] = argument;
+        (*args)[(*count)++] = argument;
         if (parser->current.kind != TOKEN_COMMA) break;
         if (!advance_token(parser)) return false;
         if (parser->current.kind == TOKEN_RIGHT_BRACKET) break;
     }
     return expect_token(parser, TOKEN_RIGHT_BRACKET, "expected ',' or ']' after type argument");
+}
+
+static bool parse_type_arguments(Parser *parser, Expression *name) {
+    if (parser->in_condition)
+        return declaration_error(parser->lexer.source, parser->current,
+                                 "type arguments are unavailable in import conditions");
+    if (!is_name_expression(name) || name->type_argument_count)
+        return declaration_error(parser->lexer.source, parser->current,
+                                 "expected a name without type arguments before '['");
+    return parse_type_argument_list(parser, &name->type_arguments, &name->type_argument_count);
 }
 
 static bool parse_call(Parser *parser, size_t callee, size_t *index) {
@@ -2805,7 +2885,9 @@ static bool parse_fields(Parser *parser, Expression *literal) {
 
 static bool parse_structure_literal(Parser *parser, size_t path, size_t *index) {
     Expression literal = {.kind = EXPR_STRUCT, .base_index = path,
-                          .token = parser->expressions->nodes[path].token};
+                          .token = path == SIZE_MAX ? parser->current
+                                                     : parser->expressions->nodes[path].token};
+    if (path == SIZE_MAX && !advance_token(parser)) return false;
     bool saved = parser->ignore_line_breaks;
     parser->ignore_line_breaks = true;
     bool ok = parse_fields(parser, &literal);
@@ -2818,7 +2900,9 @@ static bool parse_structure_literal(Parser *parser, size_t path, size_t *index) 
 static bool parse_postfix_chain(Parser *parser, size_t *index, const char *expected,
                                 bool before_body) {
     bool path = parser->current.kind == TOKEN_IDENTIFIER;
-    if (!parse_primary(parser, index, expected)) return false;
+    if (starts_inferred_literal(parser)) {
+        if (!parse_structure_literal(parser, SIZE_MAX, index)) return false;
+    } else if (!parse_primary(parser, index, expected)) return false;
     path = path && parser->expressions->nodes[*index].kind == EXPR_LEAF;
 
     // A leading dot continues a chain. A new line starting with '(' does not.
@@ -2836,7 +2920,6 @@ static bool parse_postfix_chain(Parser *parser, size_t *index, const char *expec
             bool ok = parse_type_arguments(parser, &parser->expressions->nodes[left]);
             parser->ignore_line_breaks = saved;
             if (!ok) return false;
-            path = false;
             break;
         }
         case TOKEN_LEFT_PAREN:
@@ -4352,6 +4435,9 @@ static bool parse_structure(Parser *parser, bool is_public, Token module) {
             }
         }
     }
+    if (parser->current.kind == TOKEN_LEFT_BRACKET &&
+        !parse_type_parameter_list(parser, &decl->type_parameters, &decl->type_parameter_count))
+        return false;
     if (!expect_token(parser, TOKEN_LEFT_BRACE, "expected '{' after structure name"))
         return false;
 
@@ -5334,11 +5420,84 @@ static bool reserve_type(TypeTable *table, TypeKind kind) {
     return true;
 }
 
-// One entry per declaration. The structure owns the field descriptions.
+// The caller resolves aliases and orders arguments. No fields are needed here.
+static bool intern_structure(TypeTable *table, size_t declaration,
+                             const TypeId *arguments, size_t count, TypeId *id) {
+    if (declaration > UINT32_MAX || count > SIZE_MAX / sizeof *arguments) {
+        fputs("structure type is too large\n", stderr);
+        return false;
+    }
+    for (size_t i = 0; i < table->count; i++) {
+        const TypeEntry *entry = &table->entries[i];
+        if (entry->kind != KIND_STRUCTURE || entry->index != declaration ||
+            entry->argument_count != count) continue;
+        if (count && memcmp(entry->arguments, arguments, count * sizeof *arguments)) continue;
+        *id = FIRST_DYNAMIC + (TypeId)i;
+        return true;
+    }
+
+    TypeId *copy = NULL;
+    if (count) {
+        copy = malloc(count * sizeof *copy);
+        if (!copy) {
+            perror("malloc");
+            return false;
+        }
+        memcpy(copy, arguments, count * sizeof *copy);
+    }
+    if (!reserve_type(table, KIND_STRUCTURE)) {
+        free(copy);
+        return false;
+    }
+    *id = FIRST_DYNAMIC + (TypeId)table->count;
+    table->entries[table->count++] = (TypeEntry){
+        .kind = KIND_STRUCTURE, .index = (uint32_t)declaration,
+        .arguments = copy, .argument_count = count
+    };
+    return true;
+}
+
+static bool duplicate_name(const Source *source, const char *kind,
+                           Token name, Token previous);
+
+// A generic declaration has an open application over its own parameters.
 static bool reserve_structures(Compilation *c) {
     TypeTable *table = &c->types;
     for (size_t i = 0; i < c->program.structure_count; i++) {
         Structure *decl = &c->program.structures[i];
+        if (decl->type_parameter_count) {
+            const Source *source = &c->sources.items[decl->name.source_id];
+            if (decl->external_module.length)
+                return declaration_error(source, decl->name, "external generic structures are not supported yet");
+            if (decl->derive_impl)
+                return declaration_error(source, decl->name, "cannot derive equality for generic structures yet");
+            size_t count = decl->type_parameter_count;
+            decl->embedded = calloc(count, sizeof *decl->embedded);
+            if (!decl->embedded) { perror("calloc"); return false; }
+            decl->scope = (TypeScope){.count = count, .first = FIRST_DYNAMIC + (TypeId)table->count};
+            for (size_t j = 0; j < count; j++) {
+                TypeParameter *param = &decl->type_parameters[j];
+                if (j && param->default_type == NO_TYPE_SYNTAX &&
+                    decl->type_parameters[j - 1].default_type != NO_TYPE_SYNTAX)
+                    return declaration_error(source, param->name, "required type parameter after a default");
+                if (lookup_type(source, param->name) != TYPE_UNKNOWN)
+                    return declaration_error(source, param->name, "a type parameter cannot name a primitive type");
+                for (size_t k = 0; k < j; k++) {
+                    Token prior = decl->type_parameters[k].name;
+                    if (same_name(source, param->name, prior))
+                        return duplicate_name(source, "type parameter", param->name, prior);
+                }
+                if (!reserve_type(table, KIND_PARAMETER)) return false;
+                table->entries[table->count++] = (TypeEntry){.kind = KIND_PARAMETER, .parameter = param};
+            }
+            TypeId *args = calloc(count, sizeof *args);
+            if (!args) { perror("calloc"); return false; }
+            for (size_t j = 0; j < count; j++) args[j] = decl->scope.first + (TypeId)j;
+            bool ok = intern_structure(table, i, args, count, &decl->id);
+            free(args);
+            if (!ok) return false;
+            continue;
+        }
         // Keep both descriptions for comparison after resolving field types.
         if (decl->external_module.length) {
             for (size_t j = 0; j < i; j++) {
@@ -5351,9 +5510,7 @@ static bool reserve_structures(Compilation *c) {
             }
             if (decl->id) continue;
         }
-        if (!reserve_type(table, KIND_STRUCTURE)) return false;
-        decl->id = FIRST_DYNAMIC + (TypeId)table->count;
-        table->entries[table->count++] = (TypeEntry){.kind = KIND_STRUCTURE, .index = (uint32_t)i};
+        if (!intern_structure(table, i, NULL, 0, &decl->id)) return false;
     }
     return true;
 }
@@ -5397,8 +5554,10 @@ static bool plan_components(TypeTable *table, AggregateType *shape) {
         if (!entry || entry->kind == KIND_FUNCTION) continue;
         if (entry->kind == KIND_PARAMETER) return true; // Shape awaits substitution.
         if (entry->kind == KIND_STRUCTURE && !table->structure_shapes) return true;
-        AggregateType *child = entry->kind == KIND_STRUCTURE
-            ? &table->structure_shapes[entry->index] : &table->tuples[entry->index];
+        AggregateType *child = entry->kind == KIND_TUPLE ? &table->tuples[entry->index]
+            : entry->argument_count ? entry->application : &table->structure_shapes[entry->index];
+        if (!child || (entry->argument_count && entry->planning != STRUCT_COMPLETE))
+            return true;
         if (!plan_components(table, child)) return false;
         // An unresolved structure can be nested several tuples deep.
         if (child->count && !child->ranges) return true;
@@ -5520,6 +5679,14 @@ static void write_checked_type(FILE *out, const Compilation *c, TypeId id) {
     if (decl) {
         Token name = decl->interface_name.length ? decl->interface_name : decl->name;
         fwrite(c->sources.items[name.source_id].bytes + name.start, 1, name.length, out);
+        if (entry->argument_count) {
+            fputc('[', out);
+            for (size_t i = 0; i < entry->argument_count; i++) {
+                if (i) fputs(", ", out);
+                write_checked_type(out, c, entry->arguments[i]);
+            }
+            fputc(']', out);
+        }
         return;
     }
     const AggregateType *tuple = tuple_for(&c->types, id);
@@ -6217,6 +6384,8 @@ static bool check_named_expression(const Source *source, Function *scope,
 
 // Copy the header. Checking an argument can grow the signature table, but
 // the input arrays owned by each entry stay in place.
+static bool prepare_shape(Compilation *c, TypeId id, size_t depth);
+
 static bool check_indirect_call(const Source *source, Function *caller,
                                 ActiveBindings *active, Expression *call, Signature sig) {
     call->is_indirect = true;
@@ -6228,6 +6397,11 @@ static bool check_indirect_call(const Source *source, Function *caller,
         return declaration_error(source, call->token,
                                  "this function type has no contextual parameters");
 
+    // A stored callback needs only an address. Calling it is the point at
+    // which we need storage for its actual inputs and result.
+    if (!prepare_shape(active->compilation, sig.result, 0)) return false;
+    for (size_t i = 0; i < sig.count; i++)
+        if (!prepare_shape(active->compilation, sig.parameters[i], 0)) return false;
     for (size_t i = 0; i < call->ordinary_argument_count; i++) {
         Argument *arg = &call->arguments[i];
         if (arg->named)
@@ -6384,16 +6558,33 @@ static bool private_field(const Sources *sources, Token at, const Field *field) 
     return false;
 }
 
+static bool infer_fields(const Source *source, Function *scope, ActiveBindings *active,
+                         Expression *node, const Expression *path, size_t owner, TypeId expected,
+                         const TypeScope *outer);
+
 static bool check_structure_literal(const Source *source, Function *scope,
-                                    ActiveBindings *active, Expression *node) {
+                                    ActiveBindings *active, Expression *node, TypeId expected,
+                                    const TypeScope *outer) {
     const Compilation *c = active->compilation;
     const Sources *sources = &c->sources;
-    const Expression *path = &scope->expressions.nodes[node->base_index];
-    const ModuleName *entry = literal_path(c, scope, path);
-    if (!entry) return false;
-    if (entry->kind != NAME_STRUCTURE)
-        return call_error(sources, node->token, "expected a structure, found", node->token);
-    const Structure *decl = &c->program.structures[entry->target];
+    const Expression *path = NULL;
+    size_t declaration;
+    if (node->base_index == SIZE_MAX) {
+        const TypeEntry *hint = type_entry(&c->types, expected);
+        if (!hint || hint->kind != KIND_STRUCTURE)
+            return declaration_error(source, node->token, "expected a known structure type for '.{'");
+        declaration = hint->index;
+    } else {
+        path = &scope->expressions.nodes[node->base_index];
+        const ModuleName *entry = literal_path(c, scope, path);
+        if (!entry) return false;
+        if (entry->kind != NAME_STRUCTURE)
+            return call_error(sources, node->token, "expected a structure, found", node->token);
+        declaration = entry->target;
+    }
+    const Structure *decl = &c->program.structures[declaration];
+    if (path && path->type_argument_count > decl->type_parameter_count)
+        return declaration_error(source, path->token, "too many structure type arguments");
 
     // Only a checked description in this exact external block can reconstruct
     // the owner's value. A matching header or module spelling grants nothing.
@@ -6421,6 +6612,7 @@ static bool check_structure_literal(const Source *source, Function *scope,
         if (supplied(node, i, index))
             return call_error(sources, item->label, "duplicate field", item->label);
         item->parameter_index = index;
+        if (decl->type_parameter_count) continue;
         const Field *field = &decl->fields[index];
         if (!visit_expected_expression(source, scope, active, item->value_index,
                                        field->type_kind, "the field value")) {
@@ -6436,6 +6628,8 @@ static bool check_structure_literal(const Source *source, Function *scope,
             return false;
         }
     }
+    if (decl->type_parameter_count)
+        return infer_fields(source, scope, active, node, path, declaration, expected, outer);
     node->type = decl->id;
     return true;
 }
@@ -6529,7 +6723,8 @@ static const Trait *bound_member(const Compilation *c, const TypeParameter *p,
 static const Trait *selected_bound(const Program *p, const Function *fn,
                                    const Expression *node) {
     if (!fn->type_scope.arguments || fn->is_requirement) return NULL;
-    const Function *pattern = &p->functions[fn->template_index];
+    const Function *pattern = fn->field_template ? fn->field_template
+                                                 : &p->functions[fn->template_index];
     size_t i = (size_t)(node - fn->expressions.nodes);
     return pattern->expressions.nodes[i].bound_trait;
 }
@@ -6581,7 +6776,9 @@ static bool set_projection_type(const Source *source, const Compilation *c,
         // Preserve the written name while sharing a checked projection with tuples.
         node->kind = EXPR_PROJECT;
         node->position = index;
-        node->type = field->type_kind;
+        const AggregateType *shape = aggregate_for(&c->types, type);
+        if (!shape) return declaration_error(source, node->token, "incomplete field types");
+        node->type = shape->elements[index];
         return true;
     }
 
@@ -6801,7 +6998,7 @@ static bool visit_expression(const Source *source, Function *function,
         return true;
 
     case EXPR_STRUCT:
-        return check_structure_literal(source, function, active, node);
+        return check_structure_literal(source, function, active, node, expected, NULL);
 
     case EXPR_CALL:
         return check_call(source, function, active, node, expected);
@@ -7120,9 +7317,14 @@ static bool bind_pattern(const Source *source, Function *function, ActiveBinding
         fputs("'\n", stderr);
         return false;
     }
+    // Bind names and types now. Specialisation checks the pattern again
+    // with concrete component ranges, including zero-width children.
+    bool concrete = tuple && !is_template(function);
+    if (concrete && tuple->count && !tuple->ranges)
+        return declaration_error(source, at, "missing component ranges for concrete tuple");
     for (size_t i = 0; i < node->tuple.count; i++) {
         TypeId field = tuple ? tuple->elements[i] : TYPE_UNKNOWN;
-        size_t child_first = tuple ? first + tuple->ranges[i].first : first;
+        size_t child_first = concrete ? first + tuple->ranges[i].first : SIZE_MAX;
         if (!bind_pattern(source, function, pending, scope_start, statement,
                           node->tuple.elements[i], field, child_first)) return false;
     }
@@ -7745,6 +7947,81 @@ static bool is_c_result(const Compilation *c, TypeId type) {
 
 // Resolve the children first. A syntax node belongs to the program and stays
 // valid while interning grows the separate table of checked types.
+enum { MAX_INLINE_DEPTH = 128, MAX_APPLICATION_DEPTH = 256 };
+
+static bool check_bounds(const Compilation *c, const TypeParameter *p, TypeId type, Token at);
+static bool resolve_bounds(Compilation *c, Function *fn, TypeParameter *parameter);
+static bool check_type_defaults(Compilation *c, Function *fn);
+
+static Function structure_header(const Structure *decl) {
+    return (Function){.module_id = decl->module_id, .name = decl->name,
+        .type_parameters = decl->type_parameters, .type_parameter_count = decl->type_parameter_count,
+        .type_scope = decl->scope};
+}
+
+static bool resolve_application_body(Compilation *c, size_t module_id, TypeScope scope,
+                                     const TypeSyntax *node, TypeId *id) {
+    const TypeSyntax *path = type_node(&c->program.types, node->child);
+    const Source *source = &c->sources.items[path->first.source_id];
+    const ModuleName *name = type_path(c, module_id, path);
+    if (!name) return false;
+    if (name->kind != NAME_STRUCTURE)
+        return declaration_error(source, path->last, "expected a generic structure");
+    const Structure *decl = &c->program.structures[name->target];
+    size_t count = decl->type_parameter_count;
+    if (!count || node->argument_count > count)
+        return declaration_error(source, path->last, "wrong number of structure type arguments");
+    TypeId *args = calloc(count, sizeof *args);
+    if (!args) { perror("calloc"); return false; }
+    bool named = false, ok = true;
+    for (size_t i = 0; ok && i < node->argument_count; i++) {
+        TypeArgument arg = node->arguments[i];
+        size_t slot = i;
+        if (arg.label.length) {
+            named = true;
+            for (slot = 0; slot < count; slot++)
+                if (same_spelling(&c->sources, arg.label, decl->type_parameters[slot].name)) break;
+            if (slot == count || args[slot]) {
+                ok = declaration_error(source, arg.label, slot == count
+                    ? "unknown type parameter" : "duplicate type argument");
+                break;
+            }
+        } else if (named) {
+            ok = declaration_error(source, path->last, "positional type argument after named argument");
+            break;
+        }
+        ok = resolve_type(c, module_id, scope, arg.type, &args[slot]);
+    }
+    TypeScope parameters = decl->scope;
+    parameters.arguments = args;
+    for (size_t i = 0; ok && i < count; i++) {
+        const TypeParameter *p = &decl->type_parameters[i];
+        if (!args[i]) {
+            if (p->default_type == NO_TYPE_SYNTAX)
+                ok = declaration_error(source, path->last, "missing structure type argument");
+            else
+                ok = resolve_type(c, decl->module_id, parameters, p->default_type, &args[i]);
+        }
+        if (ok) ok = check_bounds(c, p, args[i], path->last);
+    }
+    if (ok) ok = intern_structure(&c->types, name->target, args, count, id);
+    free(args);
+    return ok && (c->types.resolving_fields || prepare_shape(c, *id, 0));
+}
+
+static bool resolve_application(Compilation *c, size_t module_id, TypeScope scope,
+                                const TypeSyntax *node, TypeId *id) {
+    if (c->types.application_depth >= MAX_APPLICATION_DEPTH) {
+        Token at = type_node(&c->program.types, node->child)->first;
+        return declaration_error(&c->sources.items[at.source_id], at,
+                                 "compiler type application depth limit reached");
+    }
+    c->types.application_depth++;
+    bool ok = resolve_application_body(c, module_id, scope, node, id);
+    c->types.application_depth--;
+    return ok;
+}
+
 static bool resolve_type(Compilation *c, size_t module_id, TypeScope scope,
                          TypeSyntaxIndex index, TypeId *id) {
     const TypeNodes *types = &c->program.types;
@@ -7776,6 +8053,8 @@ static bool resolve_type(Compilation *c, size_t module_id, TypeScope scope,
         }
         return intern_tuple(&c->types, tuple, id);
     }
+    if (node->kind == TYPE_SYNTAX_APPLY)
+        return resolve_application(c, module_id, scope, node, id);
     if (node->kind != TYPE_SYNTAX_FUNCTION) {
         *id = type_from_syntax(source, node);
         if (*id != TYPE_UNKNOWN) return true;
@@ -7784,6 +8063,10 @@ static bool resolve_type(Compilation *c, size_t module_id, TypeScope scope,
         if (!entry) return false;
         if (!is_type_name(entry))
             return call_error(&c->sources, node->last, "expected a type, found", node->last);
+        if (entry->kind == NAME_STRUCTURE && c->program.structures[entry->target].type_parameter_count) {
+            TypeSyntax omitted = {.child = (TypeSyntaxIndex)(node - types->nodes)};
+            return resolve_application(c, module_id, scope, &omitted, id);
+        }
         *id = owner_type(c, entry);
         return true;
     }
@@ -7832,65 +8115,105 @@ static bool resolve_type(Compilation *c, size_t module_id, TypeScope scope,
 
 // Direct calls still use the declaration for labels, defaults and mutability.
 // Only the contextual names form part of the callable type.
-// Retain the path only for the duration of this walk. The path ends at
-// the field we are currently following, including through a nested tuple.
-typedef struct Embedding {
-    const struct Embedding *previous;
-    const Structure *owner;
-    Token field;
-} Embedding;
+// A path into a parameter is saved relative to its declaring structure.
+// The caller later splices it into the path to the supplied argument.
+typedef struct {
+    FieldStep steps[MAX_INLINE_DEPTH];
+    size_t count;
+} InlineWalk;
 
-static void write_cycle(const Compilation *c, const Embedding *path,
-                        const Structure *start) {
-    if (path->owner != start) write_cycle(c, path->previous, start);
-    write_checked_type(stderr, c, path->owner->id);
-    fputc('.', stderr);
-    Token field = path->field;
-    fwrite(c->sources.items[field.source_id].bytes + field.start, 1, field.length, stderr);
-    fputs(" -> ", stderr);
+static bool summarise(Compilation *c, size_t owner, InlineWalk *walk);
+
+static bool inline_limit(void) {
+    fputs("compiler inline containment depth limit reached\n", stderr);
+    return false;
 }
 
-static bool check_containment(Compilation *c, TypeId id, const Embedding *path) {
-    const AggregateType *tuple = tuple_for(&c->types, id);
-    if (tuple) {
-        for (size_t i = 0; i < tuple->count; i++) {
-            if (!check_containment(c, tuple->elements[i], path)) return false;
-        }
+static bool follow_field(Compilation *c, size_t owner, size_t start, TypeId id,
+                         InlineWalk *walk) {
+    const TypeEntry *entry = type_entry(&c->types, id);
+    if (!entry || entry->kind == KIND_FUNCTION) return true;
+    Structure *decl = &c->program.structures[owner];
+    if (entry->kind == KIND_PARAMETER) {
+        size_t slot = id - decl->scope.first;
+        if (slot >= decl->scope.count) return false;
+        InlinePath *path = &decl->embedded[slot];
+        if (path->count) return true;
+        path->count = walk->count - start;
+        path->steps = calloc(path->count, sizeof *path->steps);
+        if (!path->steps) { perror("calloc"); return false; }
+        memcpy(path->steps, walk->steps + start, path->count * sizeof *path->steps);
         return true;
     }
+    if (entry->kind == KIND_TUPLE) {
+        const AggregateType *tuple = tuple_for(&c->types, id);
+        for (size_t i = 0; i < tuple->count; i++)
+            if (!follow_field(c, owner, start, tuple->elements[i], walk)) return false;
+        return true;
+    }
+    if (!summarise(c, entry->index, walk)) return false;
+    const Structure *child = &c->program.structures[entry->index];
+    for (size_t i = 0; i < entry->argument_count; i++) {
+        InlinePath path = child->embedded[i];
+        if (!path.count) continue;
+        if (path.count > MAX_INLINE_DEPTH - walk->count) return inline_limit();
+        memcpy(walk->steps + walk->count, path.steps, path.count * sizeof *path.steps);
+        walk->count += path.count;
+        if (!follow_field(c, owner, start, entry->arguments[i], walk)) return false;
+        walk->count -= path.count;
+    }
+    return true;
+}
 
-    // A function value stores a code address. Its signature can mention
-    // the enclosing type without embedding another copy of that type.
-    const TypeEntry *entry = type_entry(&c->types, id);
-    if (!entry || entry->kind != KIND_STRUCTURE) return true;
-    Structure *decl = &c->program.structures[entry->index];
+static bool summarise(Compilation *c, size_t owner, InlineWalk *walk) {
+    Structure *decl = &c->program.structures[owner];
     if (decl->state == STRUCT_COMPLETE) return true;
     if (decl->state == STRUCT_VISITING) {
-        name_location(&c->sources, path->field, "error: recursive structure by value: ");
-        write_cycle(c, path, decl);
-        write_checked_type(stderr, c, id);
+        name_location(&c->sources, walk->steps[walk->count - 1].field,
+                      "error: recursive structure by value: ");
+        size_t i = 0;
+        while (i < walk->count && walk->steps[i].owner != owner) i++;
+        for (; i < walk->count; i++) {
+            FieldStep step = walk->steps[i];
+            Token name = c->program.structures[step.owner].name;
+            fwrite(c->sources.items[name.source_id].bytes + name.start, 1, name.length, stderr);
+            fputc('.', stderr);
+            fwrite(c->sources.items[step.field.source_id].bytes + step.field.start,
+                   1, step.field.length, stderr);
+            fputs(" -> ", stderr);
+        }
+        Token name = decl->name;
+        fwrite(c->sources.items[name.source_id].bytes + name.start, 1, name.length, stderr);
         fputc('\n', stderr);
         return false;
     }
-
+    if (walk->count == MAX_INLINE_DEPTH) return inline_limit();
     decl->state = STRUCT_VISITING;
+    size_t start = walk->count;
     for (size_t i = 0; i < decl->field_count; i++) {
         const Field *field = &decl->fields[i];
-        Embedding step = {.previous = path, .owner = decl, .field = field->name};
-        if (!check_containment(c, field->type_kind, &step)) return false;
+        walk->steps[walk->count++] = (FieldStep){owner, field->name};
+        if (!follow_field(c, owner, start, field->type_kind, walk)) return false;
+        walk->count = start;
     }
     decl->state = STRUCT_COMPLETE;
     return true;
 }
 
 // Follow exposed type mentions, including the signature of a callback.
-// Named types form a boundary. Their private representation stays private.
+// Type arguments are visible to callers, even when the fields are private.
 static bool public_value_type(const Compilation *c, TypeId id, Token at, const char *message) {
     const Structure *decl = structure_for(c, id);
     if (decl && !decl->is_public && !decl->external_module.length) {
         call_error(&c->sources, at, message, decl->name);
         name_location(&c->sources, decl->name, "note: private type declared here\n");
         return false;
+    }
+    if (decl) {
+        const TypeEntry *entry = type_entry(&c->types, id);
+        for (size_t i = 0; i < entry->argument_count; i++)
+            if (!public_value_type(c, entry->arguments[i], at, message)) return false;
+        return true;
     }
     const AggregateType *tuple = tuple_for(&c->types, id);
     if (tuple) {
@@ -7904,6 +8227,57 @@ static bool public_value_type(const Compilation *c, TypeId id, Token at, const c
         return public_value_type(c, sig->result, at, message);
     }
     return true;
+}
+
+static bool queue_defaults(Compilation *c, TypeId id);
+
+// Resolve a requested application's immediate fields, then visit only the
+// children stored inline. In particular a callback does not request its result.
+static bool prepare_shape(Compilation *c, TypeId id, size_t depth) {
+    TypeTable *table = &c->types;
+    const TypeEntry *entry = type_entry(table, id);
+    if (!entry || entry->kind == KIND_FUNCTION || entry->kind == KIND_PARAMETER) return true;
+    if (entry->planning == STRUCT_COMPLETE) return true;
+    if (depth >= MAX_INLINE_DEPTH) return inline_limit();
+    if (entry->planning == STRUCT_VISITING) {
+        fputs("recursive concrete layout\n", stderr);
+        return false;
+    }
+    size_t slot = id - FIRST_DYNAMIC;
+    table->entries[slot].planning = STRUCT_VISITING;
+    if (entry->argument_count) {
+        const Structure *decl = &c->program.structures[entry->index];
+        TypeScope scope = decl->scope;
+        scope.arguments = entry->arguments;
+        AggregateType *shape = calloc(1, sizeof *shape);
+        if (!shape) { perror("calloc"); return false; }
+        table->entries[slot].application = shape;
+        shape->count = decl->field_count;
+        if (shape->count) {
+            shape->elements = calloc(shape->count, sizeof *shape->elements);
+            if (!shape->elements) { perror("calloc"); return false; }
+        }
+        // A nested application may move both the entry and tuple arrays.
+        bool saved = table->resolving_fields;
+        table->resolving_fields = true;
+        bool ok = true;
+        for (size_t i = 0; ok && i < shape->count; i++)
+            ok = resolve_type(c, decl->module_id, scope, decl->fields[i].type, &shape->elements[i]);
+        table->resolving_fields = saved;
+        if (!ok) return false;
+    }
+    const AggregateType *shape = aggregate_for(table, id);
+    if (!shape) return false;
+    size_t count = shape->count;
+    const TypeId *children = shape->elements;
+    for (size_t i = 0; i < count; i++)
+        if (!prepare_shape(c, children[i], depth + 1)) return false;
+    TypeEntry *current = &table->entries[slot];
+    if (current->argument_count && !queue_defaults(c, id)) return false;
+    current->planning = STRUCT_COMPLETE;
+    AggregateType *ready = current->kind == KIND_TUPLE ? &table->tuples[current->index]
+        : current->argument_count ? current->application : &table->structure_shapes[current->index];
+    return plan_components(table, ready);
 }
 
 // All fields have checked types and no by-value cycle remains. Copy only
@@ -7932,7 +8306,15 @@ static bool record_structure_shapes(Compilation *c) {
             shape->elements[j] = decl->fields[j].type_kind;
     }
     for (size_t i = 0; i < count; i++) {
-        if (!plan_components(table, &table->structure_shapes[i])) return false;
+        const Structure *decl = &c->program.structures[i];
+        if (!decl->type_parameter_count) {
+            if (!prepare_shape(c, decl->id, 0)) return false;
+        } else {
+            // Even an unused template may contain a fully specified field.
+            // Only closed applications schedule concrete default checks.
+            for (size_t j = 0; j < decl->field_count; j++)
+                if (!prepare_shape(c, decl->fields[j].type_kind, 0)) return false;
+        }
     }
     // A callback's signature can mention tuples outside the field graph.
     for (size_t i = 0; i < table->tuple_count; i++) {
@@ -7945,6 +8327,13 @@ static bool resolve_structures(Compilation *c) {
     Program *program = &c->program;
     for (size_t i = 0; i < program->structure_count; i++) {
         Structure *decl = &program->structures[i];
+        Function head = structure_header(decl);
+        for (size_t j = 0; j < decl->type_parameter_count; j++)
+            if (!resolve_bounds(c, &head, &decl->type_parameters[j])) return false;
+    }
+    c->types.resolving_fields = true;
+    for (size_t i = 0; i < program->structure_count; i++) {
+        Structure *decl = &program->structures[i];
         const Source *source = &c->sources.items[decl->name.source_id];
         for (size_t j = 0; j < decl->field_count; j++) {
             Field *field = &decl->fields[j];
@@ -7953,12 +8342,17 @@ static bool resolve_structures(Compilation *c) {
                 if (same_name(source, field->name, previous))
                     return duplicate_name(source, "field", field->name, previous);
             }
-            if (!resolve_type(c, decl->module_id, (TypeScope){0},
+            if (!resolve_type(c, decl->module_id, decl->scope,
                               field->type, &field->type_kind)) return false;
             if (field->is_public && !public_value_type(c, field->type_kind, field->name,
                                                        "public field exposes private type"))
                 return false;
         }
+    }
+
+    for (size_t i = 0; i < program->structure_count; i++) {
+        Function head = structure_header(&program->structures[i]);
+        if (!check_type_defaults(c, &head)) return false;
     }
 
     // Verify repeated external descriptions before planning storage.
@@ -7983,8 +8377,10 @@ static bool resolve_structures(Compilation *c) {
 
     // All edges now refer to stable IDs. This walk adds no new types.
     for (size_t i = 0; i < program->structure_count; i++) {
-        if (!check_containment(c, program->structures[i].id, NULL)) return false;
+        InlineWalk walk = {0};
+        if (!summarise(c, i, &walk)) return false;
     }
+    c->types.resolving_fields = false;
     return record_structure_shapes(c);
 }
 
@@ -8078,7 +8474,11 @@ static bool layout_of(Compilation *c, TypeId id, ObjectLayout *out) {
 }
 
 static bool needs_layout(const TypeTable *types, const TypeEntry *entry) {
-    if (entry->kind == KIND_STRUCTURE) return true;
+    if (entry->kind == KIND_STRUCTURE) {
+        if (!entry->argument_count) return true;
+        const AggregateType *shape = entry->application;
+        return shape && (!shape->count || shape->ranges);
+    }
     if (entry->kind != KIND_TUPLE) return false;
     const AggregateType *tuple = &types->tuples[entry->index];
     return !tuple->count || tuple->ranges;
@@ -8330,7 +8730,13 @@ static bool inspect_argument(const TypeTable *types, TypeId id, TypeScope caller
     if (depth > MAX_ARGUMENT_DEPTH || !*remaining) return false;
     (*remaining)--;
     const TypeEntry *entry = type_entry(types, id);
-    if (!entry || entry->kind == KIND_STRUCTURE) return true;
+    if (!entry) return true;
+    if (entry->kind == KIND_STRUCTURE) {
+        for (size_t i = 0; i < entry->argument_count; i++)
+            if (!inspect_argument(types, entry->arguments[i], caller,
+                                  depth + 1, remaining, dependency)) return false;
+        return true;
+    }
     if (entry->kind == KIND_PARAMETER) {
         if (dependency && !dependency->slot && id >= caller.first &&
             id - caller.first < caller.count) {
@@ -8348,6 +8754,33 @@ static bool inspect_argument(const TypeTable *types, TypeId id, TypeScope caller
             return false;
     }
     return !sig || inspect_argument(types, sig->result, caller, depth + 1, remaining, dependency);
+}
+
+static bool queue_defaults(Compilation *c, TypeId id) {
+    TypeTable *table = &c->types;
+    TypeEntry *entry = &table->entries[id - FIRST_DYNAMIC];
+    const Structure *decl = &c->program.structures[entry->index];
+    TypeDependency dependency = {0};
+    size_t remaining = MAX_ARGUMENT_NODES;
+    TypeScope any = {.first = FIRST_DYNAMIC, .count = table->count};
+    if (!inspect_argument(table, id, any, 0, &remaining, &dependency))
+        return declaration_error(&c->sources.items[decl->name.source_id], decl->name,
+                                 "compiler type argument complexity limit reached");
+    if (dependency.slot) return true; // An abstract substitution has no value to compute.
+    size_t i = 0;
+    while (i < decl->field_count && !decl->fields[i].has_default) i++;
+    if (i == decl->field_count) return true;
+    if (table->default_count >= MAX_INSTANCES)
+        return declaration_error(&c->sources.items[decl->name.source_id], decl->name,
+                                 "compiler field default instance limit reached");
+    if (table->default_count == table->default_capacity) {
+        TypeId *ids = grow_type_array(table->default_owners, &table->default_capacity, sizeof *ids);
+        if (!ids) return false;
+        table->default_owners = ids;
+    }
+    entry->default_row = table->structure_count + table->default_count;
+    table->default_owners[table->default_count++] = id;
+    return true;
 }
 
 // Follow an argument back through the requests that created the current
@@ -8515,9 +8948,13 @@ static bool offset_path(Compilation *c, const Function *caller, TypeSyntaxIndex 
     const Source *source = &c->sources.items[part->last.source_id];
     Expression field = {.token = part->last};
     if (!set_projection_type(source, c, caller->module_id, *type, &field)) return false;
-    ObjectLayout layout;
-    if (!layout_of(c, *type, &layout)) return false;
-    *offset += layout.offsets[field.position];
+    // The template can validate each field name and its visibility before
+    // substitution determines padding and byte offsets.
+    if (!is_template(caller)) {
+        ObjectLayout layout;
+        if (!layout_of(c, *type, &layout)) return false;
+        *offset += layout.offsets[field.position];
+    }
     *type = field.type;
     return true;
 }
@@ -8546,6 +8983,7 @@ static bool check_layout_query(Compilation *c, Function *caller, Expression *cal
             return declaration_error(source, path->token, "expected a field path beginning with '.'");
         // A type parameter alone promises no fields, even in an unused body.
         if (!offset_path(c, caller, path->target_type, &type, &call->magnitude)) return false;
+        if (is_template(caller)) return true;
     } else {
         if (is_template(caller)) return true;
         ObjectLayout layout;
@@ -8643,7 +9081,8 @@ static bool specialise(Compilation *c, const Function *caller, Expression *name,
 
     const TypeDependency *edge = NULL;
     if (caller->type_scope.arguments && !caller->is_requirement) {
-        const Function *pattern = &p->functions[caller->template_index];
+        const Function *pattern = caller->field_template ? caller->field_template
+                                                         : &p->functions[caller->template_index];
         size_t position = (size_t)(name - caller->expressions.nodes);
         edge = pattern->expressions.nodes[position].dependencies;
     }
@@ -8741,6 +9180,15 @@ static bool match_type(CallInference *m, TypeId formal, TypeId actual, Token at)
         return false;
     }
 
+    const TypeEntry *formal_entry = type_entry(&c->types, formal);
+    const TypeEntry *actual_entry = type_entry(&c->types, actual);
+    if (formal_entry && actual_entry && formal_entry->kind == KIND_STRUCTURE &&
+        actual_entry->kind == KIND_STRUCTURE && formal_entry->index == actual_entry->index &&
+        formal_entry->argument_count == actual_entry->argument_count) {
+        for (size_t i = 0; i < formal_entry->argument_count; i++)
+            if (!match_type(m, formal_entry->arguments[i], actual_entry->arguments[i], at)) return false;
+        return true;
+    }
     const AggregateType *tuple = tuple_for(&c->types, formal);
     const AggregateType *value = tuple_for(&c->types, actual);
     if (tuple && value && tuple->count == value->count) {
@@ -8770,6 +9218,11 @@ static bool match_type(CallInference *m, TypeId formal, TypeId actual, Token at)
 static bool type_ready(const CallInference *m, TypeId type) {
     if (inference_slot(m->scope, type))
         return m->scope.arguments && m->scope.arguments[type - m->scope.first] != 0;
+    const TypeEntry *entry = type_entry(&m->c->types, type);
+    if (entry && entry->kind == KIND_STRUCTURE) {
+        for (size_t i = 0; i < entry->argument_count; i++)
+            if (!type_ready(m, entry->arguments[i])) return false;
+    }
     const AggregateType *tuple = tuple_for(&m->c->types, type);
     if (tuple) {
         for (size_t i = 0; i < tuple->count; i++)
@@ -8955,6 +9408,11 @@ static InputStage input_stage(const CallInference *m, Function *caller, const In
         if (child->body.count == 1 && result && !type_ready(m, sig->result) &&
             needs_integer_type(child, result->value_index)) return INTEGER_FALLBACK;
         return READY_BODY;
+    }
+    if (node->kind == EXPR_STRUCT && !type_ready(m, in->formal)) {
+        if (node->base_index == SIZE_MAX && !structure_for(m->c, in->formal))
+            return WAIT_INPUT;
+        return NESTED_CALL;
     }
     if (!type_ready(m, in->formal) && (needs_integer_type(caller, in->value) ||
         (node->kind == EXPR_CALL && only_integer_arguments(caller, node))))
@@ -9192,7 +9650,10 @@ static bool solve_inputs(CallInference *m, const Source *source, Function *calle
             if (!input_hint(m, next->formal, next->syntax, &hint)) return false;
             if (needs_integer_type(caller, next->value))
                 supply_integer_type(caller, next->value, is_integer(hint) ? hint : TYPE_I32);
-            if (!visit_expression(source, caller, active, next->value, hint)) return false;
+            if (!hint && node->kind == EXPR_STRUCT && structure_for(m->c, next->formal)) {
+                if (!check_structure_literal(source, caller, active, node, next->formal, &m->scope))
+                    return false;
+            } else if (!visit_expression(source, caller, active, next->value, hint)) return false;
         }
         if (expression_flow(caller, next->value) != FLOW_EXITS &&
             !match_type(m, next->formal, node->type, node->token)) return false;
@@ -9243,6 +9704,51 @@ static bool infer_call(const Source *source, Function *caller, ActiveBindings *a
     if (!ok) return false;
     call->function_index = name->function_index;
     return true;
+}
+
+// Only written fields participate in inference. An omitted field will
+// request a value from the selected application's default row during lowering.
+static bool infer_fields(const Source *source, Function *scope, ActiveBindings *active,
+                         Expression *node, const Expression *path, size_t owner, TypeId expected,
+                         const TypeScope *outer) {
+    Compilation *c = active->compilation;
+    const Structure *decl = &c->program.structures[owner];
+    Function head = structure_header(decl);
+    CallInference m = {.c = c, .fn = &head, .scope = head.type_scope};
+    m.scope.arguments = calloc(m.scope.count, sizeof *m.scope.arguments);
+    m.origins = calloc(m.scope.count, sizeof *m.origins);
+    bool ok = m.scope.arguments && m.origins;
+    if (!ok) perror("calloc");
+    if (ok && path) ok = explicit_types(c, scope, path, &head, m.scope.arguments, m.origins);
+    if (ok && outer) {
+        // A surrounding generic call may know the owner before it knows
+        // every argument. Transfer only the constraints it already has.
+        const TypeEntry *hint = type_entry(&c->types, expected);
+        if (hint && hint->index == owner) {
+            for (size_t i = 0; ok && i < m.scope.count; i++) {
+                TypeId arg = hint->arguments[i];
+                if (inference_slot(*outer, arg)) arg = outer->arguments[arg - outer->first];
+                else if (mentions_parameters(c, arg, outer->first, outer->count)) continue;
+                ok = match_type(&m, m.scope.first + (TypeId)i, arg, node->token);
+            }
+        }
+    } else if (ok && expected &&
+               expression_flow(scope, (size_t)(node - scope->expressions.nodes)) != FLOW_EXITS) {
+        ok = match_type(&m, decl->id, expected, node->token);
+    }
+    for (size_t i = 0; ok && i < node->argument_count; i++) {
+        Argument arg = node->arguments[i];
+        const Field *field = &decl->fields[arg.parameter_index];
+        ok = plan_input(&m, scope, arg.value_index, field->type_kind, field->type);
+    }
+    if (ok) ok = prepare_references(&m, source, scope, active) &&
+                 solve_inputs(&m, source, scope, active, node);
+    for (size_t i = 0; ok && i < m.scope.count; i++)
+        ok = check_bounds(c, &decl->type_parameters[i], m.scope.arguments[i], node->token);
+    if (ok) ok = intern_structure(&c->types, owner, m.scope.arguments, m.scope.count, &node->type) &&
+                 prepare_shape(c, node->type, 0);
+    free_inference_inputs(&m);
+    return ok;
 }
 
 // Allocate Self once per trait, after parsing has finished growing the array.
@@ -9646,6 +10152,20 @@ static void write_type(FILE *out, const Source *source, const TypeNodes *types,
         write_type(out, source, types, node->child);
         fputc('.', out);
         fwrite(source->bytes + node->last.start, 1, node->last.length, out);
+        return;
+    case TYPE_SYNTAX_APPLY:
+        write_type(out, source, types, node->child);
+        fputc('[', out);
+        for (size_t i = 0; i < node->argument_count; i++) {
+            const TypeArgument *arg = &node->arguments[i];
+            if (i) fputs(", ", out);
+            if (arg->label.length) {
+                fwrite(source->bytes + arg->label.start, 1, arg->label.length, out);
+                fputs(" = ", out);
+            }
+            write_type(out, source, types, arg->type);
+        }
+        fputc(']', out);
         return;
     case TYPE_SYNTAX_UNIT:
         fputs("()", out);
@@ -10058,6 +10578,8 @@ static bool bind_trait_impl(Compilation *c, size_t index) {
         if (block->owner->kind != NAME_STRUCTURE)
             return call_error(&c->sources, target->last, "expected a structure, found", target->last);
         decl = &program->structures[block->owner->target];
+        if (decl->type_parameter_count)
+            return declaration_error(source, target->last, "generic impls are not supported yet");
         type = decl->id;
     }
     if (block->trait == c->types.equal_trait && builtin_equality(&c->types, type))
@@ -10114,6 +10636,9 @@ static bool bind_impls(Compilation *c) {
         if (block->owner->kind != NAME_STRUCTURE)
             return call_error(&c->sources, target->last, "expected a structure, found", target->last);
         const Structure *decl = &program->structures[block->owner->target];
+        if (decl->type_parameter_count)
+            return declaration_error(&c->sources.items[target->last.source_id], target->last,
+                                     "generic impls are not supported yet");
         if ((decl->external_module.length || block->external_module.length) &&
             !same_spelling(&c->sources, decl->external_module, block->external_module))
             return declaration_error(&c->sources.items[target->last.source_id], target->last,
@@ -10199,6 +10724,8 @@ static bool publish_structure(Compilation *c, Structure *decl, const Module *roo
         if (same_spelling(&c->sources, entry->name, preferred)) original = entry;
     }
     if (!first) return true;
+    if (decl->type_parameter_count)
+        return call_error(&c->sources, first->site, "cannot publish generic structure", decl->name);
     if (!decl->external_module.length && !original && another) {
         call_error(&c->sources, another->site, "ambiguous first publication of", decl->name);
         name_location(&c->sources, first->site, "note: another public alias here\n");
@@ -10417,32 +10944,55 @@ static bool check_public_types(const Compilation *c) {
 
 // Each field default starts with an empty lexical scope in the declaring
 // module. Bindings have stable indices but are invisible to sibling defaults.
+static bool check_default_view(Compilation *c, const Structure *decl, Function *scope,
+                               const TypeId *elements) {
+    const Source *source = &c->sources.items[decl->name.source_id];
+    ActiveBindings storage = {.compilation = c};
+    if (!prepare_bindings(scope, &storage)) return false;
+    for (size_t j = 0; j < decl->field_count; j++) {
+        const Field *field = &decl->fields[j];
+        if (!field->has_default) continue;
+        ActiveBindings local = {
+            .indices = storage.indices, .compilation = c, .default_owner = scope,
+        };
+        bool ok = visit_expected_expression(source, scope, &local, field->default_index,
+                                            elements ? elements[j] : field->type_kind, "the field default") &&
+                  interface_data(c, scope, field->default_index);
+        free_inference(&local.results);
+        if (!ok) {
+            name_location(&c->sources, field->name, "note: while checking this field default\n");
+            free(storage.indices);
+            return false;
+        }
+    }
+    free(storage.indices);
+    return true;
+}
+
 static bool check_field_defaults(Compilation *c) {
     for (size_t i = 0; i < c->program.structure_count; i++) {
         Structure *decl = &c->program.structures[i];
-        Function *scope = &decl->defaults;
-        const Source *source = &c->sources.items[decl->name.source_id];
-        ActiveBindings storage = {.compilation = c};
-        if (!prepare_bindings(scope, &storage)) return false;
-        for (size_t j = 0; j < decl->field_count; j++) {
-            const Field *field = &decl->fields[j];
-            if (!field->has_default) continue;
-            ActiveBindings local = {
-                .indices = storage.indices, .compilation = c, .default_owner = scope,
-            };
-            bool ok = visit_expected_expression(source, scope, &local, field->default_index,
-                                                field->type_kind, "the field default") &&
-                      interface_data(c, scope, field->default_index);
-            free_inference(&local.results);
-            if (!ok) {
-                name_location(&c->sources, field->name, "note: while checking this field default\n");
-                free(storage.indices);
-                return false;
-            }
-        }
-        free(storage.indices);
+        if (decl->type_parameter_count && !begin_abstract_check(&decl->defaults, decl->scope))
+            return false;
+        if (!check_default_view(c, decl, &decl->defaults, NULL)) return false;
     }
     return true;
+}
+
+// Each checked view owns its substitutions and expression records. Nested
+// requests can move the type table, so keep the view and shape separately.
+static bool check_default_instance(Compilation *c, TypeId id) {
+    TypeEntry *entry = &c->types.entries[id - FIRST_DYNAMIC];
+    Structure *decl = &c->program.structures[entry->index];
+    TypeScope scope = decl->scope;
+    Function *view = calloc(1, sizeof *view);
+    if (!view) { perror("calloc"); return false; }
+    entry->defaults = view;
+    scope.arguments = checked_records(entry->arguments, scope.count, sizeof *scope.arguments);
+    if (!scope.arguments) return false;
+    if (!make_checked_view(view, decl->defaults.syntax, scope)) return false;
+    view->field_template = &decl->defaults;
+    return check_default_view(c, decl, view, entry->application->elements);
 }
 
 static bool check_defaults(const Source *source, Function *function,
@@ -10552,7 +11102,14 @@ static bool check_anonymous_function(const Function *parent, const ActiveBinding
 // body pointer across a check, never a pointer into the growable queue.
 static bool complete_instances(Compilation *c) {
     Program *p = &c->program;
-    for (size_t i = 0; i < p->instance_count; i++) {
+    size_t next = 0, defaults = 0;
+    while (next < p->instance_count || defaults < c->types.default_count) {
+        if (next == p->instance_count) {
+            TypeId id = c->types.default_owners[defaults++];
+            if (!check_default_instance(c, id)) return false;
+            continue;
+        }
+        size_t i = next++;
         Function *body = p->instances[i].body;
         if (body->intrinsic_kind == INTRINSIC_EQUAL) continue; // No source body.
         if (body->is_anonymous) continue; // Already checked in its enclosing scope.
@@ -11100,7 +11657,7 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
         // The literal head is a type path, even when a local has the same name.
         TreePrinter path = *printer;
         path.checked = NULL;
-        print_expression(&path, node->base_index, depth + 1);
+        if (node->base_index != SIZE_MAX) print_expression(&path, node->base_index, depth + 1);
         for (size_t i = 0; i < node->argument_count; i++) {
             const Argument *field = &node->arguments[i];
             print_indent(depth + 1);
@@ -11430,6 +11987,20 @@ typedef struct IrProgram {
     struct IrCalculation **field_defaults;
 } IrProgram;
 
+static size_t default_rows(const TypeTable *types) {
+    return types->structure_count + types->default_count;
+}
+
+static const TypeEntry *default_owner(const TypeTable *types, size_t row) {
+    if (row < types->structure_count) return NULL;
+    return type_entry(types, types->default_owners[row - types->structure_count]);
+}
+
+static const AggregateType *default_shape(const TypeTable *types, size_t row) {
+    const TypeEntry *owner = default_owner(types, row);
+    return owner ? owner->application : &types->structure_shapes[row];
+}
+
 static const Signature *ir_signature(const IrProgram *ir, TypeId id) {
     if (!ir || !ir->types) return NULL;
     return signature_for(ir->types, id);
@@ -11530,6 +12101,18 @@ static void print_header(TreePrinter printer, int depth, const IrCalculation *de
                         function->result_kind);
 }
 
+static void print_type_parameters(const Source *source, const TypeNodes *types,
+                                  size_t depth, const TypeParameter *parameters, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        const TypeParameter *parameter = &parameters[i];
+        print_named_token(source, depth + 1, "type parameter", parameter->name);
+        for (size_t j = 0; j < parameter->bound_count; j++)
+            print_named_type(source, types, depth + 2, "bound", parameter->bounds[j].path);
+        if (parameter->default_type != NO_TYPE_SYNTAX)
+            print_named_type(source, types, depth + 2, "default type", parameter->default_type);
+    }
+}
+
 static void print_function(const TreePrinter *parent, size_t index, int depth) {
     TreePrinter printer = *parent;
     const Function *function = &printer.program->functions[index];
@@ -11572,14 +12155,8 @@ static void print_function(const TreePrinter *parent, size_t index, int depth) {
                               function->name);
         }
     }
-    for (size_t i = 0; i < function->type_parameter_count; i++) {
-        const TypeParameter *parameter = &function->type_parameters[i];
-        print_named_token(source, depth + 1, "type parameter", parameter->name);
-        for (size_t j = 0; j < parameter->bound_count; j++)
-            print_named_type(source, types, depth + 2, "bound", parameter->bounds[j].path);
-        if (parameter->default_type != NO_TYPE_SYNTAX)
-            print_named_type(source, types, depth + 2, "default type", parameter->default_type);
-    }
+    print_type_parameters(source, types, depth, function->type_parameters,
+                          function->type_parameter_count);
     if (function->takes_path) {
         print_indent(depth + 1);
         puts("field path operand .path");
@@ -11613,6 +12190,8 @@ static void print_structure(const Compilation *c, const Structure *decl,
         print_named_type(source, &c->program.types, 0, "@derive",
                          c->program.impls[decl->derive_impl - 1].trait_path);
     print_named_token(source, 0, decl->is_public ? "pub struct" : "struct", decl->name);
+    print_type_parameters(source, &c->program.types, 0, decl->type_parameters,
+                          decl->type_parameter_count);
     for (size_t i = 0; i < decl->field_count; i++) {
         const Field *field = &decl->fields[i];
         print_named_token(source, 1, field->is_public ? "pub field" : "field", field->name);
@@ -11694,10 +12273,10 @@ static void free_ir_program(IrProgram *program) {
     }
     free(program->module_constants);
     if (program->field_defaults) {
-        for (size_t i = 0; i < program->types->structure_count; i++) {
+        for (size_t i = 0; i < default_rows(program->types); i++) {
             IrCalculation *row = program->field_defaults[i];
             if (!row) continue;
-            for (size_t j = 0; j < program->types->structure_shapes[i].count; j++) {
+            for (size_t j = 0; j < default_shape(program->types, i)->count; j++) {
                 free(row[j].saved.components);
                 free_ir_function(&row[j].calculation);
             }
@@ -12486,11 +13065,11 @@ static bool verify_instructions(const IrFunction *program, const ControlFlow *fl
             size_t id = instruction.structure_index;
             size_t field = instruction.position;
             if (stage != IR_UNRESOLVED || !owner || !owner->types || !owner->field_defaults ||
-                id >= owner->types->structure_count || !owner->field_defaults[id] ||
-                field >= owner->types->structure_shapes[id].count ||
+                id >= default_rows(owner->types) || !owner->field_defaults[id] ||
+                field >= default_shape(owner->types, id)->count ||
                 !owner->field_defaults[id][field].calculation.field_default ||
                 type != owner->field_defaults[id][field].calculation.result_kind ||
-                type != owner->types->structure_shapes[id].elements[field]) {
+                type != default_shape(owner->types, id)->elements[field]) {
                 fprintf(stderr, "IR error at instruction %zu: invalid field default request\n", pc);
                 return false;
             }
@@ -13808,8 +14387,9 @@ static bool lower_aggregate(Lowering *lowering, const Expression *node, size_t *
         const TypeEntry *entry = type_entry(ir->types, node->type);
         if (!entry || entry->kind != KIND_STRUCTURE ||
             entry->index >= ir->types->structure_count) return false;
-        structure_index = entry->index;
-        shape = &ir->types->structure_shapes[structure_index];
+        structure_index = entry->argument_count ? entry->default_row : entry->index;
+        shape = aggregate_for(ir->types, node->type);
+        if (!shape) return false;
         count = shape->count;
     }
     IrInstruction op = {
@@ -14703,10 +15283,10 @@ static bool evaluate_required(const Sources *sources, IrProgram *evaluation) {
         }
     }
     if (evaluation->field_defaults) {
-        for (size_t i = 0; ok && i < evaluation->types->structure_count; i++) {
+        for (size_t i = 0; ok && i < default_rows(evaluation->types); i++) {
             IrCalculation *row = evaluation->field_defaults[i];
             if (!row) continue;
-            for (size_t j = 0; ok && j < evaluation->types->structure_shapes[i].count; j++) {
+            for (size_t j = 0; ok && j < default_shape(evaluation->types, i)->count; j++) {
                 if (row[j].calculation.field_default) ok = evaluate_root(sources, &vm, &row[j]);
             }
         }
@@ -20656,6 +21236,8 @@ static bool include_interface_type(Compilation *c, TypeId type) {
     if (!entry) return true;
     if (entry->kind == KIND_STRUCTURE) {
         Structure *decl = &c->program.structures[entry->index];
+        if (decl->type_parameter_count)
+            return call_error(&c->sources, decl->name, "cannot publish generic structure", decl->name);
         c->interface_format = INTERFACE_STRUCTURES;
         if (decl->interface_name.length) return true;
         decl->interface_name = decl->name;
@@ -21261,7 +21843,7 @@ static bool prepare_module_constants(const Program *program, IrProgram *ir) {
 // Register every default before verifying any expression. A field may
 // request a later default, including one in a different structure.
 static bool prepare_field_defaults(const Program *program, IrProgram *ir) {
-    size_t count = program->structure_count;
+    size_t count = default_rows(ir->types);
     if (!count) return true;
     ir->field_defaults = calloc(count, sizeof *ir->field_defaults);
     if (!ir->field_defaults) {
@@ -21269,7 +21851,9 @@ static bool prepare_field_defaults(const Program *program, IrProgram *ir) {
         return false;
     }
     for (size_t i = 0; i < count; i++) {
-        const Structure *decl = &program->structures[i];
+        const TypeEntry *owner = default_owner(ir->types, i);
+        const Structure *decl = &program->structures[owner ? owner->index : i];
+        if (!owner && decl->type_parameter_count) continue;
         for (size_t j = 0; j < decl->field_count; j++) {
             const Field *field = &decl->fields[j];
             if (!field->has_default) continue;
@@ -21286,18 +21870,21 @@ static bool prepare_field_defaults(const Program *program, IrProgram *ir) {
             body->default_name = &field->name;
             body->default_index = field->default_index;
             body->field_default = true;
-            body->result_kind = field->type_kind;
+            body->result_kind = default_shape(ir->types, i)->elements[j];
         }
     }
     for (size_t i = 0; i < count; i++) {
         IrCalculation *row = ir->field_defaults[i];
         if (!row) continue;
-        const Structure *decl = &program->structures[i];
+        const TypeEntry *owner = default_owner(ir->types, i);
+        const Structure *decl = &program->structures[owner ? owner->index : i];
+        if (!owner && decl->type_parameter_count) continue;
         const Source *source = &ir->sources->items[decl->name.source_id];
         for (size_t j = 0; j < decl->field_count; j++) {
             IrFunction *body = &row[j].calculation;
             if (!body->field_default) continue;
-            if (!lower_function(source, &decl->defaults, LOWER_DEFAULT, NULL, NULL, body) ||
+            const Function *scope = owner ? owner->defaults : &decl->defaults;
+            if (!lower_function(source, scope, LOWER_DEFAULT, NULL, NULL, body) ||
                 !verify_ir(body, IR_UNRESOLVED)) return false;
         }
     }
@@ -21530,10 +22117,10 @@ static bool process_ir(const Compilation *compilation, const IrProgram *ir,
             first = false;
         }
         if (ir->field_defaults) {
-            for (size_t i = 0; i < ir->types->structure_count; i++) {
+            for (size_t i = 0; i < default_rows(ir->types); i++) {
                 const IrCalculation *row = ir->field_defaults[i];
                 if (!row) continue;
-                for (size_t j = 0; j < ir->types->structure_shapes[i].count; j++) {
+                for (size_t j = 0; j < default_shape(ir->types, i)->count; j++) {
                     if (!row[j].calculation.field_default) continue;
                     if (!first) putchar('\n');
                     print_ir(compilation, i, &row[j].calculation);

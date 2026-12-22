@@ -1,0 +1,10 @@
+struct Entry[T] { item: T, score: i32 = 0 }
+struct Batch[T] { first: Entry[T], last: T }
+
+fn get[T](e: Entry[T]) -> T { e.item }
+
+fn main() -> i32 {
+    // The final field fixes the width before we check the nested addition.
+    let batch = Batch { first = .{ item = 250 + 10 }, last = 42u16 }
+    get(batch.first) as i32
+}

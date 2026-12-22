@@ -863,3 +863,7 @@ Why does [a client that uses only the defaults](structures/libraries/contracts/c
 [Compare spans by length or by endpoints](generics/equality/span.ava), [derive equality for a nested structure](generics/derive/nested.ava) and [measure a packet](generics/layout/packet.ava). The [walkthrough](generics/README.md#which-equality-does-the-operator-use) shows why moving one Boolean saves four bytes.
 
 [Follow two imports to one specialisation](generics/distribution/source/main.ava), then [link the same client against three providers](generics/README.md#what-must-a-library-client-receive). In [scores.ava](generics/scores.ava), compare two spans by their endpoints, lengths and scores. [Inspect the calls](generics/README.md#when-does-the-last-scoring-body-disappear) to see which ones survive compilation.
+
+## Generic structures · Lesson 29
+
+[Start with two competitions](generic-data/entries.ava), then [compare the layouts of generic entries](generic-data/layout/entries.ava). See how [a later field determines an earlier callback's type](generic-data/inference/callback.ava) and [a single field default produces two sizes](generic-data/defaults/rounds.ava). The [walkthrough](generic-data/README.md) includes the expected results and small changes to try.

@@ -1,0 +1,11 @@
+// The position of n depends on the width of T. The leading unit occupies no cells.
+fn keep[T](pair: ((), (T, i32))) -> (T, i32) {
+    let (_, (item, n)) = pair
+    (item, n)
+}
+
+fn main() -> i32 {
+    let a = keep[()](((), ((), 7)))
+    let b = keep[(i32, i32)](((), ((10, 20), 5)))
+    a.1 + b.0.0 + b.0.1 + b.1
+}

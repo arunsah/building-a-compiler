@@ -1,0 +1,21 @@
+struct Span { start: u32, end: u32 }
+
+struct ByteEntry { item: u8, score: i32 }
+struct SpanEntry { item: Span, score: i32 }
+
+fn best[T](a: T, b: T, score: fn(T) -> i32) -> T {
+    if score(a) > score(b) { a } else { b }
+}
+
+fn main() -> i32 {
+    let low = ByteEntry { item = 7, score = 0 }
+    let high = ByteEntry { item = 9, score = 42 }
+    let byte = best(low, high, fn(e) { e.score })
+
+    let a = SpanEntry { item = Span { start = 22, end = 40 }, score = 42 }
+    let b = SpanEntry { item = Span { start = 34, end = 52 }, score = 42 }
+    // Equal scores select the second span. Reverse the two arguments to get 22 instead of 34.
+    let span = best(a, b, fn(e) { e.score })
+    if byte.item != 9 { return 1 }
+    span.item.start as i32
+}

@@ -1,0 +1,16 @@
+// Inspect the nested cell and two entries with show layout. Task stores a callback address.
+struct Cell[T] { value: T }
+struct Entry[T] { item: T, score: i32 }
+struct Span { start: u32, end: u32 }
+struct Pair[A, B] { item: A, check: fn(B) -> A }
+struct Task { job: Pair[u8, Task] }
+
+struct Examples {
+    nested: Cell[Cell[i32]],
+    byte: Entry[u8],
+    span: Entry[Span],
+}
+
+fn item[U](e: Entry[U]) -> U { e.item }
+
+fn main() -> i32 { 42 }

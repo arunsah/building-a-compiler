@@ -1,0 +1,12 @@
+// A block can change item. A leading dot constructs a value using the expected type.
+struct Entry[T = u8] { item: T, score: i32 = 0 }
+
+fn read(e: Entry[u8]) -> i32 { e.item as i32 }
+
+fn main() -> i32 {
+    var item: u8 = 1
+    let changed = { item = 42 }
+    let x: Entry[u8] = .{ item }
+    let y = read(.{ item = 7 })
+    if changed == () { (x.item as i32) + y } else { 0 }
+}

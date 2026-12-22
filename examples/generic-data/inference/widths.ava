@@ -1,0 +1,13 @@
+// The same addition gives 4 in u8 and 260 in u16. The final score contributes 7.
+struct Entry[T = u8] {
+    item: T,
+    score: i32 = 0,
+}
+
+fn main() -> i32 {
+    let a = Entry { item = 250 + 10 }
+    let b: Entry[u16] = .{ item = 250 + 10 }
+    let item = 42u16
+    let c = Entry { item, score = 7 }
+    (a.item as i32) + (b.item as i32) + c.score
+}

@@ -1,0 +1,6 @@
+// The defining module owns both the type and the default.
+const INITIAL = 2
+pub struct Entry[T] {
+    pub item: T,
+    pub score: i32 = INITIAL,
+}

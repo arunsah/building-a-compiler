@@ -1,0 +1,11 @@
+// Evaluate right before left. The values 2 and 6 occupy their declared positions.
+struct Pair[T] { left: T, right: T }
+
+fn main() -> i32 {
+    var x: u8 = 1
+    let p = Pair {
+        right = { x += 1; x },
+        left = { x *= 3; x },
+    }
+    (p.left as i32) * 10 + (p.right as i32)
+}
