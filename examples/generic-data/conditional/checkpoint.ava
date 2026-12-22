@@ -1,0 +1,61 @@
+@derive(Equal)
+struct Span { start: u32, end: u32 }
+
+struct Entry[T] {
+    item: T,
+    score: i32 = 0,
+}
+
+impl[T] Entry[T] {
+    fn award(var self, points: i32) -> Self with (bonus: i32 = 0) {
+        self.score += points + bonus
+        self
+    }
+}
+
+impl[T: Equal] Equal for Entry[T] {
+    fn equal(self, other: Self) -> bool {
+        self.item == other.item and self.score == other.score
+    }
+}
+
+struct Round[T] {
+    left: T,
+    right: T,
+    entry_bytes: usize = size_of[T](),
+}
+
+fn compete[T](round: Round[Entry[T]]) -> (bool, Entry[T]) {
+    let a = round.left
+    let b = round.right
+    if a.score > b.score { return (true, a) }
+    if b.score > a.score { return (true, b) }
+    (false, a)
+}
+
+fn enter(e: Entry[Span]) -> Entry[Span] with (bonus: i32 = 0) {
+    e.award(((e.item.end - e.item.start) as i32) * 2)
+}
+
+fn main() -> i32 {
+    let original = Entry { item = Span { start = 22, end = 40 } }
+    let a = enter(original) with (bonus = 6)
+    let b = enter(Entry { item = Span { start = 34, end = 52 } }) with (bonus = 6)
+    if original.score != 0 or a.score != 42 or b.score != 42 { return 1 }
+    if a == b { return 2 }
+
+    let spans = Round { left = a, right = b }
+    let draw = compete(spans)
+    if draw.0 { return 3 }
+    // A draw still exposes a dummy winner. Try returning (false, b) instead.
+    if draw.1.item.start != 22 { return 4 }
+
+    const low = Entry { item = 7u8 }.award(39)
+    let high = Entry { item = 9u8 }.award(42)
+    let bytes = Round { left = low, right = high }
+    if spans.entry_bytes != 12 or bytes.entry_bytes != 8 { return 5 }
+    let result = compete(bytes)
+    if result != (true, high) { return 6 }
+    if result.1.item != 9 { return 7 }
+    result.1.score
+}

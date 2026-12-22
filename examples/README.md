@@ -867,3 +867,5 @@ Why does [a client that uses only the defaults](structures/libraries/contracts/c
 ## Generic structures · Lesson 29
 
 [Start with two competitions](generic-data/entries.ava), then [compare the layouts of generic entries](generic-data/layout/entries.ava). See how [a later field determines an earlier callback's type](generic-data/inference/callback.ava) and [a single field default produces two sizes](generic-data/defaults/rounds.ava). The [walkthrough](generic-data/README.md) includes the expected results and small changes to try.
+
+[Map a span to its length](generic-data/members/members.ava), [let a function win a round](generic-data/conditional/callback.ava) and [compare the two rounds](generic-data/conditional/checkpoint.ava). The [equality examples](generic-data/README.md#when-does-an-entry-need-equality) show when an implementation needs a bound on its item.

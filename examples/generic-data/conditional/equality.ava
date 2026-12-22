@@ -1,0 +1,20 @@
+@derive(Equal)
+struct Span { start: u32, end: u32 }
+
+struct Entry[T] { item: T, score: i32 }
+
+impl[T: Equal] Equal for Entry[T] {
+    fn equal(self, other: Self) -> bool {
+        self.item == other.item and self.score == other.score
+    }
+}
+
+fn main() -> i32 {
+    let a = Entry { item = Span { start = 22, end = 40 }, score = 42 }
+    let b = Entry { item = Span { start = 34, end = 52 }, score = 42 }
+    if a.score != b.score { return 1 }
+    if a.item.end - a.item.start != b.item.end - b.item.start { return 2 }
+    // Equal lengths and scores still leave the endpoints to compare.
+    if a == b { return 3 }
+    a.score
+}

@@ -1,0 +1,18 @@
+struct Span { start: u32, end: u32 }
+
+struct Entry[T] {
+    item: T,
+    score: i32 = 0,
+}
+
+// The function receives T from the entry and U from the callback.
+fn project[T, U](e: Entry[T], f: fn(T) -> U) -> Entry[U] {
+    Entry[U] { item = f(e.item), score = e.score }
+}
+
+fn main() -> i32 {
+    let b = Entry { item = Span { start = 22, end = 40 }, score = 42 }
+    let length = project(b, fn(s) { s.end - s.start })
+    if length.item != 18 { return 1 }
+    length.score
+}

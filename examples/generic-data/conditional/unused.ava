@@ -1,0 +1,9 @@
+@derive(Equal)
+struct Label[T] { id: i32 }
+
+fn main() -> i32 {
+    // The only field compared is id. No function values are stored here.
+    let a = Label[fn(i32) -> i32] { id = 42 }
+    if a == a { return a.id }
+    1
+}

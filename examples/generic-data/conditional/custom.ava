@@ -1,0 +1,15 @@
+trait Weight { fn weight(self, extra: i32 = 2) -> i32 }
+impl Weight for u8 { fn weight(self, extra: i32) -> i32 { (self as i32) + extra } }
+
+struct Packet[T] { item: T }
+impl[T: Weight] Weight for Packet[T] {
+    fn weight(self, extra: i32) -> i32 { self.item.weight(extra) }
+}
+
+// The trait supplies the default extra weight. The packet forwards it to its item.
+fn points[T: Weight](p: Packet[T]) -> i32 { p.weight() }
+
+fn main() -> i32 {
+    let a = Packet { item = 40u8 }
+    points(a)
+}

@@ -1,0 +1,14 @@
+// The comparison for Card[T] needs equality for its item and its score.
+@derive(Equal)
+struct Card[T] {
+    item: T,
+    score: i32,
+}
+
+fn main() -> i32 {
+    const first = Card { item = (22u32, 40u32), score = 42 }
+    const second = Card { item = (34u32, 52u32), score = 42 }
+    const tied = first.score == second.score
+    if not tied or first == second { return 1 }
+    first.score
+}

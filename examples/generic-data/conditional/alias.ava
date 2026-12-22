@@ -1,0 +1,17 @@
+import "../imports/cards.ava" { Entry, Entry as Card }
+
+// This module owns Points. Both spellings of the imported type select the same method.
+trait Points {
+    fn points(self) -> i32
+}
+
+impl[T] Points for Card[T] {
+    fn points(self) -> i32 { self.score }
+}
+
+// Adding an implementation for Entry[u8] would overlap the one above.
+fn main() -> i32 {
+    let a = Entry { item = 7u8, score = 40 }
+    let b = Card { item = 9u8 } // The defining module supplies the default score of 2.
+    a.points() + b.points()
+}

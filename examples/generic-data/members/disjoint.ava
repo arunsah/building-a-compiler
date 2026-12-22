@@ -1,0 +1,18 @@
+struct Entry[T] { item: T, score: i32 = 0 }
+
+impl[T] Entry[T] {
+    const WIDTH: usize = size_of[T]()
+    fn width(self) -> usize { Self.WIDTH }
+    fn copy(self) -> Self { Self.new(self.item) }
+    fn new(x: T) -> Self { Self { item = x } }
+}
+
+// An entry cannot have both types. Each owner can define its own offset.
+impl Entry[u8] { fn offset(self) -> i32 { 30 } }
+impl Entry[u16] { fn offset(self) -> i32 { 9 } }
+
+fn main() -> i32 {
+    let a = Entry.new(7u8).copy()
+    let b = Entry.new(7u16)
+    a.offset() + b.offset() + (a.width() as i32) + (b.width() as i32)
+}

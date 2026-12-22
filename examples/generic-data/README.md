@@ -53,3 +53,42 @@ The evaluation IR contains two calculations of `Round.entry_bytes`. Look for the
 | [A bound supplies zero](defaults/zero.ava) | 42 | Compare the default type, an expected type and a supplied value. |
 | [Explicit value inside a default](defaults/finite.ava) | 6 | Change the inner literal to `Marker[T] {}` to make the calculation depend on itself. |
 | [The width exercise](defaults/exercise.ava) | 272 | Change `let b: Entry[u16] = .{` to `let b = Entry {` to get 16. Both entries still occupy eight bytes. |
+
+## Which type arguments belong to a method?
+
+```sh
+./ava show calls examples/generic-data/members/members.ava
+./ava show typed examples/generic-data/members/members.ava
+./ava show eval-ir examples/generic-data/members/saved.ava
+./ava show ir examples/generic-data/members/saved.ava
+```
+
+| Programme | Result | Experiment |
+| --- | ---: | --- |
+| [Free function](members/free.ava) | 42 | Follow `project[T, U]` from an entry of spans to an entry of lengths. |
+| [Generic implementation](members/members.ava) | 42 | Both calls select `Entry[Span].map[u32]`. Look for item sizes 8 and 1 and compare the original score with the awarded copy. |
+| [Saved method](members/saved.ava) | 42 | Change both remaining `let` bindings to `const`. Only `main` remains in the runtime IR. |
+| [Two concrete owners](members/disjoint.ava) | 42 | Compare `offset` for byte and 16-bit entries. Try adding the same name to the uniform implementation. |
+| [Method exercise](members/exercise.ava) | 82 | Replace `s.end > 40` with `s.end`. The two specialisations of `map` become one. |
+
+## When does an entry need equality?
+
+```sh
+./ava show ir examples/generic-data/conditional/equality.ava
+./ava show calls examples/generic-data/conditional/nested.ava
+./ava run examples/generic-data/conditional/callback.ava
+./ava run examples/generic-data/conditional/checkpoint.ava
+```
+
+| Programme | Result | Experiment |
+| --- | ---: | --- |
+| [Equal scores](conditional/equality.ava) | 42 | Follow the false branch after `Span.equal`. Neither score is read on that path. |
+| [Nested entries](conditional/nested.ava) | 42 | Follow `same` through two entry comparisons to `Span.equal`. |
+| [A function wins](conditional/callback.ava) | 42 | Raise the first score to 43. The winning callback now returns 22. |
+| [Derived comparison](conditional/derived.ava) | 42 | The two tuple items have different endpoints. Try giving both cards the same item. |
+| [An unused type argument](conditional/unused.ava) | 42 | The label stores only an integer. Its function type argument needs no comparison. |
+| [Conditional weight](conditional/custom.ava) | 42 | Trace the default extra weight of 2 from the trait to the item. |
+| [Field bounds](conditional/heads.ava) | 42 | Change the unused field to `Holder[Packet[u32]]`. The checker still needs evidence that the packet has a weight. |
+| [Imported alias](conditional/alias.ava) | 42 | The client owns `Points`. One implementation covers both spellings of the library's entry type. |
+| [Equality exercise](conditional/exercise.ava) | 4 | Comparing only the scores gives 5. Comparing only the items gives 6. |
+| [Two rounds](conditional/checkpoint.ava) | 42 | Exchange the byte entries. Then change the tie result to `(false, b)`. The deliberately readable dummy winner changes the result to 4. |

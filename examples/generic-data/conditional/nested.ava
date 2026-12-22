@@ -1,0 +1,23 @@
+@derive(Equal)
+struct Span { start: u32, end: u32 }
+
+struct Entry[T] { item: T, score: i32 = 0 }
+
+impl[T: Equal] Equal for Entry[T] {
+    fn equal(self, other: Self) -> bool {
+        self.item == other.item and self.score == other.score
+    }
+}
+
+fn same[T: Equal](a: T, b: T) -> bool { a == b }
+
+fn main() -> i32 {
+    let a = Entry { item = Span { start = 22, end = 40 }, score = 42 }
+    let b = Entry { item = Span { start = 34, end = 52 }, score = 42 }
+    let x = Entry { item = a }
+    let y = Entry { item = b }
+    // The outer comparison calls Entry[Span].equal, which calls Span.equal.
+    if same(x, y) { return 1 }
+    if not same(x, x) { return 2 }
+    x.item.score
+}

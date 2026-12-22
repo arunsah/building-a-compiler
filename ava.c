@@ -991,6 +991,7 @@ typedef struct {
     bool has_else;
     size_t else_index;
     size_t binding_index;
+    TypeId member_owner; // Owner selected by a receiver or qualified path.
     bool is_module_constant;
     size_t constant_index;
     TupleSyntax tuple;
@@ -1112,6 +1113,8 @@ typedef struct Function {
     struct Function *requirement; // Owned, with Self substituted in the trait's scope.
     const struct Structure *derived; // Borrowed by a generated equality method.
     bool is_requirement; // A header owned by a trait, with no executable body.
+    size_t owner_count; // Leading type parameters supplied by the impl.
+    TypeId receiver_type; // Self in this checked member.
     size_t impl_id; // Lexical owner, inherited by anonymous functions.
     size_t module_id;
     bool is_public;
@@ -1255,6 +1258,9 @@ typedef struct {
     TypeSyntaxIndex target;
     Token external_module;
     TypeSyntaxIndex trait_path; // NO_TYPE_SYNTAX for an inherent impl.
+    TypeParameter *parameters;
+    size_t count;
+    TypeId closed; // Exact owner, or zero for a uniform implementation.
     Token derive; // Location of @ on a generated implementation.
     size_t *methods; // Concrete function indices in trait declaration order.
     const Trait *trait; // Resolved after all imports have been bound.
@@ -1272,6 +1278,9 @@ typedef struct {
     size_t checking_instance; // One-based queue cursor, zero outside the work list.
     size_t instance_capacity;
     TypeNodes types;
+    // Keep active initialisers stable until checking has finished.
+    ModuleConstant **pending_constants;
+    size_t pending_count, pending_capacity;
     ModuleConstant *constants;
     size_t constant_count;
     size_t constant_capacity;
@@ -1462,6 +1471,7 @@ static const char *const module_name_kinds[] = {
 };
 
 typedef struct ModuleName {
+    TypeId exact_owner; // Zero for members shared by every application.
     Token name;
     Token site;
     ModuleNameKind kind;
@@ -1574,7 +1584,6 @@ typedef struct {
     size_t count;
     ComponentRange *ranges; // Relative to the start of this aggregate.
     size_t component_count;
-    size_t first_incomparable; // The first child without an equality operation.
     bool needs_test; // False for tuples made entirely from unit.
     bool calls_equality; // A tuple containing a structure may call user code.
 } AggregateType;
@@ -1596,7 +1605,7 @@ typedef struct {
     TypeKind kind;
     uint32_t index; // Position in the description array for this kind.
     const TypeParameter *parameter; // Borrowed from the declaration for KIND_PARAMETER.
-    const ImplBlock *equality; // Stable once all implementation heads are bound.
+    size_t equal_slot; // One plus the selected concrete function index, zero until requested.
     TypeId *arguments; // Owned for KIND_STRUCTURE, in parameter order.
     size_t argument_count;
     size_t default_row;
@@ -1605,6 +1614,12 @@ typedef struct {
     StructureState planning;
     ObjectLayout layout;
 } TypeEntry;
+
+typedef struct {
+    const TypeParameter *parameter; // Owned by a structure declaration.
+    TypeId argument;
+    Token site;
+} FieldBound;
 
 typedef struct {
     const Trait *equal_trait; // Borrowed after all sources have been parsed.
@@ -1621,6 +1636,8 @@ typedef struct {
     size_t application_depth;
     TypeId *default_owners;
     size_t default_count, default_capacity;
+    FieldBound *pending_bounds;
+    size_t bound_count, bound_capacity;
     bool resolving_fields; // Signatures can mention a type without demanding its layout.
     size_t structure_count;
 } TypeTable;
@@ -1654,6 +1671,7 @@ static bool allocate_inputs(Signature *s, size_t ordinary, size_t count) {
 static void free_function(Function *function);
 
 static void free_type_table(TypeTable *table) {
+    free(table->pending_bounds);
     for (size_t i = 0; i < table->signature_count; i++)
         free_signature(&table->signatures[i]);
     for (size_t i = 0; i < table->tuple_count; i++) {
@@ -1962,10 +1980,20 @@ static void free_program(Program *program) {
         free(trait->requirements);
     }
     free(program->traits);
-    for (size_t i = 0; i < program->impl_count; i++) free(program->impls[i].methods);
+    for (size_t i = 0; i < program->impl_count; i++) {
+        ImplBlock *block = &program->impls[i];
+        for (size_t j = 0; j < block->count; j++) free(block->parameters[j].bounds);
+        free(block->parameters);
+        free(block->methods);
+    }
     free(program->impls);
     free(program->types.nodes);
     free(program->functions);
+    for (size_t i = 0; i < program->pending_count; i++) {
+        free_function(&program->pending_constants[i]->scope);
+        free(program->pending_constants[i]);
+    }
+    free(program->pending_constants);
     free(program->constants);
 }
 
@@ -4582,8 +4610,16 @@ static bool parse_impl(Parser *parser, const Function *external) {
     Program *program = parser->program;
     ImplBlock block = {.module_id = parser->module_id, .trait_path = NO_TYPE_SYNTAX};
     if (external) block.external_module = external->external_module;
-    if (!advance_token(parser) ||
-        !parse_type(parser, TYPE_INDEPENDENT, "expected a type after 'impl'", &block.target))
+    if (!advance_token(parser) || !append_impl(program, block)) return false;
+    ImplBlock *slot = &program->impls[program->impl_count - 1];
+    if (parser->current.kind == TOKEN_LEFT_BRACKET) {
+        if (external)
+            return declaration_error(parser->lexer.source, parser->current,
+                                     "external generic impls are unavailable");
+        if (!parse_type_parameter_list(parser, &slot->parameters, &slot->count)) return false;
+        block = *slot;
+    }
+    if (!parse_type(parser, TYPE_INDEPENDENT, "expected a type after 'impl'", &block.target))
         return false;
     if (parser->current.kind == TOKEN_IDENTIFIER &&
         spelling_equals(parser->lexer.source, &parser->current, "for")) {
@@ -4596,7 +4632,7 @@ static bool parse_impl(Parser *parser, const Function *external) {
             return false;
     }
     if (!expect_token(parser, TOKEN_LEFT_BRACE, "expected '{' after the impl type")) return false;
-    if (!append_impl(program, block)) return false;
+    *slot = block;
     parser->impl_id = program->impl_count;
     while (parser->current.kind != TOKEN_RIGHT_BRACE) {
         if (parser->current.kind == TOKEN_EOF)
@@ -4873,6 +4909,15 @@ static bool reject_type_arguments(const Source *source, const Expression *name) 
     return declaration_error(source, name->token, "only generic functions take type arguments");
 }
 
+static const ModuleName *name_prefix(const Function *, const ActiveBindings *, const Expression *);
+static bool resolve_member_owner(Compilation *c, const Function *scope, const ModuleName *base,
+                                 const Expression *path, TypeId *id);
+
+static bool apply_constant(Compilation *, const Function *, Expression *, size_t);
+static const ModuleConstant *constant_at(const Program *p, size_t i) {
+    return i < p->constant_count ? &p->constants[i] : p->pending_constants[i - p->constant_count];
+}
+
 static bool resolve_name(const Source *source, Function *scope,
                          const ActiveBindings *active, Expression *node, NameUse use) {
     Token name = node->token;
@@ -4895,6 +4940,12 @@ static bool resolve_name(const Source *source, Function *scope,
     if (!resolve_module_name(scope, active, node, use, &entry)) return false;
     if (entry->kind == NAME_FUNCTION) {
         const Program *program = &active->compilation->program;
+        if (program->functions[entry->target].owner_count) {
+            const Expression *path = &scope->expressions.nodes[node->base_index];
+            const ModuleName *base = name_prefix(scope, active, path);
+            if (!base || !resolve_member_owner(active->compilation, scope, base, path,
+                                               &node->member_owner)) return false;
+        }
         size_t index = entry->target;
         if (is_layout_query(program->functions[index].intrinsic_kind)) {
             if (use != USE_CALLEE)
@@ -4904,7 +4955,7 @@ static bool resolve_name(const Source *source, Function *scope,
             // A partial list needs the call's arguments or the expected
             // type at this occurrence of the function name.
             size_t required = program->functions[index].type_parameter_count;
-            if (node->type_argument_count >= required &&
+            if (!program->functions[index].owner_count && node->type_argument_count >= required &&
                 !request_instance(active->compilation, scope, node, entry->target, &index))
                 return false;
         } else {
@@ -4948,7 +4999,7 @@ static bool check_assignment_name(const Source *source, Function *function,
         return declaration_error(source, target->token, "cannot assign to a function declaration");
     if (target->is_module_constant) {
         const Compilation *c = active->compilation;
-        const ModuleConstant *constant = &c->program.constants[target->constant_index];
+        const ModuleConstant *constant = constant_at(&c->program, target->constant_index);
         name_location(&c->sources, target->token, constant->scope.impl_id
                       ? "error: cannot assign to an associated constant\n"
                       : "error: cannot assign to a module constant\n");
@@ -5469,8 +5520,6 @@ static bool reserve_structures(Compilation *c) {
             const Source *source = &c->sources.items[decl->name.source_id];
             if (decl->external_module.length)
                 return declaration_error(source, decl->name, "external generic structures are not supported yet");
-            if (decl->derive_impl)
-                return declaration_error(source, decl->name, "cannot derive equality for generic structures yet");
             size_t count = decl->type_parameter_count;
             decl->embedded = calloc(count, sizeof *decl->embedded);
             if (!decl->embedded) { perror("calloc"); return false; }
@@ -5584,28 +5633,12 @@ static bool plan_components(TypeTable *table, AggregateType *shape) {
     return true;
 }
 
-// Stop at a nominal type. Its implementation decides which fields matter.
-// Tuples have no implementation block and compose their children instead.
-static bool supports_equality(const TypeTable *table, TypeId type) {
-    const TypeEntry *entry = type_entry(table, type);
-    if (!entry) return is_integer(type) || type == TYPE_BOOL || type == TYPE_UNIT;
-    if (entry->kind == KIND_STRUCTURE) return entry->equality != NULL;
-    if (entry->kind == KIND_PARAMETER && table->equal_trait) {
-        const TypeParameter *p = entry->parameter;
-        for (size_t i = 0; i < p->bound_count; i++)
-            if (p->bounds[i].trait == table->equal_trait) return true;
-    }
-    const AggregateType *tuple = tuple_for(table, type);
-    return tuple && tuple->first_incomparable == tuple->count;
-}
-
 static bool intern_tuple(TypeTable *table, AggregateType candidate, TypeId *id) {
     if (!candidate.count) {
         free(candidate.elements);
         *id = TYPE_UNIT;
         return true;
     }
-    candidate.first_incomparable = candidate.count;
     // A missing expectation cannot become part of a checked type.
     for (size_t i = 0; i < candidate.count; i++) {
         TypeId child = candidate.elements[i];
@@ -5614,13 +5647,11 @@ static bool intern_tuple(TypeTable *table, AggregateType candidate, TypeId *id) 
             free(candidate.elements);
             return false;
         }
-        if (candidate.first_incomparable == candidate.count && !supports_equality(table, child))
-            candidate.first_incomparable = i;
         const TypeEntry *entry = type_entry(table, child);
         const AggregateType *nested = tuple_for(table, child);
         if (child != TYPE_UNIT && (!nested || nested->needs_test))
             candidate.needs_test = true;
-        if ((entry && entry->equality) || (nested && nested->calls_equality))
+        if ((entry && entry->kind == KIND_STRUCTURE) || (nested && nested->calls_equality))
             candidate.calls_equality = true;
     }
     for (size_t i = 0; i < table->count; i++) {
@@ -5789,7 +5820,13 @@ static const ModuleName *type_member(const Compilation *c, TypeId type, Token na
     if (type < FIRST_DYNAMIC)
         return associated_name(&c->sources, &c->primitives[type].members, name);
     const Structure *decl = structure_for(c, type);
-    return decl ? associated_name(&c->sources, &decl->members, name) : NULL;
+    if (!decl) return NULL;
+    for (size_t i = 0; i < decl->members.count; i++) {
+        const ModuleName *member = &decl->members.items[i];
+        if (member->exact_owner && member->exact_owner != type) continue;
+        if (same_spelling(&c->sources, member->name, name)) return member;
+    }
+    return NULL;
 }
 
 // Self is local to the enclosing impl, including its nested function bodies.
@@ -5912,7 +5949,9 @@ static bool resolve_module_name(const Function *scope, const ActiveBindings *act
         if (base->kind == NAME_TRAIT)
             return call_error(sources, name, "expected a trait function, found", name);
         if (is_type_name(base)) {
-            entry = type_member(c, owner_type(c, base), name);
+            TypeId owner;
+            if (!resolve_member_owner(active->compilation, scope, base, left, &owner)) return false;
+            entry = type_member(c, owner, name);
             if (!entry) return call_error(sources, name, "unknown associated name", name);
             if (!check_member_access(sources, name, entry)) return false;
         } else {
@@ -5965,7 +6004,7 @@ static bool resolve_module_name(const Function *scope, const ActiveBindings *act
         *result = entry;
         return true;
     }
-    if (use == USE_PREFIX && node->type_argument_count)
+    if (use == USE_PREFIX && node->type_argument_count && entry->kind != NAME_STRUCTURE)
         return reject_type_arguments(&sources->items[name.source_id], node);
     if (is_type_name(entry) && use == USE_PREFIX) {
         *result = entry;
@@ -6260,7 +6299,7 @@ static bool check_direct_call(const Source *source, Function *caller,
 
     if (!match_ordinary_arguments(caller, c, call, call_header(callee))) return false;
     Expression *name = &caller->expressions.nodes[call->callee_index];
-    bool infer = is_template(callee) && name->type_argument_count < callee->type_parameter_count;
+    bool infer = is_template(callee) && !name->type;
     if (infer) {
         if (!infer_call(source, caller, active, call, expected)) return false;
         callee = checked_callee(c, call);
@@ -6357,7 +6396,7 @@ static bool check_named_expression(const Source *source, Function *scope,
     Compilation *c = active->compilation;
     if (node->is_function_ref && use == USE_VALUE) {
         const Function *decl = checked_function(&c->program, node->function_index);
-        if (node->type_argument_count < decl->type_parameter_count &&
+        if (!node->type && decl->type_parameter_count &&
             !infer_reference(c, scope, node, expected)) return false;
         if (node->type == TYPE_UNKNOWN) {
             call_error(&c->sources, node->token,
@@ -6373,6 +6412,8 @@ static bool check_named_expression(const Source *source, Function *scope,
     }
     if (node->is_module_constant) {
         ModuleConstant *constant = &c->program.constants[node->constant_index];
+        if (constant->scope.owner_count)
+            return apply_constant(c, scope, node, active->constant_depth);
         if (constant->scope.result_kind == TYPE_UNKNOWN &&
             !check_module_constant(c, constant, node->token, active->constant_depth)) {
             return false;
@@ -6464,7 +6505,7 @@ static bool check_call(const Source *source, Function *caller,
     write_checked_type(stderr, c, callee->type);
     fputs("'\n", stderr);
     if (callee->is_module_constant) {
-        const ModuleConstant *constant = &c->program.constants[callee->constant_index];
+        const ModuleConstant *constant = constant_at(&c->program, callee->constant_index);
         name_location(&c->sources, constant->declaration.name, "note: constant declared here\n");
     } else if (callee->kind == EXPR_LEAF && callee->token.kind == TOKEN_IDENTIFIER) {
         Token name = caller->bindings.items[callee->binding_index].name;
@@ -6628,8 +6669,14 @@ static bool check_structure_literal(const Source *source, Function *scope,
             return false;
         }
     }
-    if (decl->type_parameter_count)
+    if (decl->type_parameter_count) {
+        if (path && scope->impl_id && spelling_equals(source, &path->token, "Self")) {
+            if (path->type_argument_count) return reject_type_arguments(source, path);
+            expected = scope->receiver_type;
+            outer = NULL;
+        }
         return infer_fields(source, scope, active, node, path, declaration, expected, outer);
+    }
     node->type = decl->id;
     return true;
 }
@@ -6649,44 +6696,132 @@ static bool active_trait(const Compilation *c, size_t module, const Trait *trait
     return entry && entry->kind == NAME_TRAIT && &c->program.traits[entry->target] == trait;
 }
 
-// These comparisons need no library. A named call can also use them
-// through the selected core's trait once the role has been checked.
-static bool builtin_equality(const TypeTable *types, TypeId type) {
-    const AggregateType *tuple = tuple_for(types, type);
-    return is_integer(type) || type == TYPE_BOOL || type == TYPE_UNIT ||
-           (tuple && tuple->first_incomparable == tuple->count);
+enum { MAX_INLINE_DEPTH = 128, MAX_APPLICATION_DEPTH = 256 };
+
+// A closed head matches one canonical type. A uniform head matches the
+// declaration with its arguments in declaration order.
+static const ImplBlock *implementation_for(const Compilation *c, TypeId type, const Trait *trait) {
+    const TypeEntry *entry = type_entry(&c->types, type);
+    for (size_t i = 0; i < c->program.impl_count; i++) {
+        const ImplBlock *block = &c->program.impls[i];
+        if (!block->trait || block->trait != trait || !block->owner) continue;
+        if (block->closed) {
+            if (block->closed == type) return block;
+        } else if (block->count || block->derive.length) {
+            if (entry && entry->kind == KIND_STRUCTURE &&
+                owner_type(c, block->owner) == c->program.structures[entry->index].id)
+                return block;
+        } else if (owner_type(c, block->owner) == type) return block;
+    }
+    return NULL;
 }
 
-static bool equality_function(Compilation *c, TypeId self, Token site, size_t *index);
-static bool satisfies(const Compilation *c, TypeId type, const Trait *trait);
+typedef struct {
+    TypeId type;
+    const Trait *trait;
+} MissingBound;
 
-static bool lookup_trait_method(Compilation *c, size_t module, TypeId type, Token name,
-                                const Trait *qualified, size_t *index) {
-    const Program *p = &c->program;
-    *index = SIZE_MAX;
-    const Trait *equal = c->types.equal_trait;
-    if (equal && builtin_equality(&c->types, type) &&
-        (qualified ? qualified == equal : active_trait(c, module, equal)) &&
-        trait_requirement(&c->sources, equal, name)) {
-        if (!equality_function(c, type, name, index)) return false;
+// No functions are queued here. During validation of a derive request,
+// a parameter can acquire a condition. A concrete use must discharge it.
+static bool prove(const Compilation *c, TypeId type, const Trait *trait, bool deriving,
+                  size_t depth, MissingBound *missing) {
+    if (missing) *missing = (MissingBound){type, trait};
+    if (!trait || depth > MAX_APPLICATION_DEPTH) return false;
+    const TypeEntry *entry = type_entry(&c->types, type);
+    if (entry && entry->kind == KIND_PARAMETER) {
+        if (deriving) return true;
+        const TypeParameter *p = entry->parameter;
+        for (size_t i = 0; i < p->bound_count; i++)
+            if (p->bounds[i].trait == trait) return true;
+        return false;
     }
-    for (size_t i = 0; i < p->impl_count; i++) {
-        const ImplBlock *block = &p->impls[i];
-        if (!block->trait || owner_type(c, block->owner) != type) continue;
-        if (qualified && qualified != block->trait) continue;
-        const Function *decl = trait_requirement(&c->sources, block->trait, name);
-        if (!decl || (!qualified && (!decl->is_method || !active_trait(c, module, block->trait))))
+    const AggregateType *fields = NULL;
+    if (trait == c->types.equal_trait) {
+        if (is_integer(type) || type == TYPE_BOOL || type == TYPE_UNIT) return true;
+        fields = tuple_for(&c->types, type);
+    }
+    if (!fields) {
+        const ImplBlock *block = implementation_for(c, type, trait);
+        if (!block) return false;
+        if (!block->derive.length || !entry || !entry->argument_count) {
+            for (size_t i = 0; i < block->count; i++) {
+                const TypeParameter *p = &block->parameters[i];
+                for (size_t j = 0; j < p->bound_count; j++)
+                    if (!prove(c, entry->arguments[i], p->bounds[j].trait, deriving,
+                               depth + 1, missing)) return false;
+            }
+            return true;
+        }
+        fields = aggregate_for(&c->types, type);
+        if (!fields) return false;
+    }
+    // A pair of identical child types needs only one proof. Both
+    // values will still be compared by the generated function.
+    for (size_t i = 0; i < fields->count; i++) {
+        if (i && fields->elements[i] == fields->elements[i - 1]) continue;
+        if (!prove(c, fields->elements[i], trait, deriving, depth + 1, missing)) return false;
+    }
+    return true;
+}
+
+static bool satisfies(const Compilation *c, TypeId type, const Trait *trait) {
+    return prove(c, type, trait, false, 0, NULL);
+}
+
+static void explain_bound(const Compilation *c, Token at, TypeId type, const Trait *trait) {
+    MissingBound miss;
+    if (prove(c, type, trait, false, 0, &miss) || miss.type == type) return;
+    name_location(&c->sources, at, "note: this implementation requires '");
+    write_checked_type(stderr, c, miss.type);
+    Token name = miss.trait->name;
+    fprintf(stderr, "' to implement '%.*s'\n", (int)name.length,
+            c->sources.items[name.source_id].bytes + name.start);
+}
+
+static size_t incomparable(const Compilation *c, const AggregateType *tuple, bool deriving) {
+    for (size_t i = 0; i < tuple->count; i++) {
+        TypeId item = tuple->elements[i];
+        if (is_integer(item) || item == TYPE_BOOL || item == TYPE_UNIT) continue;
+        if (!c->types.equal_trait && tuple_for(&c->types, item)) {
+            const AggregateType *nested = tuple_for(&c->types, item);
+            if (incomparable(c, nested, deriving) == nested->count) continue;
+        }
+        if (!prove(c, item, c->types.equal_trait, deriving, 0, NULL)) return i;
+    }
+    return tuple->count;
+}
+
+static bool concrete_method(Compilation *c, TypeId type, const Trait *trait, Token name,
+                            size_t *index);
+static bool prepare_comparisons(Compilation *c, TypeId type);
+
+// Check ambiguity before reserving any bodies.
+static bool visible_method(Compilation *c, size_t module, TypeId type, Token name,
+                           const Trait **chosen) {
+    *chosen = NULL;
+    const Trait *unmet = NULL;
+    for (size_t i = 0; i < c->program.trait_count; i++) {
+        const Trait *trait = &c->program.traits[i];
+        const Function *decl = trait_requirement(&c->sources, trait, name);
+        if (!decl || !decl->is_method || !active_trait(c, module, trait)) continue;
+        if (!satisfies(c, type, trait)) {
+            if (implementation_for(c, type, trait)) unmet = trait;
             continue;
-        size_t target = block->methods[decl - block->trait->requirements];
-        if (*index != SIZE_MAX) {
+        }
+        if (*chosen) {
             call_error(&c->sources, name, "ambiguous trait method", name);
-            const Function *prior = checked_function(p, *index);
-            name_location(&c->sources, call_header(prior)->name, "note: candidate here\n");
+            name_location(&c->sources, trait_requirement(&c->sources, *chosen, name)->name,
+                          "note: candidate here\n");
             name_location(&c->sources, decl->name, "note: candidate here\n");
             fputs("help: qualify the call with the trait name\n", stderr);
             return false;
         }
-        *index = target;
+        *chosen = trait;
+    }
+    if (!*chosen && unmet) {
+        call_error(&c->sources, name, "unsatisfied conditions for", name);
+        explain_bound(c, name, type, unmet);
+        return false;
     }
     return true;
 }
@@ -6732,21 +6867,20 @@ static const Trait *selected_bound(const Program *p, const Function *fn,
 static bool select_bound(Compilation *c, Function *fn, Expression *node, Expression *call,
                          const Trait *trait, TypeId self) {
     const TypeEntry *entry = type_entry(&c->types, self);
-    if (entry && entry->kind == KIND_PARAMETER) {
-        const TypeParameter *p = entry->parameter;
-        size_t i = 0;
-        while (i < p->bound_count && p->bounds[i].trait != trait) i++;
-        if (i == p->bound_count)
-            return call_error(&c->sources, node->token, "missing trait bound", trait->name);
+    if (!satisfies(c, self, trait)) {
+        call_error(&c->sources, node->token, entry && entry->kind == KIND_PARAMETER
+                   ? "missing trait bound" : "no implementation of", trait->name);
+        explain_bound(c, node->token, self, trait);
+        return false;
+    }
+    if (is_template(fn)) {
         const Function *decl = trait_requirement(&c->sources, trait, node->token);
         if (!abstract_signature(c, decl, &self, &node->type)) return false;
         node->bound_trait = trait;
         if (call) call->bound_trait = trait;
     } else {
         size_t index;
-        if (!lookup_trait_method(c, fn->module_id, self, node->token, trait, &index)) return false;
-        if (index == SIZE_MAX)
-            return call_error(&c->sources, node->token, "no implementation of", trait->name);
+        if (!concrete_method(c, self, trait, node->token, &index)) return false;
         node->type = checked_function(&c->program, index)->signature_id;
         node->function_index = index;
         if (call) call->function_index = index;
@@ -6802,7 +6936,6 @@ static bool set_projection_type(const Source *source, const Compilation *c,
 // a noncallable field or a method of the same name is selected.
 static bool check_projection(const Source *source, Function *function,
                              ActiveBindings *active, Expression *node, Expression *call) {
-    if (node->type_argument_count) return reject_type_arguments(source, node);
     size_t base = node->base_index;
     if (!visit_expected_expression(source, function, active, base, TYPE_UNKNOWN,
                                    "the base of a field selection")) return false;
@@ -6810,6 +6943,10 @@ static bool check_projection(const Source *source, Function *function,
 
     const Compilation *c = active->compilation;
     TypeId type = function->expressions.nodes[base].type;
+    const ModuleName *entry = node->kind == EXPR_MEMBER ? type_member(c, type, node->token) : NULL;
+    if (node->type_argument_count && (!call || !entry || entry->kind != NAME_FUNCTION ||
+        !c->program.functions[entry->target].type_parameter_count))
+        return reject_type_arguments(source, node);
     if (call && node->kind == EXPR_MEMBER) {
         const Trait *trait = selected_bound(&c->program, function, node);
         const TypeEntry *entry = type_entry(&c->types, type);
@@ -6824,17 +6961,27 @@ static bool check_projection(const Source *source, Function *function,
         }
     }
     const Structure *decl = structure_for(c, type);
-    const ModuleName *entry = node->kind == EXPR_MEMBER ? type_member(c, type, node->token) : NULL;
     if (!entry && call && node->kind == EXPR_MEMBER &&
         (!decl || field_index(&c->sources, decl, node->token) == SIZE_MAX)) {
-        size_t index;
-        if (!lookup_trait_method(active->compilation, function->module_id, type, node->token, NULL, &index))
-            return false;
-        if (index != SIZE_MAX) {
+        const Trait *choice;
+        if (!visible_method(active->compilation, function->module_id, type, node->token,
+                            &choice)) return false;
+        if (choice) {
             call->has_receiver = true;
             call->base_index = base;
-            call->function_index = index;
-            return true;
+            return select_bound(active->compilation, function, node, call, choice, type);
+        }
+    }
+    if (!entry && call && decl && node->kind == EXPR_MEMBER &&
+        field_index(&c->sources, decl, node->token) == SIZE_MAX) {
+        const ModuleName *other = associated_name(&c->sources, &decl->members, node->token);
+        if (other && other->exact_owner && other->kind == NAME_FUNCTION &&
+            c->program.functions[other->target].is_method) {
+            call_error(&c->sources, node->token, "no method for this receiver named", node->token);
+            name_location(&c->sources, other->name, "note: method declared for ");
+            write_checked_type(stderr, c, other->exact_owner);
+            fputc('\n', stderr);
+            return false;
         }
     }
     if (!entry && call && type != TYPE_UNKNOWN && type < FIRST_DYNAMIC) {
@@ -6863,6 +7010,9 @@ static bool check_projection(const Source *source, Function *function,
     }
     call->has_receiver = true;
     call->base_index = base;
+    node->member_owner = type;
+    node->function_index = entry->target;
+    node->is_function_ref = true;
     call->function_index = entry->target;
     return true;
 }
@@ -6941,14 +7091,20 @@ static bool check_comparison(const Source *source, Function *function,
         if (!equality || !c->types.equal_trait)
             return declaration_error(source, op, "structure values cannot be compared");
         Token method = c->types.equal_trait->requirements[0].name;
-        if (!lookup_trait_method(c, function->module_id, type, method,
-                                 c->types.equal_trait, &node->function_index)) return false;
-        if (node->function_index == SIZE_MAX) {
+        if (!satisfies(c, type, c->types.equal_trait)) {
             call_error(&c->sources, op, "no implementation of", c->types.equal_trait->name);
+            explain_bound(c, op, type, c->types.equal_trait);
             name_location(&c->sources, c->types.equal_trait->role,
                           "note: the operator uses the trait declared here\n");
             return false;
         }
+        if (is_template(function)) {
+            node->type = TYPE_BOOL;
+            node->bound_trait = c->types.equal_trait;
+            return true;
+        }
+        if (!concrete_method(c, type, c->types.equal_trait, method, &node->function_index))
+            return false;
         node->calls_equality = true;
     }
     if (signature_for(types, type))
@@ -6958,11 +7114,11 @@ static bool check_comparison(const Source *source, Function *function,
             operand_value_type(function, node->right))) return false;
     const AggregateType *tuple = tuple_for(types, type);
     if (tuple && tuple->calls_equality) node->compares_with_calls = true;
-    if (tuple && tuple->first_incomparable < tuple->count) {
+    if (tuple && incomparable(c, tuple, false) < tuple->count) {
         const AggregateType *nested = tuple;
         TypeId leaf;
         do {
-            leaf = nested->elements[nested->first_incomparable];
+            leaf = nested->elements[incomparable(c, nested, false)];
             nested = tuple_for(types, leaf);
         } while (nested);
         const char *kind = structure_for(active->compilation, leaf) ? "structure"
@@ -6970,13 +7126,15 @@ static bool check_comparison(const Source *source, Function *function,
         fprintf(stderr, "%s:%zu:%zu: error: cannot compare %s at tuple position ",
                 source->path, op.line, op.column, kind);
         while (tuple) {
-            size_t i = tuple->first_incomparable;
+            size_t i = incomparable(c, tuple, false);
             fprintf(stderr, ".%zu", i);
             tuple = tuple_for(types, tuple->elements[i]);
         }
         fputc('\n', stderr);
         return false;
     }
+    if (tuple && tuple->calls_equality && !is_template(function) &&
+        !prepare_comparisons(c, type)) return false;
     node->type = TYPE_BOOL;
     return true;
 }
@@ -7067,10 +7225,8 @@ static bool visit_expression(const Source *source, Function *function,
         if (syntax->kind == TYPE_SYNTAX_FUNCTION || syntax->kind == TYPE_SYNTAX_TUPLE)
             return declaration_error(source, target, "'as' requires an integer target type");
         TypeId target_kind = type_from_syntax(source, syntax);
-        if (syntax->kind == TYPE_SYNTAX_NAME && syntax->self_impl) {
-            const ImplBlock *block = &active->compilation->program.impls[syntax->self_impl - 1];
-            target_kind = owner_type(active->compilation, block->owner);
-        }
+        if (syntax->kind == TYPE_SYNTAX_NAME && syntax->self_impl)
+            target_kind = function->receiver_type;
         if (target_kind == TYPE_UNKNOWN) {
             fprintf(stderr, "%s:%zu:%zu: error: unknown type '",
                     source->path, target.line, target.column);
@@ -7945,10 +8101,6 @@ static bool is_c_result(const Compilation *c, TypeId type) {
     return type == TYPE_UNIT || is_c_value(c, type);
 }
 
-// Resolve the children first. A syntax node belongs to the program and stays
-// valid while interning grows the separate table of checked types.
-enum { MAX_INLINE_DEPTH = 128, MAX_APPLICATION_DEPTH = 256 };
-
 static bool check_bounds(const Compilation *c, const TypeParameter *p, TypeId type, Token at);
 static bool resolve_bounds(Compilation *c, Function *fn, TypeParameter *parameter);
 static bool check_type_defaults(Compilation *c, Function *fn);
@@ -7957,6 +8109,32 @@ static Function structure_header(const Structure *decl) {
     return (Function){.module_id = decl->module_id, .name = decl->name,
         .type_parameters = decl->type_parameters, .type_parameter_count = decl->type_parameter_count,
         .type_scope = decl->scope};
+}
+
+// Resolving field types precedes closed implementation heads and the
+// field layouts needed by derived comparisons. Keep the original use site.
+static bool field_bound(Compilation *c, const TypeParameter *param, TypeId type, Token site) {
+    TypeTable *table = &c->types;
+    if (!param->bound_count) return true;
+    if (!table->resolving_fields) return check_bounds(c, param, type, site);
+    if (table->bound_count == table->bound_capacity) {
+        FieldBound *items = grow_type_array(table->pending_bounds, &table->bound_capacity,
+                                            sizeof *items);
+        if (!items) return false;
+        table->pending_bounds = items;
+    }
+    table->pending_bounds[table->bound_count++] = (FieldBound){param, type, site};
+    return true;
+}
+
+static bool check_field_bounds(Compilation *c) {
+    TypeTable *table = &c->types;
+    for (size_t i = 0; i < table->bound_count; i++) {
+        FieldBound use = table->pending_bounds[i];
+        if (!check_bounds(c, use.parameter, use.argument, use.site)) return false;
+    }
+    table->bound_count = 0;
+    return true;
 }
 
 static bool resolve_application_body(Compilation *c, size_t module_id, TypeScope scope,
@@ -8002,7 +8180,7 @@ static bool resolve_application_body(Compilation *c, size_t module_id, TypeScope
             else
                 ok = resolve_type(c, decl->module_id, parameters, p->default_type, &args[i]);
         }
-        if (ok) ok = check_bounds(c, p, args[i], path->last);
+        if (ok) ok = field_bound(c, p, args[i], path->last);
     }
     if (ok) ok = intern_structure(&c->types, name->target, args, count, id);
     free(args);
@@ -8027,6 +8205,10 @@ static bool resolve_type(Compilation *c, size_t module_id, TypeScope scope,
     const TypeNodes *types = &c->program.types;
     const TypeSyntax *node = ungroup_type(types, index);
     const Source *source = &c->sources.items[node->first.source_id];
+    if (node->kind == TYPE_SYNTAX_NAME && node->self_impl) {
+        const ImplBlock *block = &c->program.impls[node->self_impl - 1];
+        return resolve_type(c, block->module_id, scope, block->target, id);
+    }
     if (node->kind == TYPE_SYNTAX_NAME) {
         for (size_t i = 0; i < scope.count; i++) {
             TypeId candidate = scope.first + (TypeId)i;
@@ -8530,6 +8712,13 @@ static bool check_literal_shape(const Compilation *c, const Function *fn,
 
 // A callback can have known inputs while its result still needs a body.
 static bool check_signature(Compilation *c, Function *function, const Signature *sig) {
+    if (function->impl_id) {
+        const ImplBlock *block = &c->program.impls[function->impl_id - 1];
+        if (block->count || block->closed) {
+            if (!resolve_type(c, block->module_id, function->type_scope, block->target,
+                              &function->receiver_type)) return false;
+        } else function->receiver_type = owner_type(c, block->owner);
+    }
     if (sig && !check_literal_shape(c, function, sig)) return false;
 
     // Resolving a written type can grow the type table. The input
@@ -8555,8 +8744,7 @@ static bool check_signature(Compilation *c, Function *function, const Signature 
                 parameter->type_kind = function->type_scope.arguments
                                      ? function->type_scope.arguments[0] : function->type_scope.first;
             } else {
-                const ImplBlock *block = &c->program.impls[function->impl_id - 1];
-                parameter->type_kind = owner_type(c, block->owner);
+                parameter->type_kind = function->receiver_type;
             }
         } else if (parameter->type == NO_TYPE_SYNTAX) {
             if (!inputs) {
@@ -8646,7 +8834,7 @@ static bool check_c_signature(const Compilation *c, const Function *fn) {
 // declarations would make the meaning of value.name(...) ambiguous.
 static bool check_method(const Compilation *c, const Function *function) {
     const ImplBlock *block = &c->program.impls[function->impl_id - 1];
-    TypeId type = owner_type(c, block->owner);
+    TypeId type = function->receiver_type;
     const Parameter *receiver = &function->parameters[0];
     if (receiver->type_kind != type)
         return check_expected_type(c, receiver->name, type, receiver->type_kind,
@@ -8690,7 +8878,8 @@ static bool resolve_bounds(Compilation *c, Function *fn, TypeParameter *paramete
 static bool declare_type_parameters(Compilation *c, Function *fn) {
     const Source *source = &c->sources.items[fn->name.source_id];
     if ((fn->implementation != IMPL_SOURCE && !is_layout_query(fn->intrinsic_kind)) ||
-        fn->abi != ABI_AVA || fn->impl_id || fn->requests_c_export)
+        fn->abi != ABI_AVA ||
+        fn->requests_c_export)
         return declaration_error(source, fn->name, "expected an ordinary generic Ava function");
     TypeTable *table = &c->types;
     TypeScope scope = {.count = fn->type_parameter_count};
@@ -8698,6 +8887,8 @@ static bool declare_type_parameters(Compilation *c, Function *fn) {
         TypeParameter *parameter = &fn->type_parameters[i];
         if (!resolve_bounds(c, fn, parameter)) return false;
         Token name = parameter->name;
+        if (fn->impl_id && spelling_equals(source, &name, "Self"))
+            return declaration_error(source, name, "a type parameter cannot shadow Self");
         if (lookup_type(source, name) != TYPE_UNKNOWN)
             return declaration_error(source, name, "a type parameter cannot name a primitive type");
         for (size_t j = 0; j < i; j++) {
@@ -8914,6 +9105,8 @@ static bool explicit_types(Compilation *c, const Function *caller, const Express
                            const Function *fn, TypeId *arguments, Token *origins) {
     const Sources *sources = &c->sources;
     const Source *source = &sources->items[name->token.source_id];
+    if (name->type_argument_count > fn->type_parameter_count)
+        return declaration_error(source, name->token, "too many type arguments");
     bool named = false;
     for (size_t i = 0; i < name->type_argument_count; i++) {
         TypeArgument arg = name->type_arguments[i];
@@ -8936,6 +9129,42 @@ static bool explicit_types(Compilation *c, const Function *caller, const Express
             return false;
     }
     return true;
+}
+
+// Bare Entry.new can infer the owner from the call. The declaration's
+// abstract ID is the sentinel here. An explicit path supplies a real type.
+static bool resolve_member_owner(Compilation *c, const Function *scope, const ModuleName *base,
+                                 const Expression *path, TypeId *id) {
+    *id = owner_type(c, base);
+    if (scope->impl_id && spelling_equals(&c->sources.items[path->token.source_id],
+                                          &path->token, "Self")) {
+        if (path->type_argument_count)
+            return reject_type_arguments(&c->sources.items[path->token.source_id], path);
+        *id = scope->receiver_type;
+        return true;
+    }
+    if (!path->type_argument_count) return true;
+    const Structure *decl = structure_for(c, *id);
+    if (!decl || !decl->type_parameter_count)
+        return reject_type_arguments(&c->sources.items[path->token.source_id], path);
+    Function head = structure_header(decl);
+    size_t count = head.type_parameter_count;
+    TypeId *args = calloc(count, sizeof *args);
+    if (!args) { perror("calloc"); return false; }
+    bool ok = explicit_types(c, scope, path, &head, args, NULL);
+    head.type_scope.arguments = args;
+    for (size_t i = 0; ok && i < count; i++) {
+        const TypeParameter *p = &head.type_parameters[i];
+        if (!args[i]) {
+            if (p->default_type == NO_TYPE_SYNTAX)
+                ok = call_error(&c->sources, path->token, "missing type argument for", p->name);
+            else ok = resolve_type(c, head.module_id, head.type_scope, p->default_type, &args[i]);
+        }
+        if (ok) ok = check_bounds(c, p, args[i], path->token);
+    }
+    if (ok) ok = intern_structure(&c->types, base->target, args, count, id);
+    free(args);
+    return ok && prepare_shape(c, *id, 0);
 }
 
 // Walk the prefix first. The next offset is relative to the selected
@@ -8996,22 +9225,6 @@ static bool check_layout_query(Compilation *c, Function *caller, Expression *cal
 
 // A caller can prove a bound with a promise of its own or with a
 // concrete implementation. Neither proof depends on short method lookup.
-static bool satisfies(const Compilation *c, TypeId type, const Trait *trait) {
-    if (trait == c->types.equal_trait && builtin_equality(&c->types, type)) return true;
-    const TypeEntry *entry = type_entry(&c->types, type);
-    if (entry && entry->kind == KIND_PARAMETER) {
-        const TypeParameter *p = entry->parameter;
-        for (size_t i = 0; i < p->bound_count; i++)
-            if (p->bounds[i].trait == trait) return true;
-        return false;
-    }
-    for (size_t i = 0; i < c->program.impl_count; i++) {
-        const ImplBlock *impl = &c->program.impls[i];
-        if (impl->trait == trait && owner_type(c, impl->owner) == type) return true;
-    }
-    return false;
-}
-
 static bool check_bounds(const Compilation *c, const TypeParameter *p, TypeId type, Token at) {
     for (size_t i = 0; i < p->bound_count; i++) {
         Bound bound = p->bounds[i];
@@ -9022,6 +9235,7 @@ static bool check_bounds(const Compilation *c, const TypeParameter *p, TypeId ty
         fprintf(stderr, "' does not satisfy '%.*s'\n", (int)name.length,
                 c->sources.items[name.source_id].bytes + name.start);
         Token site = type_node(&c->program.types, bound.path)->last;
+        explain_bound(c, at, type, bound.trait);
         name_location(&c->sources, site, "note: bound required here\n");
         return false;
     }
@@ -9253,7 +9467,7 @@ static bool check_type_defaults(Compilation *c, Function *fn) {
         if (p->default_type == NO_TYPE_SYNTAX) continue;
         if (!resolve_type(c, fn->module_id, scope, p->default_type, &p->fallback)) return false;
         Token site = type_node(&c->program.types, p->default_type)->first;
-        if (!check_bounds(c, p, p->fallback, site)) return false;
+        if (!field_bound(c, p, p->fallback, site)) return false;
         if (mentions_parameters(c, p->fallback, scope.first + (TypeId)i, scope.count - i)) {
             Token at = type_node(&c->program.types, p->default_type)->first;
             return declaration_error(&c->sources.items[at.source_id], at,
@@ -9432,7 +9646,23 @@ static bool start_inference(CallInference *m, Compilation *c, const Function *ca
         perror("calloc");
         return false;
     }
-    return explicit_types(c, caller, name, fn, m->scope.arguments, m->origins);
+    if (!fn->owner_count)
+        return explicit_types(c, caller, name, fn, m->scope.arguments, m->origins);
+    const TypeEntry *owner = type_entry(&c->types, name->member_owner);
+    if (!owner || owner->kind != KIND_STRUCTURE || owner->argument_count != fn->owner_count)
+        return call_error(&c->sources, name->token, "missing receiver type for", name->token);
+    if (name->member_owner != c->program.structures[owner->index].id) {
+        for (size_t i = 0; i < fn->owner_count; i++) {
+            m->scope.arguments[i] = owner->arguments[i];
+            m->origins[i] = name->token;
+        }
+    }
+    // Brackets on the method can only fill its own suffix.
+    Function method = *fn;
+    method.type_parameters += fn->owner_count;
+    method.type_parameter_count -= fn->owner_count;
+    return explicit_types(c, caller, name, &method, m->scope.arguments + fn->owner_count,
+                          m->origins + fn->owner_count);
 }
 
 static void free_inference_inputs(CallInference *m) {
@@ -9679,6 +9909,9 @@ static bool infer_call(const Source *source, Function *caller, ActiveBindings *a
     Expression *name = &caller->expressions.nodes[call->callee_index];
     CallInference m;
     bool ok = start_inference(&m, c, caller, name);
+    if (ok && call->has_receiver)
+        ok = match_type(&m, fn->parameters[0].type_kind,
+                        caller->expressions.nodes[call->base_index].type, call->token);
     if (ok && expected != TYPE_UNKNOWN &&
         expression_flow(caller, (size_t)(call - caller->expressions.nodes)) != FLOW_EXITS)
         ok = match_type(&m, fn->result_kind, expected, call->token);
@@ -9695,7 +9928,12 @@ static bool infer_call(const Source *source, Function *caller, ActiveBindings *a
     for (size_t i = 0; ok && i < call->argument_count; i++) {
         Argument arg = call->arguments[i];
         const Parameter *p = &fn->parameters[arg.parameter_index];
-        ok = plan_input(&m, caller, arg.value_index, p->type_kind, p->type);
+        // A type-qualified call writes the receiver as argument zero.
+        // Its implicit annotation comes from the impl target.
+        TypeSyntaxIndex syntax = p->type;
+        if (!arg.parameter_index && fn->is_method && syntax == NO_TYPE_SYNTAX)
+            syntax = c->program.impls[fn->impl_id - 1].target;
+        ok = plan_input(&m, caller, arg.value_index, p->type_kind, syntax);
     }
     if (ok) ok = prepare_references(&m, source, caller, active) &&
                  solve_inputs(&m, source, caller, active, call);
@@ -9887,8 +10125,76 @@ static bool match_requirement(Compilation *c, Function *fn, Function *decl, Type
     return true;
 }
 
-// Validate even unused requests. Every tuple remembers the first bad
-// child, so a diagnostic can follow one path without rechecking siblings.
+// A proof never queues a body. Only a concrete call, a saved method or
+// a comparison nested in another aggregate needs an executable index.
+static bool concrete_method(Compilation *c, TypeId type, const Trait *trait, Token name,
+                            size_t *index) {
+    Program *p = &c->program;
+    const TypeEntry *entry = type_entry(&c->types, type);
+    bool equal = trait == c->types.equal_trait;
+    if (equal && entry && entry->equal_slot) {
+        *index = entry->equal_slot - 1;
+        return true;
+    }
+    const ImplBlock *block = implementation_for(c, type, trait);
+    const Structure *record = structure_for(c, type);
+    if (!block || (block->derive.length && record->type_parameter_count)) {
+        if (!equal || (record && !block)) return false;
+        if (!equality_function(c, type, name, index)) return false;
+        if (record) {
+            Function *fn = p->instances[*index - p->count].body;
+            fn->derived = record;
+            fn->receiver_type = type;
+            fn->impl_id = record->derive_impl;
+            fn->module_id = record->module_id;
+        }
+    } else {
+        Function *decl = trait_requirement(&c->sources, trait, name);
+        size_t target = block->methods[decl - trait->requirements];
+        if (block->count) {
+            TypeId *args = checked_records(entry->arguments, block->count, sizeof *args);
+            if (!args) return false;
+            // The head already supplies every argument, including the ones
+            // inferred for an operator. No additional call syntax is needed.
+            Expression request = {.token = name};
+            Function caller = {0};
+            if (!specialise(c, &caller, &request, target, index, args)) return false;
+            Function *body = p->instances[*index - p->count].body;
+            if (!body->requirement && !match_requirement(c, body, decl, type)) return false;
+        } else *index = target;
+    }
+    if (equal && type >= FIRST_DYNAMIC) {
+        // Recording a signature above can move the table. Reacquire by ID.
+        c->types.entries[type - FIRST_DYNAMIC].equal_slot = *index + 1;
+        if (!block || block->derive.length)
+            return prepare_comparisons(c, type);
+    }
+    return true;
+}
+
+// A nested structure still dispatches to its own implementation. Only a
+// tuple or a generated comparison looks inside its children here.
+static bool prepare_comparisons(Compilation *c, TypeId type) {
+    const AggregateType *shape = aggregate_for(&c->types, type);
+    if (!shape) return true;
+    const TypeId *elements = shape->elements;
+    size_t count = shape->count;
+    for (size_t i = 0; i < count; i++) {
+        TypeId child = elements[i];
+        if (tuple_for(&c->types, child)) {
+            if (!prepare_comparisons(c, child)) return false;
+        } else if (structure_for(c, child)) {
+            size_t ignored;
+            const Trait *equal = c->types.equal_trait;
+            if (!concrete_method(c, child, equal, equal->requirements[0].name, &ignored))
+                return false;
+        }
+    }
+    return true;
+}
+
+// Check the request once. For a generic owner, repeat the proof on
+// substituted fields when a program actually asks for equality.
 static bool generate_equal_methods(Compilation *c) {
     Program *p = &c->program;
     for (size_t i = 0; i < p->structure_count; i++) {
@@ -9898,13 +10204,14 @@ static bool generate_equal_methods(Compilation *c) {
         for (size_t j = 0; j < decl->field_count; j++) {
             const Field *field = &decl->fields[j];
             TypeId type = field->type_kind;
-            if (supports_equality(&c->types, type)) continue;
+            bool conditional = decl->type_parameter_count != 0;
+            if (prove(c, type, c->types.equal_trait, conditional, 0, NULL)) continue;
             name_location(&c->sources, block->derive, "error: cannot derive equality for field '");
             const Source *source = &c->sources.items[field->name.source_id];
             fwrite(source->bytes + field->name.start, 1, field->name.length, stderr);
             const AggregateType *tuple;
             while ((tuple = tuple_for(&c->types, type))) {
-                size_t k = tuple->first_incomparable;
+                size_t k = incomparable(c, tuple, conditional);
                 fprintf(stderr, ".%zu", k);
                 type = tuple->elements[k];
             }
@@ -9915,6 +10222,7 @@ static bool generate_equal_methods(Compilation *c) {
             return false;
         }
 
+        if (decl->type_parameter_count) continue;
         Function fn = {.impl_id = decl->derive_impl, .is_method = true};
         if (!init_equal_function(c, decl->id, &fn)) {
             free_function(&fn);
@@ -9960,7 +10268,8 @@ static bool check_implementations(Compilation *c) {
             name_location(sources, p->functions[*slot].name, "note: first implementation here\n");
             return false;
         }
-        if (!match_requirement(c, fn, decl, owner_type(c, block->owner))) {
+        TypeId self = fn->receiver_type ? fn->receiver_type : owner_type(c, block->owner);
+        if (!match_requirement(c, fn, decl, self)) {
             name_location(sources, decl->name, "note: required by this trait declaration\n");
             return false;
         }
@@ -9970,6 +10279,8 @@ static bool check_implementations(Compilation *c) {
         const ImplBlock *block = &p->impls[i];
         if (!block->trait) continue;
         for (size_t j = 0; j < block->trait->count; j++) {
+            if (block->derive.length && p->structures[block->owner->target].type_parameter_count)
+                continue; // Generated for a concrete owner on demand.
             if (block->methods[j] != SIZE_MAX) continue;
             Token at = type_node(&p->types, block->trait_path)->last;
             Token name = block->trait->requirements[j].name;
@@ -10478,7 +10789,17 @@ static bool add_associated_name(Compilation *c, size_t impl_id, ModuleName membe
     const ModuleName *owner = c->program.impls[impl_id - 1].owner;
     TypeMembers *members = owner->kind == NAME_PRIMITIVE
         ? &c->primitives[owner->target].members : &c->program.structures[owner->target].members;
-    const ModuleName *earlier = associated_name(&c->sources, members, member.name);
+    member.exact_owner = c->program.impls[impl_id - 1].closed;
+    const ModuleName *earlier = NULL;
+    for (size_t i = 0; i < members->count; i++) {
+        const ModuleName *peer = &members->items[i];
+        if (member.exact_owner && peer->exact_owner && peer->exact_owner != member.exact_owner)
+            continue;
+        if (same_spelling(&c->sources, peer->name, member.name)) {
+            earlier = peer;
+            break;
+        }
+    }
     if (earlier) {
         // Functions and constants are collected separately. Report the
         // later spelling even if we visited its declaration first.
@@ -10551,11 +10872,43 @@ static bool check_equal_requirement(const Compilation *c) {
 
 // Aliases change the visible spelling. Ownership follows the original
 // declaration, and uniqueness follows the resolved trait and target type.
+static bool valid_owner(Compilation *c, ImplBlock *block, const TypeSyntax *target,
+                        const TypeSyntax *applied, const Structure *decl) {
+    const Source *source = &c->sources.items[target->last.source_id];
+    Program *program = &c->program;
+    if (block->derive.length) return true;
+    if (applied && (!decl->type_parameter_count || block->external_module.length))
+        return declaration_error(source, target->last, "expected a generic source structure");
+    if (decl->type_parameter_count && !applied)
+        return declaration_error(source, target->last, "expected type arguments on impl owner");
+    if (block->count) {
+        if (block->count != decl->type_parameter_count || applied->argument_count != block->count)
+            return declaration_error(source, target->last, "wrong number of impl parameters");
+        for (size_t j = 0; j < block->count; j++) {
+            TypeParameter *param = &block->parameters[j];
+            TypeArgument arg = applied->arguments[j];
+            const TypeSyntax *node = type_node(&program->types, arg.type);
+            if (arg.label.length || node->kind != TYPE_SYNTAX_NAME ||
+                !same_name(source, node->first, param->name) ||
+                param->default_type != NO_TYPE_SYNTAX)
+                return declaration_error(source, node->first,
+                                         "expected impl parameters in declaration order");
+            for (size_t k = 0; k < j; k++)
+                if (same_name(source, param->name, block->parameters[k].name))
+                    return duplicate_name(source, "type parameter", param->name,
+                                          block->parameters[k].name);
+        }
+    }
+    return true;
+}
+
 static bool bind_trait_impl(Compilation *c, size_t index) {
     Program *program = &c->program;
     ImplBlock *block = &program->impls[index];
     const TypeSyntax *path = type_node(&program->types, block->trait_path);
     const TypeSyntax *target = type_node(&program->types, block->target);
+    const TypeSyntax *applied = target->kind == TYPE_SYNTAX_APPLY ? target : NULL;
+    if (applied) target = type_node(&program->types, applied->child);
     const Source *source = &c->sources.items[path->first.source_id];
     if (path->kind != TYPE_SYNTAX_NAME && path->kind != TYPE_SYNTAX_QUALIFIED)
         return declaration_error(source, path->first, "expected a trait name");
@@ -10571,6 +10924,8 @@ static bool bind_trait_impl(Compilation *c, size_t index) {
     const Structure *decl = NULL;
     TypeId type = type_from_syntax(source, target);
     if (type != TYPE_UNKNOWN) {
+        if (applied || block->count)
+            return declaration_error(source, target->last, "expected a generic structure");
         block->owner = &c->primitives[type].qualifier;
     } else {
         block->owner = type_path(c, block->module_id, target);
@@ -10578,11 +10933,11 @@ static bool bind_trait_impl(Compilation *c, size_t index) {
         if (block->owner->kind != NAME_STRUCTURE)
             return call_error(&c->sources, target->last, "expected a structure, found", target->last);
         decl = &program->structures[block->owner->target];
-        if (decl->type_parameter_count)
-            return declaration_error(source, target->last, "generic impls are not supported yet");
+        if (!valid_owner(c, block, target, applied, decl)) return false;
         type = decl->id;
     }
-    if (block->trait == c->types.equal_trait && builtin_equality(&c->types, type))
+    if (block->trait == c->types.equal_trait && !decl &&
+        (is_integer(type) || type == TYPE_BOOL || type == TYPE_UNIT))
         return declaration_error(source, target->last, "cannot replace builtin equality");
     bool owns_type = decl && !decl->external_module.length && decl->module_id == block->module_id;
     if (block->trait->module_id != block->module_id && !owns_type) {
@@ -10592,21 +10947,62 @@ static bool bind_trait_impl(Compilation *c, size_t index) {
         if (decl) name_location(&c->sources, decl->name, "note: structure declared here\n");
         return false;
     }
-    for (size_t i = 0; i < index; i++) {
-        const ImplBlock *other = &program->impls[i];
-        if (other->trait != block->trait || owner_type(c, other->owner) != type) continue;
-        name_location(&c->sources, path->last, "error: duplicate implementation for this trait and type\n");
-        Token previous = type_node(&program->types, other->trait_path)->last;
-        name_location(&c->sources, previous, "note: first implementation here\n");
-        return false;
+    // Resolve the conditions before a field type asks whether a bound holds.
+    Function head = {.module_id = block->module_id};
+    for (size_t i = 0; i < block->count; i++)
+        if (!resolve_bounds(c, &head, &block->parameters[i])) return false;
+    return true;
+}
+
+// Bounds cannot disambiguate overlapping owners. Only distinct, fully
+// specified applications of one outer declaration are disjoint.
+static bool check_overlap(Compilation *c) {
+    Program *p = &c->program;
+    for (size_t i = 0; i < p->impl_count; i++) {
+        const ImplBlock *block = &p->impls[i];
+        if (!block->trait) continue;
+        for (size_t j = 0; j < i; j++) {
+            const ImplBlock *other = &p->impls[j];
+            if (other->trait != block->trait ||
+                owner_type(c, other->owner) != owner_type(c, block->owner)) continue;
+            if (block->closed && other->closed && block->closed != other->closed) continue;
+            Token at = type_node(&p->types, block->trait_path)->last;
+            name_location(&c->sources, at, "error: duplicate implementation for this trait and type\n");
+            Token previous = type_node(&p->types, other->trait_path)->last;
+            name_location(&c->sources, previous, "note: first implementation here\n");
+            return false;
+        }
     }
-    if (decl && block->trait == c->types.equal_trait)
-        c->types.entries[type - FIRST_DYNAMIC].equality = block;
     return true;
 }
 
 // Module tables no longer grow, so their entries are stable. Do this before
 // resolving signatures and defaults that can mention Self or a later member.
+// Each executable member already owns an independent type scope. Reuse
+// that machinery, preserving the split for explicit method arguments.
+static bool inherit_owner(const ImplBlock *block, Function *fn) {
+    if (!block->count) return true;
+    size_t count = block->count + fn->type_parameter_count;
+    TypeParameter *list = calloc(count, sizeof *list);
+    if (!list) { perror("calloc"); return false; }
+    for (size_t i = 0; i < block->count; i++) {
+        list[i] = block->parameters[i];
+        list[i].bounds = checked_records(list[i].bounds, list[i].bound_count, sizeof(Bound));
+        if (list[i].bound_count && !list[i].bounds) {
+            for (size_t j = 0; j < i; j++) free(list[j].bounds);
+            free(list);
+            return false;
+        }
+    }
+    if (fn->type_parameter_count)
+        memcpy(list + block->count, fn->type_parameters, fn->type_parameter_count * sizeof *list);
+    free(fn->type_parameters);
+    fn->type_parameters = list;
+    fn->owner_count = block->count;
+    fn->type_parameter_count = count;
+    return true;
+}
+
 static bool bind_impls(Compilation *c) {
     Program *program = &c->program;
     for (TypeId type = 1; type < FIRST_DYNAMIC; type++) {
@@ -10615,6 +11011,11 @@ static bool bind_impls(Compilation *c) {
     for (size_t i = 0; i < program->impl_count; i++) {
         ImplBlock *block = &program->impls[i];
         const TypeSyntax *target = type_node(&program->types, block->target);
+        const TypeSyntax *applied = target->kind == TYPE_SYNTAX_APPLY ? target : NULL;
+        if (applied) target = type_node(&program->types, applied->child);
+        if (block->count && !applied)
+            return declaration_error(&c->sources.items[target->first.source_id], target->first,
+                                     "expected an applied type after impl parameters");
         if (target->kind != TYPE_SYNTAX_NAME && target->kind != TYPE_SYNTAX_QUALIFIED)
             return declaration_error(&c->sources.items[target->first.source_id], target->first,
                                      "expected a structure or primitive type after impl");
@@ -10624,6 +11025,8 @@ static bool bind_impls(Compilation *c) {
         }
         TypeId type = type_from_syntax(&c->sources.items[target->first.source_id], target);
         if (type != TYPE_UNKNOWN) {
+            if (applied) return call_error(&c->sources, target->last,
+                                           "expected a generic structure, found", target->last);
             if (block->external_module.length || !is_core_source(c, block->module_id))
                 return call_error(&c->sources, target->first,
                                   "only a file directly inside the selected core library can implement",
@@ -10636,9 +11039,7 @@ static bool bind_impls(Compilation *c) {
         if (block->owner->kind != NAME_STRUCTURE)
             return call_error(&c->sources, target->last, "expected a structure, found", target->last);
         const Structure *decl = &program->structures[block->owner->target];
-        if (decl->type_parameter_count)
-            return declaration_error(&c->sources.items[target->last.source_id], target->last,
-                                     "generic impls are not supported yet");
+        if (!valid_owner(c, block, target, applied, decl)) return false;
         if ((decl->external_module.length || block->external_module.length) &&
             !same_spelling(&c->sources, decl->external_module, block->external_module))
             return declaration_error(&c->sources.items[target->last.source_id], target->last,
@@ -10650,11 +11051,29 @@ static bool bind_impls(Compilation *c) {
             return false;
         }
     }
+    return true;
+}
+
+// Bounds in field types can already depend on a trait implementation.
+// Closed owners, in turn, need the field types before we can apply them.
+static bool bind_members(Compilation *c) {
+    Program *program = &c->program;
+    for (size_t i = 0; i < program->impl_count; i++) {
+        ImplBlock *block = &program->impls[i];
+        if (block->count || type_node(&program->types, block->target)->kind != TYPE_SYNTAX_APPLY)
+            continue;
+        if (!resolve_type(c, block->module_id, (TypeScope){0}, block->target, &block->closed))
+            return false;
+    }
     for (size_t i = 0; i < program->count; i++) {
         const Function *fn = &program->functions[i];
         if (!fn->impl_id || fn->is_anonymous) continue;
-        // A trait member must never become an inherent method by accident.
-        if (program->impls[fn->impl_id - 1].trait) continue;
+        const ImplBlock *block = &program->impls[fn->impl_id - 1];
+        if (block->trait && fn->type_parameter_count)
+            return declaration_error(&c->sources.items[fn->name.source_id], fn->name,
+                                     "a trait method cannot add type parameters");
+        if (!inherit_owner(block, &program->functions[i])) return false;
+        if (block->trait) continue;
         ModuleName member = {.name = fn->name, .site = fn->name, .kind = NAME_FUNCTION,
                              .target = i, .is_public = fn->is_public};
         if (!add_associated_name(c, fn->impl_id, member)) return false;
@@ -10662,6 +11081,8 @@ static bool bind_impls(Compilation *c) {
     for (size_t i = 0; i < program->constant_count; i++) {
         const ModuleConstant *constant = &program->constants[i];
         if (!constant->scope.impl_id) continue;
+        if (!inherit_owner(&program->impls[constant->scope.impl_id - 1],
+                           &program->constants[i].scope)) return false;
         Token name = constant->declaration.name;
         ModuleName member = {.name = name, .site = name, .kind = NAME_CONSTANT,
                              .target = i, .is_public = constant->is_public};
@@ -10876,6 +11297,67 @@ static bool check_module_constant(Compilation *compilation,
     return true;
 }
 
+// A constant has one result per owner, regardless of the method that
+// asks for it. Publish its slot before checking its initialiser so the
+// existing dependency checks can see a recursive request.
+static bool apply_constant(Compilation *c, const Function *scope, Expression *node, size_t depth) {
+    Program *p = &c->program;
+    size_t index = node->constant_index;
+    ModuleConstant *decl = &p->constants[index];
+    const Function *fn = &decl->scope;
+    const ModuleName *base = p->impls[fn->impl_id - 1].owner;
+    const Expression *path = &scope->expressions.nodes[node->base_index];
+    TypeId owner;
+    if (!resolve_member_owner(c, scope, base, path, &owner)) return false;
+    if (owner == owner_type(c, base))
+        return call_error(&c->sources, path->token, "supply the type arguments of", path->token);
+    TypeScope types = fn->type_scope;
+    types.arguments = type_entry(&c->types, owner)->arguments;
+    if (is_template(scope)) {
+        if (!fn->result_kind && !check_module_constant(c, decl, node->token, depth)) return false;
+        if (!decl->declaration.has_type) {
+            node->type = fn->result_kind;
+            return true;
+        }
+        return resolve_type(c, fn->module_id, types, decl->declaration.type, &node->type);
+    }
+    size_t i = 0;
+    while (i < p->pending_count) {
+        const Function *item = &p->pending_constants[i]->scope;
+        if (item->template_index == index && item->receiver_type == owner) break;
+        i++;
+    }
+    if (i == p->pending_count) {
+        if (i == MAX_INSTANCES)
+            return call_error(&c->sources, node->token, "too many applications of", node->token);
+        if (i == p->pending_capacity) {
+            ModuleConstant **items = grow_type_array(p->pending_constants, &p->pending_capacity,
+                                                    sizeof *items);
+            if (!items) return false;
+            p->pending_constants = items;
+        }
+        ModuleConstant *item = calloc(1, sizeof *item);
+        if (!item) { perror("calloc"); return false; }
+        p->pending_constants[p->pending_count++] = item;
+        item->declaration = decl->declaration;
+        item->is_public = decl->is_public;
+        types.arguments = checked_records(types.arguments, types.count, sizeof(TypeId));
+        if (!types.arguments || !make_checked_view(&item->scope, fn->syntax, types)) return false;
+        item->scope.template_index = index;
+        item->scope.receiver_type = owner;
+        item->scope.type_parameter_count = 0;
+        if (item->declaration.has_type &&
+            !resolve_type(c, fn->module_id, types, item->declaration.type,
+                          &item->scope.result_kind)) return false;
+        if (!check_module_constant(c, item, node->token, depth)) return false;
+    }
+    ModuleConstant *item = p->pending_constants[i];
+    if (!item->scope.result_kind && !check_module_constant(c, item, node->token, depth)) return false;
+    node->type = item->scope.result_kind;
+    node->constant_index = p->constant_count + i;
+    return true;
+}
+
 static bool check_module_initialisers(Compilation *compilation,
                                       size_t id, bool annotated) {
     const Module *module = &compilation->modules.items[id];
@@ -10897,8 +11379,15 @@ static bool check_module_constants(Compilation *compilation) {
     for (size_t i = 0; i < program->constant_count; i++) {
         ModuleConstant *constant = &program->constants[i];
         const Statement *decl = &constant->declaration;
+        Function *fn = &constant->scope;
+        if (fn->owner_count && !declare_type_parameters(compilation, fn)) return false;
+        if (fn->impl_id) {
+            const ImplBlock *block = &program->impls[fn->impl_id - 1];
+            if (!resolve_type(compilation, fn->module_id, fn->type_scope, block->target,
+                              &fn->receiver_type)) return false;
+        }
         if (!decl->has_type) continue;
-        if (!resolve_type(compilation, constant->scope.module_id, (TypeScope){0}, decl->type,
+        if (!resolve_type(compilation, constant->scope.module_id, fn->type_scope, decl->type,
                           &constant->scope.result_kind))
             return false;
     }
@@ -11114,7 +11603,8 @@ static bool complete_instances(Compilation *c) {
         if (body->intrinsic_kind == INTRINSIC_EQUAL) continue; // No source body.
         if (body->is_anonymous) continue; // Already checked in its enclosing scope.
         p->checking_instance = i + 1;
-        bool ok = check_function(c, body, NULL);
+        bool ok = (!body->requirement || check_function(c, body->requirement, NULL)) &&
+                  check_function(c, body, NULL);
         if (!ok) trace_requests(c);
         p->checking_instance = 0;
         if (!ok) return false;
@@ -11153,10 +11643,10 @@ static void print_external_ava(const Source *source, const Function *fn) {
 
 static void print_type_arguments(const Compilation *c, const Function *fn) {
     TypeScope scope = fn->type_scope;
-    if (!scope.arguments || fn->is_anonymous) return;
+    if (!scope.arguments || fn->is_anonymous || fn->owner_count == scope.count) return;
     putchar('[');
-    for (size_t i = 0; i < scope.count; i++) {
-        if (i) fputs(", ", stdout);
+    for (size_t i = fn->owner_count; i < scope.count; i++) {
+        if (i != fn->owner_count) fputs(", ", stdout);
         write_checked_type(stdout, c, scope.arguments[i]);
     }
     putchar(']');
@@ -11185,6 +11675,10 @@ static void print_scope_calls(const Compilation *compilation, const Function *ca
         const Function *callee = &compilation->program.functions[call->function_index];
         if (callee->type_scope.arguments) {
             putchar(' ');
+            if (callee->owner_count) {
+                write_checked_type(stdout, compilation, callee->receiver_type);
+                putchar('.');
+            }
             print_spelling(&compilation->sources.items[callee->name.source_id], callee->name);
             print_type_arguments(compilation, callee);
         }
@@ -11225,6 +11719,12 @@ static const Token *owner_name(const Program *program, const Function *scope) {
 static void print_owner(const Compilation *c, const Function *scope) {
     const Token *name = owner_name(&c->program, scope);
     if (!name) return;
+    if (scope->receiver_type && (scope->owner_count || scope->derived ||
+                                 c->program.impls[scope->impl_id - 1].closed)) {
+        write_checked_type(stdout, c, scope->receiver_type);
+        putchar('.');
+        return;
+    }
     print_spelling(&c->sources.items[name->source_id], *name);
     putchar('.');
 }
@@ -14511,8 +15011,8 @@ static bool compare_fields(Lowering *lowering, Equality *test, const AggregateTy
             continue;
         }
         const TypeEntry *entry = type_entry(program->owner->types, type);
-        if (entry && entry->equality) {
-            size_t method = entry->equality->methods[0];
+        if (entry && entry->equal_slot) {
+            size_t method = entry->equal_slot - 1;
             if (!emit_equal_call(program, at, method, a, b, &test->equal)) return false;
         } else {
             IrInstruction eq = {
@@ -15272,6 +15772,7 @@ static bool evaluate_required(const Sources *sources, IrProgram *evaluation) {
     Interpreter vm = {.mode = EXEC_REQUIRED, .remaining = REQUIRED_INSTRUCTION_LIMIT};
     bool ok = true;
     for (size_t i = 0; ok && i < evaluation->module_constant_count; i++) {
+        if (!evaluation->module_constants[i].calculation.module_constant) continue;
         ok = evaluate_root(sources, &vm, &evaluation->module_constants[i]);
     }
     for (size_t i = 0; ok && i < evaluation->function_count; i++) {
@@ -21288,6 +21789,9 @@ static bool plan_interface(Compilation *c) {
                 if (member->kind == NAME_CONSTANT) {
                     const ModuleConstant *item = &c->program.constants[member->target];
                     if (!include_interface_type(c, item->scope.result_kind)) return false;
+                } else if (is_template(&c->program.functions[member->target])) {
+                    return call_error(&c->sources, member->name, "cannot publish generic method",
+                                      member->name);
                 } else if (!include_interface_function(c, member->target)) return false;
             }
         }
@@ -21830,6 +22334,7 @@ static bool prepare_module_constants(const Program *program, IrProgram *ir) {
     ir->module_constant_count = count;
     for (size_t i = 0; i < count; i++) {
         const ModuleConstant *constant = &program->constants[i];
+        if (is_template(&constant->scope)) continue;
         IrFunction *body = &ir->module_constants[i].calculation;
         body->owner = ir;
         body->name = constant->declaration.name;
@@ -21911,6 +22416,7 @@ static bool prepare_evaluation(const Sources *sources, const Program *program, I
     }
     for (size_t i = 0; i < ir->module_constant_count; i++) {
         const Function *scope = &program->constants[i].scope;
+        if (is_template(scope)) continue;
         IrFunction *body = &ir->module_constants[i].calculation;
         const Source *source = &sources->items[body->name.source_id];
         if (!lower_function(source, scope, LOWER_MODULE_CONSTANT, NULL, NULL, body) ||
@@ -22112,6 +22618,7 @@ static bool process_ir(const Compilation *compilation, const IrProgram *ir,
             first = false;
         }
         for (size_t i = 0; i < ir->module_constant_count; i++) {
+            if (!ir->module_constants[i].calculation.module_constant) continue;
             if (!first) putchar('\n');
             print_ir(compilation, i, &ir->module_constants[i].calculation);
             first = false;
@@ -22236,7 +22743,7 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
                                 evaluation.field_defaults ? evaluation.field_defaults[i] : NULL, true);
             for (size_t i = 0; i < program->constant_count; i++) {
                 const ModuleConstant *constant = &program->constants[i];
-                if (!constant->scope.impl_id) continue;
+                if (!constant->scope.impl_id || is_template(&constant->scope)) continue;
                 const SavedValue *saved = &evaluation.module_constants[i].saved;
                 fputs(constant->is_public ? "pub const " : "const ", stdout);
                 print_owner(compilation, &constant->scope);
@@ -22296,11 +22803,19 @@ static int process_program(Compilation *compilation, ParsedAction action,
         if (!bind_module_names(compilation)) return 1;
         if (!bind_impls(compilation)) return 1;
         if (!resolve_structures(compilation)) return 1;
+        if (!bind_members(compilation) || !check_overlap(compilation) ||
+            !check_field_bounds(compilation)) return 1;
         if (!collect_requirements(compilation)) return 1;
         if (!check_equal_requirement(compilation)) return 1;
         if (!collect_signatures(compilation) || !check_external_members(compilation)) return 1;
         if (!generate_equal_methods(compilation)) return 1;
         if (!check_implementations(compilation)) return 1;
+        // Concrete derived bodies already exist even when never called.
+        for (size_t i = 0; i < program->structure_count; i++) {
+            const Structure *decl = &program->structures[i];
+            if (decl->derive_impl && !decl->type_parameter_count &&
+                !prepare_comparisons(compilation, decl->id)) return 1;
+        }
         if (!select_entry(compilation)) return 1;
         if (!check_c_symbols(compilation)) return 1;
         if (action == SHOW_SIGNATURES) {
@@ -22330,7 +22845,10 @@ static int process_program(Compilation *compilation, ParsedAction action,
                 !check_function(compilation, function->requirement, NULL)) return 1;
             if (!check_function(compilation, function, NULL)) return 1;
         }
-        if (!complete_instances(compilation)) return 1;
+        if (!complete_instances(compilation) || !check_field_bounds(compilation)) return 1;
+        // No active checker holds a pointer into the declaration table now.
+        for (size_t i = 0; i < program->pending_count; i++)
+            if (!append_module_constant(program, program->pending_constants[i])) return 1;
         if (!plan_layouts(compilation)) return 1;
         if (action == SHOW_LAYOUT) {
             print_layouts(compilation);

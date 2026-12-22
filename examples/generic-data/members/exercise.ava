@@ -1,0 +1,32 @@
+struct Span { start: u32, end: u32 }
+
+struct Entry[T] {
+    item: T,
+    score: i32 = 0,
+}
+
+impl[T] Entry[T] {
+    const ITEM_BYTES: usize = size_of[T]()
+
+    fn new(item: T) -> Self { Self { item } }
+
+    fn award(var self, points: i32 = 36) -> Self with (bonus: i32 = 0) {
+        self.score += points + bonus
+        self
+    }
+
+    fn map[U](self, f: fn(T) -> U) -> Entry[U] {
+        Entry[U] { item = f(self.item), score = self.score }
+    }
+}
+
+fn main() -> i32 {
+    let a = Entry[Span].new(Span { start = 22, end = 40 })
+    // A saved function has no default for points. Try removing 36 below.
+    let give = Entry[Span].award
+    let b = give(a, 36) with (bonus = 6)
+    let c = b.map(fn(s) { s.end - s.start })
+    let d = a.map(fn(s) { s.start })
+    let e = b.map(fn(s) { s.end > 40 })
+    a.score + c.score + (c.item as i32) + (d.item as i32)
+}

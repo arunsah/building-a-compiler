@@ -1,0 +1,25 @@
+@derive(Equal)
+struct Span { start: u32, end: u32 }
+
+struct Entry[T] { item: T, score: i32 }
+
+impl[T: Equal] Equal for Entry[T] {
+    fn equal(self, other: Self) -> bool {
+        self.item == other.item and self.score == other.score
+    }
+}
+
+fn same[T: Equal](a: T, b: T) -> bool { a == b }
+
+fn main() -> i32 {
+    let a = Entry { item = Span { start = 22, end = 40 }, score = 42 }
+    let b = Entry { item = Span { start = 34, end = 52 }, score = 42 }
+    let c = Entry { item = a.item, score = 39 }
+
+    // Which calls reach the score comparison? Try comparing only the scores.
+    var answer = 0
+    if same(a, b) { answer += 1 }
+    if same(a, c) { answer += 2 }
+    if same(a, a) { answer += 4 }
+    answer
+}

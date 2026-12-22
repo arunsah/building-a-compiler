@@ -1,0 +1,15 @@
+trait Weight { fn weight(self) -> i32 }
+
+struct Packet[T] { item: T }
+impl Weight for Packet[u8] { fn weight(self) -> i32 { 30 } }
+impl Weight for Packet[u16] { fn weight(self) -> i32 { 12 } }
+struct Holder[T: Weight] { value: T }
+
+// Try Packet[u32] here. The field requires Weight even though Job is unused.
+struct Job { x: Holder[Packet[u8]] }
+
+fn main() -> i32 {
+    let a = Packet { item = 1u8 }
+    let b = Packet { item = 1u16 }
+    a.weight() + b.weight()
+}

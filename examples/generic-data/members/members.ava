@@ -1,0 +1,42 @@
+struct Span { start: u32, end: u32 }
+
+struct Entry[T] {
+    item: T,
+    score: i32 = 0,
+}
+
+impl[T] Entry[T] {
+    const ITEM_BYTES: usize = size_of[T]()
+
+    fn new(item: T) -> Self { Self { item } }
+
+    fn award(var self, points: i32 = 36) -> Self with (bonus: i32 = 0) {
+        self.score += points + bonus
+        self
+    }
+
+    fn map[U](self, f: fn(T) -> U) -> Entry[U] {
+        Entry[U] { item = f(self.item), score = self.score }
+    }
+}
+
+impl Entry[u8] {
+    fn high_bit(self) -> bool { self.item >= 128 }
+}
+
+fn enter(e: Entry[Span]) -> Entry[Span] with (bonus: i32 = 0) {
+    e.award(((e.item.end - e.item.start) as i32) * 2)
+}
+
+fn main() -> i32 {
+    let a = Entry[Span].new(Span { start = 22, end = 40 })
+    let b = enter(a) with (bonus = 6)
+    // Both calls below select Entry[Span].map[u32]. Only the callback changes.
+    let length = b.map(fn(s) { s.end - s.start })
+    let start = b.map[u32](fn(s) { s.start })
+    if a.score != 0 or b.score != 42 { return 1 }
+    if length.item != 18 or start.item != 22 { return 2 }
+    if not Entry.new(200u8).high_bit() { return 3 }
+    if Entry[Span].ITEM_BYTES != 8 or Entry[u8].ITEM_BYTES != 1 { return 4 }
+    length.score
+}

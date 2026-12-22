@@ -1,0 +1,33 @@
+struct Entry[T] {
+    item: T,
+    score: i32 = 0,
+}
+
+impl[T: Equal] Equal for Entry[T] {
+    fn equal(self, other: Self) -> bool {
+        self.item == other.item and self.score == other.score
+    }
+}
+
+struct Round[T] {
+    left: T,
+    right: T,
+    entry_bytes: usize = size_of[T](),
+}
+
+fn compete[T](round: Round[Entry[T]]) -> (bool, Entry[T]) {
+    let a = round.left
+    let b = round.right
+    if a.score > b.score { return (true, a) }
+    if b.score > a.score { return (true, b) }
+    (false, a)
+}
+
+fn main() -> i32 {
+    let a = Entry { item = fn(x: i32) { x + 1 }, score = 39 }
+    let b = Entry { item = fn(x: i32) { x * 2 }, score = 42 }
+    // Scoring works. Adding a == b would require equality for functions.
+    let result = compete(Round { left = a, right = b })
+    if not result.0 { return 1 }
+    result.1.item(21)
+}

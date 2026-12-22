@@ -1,0 +1,32 @@
+struct Span { start: u32, end: u32 }
+
+struct Entry[T] {
+    item: T,
+    score: i32 = 0,
+}
+
+impl[T] Entry[T] {
+    const ITEM_BYTES: usize = size_of[T]()
+
+    fn new(item: T) -> Self { Self { item } }
+
+    fn award(var self, points: i32 = 36) -> Self with (bonus: i32 = 0) {
+        self.score += points + bonus
+        self
+    }
+
+    fn map[U](self, f: fn(T) -> U) -> Entry[U] {
+        Entry[U] { item = f(self.item), score = self.score }
+    }
+}
+
+fn main() -> i32 {
+    const a = Entry[Span].new(Span { start = 22, end = 40 })
+    const b = a.award() with (bonus = 6)
+    const length = b.map(fn(s) { s.end - s.start })
+    // The saved function still expects its receiver as the first argument.
+    let project = Entry[Span].map[u32]
+    let start = project(b, fn(s) { s.start })
+    if length.item != 18 or start.item != 22 { return 1 }
+    start.score
+}
