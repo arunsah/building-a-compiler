@@ -1,0 +1,11 @@
+// Each question mark removes one layer. Adjacent marks spell the fallback operator instead.
+fn flatten(input: Option[Option[i32]]) -> Option[i32] {
+    let n = (input?)?
+    Option.Some(n)
+}
+
+fn main() -> i32 {
+    if flatten(.None).is_some() { return 1 }
+    if flatten(.Some(.None)).is_some() { return 2 }
+    flatten(.Some(.Some(42))) ?? 0
+}

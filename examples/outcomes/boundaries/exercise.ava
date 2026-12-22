@@ -1,0 +1,23 @@
+// Trace compute during compilation, then follow the two calls to adjust at runtime.
+fn read(n: i32) -> Result[i32, u8] {
+    if n == 0 { Result.Err(7) } else { Result.Ok(n) }
+}
+
+fn compute(x: i32, d: i32) -> Result[i32, u8] {
+    let n = read(x)?
+    Result.Ok(n + 20 / d)
+}
+
+const FIRST = compute(0, 0)
+
+fn main() -> i32 {
+    let adjust = fn(x: i32) {
+        let n = compute(x, 2)?
+        Result[i32, u8].Ok(n + 1)
+    }
+
+    let a = FIRST catch e { e as i32 }
+    let b = adjust(0) catch _ { 4 }
+    let c = adjust(20) catch _ { 0 }
+    a + b + c
+}

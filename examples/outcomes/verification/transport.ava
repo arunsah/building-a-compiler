@@ -1,0 +1,17 @@
+// The two calls need separate result areas. Check the first error after the second call.
+fn read(ok: bool) -> Result[i32, u8] {
+    if ok { Result.Ok(40) } else { Result.Err(7) }
+}
+
+fn pair(x: Result[i32, u8]) -> Result[(i32, i32), u8] {
+    let n = x?
+    Result.Ok((n, 2))
+}
+
+fn main() -> i32 {
+    let failed = pair(read(false))
+    let good = pair(read(true))
+    if failed != .Err(7) { return 1 }
+    let p = good catch _ { return 2 }
+    p.0 + p.1
+}

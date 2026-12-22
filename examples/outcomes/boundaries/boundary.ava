@@ -1,0 +1,11 @@
+// Try value? in check. Its i32 return type prevents returning None, even inside outer.
+fn outer(x: Option[i32]) -> Option[i32] {
+    let check = fn(value: Option[i32]) -> i32 {
+        value ?? 40
+    }
+    Option.Some(check(x) + 2)
+}
+
+fn main() -> i32 {
+    outer(Option.None) ?? 0
+}

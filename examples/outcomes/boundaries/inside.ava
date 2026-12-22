@@ -1,0 +1,9 @@
+// The question mark returns from the anonymous function. The initialiser receives None.
+const OUTCOME = (fn(x: Option[i32]) -> Option[i32] {
+    let n = x?
+    Option.Some(n + 2)
+})(Option.None)
+
+fn main() -> i32 {
+    OUTCOME ?? 42
+}

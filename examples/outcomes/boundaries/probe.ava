@@ -1,0 +1,10 @@
+// The compiler can calculate n here. Replace Option.Some(40) with Option[i32].None and try again.
+fn adjust() -> Option[i32] {
+    let n = Option.Some(40)?
+    const answer = n + 2
+    Option.Some(answer)
+}
+
+fn main() -> i32 {
+    adjust() ?? 0
+}

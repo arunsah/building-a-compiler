@@ -1,0 +1,18 @@
+// Exchange the declarations of x and y. Which error reaches score when both inputs fail?
+fn pair(a: Result[i32, u8], b: Result[i32, u8]) -> Result[(i32, i32), u8] {
+    let x = a?
+    let y = b?
+    Result.Ok((x, y))
+}
+
+fn score(r: Result[(i32, i32), u8]) -> i32 {
+    let p = r catch code { return code as i32 }
+    p.0 * 10 + p.1
+}
+
+fn main() -> i32 {
+    let a = score(pair(.Ok(2), .Ok(3)))
+    let b = score(pair(.Err(7), .Err(9)))
+    let c = score(pair(.Ok(4), .Err(12)))
+    a + b + c
+}

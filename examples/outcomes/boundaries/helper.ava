@@ -1,0 +1,16 @@
+// A missing digit leaves attempt. Its caller still adds two after choosing the fallback.
+fn attempt(a: Option[i32], b: Option[i32]) -> Option[i32] {
+    let tens = a?
+    let ones = b?
+    Option.Some(tens * 10 + ones)
+}
+
+fn run(a: Option[i32], b: Option[i32]) -> i32 {
+    let value = attempt(a, b) ?? 40
+    value + 2
+}
+
+fn main() -> i32 {
+    if run(.Some(3), .Some(5)) != 37 { return 1 }
+    run(.None, .Some(2))
+}

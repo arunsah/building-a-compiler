@@ -1,0 +1,14 @@
+// The two inputs and the result share E. Their success types can differ.
+fn pair[T, E](a: Result[T, E], b: Result[T, E]) -> Result[(T, T), E] {
+    let x = a?
+    let y = b?
+    Result.Ok((x, y))
+}
+
+fn main() -> i32 {
+    let p = pair[i32, u8](.Err(7), .Err(8))
+    match p {
+        Result.Ok(_) -> 1,
+        Result.Err(code) -> (code as i32) + 35,
+    }
+}

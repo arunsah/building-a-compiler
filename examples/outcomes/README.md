@@ -94,3 +94,53 @@ The two exercises have the totals shown above. The other examples print `42`.
 
 * For `Option`, [skip a division by zero](fallback/simple.ava), [follow the expected payload type](fallback/widths.ava) and [try leading dots](fallback/shorthand.ava) where the enum is already known.
 * For `Result`, compare [a name with a wildcard](recovery/compare.ava), inspect [the scope of the error](recovery/shadow.ava) with `show typed` and [use catch as an identifier](recovery/identifier.ava).
+
+## Which function returns?
+
+A postfix `?` extracts the successful payload or returns the failure from the nearest function. An `Option` requires an `Option` result. A `Result` requires a `Result` with the same error type. The successful type can change.
+
+```sh
+./ava run examples/outcomes/propagation/decoder.ava
+./ava show typed examples/outcomes/propagation/decoder.ava
+./ava show ir examples/outcomes/decoder.ava
+./ava show ir examples/outcomes/propagation/decoder.ava
+```
+
+Compare [the original decoder](decoder.ava) with [the two question marks](propagation/decoder.ava). Both produce the same IR. Try the four digit pairs from the opening table. For a stronger test, change the second call to `checked(1 / b, Place.Ones)?`. Calling `decode(12, 0)` still gives `112`. Calling `decode(4, 0)` now reaches the division.
+
+All the examples below print `42` as supplied.
+
+| Programme | Experiment |
+| --- | --- |
+| [Optional Boolean](propagation/option.ava) | Follow the conversion of an absent integer into an absent Boolean. Try returning the bare Boolean on success. |
+| [Two optional layers](propagation/nested.ava) | Compare `(input?)?` with the single fallback operator `??`. Try returning `input?` directly. |
+| [Unit success](propagation/unit.ava) | Compare `save(ok)?;` with `save(ok);` and `let _ = save(ok)`. Which one loses a failure deliberately? |
+| [Error translation](propagation/errors.ava) | Remove `.map_err(classify)`. Matching layouts cannot establish which error each variant represents. |
+| [Two sources of failure](propagation/divide.ava) | Compare the two constructor callbacks with [the explicit match](constructors/divide.ava). |
+| [First error](propagation/exercise.ava) | Swap the declarations of x and y. The second call now reports 9 and the total rises to 44. |
+
+### Where can propagation stop?
+
+| Question | Programmes and observations |
+| --- | --- |
+| Does the caller continue? | [Call a callback twice](boundaries/callback.ava). Compare [its inferred result](boundaries/inferred.ava) and [two nested callbacks](boundaries/nested.ava). |
+| Can a failure skip a function boundary? | Replace `value ?? 40` with `value?` in [the inner function](boundaries/boundary.ava). Compare [a helper that returns an Option](boundaries/helper.ava). |
+| Which arguments run first? | Swap the first two [ordinary arguments](boundaries/arguments.ava) or the two [named contextual arguments](boundaries/context.ava). Each change exposes a zero divisor. |
+| What must a generic function promise? | [Both inputs share E](boundaries/generic.ava). Give the result a separate error parameter F and check the generic body. |
+| Can a constant hold a failure? | Compare [a named function](boundaries/constant.ava) with [an immediately invoked anonymous function](boundaries/inside.ava). Both can return a failure during compilation. |
+| When is a local value available? | In [probe.ava](boundaries/probe.ava), replace `Option.Some(40)` with `Option[i32].None`. Then change `const answer` to `let answer`. The program now returns zero. |
+| Which calls remain at runtime? | Inspect `show eval-ir` and `show ir` for [the combined exercise](boundaries/exercise.ava). The constant and the callback both use `compute`. |
+
+### What proves a payload is present?
+
+```sh
+./ava show ir examples/outcomes/verification/match.ava
+./ava show ir examples/outcomes/verification/operators.ava
+./ava show ir examples/outcomes/verification/guard.ava
+./ava show asm examples/outcomes/verification/transport.ava
+```
+
+* Compare [the matches](verification/match.ava) and [the operators](verification/operators.ava). Count the tests in `recover` and `ignore`, then trace only the blocks reached by `Ok(0)`.
+* In [the guarded match](verification/guard.ava), `Ok(0)` and `Err(7)` both reach the second arm. Find the test that permits reading `e`.
+* Compare [an explicit return](verification/explicit.ava) with [propagation into a larger result](verification/transport.ava). In [relay.ava](verification/relay.ava) look for the saved `r10` across the call to `read`.
+* In [the final exercise](verification/exercise.ava), replace `catch code { return code as i32 }` with `catch _ { (0, 0) }`. The output falls to `35`. Which variant test disappears?

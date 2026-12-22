@@ -1,0 +1,18 @@
+// The compiler evaluates pair and stores Err(7). Try true to reach the division.
+fn read(ok: bool) -> Result[i32, u8] {
+    if ok { Result.Ok(5) } else { Result.Err(7) }
+}
+
+fn pair(ok: bool, d: i32) -> Result[(i32, i32), u8] {
+    let n = read(ok)?
+    Result.Ok((n, 100 / d))
+}
+
+const ANSWER = pair(false, 0)
+
+fn main() -> i32 {
+    match ANSWER {
+        Result.Ok(p) -> p.0 + p.1,
+        Result.Err(code) -> (code as i32) + 35,
+    }
+}

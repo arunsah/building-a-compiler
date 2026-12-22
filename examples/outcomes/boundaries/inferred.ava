@@ -1,0 +1,16 @@
+// The final constructor fixes the return type. Then the checker can validate the earlier exit.
+fn digit(n: i32) -> Result[i32, u8] {
+    if n >= 0 and n <= 9 { Result.Ok(n) } else { Result.Err(7) }
+}
+
+fn main() -> i32 {
+    let scale = fn(x: i32) {
+        let n = digit(x)?
+        Result[i32, u8].Ok(n * 10)
+    }
+
+    let first = scale(12)
+    let second = scale(4)
+    if first.err() != Option.Some(7) { return 1 }
+    (second catch _ { 0 }) + 2
+}

@@ -1,0 +1,15 @@
+// When input fails, neither division runs and total is never called.
+fn total(x: i32, y: i32) -> i32 with (bias: i32) {
+    x + y + bias
+}
+
+fn calculate(input: Result[i32, u8], d: i32) -> Result[i32, u8] {
+    let n = total(input?, 20 / d) with (bias = 6 / d)
+    Result.Ok(n)
+}
+
+fn main() -> i32 {
+    let a = calculate(.Err(7), 0) catch code { code as i32 }
+    let b = calculate(.Ok(9), 1) catch _ { 0 }
+    a + b
+}

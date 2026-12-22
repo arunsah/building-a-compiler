@@ -1,0 +1,40 @@
+// Compare the IR of these explicit matches with operators.ava.
+fn fallback(x: Option[i32], d: i32) -> i32 {
+    match x { .Some(n) -> n, .None -> 84 / d }
+}
+
+fn recover(x: Result[i32, u8]) -> i32 {
+    match x { .Ok(n) -> n, .Err(e) -> (e as i32) + 35 }
+}
+
+fn ignore(x: Result[i32, u8]) -> i32 {
+    match x { .Ok(n) -> n, .Err(_) -> 42 }
+}
+
+fn pair(x: Result[i32, u8]) -> Result[(i32, i32), u8] {
+    let n = match x {
+        .Ok(value) -> value,
+        .Err(e) -> { return .Err(e) },
+    }
+    return .Ok((n, 2))
+}
+
+fn local(x: Result[i32, u8]) -> i32 {
+    let attempt: Result[i32, u8] = match x {
+        .Ok(n) -> .Ok(n * 2),
+        .Err(e) -> .Err(e),
+    }
+    let value = match attempt { .Ok(n) -> n, .Err(_) -> 40 }
+    value + 2
+}
+
+fn main() -> i32 {
+    if fallback(.Some(42), 0) != 42 or fallback(.None, 2) != 42 { return 1 }
+    if recover(.Err(7)) != 42 or recover(.Ok(42)) != 42 { return 2 }
+    if ignore(.Err(4)) != 42 or ignore(.Ok(0)) != 0 { return 3 }
+    let failed = pair(.Err(7))
+    let good = pair(.Ok(40))
+    if failed != .Err(7) or good != .Ok((40, 2)) { return 4 }
+    if local(.Ok(10)) != 22 { return 5 }
+    local(.Err(7))
+}

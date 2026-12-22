@@ -1,0 +1,33 @@
+// Compare constructors/divide.ava. Each question mark preserves a different cause.
+enum IoError { Missing, Denied }
+enum MathError { ZeroDivisor, Overflow }
+enum CalculateError { Io(IoError), Math(MathError) }
+
+fn divide(a: i32, b: i32) -> Result[i32, MathError] {
+    if b == 0 { return Result.Err(MathError.ZeroDivisor) }
+    if a == (-2147483647 - 1) and b == -1 {
+        return Result.Err(MathError.Overflow)
+    }
+    Result.Ok(a / b)
+}
+
+fn calculate(a: i32, input: Result[i32, IoError]) -> Result[i32, CalculateError] {
+    let b = input.map_err(CalculateError.Io)?
+    let n = divide(a, b).map_err(CalculateError.Math)?
+    Result.Ok(n)
+}
+
+fn observe(r: Result[i32, CalculateError]) -> i32 {
+    r catch e {
+        match e {
+            CalculateError.Io(_) -> 1,
+            CalculateError.Math(_) -> 2,
+        }
+    }
+}
+
+fn main() -> i32 {
+    if observe(calculate(84, .Err(.Missing))) != 1 { return 3 }
+    if observe(calculate(84, .Ok(0))) != 2 { return 4 }
+    observe(calculate(84, .Ok(2)))
+}

@@ -1,0 +1,17 @@
+// Here pair must preserve its result address across the call to read.
+fn read(ok: bool) -> Result[i32, u8] {
+    if ok { Result.Ok(40) } else { Result.Err(7) }
+}
+
+fn pair(ok: bool) -> Result[(i32, i32), u8] {
+    let n = read(ok)?
+    Result.Ok((n, 2))
+}
+
+fn main() -> i32 {
+    let bad = pair(false)
+    let good = pair(true)
+    if bad != .Err(7) { return 1 }
+    let p = good catch _ { return 2 }
+    p.0 + p.1
+}

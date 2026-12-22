@@ -1,0 +1,15 @@
+// Evaluate scale before bias, then pass bias before scale. Swap the named arguments to reach 3 / 0.
+fn total(x: i32, y: i32) -> i32 with (bias: i32, scale: i32) {
+    (x + y) * scale + bias
+}
+
+fn calculate(input: Result[i32, u8], d: i32) -> Result[i32, u8] {
+    let n = total(4, 12) with (scale = input?, bias = 3 / d)
+    Result.Ok(n)
+}
+
+fn main() -> i32 {
+    let a = calculate(.Err(7), 0) catch code { code as i32 }
+    let b = calculate(.Ok(2), 1) catch _ { 0 }
+    a + b
+}

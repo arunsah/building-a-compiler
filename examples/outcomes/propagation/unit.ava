@@ -1,0 +1,15 @@
+// The semicolon discards unit after a successful save. An error leaves finish immediately.
+fn save(ok: bool) -> Result[void, u8] {
+    if ok { Result.Ok(()) } else { Result.Err(7) }
+}
+
+fn finish(ok: bool) -> Result[i32, u8] {
+    save(ok)?;
+    Result.Ok(35)
+}
+
+fn main() -> i32 {
+    let a = finish(true) catch _ { 0 }
+    let b = finish(false) catch code { code as i32 }
+    a + b
+}

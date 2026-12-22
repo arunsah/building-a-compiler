@@ -1,0 +1,21 @@
+// The two error types have the same layout. Translate their meanings before propagating.
+enum ReadError { Missing, Denied }
+enum DecodeError { NoInput, Forbidden }
+
+fn classify(e: ReadError) -> DecodeError {
+    match e {
+        ReadError.Missing -> DecodeError.NoInput,
+        ReadError.Denied -> DecodeError.Forbidden,
+    }
+}
+
+fn decode(input: Result[i32, ReadError]) -> Result[i32, DecodeError] {
+    let n = input.map_err(classify)?
+    Result.Ok(n)
+}
+
+fn main() -> i32 {
+    decode(Result.Err(ReadError.Missing)) catch e {
+        match e { DecodeError.NoInput -> 42, DecodeError.Forbidden -> 1 }
+    }
+}

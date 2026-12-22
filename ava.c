@@ -345,6 +345,7 @@ typedef enum {
     TOKEN_PERCENT_ASSIGN,
     TOKEN_BIT_AND,
     TOKEN_BIT_AND_ASSIGN,
+    TOKEN_QUESTION,
     TOKEN_FALLBACK,
     TOKEN_BIT_OR,
     TOKEN_BIT_OR_ASSIGN,
@@ -685,7 +686,7 @@ static const FixedSpelling symbols[] = {
     {"*",  TOKEN_STAR},        {"*=",  TOKEN_STAR_ASSIGN},
     {"%",  TOKEN_PERCENT},     {"%=",  TOKEN_PERCENT_ASSIGN},
     {"&",  TOKEN_BIT_AND},     {"&=",  TOKEN_BIT_AND_ASSIGN},
-    {"??", TOKEN_FALLBACK},
+    {"?",  TOKEN_QUESTION},   {"??", TOKEN_FALLBACK},
     {"|",  TOKEN_BIT_OR},      {"|=",  TOKEN_BIT_OR_ASSIGN},
     {"^",  TOKEN_BIT_XOR},     {"^=",  TOKEN_BIT_XOR_ASSIGN},
     {"~",  TOKEN_BIT_NOT},
@@ -962,6 +963,7 @@ typedef enum {
     EXPR_BINARY,
     EXPR_FALLBACK,
     EXPR_CATCH,
+    EXPR_PROPAGATE,
     EXPR_CAST,
     EXPR_BLOCK,
     EXPR_IF,
@@ -3137,6 +3139,13 @@ static bool parse_postfix_chain(Parser *parser, size_t *index, const char *expec
     while (!at_expression_boundary(parser) || parser->current.kind == TOKEN_DOT) {
         size_t left = *index;
         switch (parser->current.kind) {
+        case TOKEN_QUESTION: {
+            Expression node = {.kind = EXPR_PROPAGATE, .token = parser->current, .left = left};
+            if (!advance_token(parser) ||
+                !append_expression(parser->expressions, node, index)) return false;
+            path = false;
+            break;
+        }
         case TOKEN_IDENTIFIER:
             if (!spelling_equals(parser->lexer.source, &parser->current, "catch")) return true;
             if (!parse_catch(parser, index)) return false;
@@ -5815,9 +5824,10 @@ static ValueFlow expression_flow(const Function *function, size_t index) {
     case EXPR_CAST:
         return expression_flow(function, node->operand);
 
+    case EXPR_PROPAGATE:
     case EXPR_CATCH:
     case EXPR_FALLBACK:
-        // The present path continues even if the fallback returns.
+        // The success path continues even if the other path returns.
         return expression_flow(function, node->left);
 
     case EXPR_BINARY: {
@@ -8108,6 +8118,55 @@ done:
     return ok;
 }
 
+static void note_constant(const Source *source, Token name);
+
+static void initialiser_exit(const Source *source, const ActiveBindings *active, Token at) {
+    fprintf(stderr, "%s:%zu:%zu: compile-time error: ", source->path, at.line, at.column);
+    fwrite(&source->bytes[at.start], 1, at.length, stderr);
+    fputs(" cannot leave an initialiser\n", stderr);
+    if (active->constant) note_constant(source, active->constant->name);
+}
+
+static bool has_role(const TypeEntry *entry, OutcomeRole role, size_t arity) {
+    return entry && entry->kind == KIND_STRUCTURE && entry->index + 1 == role.owner
+        && entry->argument_count == arity;
+}
+
+// The operand has already been checked. Comparing it with the destination
+// needs no name lookup, even after the operand's lexical scope has closed.
+static bool check_destination(const Source *source, const Compilation *c,
+                              const Function *fn, const Expression *node) {
+    const TypeTable *types = &c->types;
+    const TypeEntry *input = type_entry(types, fn->expressions.nodes[node->left].type);
+    const TypeEntry *output = type_entry(types, fn->result_kind);
+    if (has_role(input, types->option, 1)) {
+        if (!has_role(output, types->option, 1))
+            return declaration_error(source, node->token, "propagating None requires an Option return type");
+        return true;
+    }
+    if (!has_role(output, types->result, 2))
+        return declaration_error(source, node->token, "propagating Err requires a Result return type");
+    return check_expected_type(c, node->token, output->arguments[1], input->arguments[1],
+                               "the propagated error type");
+}
+
+static bool check_propagation(const Source *source, const Function *fn,
+                              const ActiveBindings *active, Expression *node) {
+    if (in_required_initialiser(active)) {
+        initialiser_exit(source, active, node->token);
+        return false;
+    }
+    const TypeTable *types = &active->compilation->types;
+    const TypeEntry *input = type_entry(types, fn->expressions.nodes[node->left].type);
+    if (!has_role(input, types->option, 1) && !has_role(input, types->result, 2))
+        return declaration_error(source, node->token, "operand of ? must be a core Option or Result");
+
+    // The success type is available now. Only the exit may have to wait.
+    node->type = input->arguments[0];
+    return fn->result_kind == TYPE_UNKNOWN ||
+           check_destination(source, active->compilation, fn, node);
+}
+
 static bool visit_expression(const Source *source, Function *function,
                              ActiveBindings *active, size_t index, TypeId expected) {
     Expression *node = &function->expressions.nodes[index];
@@ -8332,6 +8391,9 @@ static bool visit_expression(const Source *source, Function *function,
         }
         return true;
     }
+    case EXPR_PROPAGATE:
+        return visit_expression(source, function, active, node->left, TYPE_UNKNOWN)
+            && check_propagation(source, function, active, node);
     case EXPR_CATCH:
     case EXPR_FALLBACK: {
         if (!visit_expression(source, function, active, node->left, TYPE_UNKNOWN)) return false;
@@ -8340,8 +8402,7 @@ static bool visit_expression(const Source *source, Function *function,
         const TypeEntry *entry = type_entry(types, owner);
         bool catches = node->kind == EXPR_CATCH;
         OutcomeRole role = catches ? types->result : types->option;
-        if (!entry || entry->kind != KIND_STRUCTURE ||
-            entry->index + 1 != role.owner || entry->argument_count != (catches ? 2u : 1u))
+        if (!has_role(entry, role, catches ? 2 : 1))
             return declaration_error(source, node->token, catches
                 ? "left operand of catch must be a core Result"
                 : "left operand of ?? must be a core Option");
@@ -8905,12 +8966,20 @@ static bool visit_result(const Source *source, Function *function,
 
 static bool finish_result(const Source *source, Function *function, ActiveBindings *active) {
     ResultInference *r = &active->results;
-    if (!r->root) {
+    if (r->root) {
+        if (!finish_position(source, active, r->root)) return false;
+        function->result_kind = r->positions[r->root].type;
+    } else {
         function->result_kind = TYPE_UNIT;
-        return true;
     }
-    if (!finish_position(source, active, r->root)) return false;
-    function->result_kind = r->positions[r->root].type;
+
+    // Only inferred functions reach this point. Nested functions own
+    // separate expression arrays and complete their own checks.
+    for (size_t i = 0; i < function->expressions.count; i++) {
+        const Expression *node = &function->expressions.nodes[i];
+        if (node->kind == EXPR_PROPAGATE && node->type != TYPE_UNKNOWN &&
+            !check_destination(source, active->compilation, function, node)) return false;
+    }
     return true;
 }
 
@@ -8945,11 +9014,7 @@ static bool visit_block(const Source *source, Function *function,
         bool leaves_initialiser = statement->kind == STMT_RETURN
                                 || (loop_exit && active->loop_depth == 0);
         if (in_required_initialiser(active) && leaves_initialiser) {
-            Token at = statement->keyword;
-            fprintf(stderr, "%s:%zu:%zu: compile-time error: ", source->path, at.line, at.column);
-            fwrite(&source->bytes[at.start], 1, at.length, stderr);
-            fputs(" cannot leave an initialiser\n", stderr);
-            if (active->constant) note_constant(source, active->constant->name);
+            initialiser_exit(source, active, statement->keyword);
             ok = false;
             break;
         }
@@ -13545,6 +13610,9 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
     case EXPR_UNARY:
         label = "unary";
         break;
+    case EXPR_PROPAGATE:
+        label = "propagate";
+        break;
     case EXPR_CATCH:
         label = "catch";
         spelling = NULL;
@@ -13737,6 +13805,9 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
     case EXPR_UNARY:
     case EXPR_CAST:
         print_expression(printer, node->operand, depth + 1);
+        break;
+    case EXPR_PROPAGATE:
+        print_expression(printer, node->left, depth + 1);
         break;
     case EXPR_CATCH:
         print_expression(printer, node->left, depth + 1);
@@ -16458,9 +16529,37 @@ static bool enter_payload(Lowering *l, Token at, TypeId owner, size_t subject,
     return emit_result(ir, get, value);
 }
 
-// Fallback and catch share the success path. Only a named catch needs
-// another test and a payload read before entering the recovery block.
-static bool lower_recovery(Lowering *l, const Expression *node, size_t *result) {
+static bool emit_return(Lowering *lowering, size_t value);
+static bool probe_exit(Lowering *lowering, Token keyword);
+
+// None has no argument. Err(()) still has one logical argument.
+static bool make_failure(IrFunction *ir, Token at, size_t variant, bool carries_error,
+                         size_t error, size_t *result) {
+    IrInstruction make = {.opcode = IR_VARIANT, .type = ir->result_kind,
+                          .token = at, .variant = variant};
+    if (carries_error) {
+        make.arguments = malloc(sizeof *make.arguments);
+        if (!make.arguments) return false;
+        make.argument_count = 1;
+        make.arguments[0] = lowered_argument(error);
+    }
+    if (emit_result(ir, make, result)) return true;
+    free(make.arguments);
+    return false;
+}
+
+// An optional probe of a let cannot return from the surrounding function.
+static bool propagate_failure(Lowering *l, Token at, size_t variant, bool carries_error,
+                              size_t error) {
+    if (l->program->initialiser) return probe_exit(l, at);
+    size_t failure;
+    return make_failure(l->program, at, variant, carries_error, error, &failure)
+        && emit_return(l, failure);
+}
+
+// All three operators continue with the success payload. Only a named
+// catch and propagation of Err need a second payload on the other path.
+static bool lower_outcome(Lowering *l, const Expression *node, size_t *result) {
     size_t subject;
     if (!lower_expression(l, node->left, &subject)) return false;
     if (l->terminated) return true;
@@ -16470,7 +16569,10 @@ static bool lower_recovery(Lowering *l, const Expression *node, size_t *result) 
     TypeId owner = nodes[node->left].type;
     const TypeTable *types = ir->owner->types;
     const Expression *name = node->kind == EXPR_CATCH ? &nodes[node->catch_name] : NULL;
-    OutcomeRole role = name ? types->result : types->option;
+    bool propagate = node->kind == EXPR_PROPAGATE;
+    const TypeEntry *input = type_entry(types, owner);
+    bool is_result = has_role(input, types->result, 2);
+    OutcomeRole role = is_result ? types->result : types->option;
     TypeId join = node->type == TYPE_UNIT ? TYPE_UNKNOWN : node->type;
     size_t branch, value, success, recovery = SIZE_MAX;
     if (!enter_payload(l, node->token, owner, subject, role.success, node->type, &branch, &value) ||
@@ -16479,12 +16581,19 @@ static bool lower_recovery(Lowering *l, const Expression *node, size_t *result) 
     ir->instructions[branch].otherwise = ir->count;
     if (!start_block(l, TYPE_UNKNOWN, NULL)) return false;
     bool binds = name && !is_discard(l->source, name);
-    if (binds && !enter_payload(l, name->token, owner, subject, role.failure, name->type,
-                                &branch, &l->locations[name->binding_index])) return false;
-    if (!lower_expression(l, node->right, &value)) return false;
-    if (!l->terminated && !jump_to_join(l, join, value, &recovery)) return false;
+    bool reads_error = binds || (propagate && is_result);
+    size_t error = LOWERED_UNIT;
+    if (reads_error && !enter_payload(l, binds ? name->token : node->token, owner, subject,
+                                      role.failure, input->arguments[1], &branch, &error)) return false;
+    if (propagate) {
+        if (!propagate_failure(l, node->token, role.failure, is_result, error)) return false;
+    } else {
+        if (binds) l->locations[name->binding_index] = error;
+        if (!lower_expression(l, node->right, &value)) return false;
+        if (!l->terminated && !jump_to_join(l, join, value, &recovery)) return false;
+    }
 
-    if (binds) {
+    if (reads_error) {
         // Neither Ok nor Err. No valid Result can reach this block.
         ir->instructions[branch].otherwise = ir->count;
         IrInstruction invalid = {.opcode = IR_INVALID_VARIANT, .token = node->token,
@@ -17296,8 +17405,9 @@ static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
         }
         return lower_expression(lowering, node->operand, result);
     }
-    if (node->kind == EXPR_FALLBACK || node->kind == EXPR_CATCH)
-        return lower_recovery(lowering, node, result);
+    if (node->kind == EXPR_FALLBACK || node->kind == EXPR_CATCH ||
+        node->kind == EXPR_PROPAGATE)
+        return lower_outcome(lowering, node, result);
     if (node->kind == EXPR_MATCH) return lower_match(lowering, node, result);
     if (node->kind == EXPR_IF) {
         return lower_if(lowering, index, result);

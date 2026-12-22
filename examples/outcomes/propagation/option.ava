@@ -1,0 +1,11 @@
+// A missing integer becomes a missing Boolean. A present odd integer gives Some(false).
+fn is_even(input: Option[i32]) -> Option[bool] {
+    let n = input?
+    Option.Some(n % 2 == 0)
+}
+
+fn main() -> i32 {
+    if is_even(Option.None).is_some() { return 1 }
+    if is_even(Option.Some(3)) ?? true { return 2 }
+    if is_even(Option.Some(4)) ?? false { 42 } else { 3 }
+}

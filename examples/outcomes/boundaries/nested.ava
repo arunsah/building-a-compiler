@@ -1,0 +1,13 @@
+// The inner callback propagates Result and the outer callback propagates Option.
+fn main() -> i32 {
+    let outer = fn(x: Option[i32]) {
+        let inner = fn(y: Result[i32, u8]) {
+            let n = y?
+            Result[i32, u8].Ok(n + 1)
+        }
+        let a = inner(.Err(7)) catch code { code as i32 }
+        let b = x?
+        Option.Some(a + b)
+    }
+    outer(.Some(35)) ?? 0
+}

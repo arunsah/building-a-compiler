@@ -1,0 +1,12 @@
+// Both Ok(0) and Err(7) reach the second arm test. Only Err(7) permits reading e.
+fn score(x: Result[i32, u8]) -> i32 {
+    match x {
+        .Ok(n) if n > 0 -> n,
+        .Err(e) -> e as i32,
+        .Ok(_) -> 2,
+    }
+}
+
+fn main() -> i32 {
+    score(.Ok(0)) + score(.Err(7)) + score(.Ok(33))
+}
