@@ -1,0 +1,5 @@
+// Both the formula and the optional value depend on core.
+pub struct Box[T] {
+    pub len: usize = size_of[T](),
+    pub value: Option[T],
+}

@@ -1,0 +1,28 @@
+// Use the decoder from Section 12 as source so that ava run can execute it.
+import "../libraries/digits.ava" { decode, Place }
+
+fn main() -> i32 {
+    var n = 0
+    while n < 100 {
+        let value = decode(n / 10, n % 10) catch _ { return 1 }
+        if value != n { return 2 }
+        n += 1
+    }
+
+    // Both are invalid. Preserve the first position and the original input.
+    match decode(-1, 10) {
+        Result.Ok(_) -> { return 3 },
+        Result.Err(e) -> match e.place {
+            Place.Tens -> if e.found != -1 { return 4 },
+            Place.Ones -> { return 5 },
+        },
+    }
+    match decode(9, 10) {
+        Result.Ok(_) -> { return 6 },
+        Result.Err(e) -> match e.place {
+            Place.Tens -> { return 7 },
+            Place.Ones -> if e.found != 10 { return 8 },
+        },
+    }
+    42
+}

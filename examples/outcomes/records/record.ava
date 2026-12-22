@@ -1,0 +1,35 @@
+// These are the results of two reads. The caller has already evaluated both.
+@derive(Equal)
+enum ReadError { Denied, Incomplete, Invalid(i32) }
+
+fn checked(n: i32) -> Result[i32, ReadError] {
+    if n >= 0 and n <= 9 { Result.Ok(n) } else { Result.Err(ReadError.Invalid(n)) }
+}
+
+fn record(first: Result[Option[i32], ReadError],
+          second: Result[Option[i32], ReadError]) -> Result[Option[i32], ReadError] {
+    let head = first?
+    let a = head ?? { return Result.Ok(Option.None) }
+    let tens = checked(a)?
+
+    let tail = second?
+    let b = tail ?? { return Result.Err(ReadError.Incomplete) }
+    let ones = checked(b)?
+    Result.Ok(Option.Some(tens * 10 + ones))
+}
+
+fn main() -> i32 {
+    let end: Result[Option[i32], ReadError] = Result.Ok(Option.None)
+    let denied: Result[Option[i32], ReadError] = Result.Err(ReadError.Denied)
+    let zero: Result[Option[i32], ReadError] = Result.Ok(Option.Some(0))
+    let four: Result[Option[i32], ReadError] = Result.Ok(Option.Some(4))
+    let bad: Result[Option[i32], ReadError] = Result.Ok(Option.Some(12))
+
+    if record(end, denied) != end { return 1 }
+    if record(zero, zero) != zero { return 2 }
+    if record(four, end) != Result.Err(ReadError.Incomplete) { return 3 }
+    if record(four, denied) != denied { return 4 }
+    if record(bad, denied) != Result.Err(ReadError.Invalid(12)) { return 5 }
+    let last = record(four, Result.Ok(Option.Some(2))) catch _ { return 6 }
+    last ?? 7
+}

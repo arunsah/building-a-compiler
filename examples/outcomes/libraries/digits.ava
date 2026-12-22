@@ -1,0 +1,16 @@
+pub enum Place { Tens, Ones }
+pub struct BadDigit { pub place: Place, pub found: i32 }
+
+fn digit(n: i32) -> Option[i32] {
+    if n >= 0 and n <= 9 { Option.Some(n) } else { Option.None }
+}
+
+fn checked(n: i32, place: Place) -> Result[i32, BadDigit] {
+    digit(n).ok_or(BadDigit { place, found = n })
+}
+
+pub fn decode(a: i32, b: i32) -> Result[i32, BadDigit] {
+    let tens = checked(a, Place.Tens)?
+    let ones = checked(b, Place.Ones)?
+    Result.Ok(tens * 10 + ones)
+}

@@ -1,0 +1,35 @@
+@derive(Equal)
+enum ReadError { Denied, Incomplete, Invalid(i32) }
+
+fn checked(n: i32) -> Result[i32, ReadError] {
+    if n >= 0 and n <= 9 { Result.Ok(n) } else { Result.Err(ReadError.Invalid(n)) }
+}
+
+// The reader accepts an index. Ask for index 1 only after validating index 0.
+fn record(read: fn(i32) -> Result[Option[i32], ReadError]) -> Result[Option[i32], ReadError] {
+    let head = read(0)?
+    let a = head ?? { return Result.Ok(Option.None) }
+    let tens = checked(a)?
+
+    let tail = read(1)?
+    let b = tail ?? { return Result.Err(ReadError.Incomplete) }
+    let ones = checked(b)?
+    Result.Ok(Option.Some(tens * 10 + ones))
+}
+
+// Move read(1) above checked(a). Which error reaches main first?
+fn probe(i: i32) -> Result[Option[i32], ReadError] {
+    if i == 0 { return Result.Ok(Option.Some(12)) }
+    Result.Err(ReadError.Denied)
+}
+
+fn main() -> i32 {
+    let value = record(probe) catch e {
+        return match e {
+            ReadError.Invalid(n) -> 100 + n,
+            ReadError.Denied -> 7,
+            ReadError.Incomplete -> 8,
+        }
+    }
+    value ?? 0
+}

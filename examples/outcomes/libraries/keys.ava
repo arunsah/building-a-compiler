@@ -1,0 +1,8 @@
+// The generated interface needs a fresh core alias because core0 is public.
+pub import "core" { Option as Maybe }
+
+pub fn core0() -> i32 { 1 }
+
+pub struct Key { pub value: i32 }
+
+pub fn keep(x: Maybe[Key]) -> Maybe[Key] { x }

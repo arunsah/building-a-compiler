@@ -1,0 +1,11 @@
+// Try --no-prelude. Both names refer to the same declaration in core.
+import "./keys.ava" as keys
+import "core" { Option }
+
+fn main() -> i32 {
+    let key = keys.Key { value = 42 }
+    let input: keys.Maybe[keys.Key] = Option.Some(key)
+    let output: Option[keys.Key] = keys.keep(input)
+    let saved = output ?? { return 0 }
+    saved.value
+}

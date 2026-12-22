@@ -1834,7 +1834,8 @@ typedef struct {
     Program program;
     TypeTable types;
     InterfaceFormat interface_format;
-    char layout_alias[48];
+    bool needs_core;
+    char core_alias[48];
     LibraryRoots libraries;
     const Target *target;
     FeatureSetting features[FEATURE_COUNT];
@@ -3860,6 +3861,12 @@ static bool parse_import_header(Compilation *c, Parser *parser,
 }
 
 // Both a quoted module name and an option value supply a bounded range.
+#define CORE_MODULE "ava.core"
+
+static bool reserved_module(const unsigned char *name, size_t length) {
+    return length == sizeof CORE_MODULE - 1 && memcmp(name, CORE_MODULE, length) == 0;
+}
+
 static bool valid_module_name(const unsigned char *name, size_t length) {
     size_t i = 0;
     for (;;) {
@@ -4054,6 +4061,8 @@ static bool parse_ava_group(Parser *parser, Program *program, const Function *he
     if (!advance_token(parser) ||
         !take_token(parser, TOKEN_STRING, "expected a quoted module name", &module))
         return false;
+    if (reserved_module(source->bytes + module.start + 1, module.length - 2))
+        return declaration_error(source, module, "module name 'ava.core' is reserved");
     if (!valid_module_name(source->bytes + module.start + 1, module.length - 2))
         return declaration_error(source, module, "invalid module name");
     if (!expect_token(parser, TOKEN_LEFT_BRACE, "expected '{' after module name"))
@@ -6285,20 +6294,29 @@ static bool intern_tuple(TypeTable *table, AggregateType candidate, TypeId *id) 
     return true;
 }
 
+static bool is_core_source(const Compilation *c, size_t module_id);
+
+// The selected core supplies these declarations, including their methods.
+// Operator roles are checked separately and do not follow from the name.
+static bool core_type(const Compilation *c, const Structure *decl) {
+    return decl->is_public && !decl->external_module.length &&
+           is_core_source(c, decl->module_id);
+}
+
 // Reconstruct the checked spelling. Group a function result when either
 // function has a context, so the printed type can be read back unambiguously.
-static void write_checked_type(FILE *out, const Compilation *c, TypeId id);
+static void write_resolved_type(FILE *out, const Compilation *c, TypeId id, const char *alias);
 
 static void write_result_type(FILE *out, const Compilation *c, TypeId id,
-                              bool outer_context) {
+                              bool outer_context, const char *alias) {
     const Signature *result = signature_for(&c->types, id);
     bool group = result && (outer_context || result->ordinary_count < result->count);
     if (group) fputc('(', out);
-    write_checked_type(out, c, id);
+    write_resolved_type(out, c, id, alias);
     if (group) fputc(')', out);
 }
 
-static void write_checked_type(FILE *out, const Compilation *c, TypeId id) {
+static void write_resolved_type(FILE *out, const Compilation *c, TypeId id, const char *alias) {
     if (id > TYPE_UNKNOWN && id < FIRST_DYNAMIC) {
         fputs(type_names[id], out);
         return;
@@ -6315,13 +6333,14 @@ static void write_checked_type(FILE *out, const Compilation *c, TypeId id) {
     }
     const Structure *decl = structure_for(c, id);
     if (decl) {
+        if (alias && *alias && core_type(c, decl)) fprintf(out, "%s.", alias);
         Token name = decl->interface_name.length ? decl->interface_name : decl->name;
         fwrite(c->sources.items[name.source_id].bytes + name.start, 1, name.length, out);
         if (entry->argument_count) {
             fputc('[', out);
             for (size_t i = 0; i < entry->argument_count; i++) {
                 if (i) fputs(", ", out);
-                write_checked_type(out, c, entry->arguments[i]);
+                write_resolved_type(out, c, entry->arguments[i], alias);
             }
             fputc(']', out);
         }
@@ -6332,7 +6351,7 @@ static void write_checked_type(FILE *out, const Compilation *c, TypeId id) {
         fputc('(', out);
         for (size_t i = 0; i < tuple->count; i++) {
             if (i) fputs(", ", out);
-            write_checked_type(out, c, tuple->elements[i]);
+            write_resolved_type(out, c, tuple->elements[i], alias);
         }
         if (tuple->count == 1) fputc(',', out);
         fputc(')', out);
@@ -6348,10 +6367,10 @@ static void write_checked_type(FILE *out, const Compilation *c, TypeId id) {
     fputs("fn(", out);
     for (size_t i = 0; i < s->ordinary_count; i++) {
         if (i) fputs(", ", out);
-        write_checked_type(out, c, s->parameters[i]);
+        write_resolved_type(out, c, s->parameters[i], alias);
     }
     fputs(") -> ", out);
-    write_result_type(out, c, s->result, s->ordinary_count < s->count);
+    write_result_type(out, c, s->result, s->ordinary_count < s->count, alias);
     if (s->ordinary_count == s->count) return;
 
     fputs(" with (", out);
@@ -6361,9 +6380,13 @@ static void write_checked_type(FILE *out, const Compilation *c, TypeId id) {
         const Source *source = &c->sources.items[role.source_id];
         fwrite(source->bytes + role.start, 1, role.length, out);
         fputs(": ", out);
-        write_checked_type(out, c, s->parameters[i]);
+        write_resolved_type(out, c, s->parameters[i], alias);
     }
     fputc(')', out);
+}
+
+static void write_checked_type(FILE *out, const Compilation *c, TypeId id) {
+    write_resolved_type(out, c, id, NULL);
 }
 
 static const ModuleName *find_module_name(const Sources *sources,
@@ -7135,6 +7158,58 @@ static TypeId type_from_syntax(const Source *source, const TypeSyntax *node) {
     return TYPE_UNKNOWN;
 }
 
+static void note_type_owner(const Compilation *c, const Structure *decl, const char *side) {
+    name_location(&c->sources, decl->name, "note: ");
+    fprintf(stderr, "%s declaration of '", side);
+    Token name = decl->name;
+    fwrite(c->sources.items[name.source_id].bytes + name.start, 1, name.length, stderr);
+    fputc('\'', stderr);
+    Token owner = decl->external_module;
+    if (owner.length) {
+        fputs(" in Ava module ", stderr);
+        fwrite(c->sources.items[owner.source_id].bytes + owner.start, 1, owner.length, stderr);
+    } else if (core_type(c, decl)) {
+        fputs(" in Ava module \"" CORE_MODULE "\"", stderr);
+    } else {
+        fputs(" in source", stderr);
+    }
+    fputc('\n', stderr);
+}
+
+// Locate the first pair of different declarations hidden by the same spelling.
+// Follow the written type arguments, never the fields of a recursive type.
+static bool explain_type_owners(const Compilation *c, TypeId expected, TypeId actual) {
+    if (expected == actual) return false;
+    const Structure *a = structure_for(c, expected);
+    const Structure *b = structure_for(c, actual);
+    if (a && b) {
+        if (a != b) {
+            if (!same_spelling(&c->sources, a->name, b->name)) return false;
+            note_type_owner(c, a, "expected");
+            note_type_owner(c, b, "actual");
+            return true;
+        }
+        const TypeEntry *x = type_entry(&c->types, expected);
+        const TypeEntry *y = type_entry(&c->types, actual);
+        for (size_t i = 0; i < x->argument_count && i < y->argument_count; i++)
+            if (explain_type_owners(c, x->arguments[i], y->arguments[i])) return true;
+    }
+    const AggregateType *p = tuple_for(&c->types, expected);
+    const AggregateType *q = tuple_for(&c->types, actual);
+    if (p && q && p->count == q->count) {
+        for (size_t i = 0; i < p->count; i++)
+            if (explain_type_owners(c, p->elements[i], q->elements[i])) return true;
+    }
+    const Signature *f = signature_for(&c->types, expected);
+    const Signature *g = signature_for(&c->types, actual);
+    if (f && g && f->count == g->count) {
+        for (size_t i = 0; i < f->count; i++)
+            if (explain_type_owners(c, f->parameters[i], g->parameters[i])) return true;
+        return explain_type_owners(c, f->result, g->result);
+    }
+    return false;
+}
+
 static bool check_expected_type(const Compilation *c, Token at, TypeId expected,
                                 TypeId actual, const char *role) {
     if (expected == TYPE_UNKNOWN || actual == TYPE_UNKNOWN || actual == expected)
@@ -7146,6 +7221,7 @@ static bool check_expected_type(const Compilation *c, Token at, TypeId expected,
     fprintf(stderr, "' as %s, found '", role);
     write_checked_type(stderr, c, actual);
     fputs("'\n", stderr);
+    explain_type_owners(c, expected, actual);
     return false;
 }
 
@@ -9135,8 +9211,6 @@ static void identify_intrinsic(const Source *source, Function *function) {
     }
 
 }
-
-static bool is_core_source(const Compilation *c, size_t module_id);
 
 static bool check_intrinsic(const Source *source, const TypeNodes *types,
                             Function *function, const Compilation *c) {
@@ -12524,7 +12598,7 @@ static bool select_c_exports(Compilation *compilation) {
 // A source declaration gets its owner when first published. Re-exporting
 // an external declaration changes only the name used in this interface.
 static bool publish_structure(Compilation *c, Structure *decl, const Module *root) {
-    if (decl != structure_for(c, decl->id)) return true;
+    if (decl != structure_for(c, decl->id) || core_type(c, decl)) return true;
     const ModuleName *first = NULL, *another = NULL, *original = NULL;
     Token preferred = decl->external_module.length ? decl->external_name : decl->name;
     for (size_t j = 0; j < root->name_count; j++) {
@@ -13407,7 +13481,7 @@ static void print_signatures(const Compilation *compilation) {
         else print_parameters(compilation, function, 0, split);
         fputs(" -> ", stdout);
         write_result_type(stdout, compilation, function->result_kind,
-                          split < function->parameter_count);
+                          split < function->parameter_count, NULL);
         if (split < function->parameter_count) {
             fputs(" with ", stdout);
             print_parameters(compilation, function, split, function->parameter_count);
@@ -23831,7 +23905,10 @@ static Token canonical_name(const Structure *decl) {
 
 static bool symbol_owner(ByteBuffer *out, const Compilation *c, const Structure *decl) {
     Token owner = decl->external_module;
-    if (owner.length) {
+    if (core_type(c, decl)) {
+        if (!symbol_module(out, 'm', (const unsigned char *)CORE_MODULE,
+                           sizeof CORE_MODULE - 1)) return false;
+    } else if (owner.length) {
         const Source *src = &c->sources.items[owner.source_id];
         if (!symbol_module(out, 'm', src->bytes + owner.start + 1, owner.length - 2)) return false;
     } else {
@@ -24154,7 +24231,7 @@ static bool write_default_value(FILE *out, const Compilation *c, const Function 
         if (constant->is_public && impl && (record->is_public || record->external_module.length) &&
             owner_type(c, c->program.impls[impl - 1].owner) == value.type) {
             if (out) {
-                write_checked_type(out, c, value.type);
+                write_resolved_type(out, c, value.type, c->core_alias);
                 fputc('.', out);
                 write_interface_name(out, &c->sources, constant->declaration.name);
             }
@@ -24173,7 +24250,7 @@ static bool write_default_value(FILE *out, const Compilation *c, const Function 
     if (shape) {
         if (out) {
             if (record) {
-                write_checked_type(out, c, value.type);
+                write_resolved_type(out, c, value.type, c->core_alias);
                 fputs(shape->count ? " { " : " {", out);
             } else fputc('(', out);
         }
@@ -24228,7 +24305,7 @@ static bool interface_constant(FILE *out, const Compilation *c, const IrProgram 
         fputs("        pub const ", out);
         write_interface_name(out, &c->sources, item->declaration.name);
         fputs(": ", out);
-        write_checked_type(out, c, scope->result_kind);
+        write_resolved_type(out, c, scope->result_kind, c->core_alias);
         fputs(" = ", out);
     }
     if (!interface_value(out, c, scope, item->declaration.name, scope->result_kind,
@@ -24259,9 +24336,9 @@ static bool layout_formula(const Compilation *c, const Function *scope, size_t i
             return false;
         if (plan && !include_interface_type(plan, e->layout_type)) return false;
         if (out) {
-            fprintf(out, "%s.%s[", c->layout_alias,
+            fprintf(out, "%s.%s[", c->core_alias,
                     fn->intrinsic_kind == INTRINSIC_SIZE ? "size_of" : "align_of");
-            write_checked_type(out, c, e->layout_type);
+            write_resolved_type(out, c, e->layout_type, c->core_alias);
             fputs("]()", out);
         }
         return true;
@@ -24303,7 +24380,7 @@ static bool interface_field(FILE *out, const Compilation *c, const IrProgram *ir
         fputs(field->is_public ? "        pub " : "        ", out);
         write_interface_name(out, &c->sources, field->name);
         fputs(": ", out);
-        write_checked_type(out, c, field->type_kind);
+        write_resolved_type(out, c, field->type_kind, c->core_alias);
     }
     if (open && field->has_default) {
         if (out) fputs(" = ", out);
@@ -24336,7 +24413,9 @@ static bool include_interface_type(Compilation *c, TypeId type) {
             if (c->interface_format < INTERFACE_DATA) c->interface_format = INTERFACE_DATA;
         } else if (c->interface_format < INTERFACE_STRUCTURES)
             c->interface_format = INTERFACE_STRUCTURES;
-        if (!decl->interface_name.length) decl->interface_name = decl->name;
+        // Import the definition, but still visit each actual type argument.
+        if (core_type(c, decl)) c->needs_core = true;
+        else if (!decl->interface_name.length) decl->interface_name = decl->name;
         // An argument can be absent from every field and still name a type.
         for (size_t j = 0; j < entry->argument_count; j++)
             if (!include_interface_type(c, entry->arguments[j])) return false;
@@ -24444,7 +24523,10 @@ static bool plan_interface(Compilation *c) {
         const ModuleName *name = &root->names[i];
         if (!name->is_public) continue;
         if (name->kind == NAME_STRUCTURE) {
-            if (!include_interface_type(c, owner_type(c, name))) return false;
+            TypeId id = owner_type(c, name);
+            // A re-export alone needs only the public selective import.
+            if (!core_type(c, structure_for(c, id)) && !include_interface_type(c, id))
+                return false;
         } else if (!include_interface_function(c, name->target)) return false;
     }
     bool changed;
@@ -24470,11 +24552,12 @@ static bool plan_interface(Compilation *c) {
             }
         }
     } while (changed);
-    if (c->interface_format == INTERFACE_FORMULAS) {
+    if (c->needs_core || c->interface_format == INTERFACE_FORMULAS) {
+        const char *prefix = c->needs_core ? "core" : "layout";
         size_t suffix = 0;
         do {
-            snprintf(c->layout_alias, sizeof c->layout_alias, "layout%zu", suffix++);
-        } while (alias_taken(c, c->layout_alias));
+            snprintf(c->core_alias, sizeof c->core_alias, "%s%zu", prefix, suffix++);
+        } while (alias_taken(c, c->core_alias));
     }
     // Names from distinct source modules share a scope in the generated file.
     // Refuse a collision instead of printing an ambiguous signature.
@@ -24522,7 +24605,7 @@ static void write_type_parameters(FILE *out, const Compilation *c, const Structu
         if (p->bound_count) fputs(": Equal", out);
         if (p->default_type != NO_TYPE_SYNTAX) {
             fputs(" = ", out);
-            write_checked_type(out, c, p->fallback);
+            write_resolved_type(out, c, p->fallback, c->core_alias);
         }
     }
     fputc(']', out);
@@ -24541,7 +24624,7 @@ static bool interface_enum(FILE *out, const Compilation *c, const IrProgram *ir,
     const Enumeration *e = decl->enumeration;
     if (out && e->explicit_tag && !e->count) {
         fputs(": ", out);
-        write_checked_type(out, c, decl->fields[0].type_kind);
+        write_resolved_type(out, c, decl->fields[0].type_kind, c->core_alias);
     }
     if (out && e->count) fputc('(', out);
     for (size_t j = 0; j < e->count; j++) {
@@ -24551,7 +24634,7 @@ static bool interface_enum(FILE *out, const Compilation *c, const IrProgram *ir,
             if (j == e->tag_index) fputs("@tag ", out);
             write_interface_name(out, &c->sources, property->name);
             fputs(": ", out);
-            write_checked_type(out, c, property->type_kind);
+            write_resolved_type(out, c, property->type_kind, c->core_alias);
         }
         if (property->has_default) {
             if (out) fputs(" = ", out);
@@ -24576,7 +24659,7 @@ static bool interface_enum(FILE *out, const Compilation *c, const IrProgram *ir,
                     write_interface_name(out, &c->sources, f->name);
                     fputs(": ", out);
                 }
-                write_checked_type(out, c, f->type_kind);
+                write_resolved_type(out, c, f->type_kind, c->core_alias);
             }
             if (f->has_default) {
                 if (out) fputs(" = ", out);
@@ -24642,7 +24725,7 @@ static bool write_interface_parameters(FILE *out, const Compilation *c,
         if (i != first) fputs(", ", out);
         write_interface_name(out, &c->sources, p->name);
         fputs(": ", out);
-        write_checked_type(out, c, p->type_kind);
+        write_resolved_type(out, c, p->type_kind, c->core_alias);
         if (!p->has_default) continue;
 
         fputs(" = ", out);
@@ -24657,7 +24740,7 @@ static bool write_interface_signature(FILE *out, const Compilation *c,
     size_t split = decl->ordinary_parameter_count;
     if (!write_interface_parameters(out, c, decl, fn, 0, split)) return false;
     fputs(" -> ", out);
-    write_result_type(out, c, decl->result_kind, split < decl->parameter_count);
+    write_result_type(out, c, decl->result_kind, split < decl->parameter_count, c->core_alias);
     if (split < decl->parameter_count) {
         fputs(" with ", out);
         if (!write_interface_parameters(out, c, decl, fn, split, decl->parameter_count))
@@ -24785,8 +24868,21 @@ static bool write_interface(FILE *out, const Compilation *c,
     bool first = true;
 
     fprintf(out, "%s%s\n", interface_prefixes[c->interface_format], c->target->name);
-    if (c->interface_format == INTERFACE_FORMULAS)
-        fprintf(out, "import \"core\" as %s\n", c->layout_alias);
+    if (c->core_alias[0])
+        fprintf(out, "import \"core\" as %s\n", c->core_alias);
+    for (size_t i = 0; i < root->name_count; i++) {
+        const ModuleName *n = &root->names[i];
+        if (!n->is_public || n->kind != NAME_STRUCTURE) continue;
+        const Structure *decl = structure_for(c, owner_type(c, n));
+        if (!core_type(c, decl)) continue;
+        fputs("pub import \"core\" { ", out);
+        write_interface_name(out, &c->sources, decl->name);
+        if (!same_spelling(&c->sources, decl->name, n->name)) {
+            fputs(" as ", out);
+            write_interface_name(out, &c->sources, n->name);
+        }
+        fputs(" }\n", out);
+    }
     for (size_t i = 0; i < count; i++) {
         InterfaceModule provider = provider_at(c, i);
         if (!provider.length) continue;
@@ -26404,6 +26500,10 @@ static bool read_options(Compilation *compilation, int *argc, char **argv) {
             return false;
         }
         const char *name = compilation->library_module;
+        if (reserved_module((const unsigned char *)name, strlen(name))) {
+            fputs("ava: module name 'ava.core' is reserved\n", stderr);
+            return false;
+        }
         if (!valid_module_name((const unsigned char *)name, strlen(name))) {
             fprintf(stderr, "ava: invalid module name '%s'\n", compilation->library_module);
             return false;

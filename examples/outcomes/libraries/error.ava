@@ -1,0 +1,10 @@
+import "./digits.ava" as digits
+
+fn main() -> i32 {
+    digits.decode(4, 17) catch e {
+        match e.place {
+            digits.Place.Tens -> 100 + e.found,
+            digits.Place.Ones -> 200 + e.found,
+        }
+    }
+}

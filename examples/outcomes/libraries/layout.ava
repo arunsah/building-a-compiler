@@ -1,0 +1,7 @@
+// This client can use the generated Box declaration without linking box.o.
+import "./box.ava" { Box }
+
+fn main() -> i32 {
+    let box: Box[i32] = Box { value = Option.Some(38) }
+    (box.len as i32) + (box.value ?? 0)
+}

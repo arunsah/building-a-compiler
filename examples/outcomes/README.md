@@ -144,3 +144,67 @@ All the examples below print `42` as supplied.
 * In [the guarded match](verification/guard.ava), `Ok(0)` and `Err(7)` both reach the second arm. Find the test that permits reading `e`.
 * Compare [an explicit return](verification/explicit.ava) with [propagation into a larger result](verification/transport.ava). In [relay.ava](verification/relay.ava) look for the saved `r10` across the call to `read`.
 * In [the final exercise](verification/exercise.ava), replace `catch code { return code as i32 }` with `catch _ { (0, 0) }`. The output falls to `35`. Which variant test disappears?
+
+## Which library owns Option?
+
+[digits.ava](libraries/digits.ava) returns a `Result[i32, BadDigit]`. The [client](libraries/main.ava) calls `ok()` before passing an `Option[i32]` to [points.ava](libraries/points.ava). Run the client from source, then give it only the generated interfaces and objects alongside the installed core library.
+
+```sh
+src=examples/outcomes/libraries
+./ava run "$src/main.ava"
+./ava run "$src/error.ava"
+
+out=$(mktemp -d)
+./ava emit obj "$src/digits.ava" "$out/digits.o" --as-library --module acme.digits
+./ava emit obj "$src/points.ava" "$out/points.o" --as-library --module acme.points
+cp "$src/main.ava" "$src/error.ava" "$out/"
+cat "$out/digits.ava" "$out/points.ava"
+./ava check "$out/main.ava"
+./ava show ir "$out/main.ava"
+./ava show link-names "$out/main.ava"
+./ava emit obj "$out/main.ava" "$out/main.o"
+./ava link "$out/main.o" "$out/digits.o" "$out/points.o" "$out/app"
+./ava build "$out/error.ava" "$out/digits.o" "$out/error"
+```
+
+Both interfaces import core. Find `Result[i32, BadDigit].ok` in the client IR and `ava.core.Result` in the link name of `decode`. The client specialises the method. Running `./ava run "$out/main.ava"` stops at the external call to `decode`.
+
+On x86-64 Linux, check the two exit statuses in the same shell.
+
+```sh
+chmod +x "$out/app" "$out/error"
+"$out/app" || echo "$?"
+"$out/error" || echo "$?"
+```
+
+Expect `42` and `217`, the same values printed by the two source runs. Try changing `decode(4, 2)` to `decode(4, 17)` in the copy of main. Rebuild the client with the same objects. It now returns `0` because `ok()` discards the error. [error.ava](libraries/error.ava) uses `catch` to preserve the position and the rejected input.
+
+### Which names belong in the interface?
+
+```sh
+./ava show interface "$src/keys.ava" --as-library --module acme.keys
+./ava run "$src/aliases.ava" --no-prelude
+./ava show interface "$src/box.ava" --as-library --module acme.box
+./ava run "$src/layout.ava"
+```
+
+* [keys.ava](libraries/keys.ava) exports `core0` and re-exports `Option` as `Maybe`. The writer picks `core1` for its own import. [aliases.ava](libraries/aliases.ava) passes a `Maybe` to `keep` and uses its result as an `Option`. It prints `42`.
+* [box.ava](libraries/box.ava) uses one import for both `size_of[T]()` and `Option[T]`. [layout.ava](libraries/layout.ava) adds the four bytes of an `i32` to 38. Try generating the interface beside a copy of layout. The client can construct the box without linking a provider object.
+
+## When should we read the second digit?
+
+```sh
+./ava run examples/outcomes/records/matches.ava
+./ava run examples/outcomes/records/record.ava
+./ava run examples/outcomes/records/reader.ava
+./ava show ir examples/outcomes/records/reader.ava
+```
+
+All three print `42`. [Six matches](records/matches.ava) and [the shorter version](records/record.ava) produce identical IR. Both arguments have already been evaluated when `record` starts. A missing first digit is a clean end. A missing second digit after a valid first digit means `Incomplete`.
+
+| Programme | Result | Experiment |
+|---|---:|---|
+| [Deferred reader](records/reader.ava) | 42 | The first probe supplies 12. Move `read(1)?` above `checked(a)?` to reach a zero divisor. Compare the two indirect calls in the IR. |
+| [Which error wins?](records/exercise.ava) | 112 | Make the same move to get 7. Keep the new order and replace `Option.Some(12)` with `Option.None` or `Option.Some(0)` to get 0 or 7. |
+| [All hundred pairs](records/property.ava) | 42 | Decode the tens and ones of every integer from 0 to 99. Check the position and value of the first invalid digit for `(-1, 10)` and `(9, 10)`. |
+| [Check each operation](records/operations.ava) | 42 | Exchange only the two `map_err` arguments here and in [copy.ava](constructors/copy.ava). The sum remains 42 in copy. The first individual check here reports 1. |
