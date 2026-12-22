@@ -1,0 +1,37 @@
+// Construct BadDigit only on the failing path.
+import "./digits.ava" { digit }
+
+enum Place { Tens, Ones }
+struct BadDigit { place: Place, found: i32 }
+
+fn checked(n: i32, place: Place) -> Result[i32, BadDigit] {
+    let value: Option[i32] = digit(n)
+    match value {
+        Option.Some(d) -> Result.Ok(d),
+        Option.None -> Result.Err(BadDigit { place, found = n }),
+    }
+}
+
+fn decode(a: i32, b: i32) -> Result[i32, BadDigit] {
+    let tens: i32 = match checked(a, Place.Tens) {
+        Result.Ok(n) -> n,
+        Result.Err(e) -> { return Result.Err(e) },
+    }
+    // A bad tens digit has already returned from decode.
+    let ones: i32 = match checked(b, Place.Ones) {
+        Result.Ok(n) -> n,
+        Result.Err(e) -> { return Result.Err(e) },
+    }
+    return Result.Ok(tens * 10 + ones)
+}
+
+fn main() -> i32 {
+    let answer: Result[i32, BadDigit] = decode(4, 2)
+    match answer {
+        Result.Ok(n) -> n,
+        Result.Err(e) -> match e.place {
+            Place.Tens -> 100 + e.found,
+            Place.Ones -> 200 + e.found,
+        },
+    }
+}

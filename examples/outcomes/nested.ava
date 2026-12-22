@@ -1,0 +1,16 @@
+// A present but invalid digit produces Some(None). An absent input produces None.
+import "./digits.ava" { digit }
+
+fn main() -> i32 {
+    let input: Option[i32] = Option.Some(12)
+    let nested: Option[Option[i32]] = input.map(digit)
+    // and_then loses the distinction between the two causes of absence.
+    let flat: Option[i32] = input.and_then(digit)
+
+    if nested.is_none() { return 1 }
+    if flat.is_some() { return 2 }
+    match nested {
+        Option.Some(inner) -> if inner.is_none() { 42 } else { 3 },
+        Option.None -> 4,
+    }
+}

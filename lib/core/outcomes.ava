@@ -1,0 +1,89 @@
+import "./core.ava" { Equal }
+
+@derive(Equal)
+pub builtin "ops.option" enum Option[T] { None, Some(T) }
+
+@derive(Equal)
+pub builtin "ops.result" enum Result[T, E] { Ok(T), Err(E) }
+
+impl[T] Option[T] {
+    pub fn is_some(self) -> bool {
+        match self {
+            Option.Some(_) -> true,
+            Option.None -> false,
+        }
+    }
+
+    pub fn is_none(self) -> bool {
+        not self.is_some()
+    }
+
+    pub fn ok_or[E](self, error: E) -> Result[T, E] {
+        match self {
+            Option.Some(value) -> Result.Ok(value),
+            Option.None -> Result.Err(error),
+        }
+    }
+
+    pub fn map[U](self, f: fn(T) -> U) -> Option[U] {
+        match self {
+            Option.Some(value) -> Option.Some(f(value)),
+            Option.None -> Option.None,
+        }
+    }
+
+    pub fn and_then[U](self, f: fn(T) -> Option[U]) -> Option[U] {
+        match self {
+            Option.Some(value) -> f(value),
+            Option.None -> Option.None,
+        }
+    }
+}
+
+impl[T, E] Result[T, E] {
+    pub fn is_ok(self) -> bool {
+        match self {
+            Result.Ok(_) -> true,
+            Result.Err(_) -> false,
+        }
+    }
+
+    pub fn is_err(self) -> bool {
+        not self.is_ok()
+    }
+
+    pub fn ok(self) -> Option[T] {
+        match self {
+            Result.Ok(value) -> Option.Some(value),
+            Result.Err(_) -> Option.None,
+        }
+    }
+
+    pub fn err(self) -> Option[E] {
+        match self {
+            Result.Ok(_) -> Option.None,
+            Result.Err(error) -> Option.Some(error),
+        }
+    }
+
+    pub fn map[U](self, f: fn(T) -> U) -> Result[U, E] {
+        match self {
+            Result.Ok(value) -> Result.Ok(f(value)),
+            Result.Err(error) -> Result.Err(error),
+        }
+    }
+
+    pub fn map_err[F](self, f: fn(E) -> F) -> Result[T, F] {
+        match self {
+            Result.Ok(value) -> Result.Ok(value),
+            Result.Err(error) -> Result.Err(f(error)),
+        }
+    }
+
+    pub fn and_then[U](self, f: fn(T) -> Result[U, E]) -> Result[U, E] {
+        match self {
+            Result.Ok(value) -> f(value),
+            Result.Err(error) -> Result.Err(error),
+        }
+    }
+}

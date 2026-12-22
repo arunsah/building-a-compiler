@@ -1,0 +1,13 @@
+// The local Option and the imported StandardOption have distinct identities.
+import "./digits.ava" { digit }
+import "core" { Option as StandardOption }
+
+enum Option[T] { None, Some(T) }
+
+fn main() -> i32 {
+    let answer: StandardOption[i32] = digit(0)
+    match answer {
+        StandardOption.Some(n) -> 42 + n,
+        StandardOption.None -> 1,
+    }
+}

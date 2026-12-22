@@ -1,0 +1,17 @@
+// Each argument runs once. The two wildcards introduce no bindings.
+fn save(n: i32) -> Result[void, i32] {
+    Result.Err(n)
+}
+
+fn main() -> i32 {
+    var n = 40
+    let _ = save({
+        n += 1
+        n
+    })
+    let _ = save({
+        n += 1
+        n
+    })
+    n
+}

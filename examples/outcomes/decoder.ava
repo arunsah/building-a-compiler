@@ -1,0 +1,33 @@
+// Compare the IR of checked with match.ava. Here both arguments to ok_or are ready on entry.
+import "./digits.ava" { digit }
+
+enum Place { Tens, Ones }
+struct BadDigit { place: Place, found: i32 }
+
+fn checked(n: i32, place: Place) -> Result[i32, BadDigit] {
+    digit(n).ok_or(BadDigit { place, found = n })
+}
+
+fn decode(a: i32, b: i32) -> Result[i32, BadDigit] {
+    let tens: i32 = match checked(a, Place.Tens) {
+        Result.Ok(n) -> n,
+        Result.Err(e) -> { return Result.Err(e) },
+    }
+    let ones: i32 = match checked(b, Place.Ones) {
+        Result.Ok(n) -> n,
+        Result.Err(e) -> { return Result.Err(e) },
+    }
+    return Result.Ok(tens * 10 + ones)
+}
+
+fn main() -> i32 {
+    // Try (0, 0), (12, 17) and (4, 17) for 0, 112 and 217.
+    let answer: Result[i32, BadDigit] = decode(4, 2)
+    match answer {
+        Result.Ok(n) -> n,
+        Result.Err(e) -> match e.place {
+            Place.Tens -> 100 + e.found,
+            Place.Ones -> 200 + e.found,
+        },
+    }
+}

@@ -1,0 +1,44 @@
+// These are local enums. Run with --no-prelude to try the entire decoder without core.
+enum Option[T] { None, Some(T) }
+enum Result[T, E] { Ok(T), Err(E) }
+
+fn digit(n: i32) -> Option[i32] {
+    if n >= 0 and n <= 9 { Option.Some(n) } else { Option.None }
+}
+
+enum Place { Tens, Ones }
+struct BadDigit { place: Place, found: i32 }
+
+fn checked(n: i32, place: Place) -> Result[i32, BadDigit] {
+    match digit(n) {
+        Option.Some(value) -> Result.Ok(value),
+        Option.None -> Result.Err(BadDigit { place, found = n }),
+    }
+}
+
+fn decode(a: i32, b: i32) -> Result[i32, BadDigit] {
+    let tens: i32 = match checked(a, Place.Tens) {
+        Result.Ok(n) -> n,
+        Result.Err(e) -> { return Result.Err(e) },
+    }
+    let ones: i32 = match checked(b, Place.Ones) {
+        Result.Ok(n) -> n,
+        Result.Err(e) -> { return Result.Err(e) },
+    }
+    return Result.Ok(tens * 10 + ones)
+}
+
+// Reserve 100 and 200 for the failing position in these small examples.
+fn observe(a: i32, b: i32) -> i32 {
+    match decode(a, b) {
+        Result.Ok(n) -> n,
+        Result.Err(e) -> match e.place {
+            Place.Tens -> 100 + e.found,
+            Place.Ones -> 200 + e.found,
+        },
+    }
+}
+
+fn main() -> i32 {
+    observe(4, 2)
+}

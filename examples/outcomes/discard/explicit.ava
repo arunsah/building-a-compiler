@@ -1,0 +1,14 @@
+// Acknowledge each outcome separately. Replace either declaration with a call ending in a semicolon to see the diagnostic.
+fn save(ok: bool) -> Result[void, u8] {
+    if ok { Result.Ok(()) } else { Result.Err(7) }
+}
+
+fn lookup() -> Option[u8] {
+    Option.None
+}
+
+fn main() -> i32 {
+    let _ = save(false)
+    let _ = lookup()
+    42
+}

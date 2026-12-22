@@ -873,3 +873,7 @@ Why does [a client that uses only the defaults](structures/libraries/contracts/c
 [Run the competition](generic-data/contest/main.ava) using [a generic decision and a verdict with metadata](generic-data/contest/rules.ava). Explore [guards](generic-data/matches/guard.ava), [computed patterns](generic-data/calculations/masks.ava), [range coverage](generic-data/intervals/exercise.ava) and [conditional equality](generic-data/comparisons/callback.ava). The [example guide](generic-data/README.md#enums-and-pattern-matching) follows the winning entry through the interpreter and the native calling convention.
 
 [Build the rules as a separate library](generic-data/README.md#compiling-the-library-separately). Follow [field defaults calculated by the client](generic-data/formulas/plan.ava), [a changed HTTP status](generic-data/compatibility/http.ava) and [two interfaces for the same competition](generic-data/contest/both.ava).
+
+## Option and Result · Lesson 30
+
+[Decode two digits](outcomes/decoder.ava), [preserve two different arithmetic errors](outcomes/arithmetic.ava) and [discard a result deliberately](outcomes/discard/explicit.ava). The [walkthrough](outcomes/README.md) compares a match with an eager argument, follows an alias back to core and shows where a generic discard fails.

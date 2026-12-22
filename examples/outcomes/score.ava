@@ -1,0 +1,21 @@
+// Only valid digits reach halve. Errors 1 and 2 both pass through map_err.
+import "./digits.ava" { digit }
+
+fn halve(n: i32) -> Result[i32, i32] {
+    if n % 2 != 0 { return Result.Err(2) }
+    return Result.Ok(n / 2)
+}
+
+fn score(n: i32) -> i32 {
+    let value: Result[i32, i32] = digit(n).ok_or(1)
+    let answer: Result[i32, i32] = value.and_then(halve).map_err(fn(e) { e * 10 })
+    match answer {
+        Result.Ok(x) -> x,
+        Result.Err(e) -> e,
+    }
+}
+
+fn main() -> i32 {
+    // Half of 8, an odd digit and an invalid digit contribute 4, 20 and 10.
+    score(8) + score(7) + score(12)
+}

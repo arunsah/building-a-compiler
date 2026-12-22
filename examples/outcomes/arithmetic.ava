@@ -1,0 +1,30 @@
+// Compare the errors before and after projecting just the successful payload.
+@derive(Equal)
+enum ArithmeticError { Overflow, ZeroDivisor }
+
+fn checked_add(a: u8, b: u8) -> Result[u8, ArithmeticError] {
+    // Check the remaining space before the sum can wrap.
+    if b > 255u8 - a { return Result.Err(ArithmeticError.Overflow) }
+    return Result.Ok(a + b)
+}
+
+fn checked_div(a: i8, b: i8) -> Result[i8, ArithmeticError] {
+    if b == 0 { return Result.Err(ArithmeticError.ZeroDivisor) }
+    // The quotient 128 does not fit in i8.
+    if a == -128 and b == -1 { return Result.Err(ArithmeticError.Overflow) }
+    return Result.Ok(a / b)
+}
+
+fn main() -> i32 {
+    let overflow: Result[i8, ArithmeticError] = checked_div(-128, -1)
+    let zero: Result[i8, ArithmeticError] = checked_div(42, 0)
+    if overflow.ok() != zero.ok() { return 1 }
+    if overflow.err() == zero.err() { return 2 }
+    if checked_add(250, 5).ok() != Option.Some(255u8) { return 3 }
+    if checked_add(250, 6).err() != Option.Some(ArithmeticError.Overflow) { return 4 }
+    if 250u8 + 6 != 0 { return 5 }
+    match checked_div(84, 2) {
+        Result.Ok(n) -> n as i32,
+        Result.Err(_) -> 6,
+    }
+}

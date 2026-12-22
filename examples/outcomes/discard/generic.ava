@@ -1,0 +1,24 @@
+// Change is_ok() to ok() to specialise forget with Option[i32] and see both diagnostic locations.
+fn attempt(n: i32) -> Result[i32, u8] {
+    if n < 0 { return Result.Err(7) }
+    return Result.Ok(n)
+}
+
+fn forget[T](value: T) -> void {
+    // A Boolean can be discarded here. A core outcome needs an explicit wildcard.
+    value;
+}
+
+fn main() -> i32 {
+    var n = 20
+    let _ = attempt({
+        n += 1
+        -n
+    })
+    let _ = attempt({
+        n *= 2
+        n
+    })
+    forget(attempt(n).is_ok())
+    n
+}

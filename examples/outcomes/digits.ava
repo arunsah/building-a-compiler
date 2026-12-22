@@ -1,0 +1,10 @@
+// A missing digit tells the caller nothing about its position.
+import "./api.ava" { Maybe }
+
+pub fn digit(n: i32) -> Maybe[i32] {
+    if n >= 0 and n <= 9 {
+        Maybe.Some(n)
+    } else {
+        Maybe.None
+    }
+}

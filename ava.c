@@ -1253,6 +1253,7 @@ typedef struct {
 } Variant;
 
 typedef struct Enumeration {
+    Token role; // Quoted builtin role, empty for ordinary enums.
     bool has_payload; // Also true for a generic owner with only empty cases.
     bool explicit_tag;
     size_t tag_index; // SIZE_MAX for a plain or colon declaration.
@@ -1675,7 +1676,15 @@ typedef struct {
     Token site;
 } FieldBound;
 
+// The owner is a one-based index in Program.structures. Zero means absent.
+// The two case indices are zero-based, like IR_IS_VARIANT's variant.
 typedef struct {
+    size_t owner;
+    size_t success, failure;
+} OutcomeRole;
+
+typedef struct {
+    OutcomeRole option, result;
     const Trait *equal_trait; // Borrowed after all sources have been parsed.
     TypeEntry *entries;
     size_t count;
@@ -3288,10 +3297,15 @@ static bool parse_declaration(Parser *parser, Statement *statement, bool allow_p
         return false;
     }
 
-    if (allow_pattern && parser->current.kind == TOKEN_LEFT_PAREN) {
-        if (!parse_parenthesised_expression(parser, &statement->target_index, true)) return false;
+    // A single let wildcard is the smallest possible binding pattern.
+    bool wildcard = allow_pattern && statement->keyword.kind == TOKEN_LET &&
+                    spelling_equals(parser->lexer.source, &parser->current, "_");
+    if (allow_pattern && (parser->current.kind == TOKEN_LEFT_PAREN || wildcard)) {
+        if (!parse_element(parser, &statement->target_index, true, "expected a name")) return false;
         const Expression *target = &parser->expressions->nodes[statement->target_index];
-        statement->has_pattern = target->kind != EXPR_LEAF;
+        statement->has_pattern = target->kind != EXPR_LEAF ||
+            (statement->keyword.kind == TOKEN_LET &&
+             spelling_equals(parser->lexer.source, &target->token, "_"));
         statement->name = target->token; // A grouped name is still a single binding.
     } else if (!take_token(parser, TOKEN_IDENTIFIER, "expected a name", &statement->name)) {
         return false;
@@ -4964,7 +4978,7 @@ static bool parse_structure(Parser *parser, bool is_public, Token module) {
 // an owner to each declaration, without creating another function index.
 static bool parse_trait(Parser *parser, bool is_public, Token role);
 
-static bool parse_definition(Parser *parser, bool is_public) {
+static bool parse_definition(Parser *parser, bool is_public, const ImplBlock *derive) {
     Program *program = parser->program;
     const Source *source = parser->lexer.source;
     Token first = parser->current;
@@ -4989,6 +5003,17 @@ static bool parse_definition(Parser *parser, bool is_public) {
     Function function = {.module_id = parser->module_id, .is_public = is_public,
                          .impl_id = parser->impl_id};
     if (!parse_function_prefix(parser, &function)) return false;
+    if (function.implementation == IMPL_INTRINSIC && parser->current.kind == TOKEN_IDENTIFIER &&
+        spelling_equals(source, &parser->current, "enum")) {
+        if (first.kind != TOKEN_IDENTIFIER || !spelling_equals(source, &first, "builtin"))
+            return declaration_error(source, first, "expected 'builtin' before the enum role");
+        if (!parse_structure(parser, is_public, (Token){0})) return false;
+        Structure *decl = &program->structures[program->structure_count - 1];
+        decl->enumeration->role = function.intrinsic_name;
+        return !derive || attach_derive(program, *derive);
+    }
+    if (derive && derive->derive.length)
+        return declaration_error(source, parser->current, "expected an enum after @derive and builtin");
     if (function.implementation == IMPL_INTRINSIC && parser->current.kind == TOKEN_IDENTIFIER &&
         spelling_equals(source, &parser->current, "trait")) {
         if (first.kind != TOKEN_IDENTIFIER || !spelling_equals(source, &first, "builtin"))
@@ -5118,7 +5143,7 @@ static bool parse_impl(Parser *parser, const Function *external) {
                                      "expected a trait function without 'pub'");
         if (is_public && !advance_token(parser)) return false;
         if (!external || parser->current.kind == TOKEN_CONST) {
-            if (!parse_definition(parser, is_public)) return false;
+            if (!parse_definition(parser, is_public, NULL)) return false;
             continue;
         }
         Function fn = *external;
@@ -5169,7 +5194,10 @@ static bool parse_declarations(Compilation *compilation, size_t module_id) {
             if (!attach_derive(program, request)) return false;
             continue;
         }
-        if (request.derive.length)
+        // A builtin prefix may still introduce an enum after the role.
+        bool builtin = first.kind == TOKEN_IDENTIFIER &&
+                       spelling_equals(parser.lexer.source, &first, "builtin");
+        if (request.derive.length && !builtin)
             return declaration_error(parser.lexer.source, first, "expected a structure after @derive");
         if (first.kind == TOKEN_IDENTIFIER &&
             spelling_equals(parser.lexer.source, &first, "trait")) {
@@ -5184,7 +5212,7 @@ static bool parse_declarations(Compilation *compilation, size_t module_id) {
             if (!parse_impl(&parser, NULL)) return false;
             continue;
         }
-        if (!parse_definition(&parser, is_public)) return false;
+        if (!parse_definition(&parser, is_public, &request)) return false;
     }
     module->constant_count = program->constant_count - module->first_constant;
     return true;
@@ -8435,6 +8463,11 @@ static bool check_declaration(const Source *source, Function *function, ActiveBi
     if (!check_initialiser(source, function, active, statement, &type)) return false;
     statement->declared_type = type;
 
+    // A bare wildcard cannot supply a later const. Keep its expression
+    // in the enclosing block without scheduling a separate let probe.
+    if (statement->has_pattern &&
+        is_discard(source, &function->expressions.nodes[statement->target_index])) return true;
+
     // A declaration can have several names or none. Schedule its calculation once.
     if (statement->keyword.kind != TOKEN_VAR && !in_required_initialiser(active)) {
         bindings->initialisers[bindings->initialiser_count++] = statement;
@@ -8804,6 +8837,20 @@ static bool finish_result(const Source *source, Function *function, ActiveBindin
     return true;
 }
 
+// Only the outer type matters. All applications of a generic enum
+// share the same declaration, including applications reached via aliases.
+static bool check_discard(const Source *source, const Compilation *c, const Expression *value) {
+    const TypeEntry *entry = type_entry(&c->types, value->type);
+    if (!entry || entry->kind != KIND_STRUCTURE) return true;
+    size_t owner = entry->index + 1;
+    if (owner != c->types.option.owner && owner != c->types.result.owner) return true;
+    Token at = value->token;
+    fprintf(stderr, "%s:%zu:%zu: error: cannot discard '", source->path, at.line, at.column);
+    write_checked_type(stderr, c, value->type);
+    fputs("'. Use 'let _ = ...' to discard it explicitly\n", stderr);
+    return false;
+}
+
 static bool visit_block(const Source *source, Function *function,
                         ActiveBindings *active, Block *block, TypeId expected,
                         size_t position) {
@@ -8879,6 +8926,8 @@ static bool visit_block(const Source *source, Function *function,
         }
         case STMT_DISCARD:
             ok = visit_expression(source, function, active, statement->value_index, TYPE_UNKNOWN);
+            if (ok) ok = check_discard(source, active->compilation,
+                                       &function->expressions.nodes[statement->value_index]);
             break;
         case STMT_EXPRESSION:
             ok = visit_expected_expression(source, function, active, statement->value_index,
@@ -11965,6 +12014,58 @@ static bool collect_trait_roles(Compilation *c) {
     return true;
 }
 
+// TYPE_UNKNOWN denotes the empty case here. A positional unit still has
+// one field and cannot stand in for None.
+static bool outcome_case(const Source *source, const Structure *decl, size_t index,
+                         const char *name, TypeId payload) {
+    const Variant *v = &decl->enumeration->variants[index];
+    if (!spelling_equals(source, &v->name, name)) return false;
+    if (payload == TYPE_UNKNOWN) return v->form == EMPTY_CASE;
+    return v->form == POSITIONAL_CASE && v->count == 1 &&
+           decl->fields[v->first].type_kind == payload;
+}
+
+// Wait for field resolution so that a renamed parameter has the same
+// meaning and two parameters with the same concrete type stay distinct.
+static bool collect_outcome_roles(Compilation *c) {
+    for (size_t i = 0; i < c->program.structure_count; i++) {
+        const Structure *decl = &c->program.structures[i];
+        const Enumeration *e = decl->enumeration;
+        if (!e || !e->role.length) continue;
+        const Source *source = &c->sources.items[decl->name.source_id];
+        bool option = spelling_equals(source, &e->role, "\"ops.option\"");
+        if (!option && !spelling_equals(source, &e->role, "\"ops.result\""))
+            return declaration_error(source, e->role, "unknown builtin enum role");
+        if (!decl->is_public || !is_core_source(c, decl->module_id))
+            return declaration_error(source, e->role,
+                                     "builtin enum requires a public declaration in the selected core");
+
+        OutcomeRole *slot = option ? &c->types.option : &c->types.result;
+        if (slot->owner) {
+            const Structure *first = &c->program.structures[slot->owner - 1];
+            declaration_error(source, e->role, "duplicate builtin enum role");
+            name_location(&c->sources, first->enumeration->role, "note: first declaration here\n");
+            return false;
+        }
+
+        const char *success = option ? "Some" : "Ok";
+        const char *failure = option ? "None" : "Err";
+        const char *message = option ? "ops.option requires [T] with None and Some(T)" :
+                                       "ops.result requires [T, E] with Ok(T) and Err(E)";
+        if (e->length != 2 || decl->type_parameter_count != (option ? 1u : 2u))
+            return declaration_error(source, e->role, message);
+        size_t good = spelling_equals(source, &e->variants[0].name, success) ? 0 : 1;
+        size_t bad = 1 - good;
+        TypeId first = decl->scope.first;
+        if (!outcome_case(source, decl, good, success, first))
+            return declaration_error(source, e->variants[good].name, message);
+        if (!outcome_case(source, decl, bad, failure, option ? TYPE_UNKNOWN : first + 1))
+            return declaration_error(source, e->variants[bad].name, message);
+        *slot = (OutcomeRole){.owner = i + 1, .success = good, .failure = bad};
+    }
+    return true;
+}
+
 static bool check_equal_requirement(const Compilation *c) {
     const Trait *trait = c->types.equal_trait;
     if (!trait) return true;
@@ -12953,7 +13054,15 @@ static void print_type_members(const Sources *sources, const TypeMembers *member
     }
 }
 
+static void print_outcome_role(const char *name, OutcomeRole role) {
+    if (role.owner)
+        printf("%s -> structure %zu, success %zu, failure %zu\n",
+               name, role.owner - 1, role.success, role.failure);
+}
+
 static void print_module_names(const Compilation *compilation) {
+    print_outcome_role("ops.option", compilation->types.option);
+    print_outcome_role("ops.result", compilation->types.result);
     if (compilation->has_core) printf("automatic core: module %zu\n", compilation->core_id);
     const Sources *sources = &compilation->sources;
     const Modules *modules = &compilation->modules;
@@ -13995,6 +14104,7 @@ static void print_structure(const Compilation *c, const Structure *decl,
                          c->program.impls[decl->derive_impl - 1].trait_path);
     const Enumeration *e = decl->enumeration;
     if (e) {
+        if (e->role.length) print_named_token(source, 0, "builtin", e->role);
         print_named_token(source, 0, decl->is_public ? "pub enum" : "enum", decl->name);
         if (e->explicit_tag && e->tag_index == SIZE_MAX)
             print_named_type(source, &c->program.types, 1, "tag", decl->fields[0].type);
@@ -17143,6 +17253,7 @@ static bool pattern_available(const Lowering *lowering, size_t index) {
 static bool lower_pattern(Lowering *lowering, size_t index, size_t value, bool assign) {
     const Expression *nodes = lowering->function->expressions.nodes;
     const Expression *node = &nodes[index];
+    if (is_discard(lowering->source, node)) return true;
     if (node->kind == EXPR_LEAF) {
         size_t binding = node->binding_index;
         if (!assign) return lower_binding(lowering, binding, value);
@@ -25419,6 +25530,7 @@ static int process_program(Compilation *compilation, ParsedAction action,
         if (!bind_module_names(compilation)) return 1;
         if (!bind_impls(compilation)) return 1;
         if (!resolve_structures(compilation)) return 1;
+        if (!collect_outcome_roles(compilation)) return 1;
         if (!bind_members(compilation) || !check_overlap(compilation) ||
             !check_field_bounds(compilation)) return 1;
         if (!collect_requirements(compilation)) return 1;

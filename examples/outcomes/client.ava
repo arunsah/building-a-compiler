@@ -1,0 +1,10 @@
+// The caller can use the original name even though digit returns Maybe[i32].
+import "./digits.ava" { digit }
+
+fn main() -> i32 {
+    let answer: Option[i32] = digit(0)
+    match answer {
+        Option.Some(n) -> 42 + n,
+        Option.None -> 1,
+    }
+}

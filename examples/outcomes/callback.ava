@@ -1,0 +1,14 @@
+// Change Some(42) to None to enter make_error with the error code 0.
+fn make_error(n: i32) -> i32 {
+    84 / n
+}
+
+fn main() -> i32 {
+    let present: Option[i32] = Option.Some(42)
+    // Passing make_error(0) to ok_or instead would divide by zero even on success.
+    let answer: Result[i32, i32] = present.ok_or(0).map_err(make_error)
+    match answer {
+        Result.Ok(n) -> n,
+        Result.Err(_) -> 1,
+    }
+}

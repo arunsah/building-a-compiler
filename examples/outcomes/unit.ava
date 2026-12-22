@@ -1,0 +1,17 @@
+// A unit payload still selects the successful arm. A stored callback needs no equality.
+fn twice(n: i32) -> i32 { n * 2 }
+
+fn main() -> i32 {
+    let saved: Result[void, u8] = Result.Ok(())
+    let input: Result[i32, u8] = saved.map(fn(done) { 21 })
+    let operation: Option[fn(i32) -> i32] = Option.Some(twice)
+    // Comparing operation with itself would require Equal on a function type.
+    if operation.is_none() { return 1 }
+    match operation {
+        Option.Some(f) -> match input.map(f) {
+            Result.Ok(n) -> n,
+            Result.Err(_) -> 2,
+        },
+        Option.None -> 3,
+    }
+}
