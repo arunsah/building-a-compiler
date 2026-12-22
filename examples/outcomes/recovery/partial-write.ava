@@ -1,0 +1,35 @@
+// Appendix AA3. The same denial needs different information at each operation.
+@derive(Equal)
+enum IoError { Denied }
+@derive(Equal)
+enum CopyFailure { Read(IoError), Write(IoError, i32) }
+
+fn finish(sent: i32, last: Result[void, IoError]) -> Result[i32, CopyFailure] {
+    // The recovery block can use both the error and the count in scope.
+    last catch reason {
+        return Result.Err(CopyFailure.Write(reason, sent))
+    }
+    Result.Ok(sent)
+}
+
+fn copy(input: Result[i32, IoError], last: Result[void, IoError]) -> Result[i32, CopyFailure] {
+    let sent = input.map_err(CopyFailure.Read)?
+    finish(sent, last)
+}
+
+fn main() -> i32 {
+    let denied: Result[void, IoError] = Result.Err(IoError.Denied)
+    // A failed read leaves the function before finish can report a write failure.
+    let first = copy(Result.Err(IoError.Denied), denied)
+    if first != Result.Err(CopyFailure.Read(IoError.Denied)) { return 1 }
+    if copy(Result.Ok(7), Result.Ok(())) != Result.Ok(7) { return 2 }
+
+    let failed = copy(Result.Ok(42), denied)
+    if failed.is_ok() { return 3 }
+    failed catch error {
+        match error {
+            CopyFailure.Read(_) -> 4,
+            CopyFailure.Write(_, sent) -> sent,
+        }
+    }
+}

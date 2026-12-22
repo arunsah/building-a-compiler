@@ -27,7 +27,7 @@ Each prints `42`. In [local.ava](local.ava) change the arguments to `observe` in
 ./ava run examples/outcomes/shadow.ava --no-prelude
 ```
 
-Compare `ops.option` with the entry for `Maybe` in each listing. [client.ava](client.ava) uses the automatic core import. [shadow.ava](shadow.ava) imports core explicitly and also declares its own `Option`. Change the type of `answer` to the local `Option[i32]` to see why matching names and fields are insufficient.
+Compare `ops.option` with the entry for `Maybe` in each listing. [client.ava](client.ava) uses the automatic core import. [shadow.ava](shadow.ava) imports core explicitly and also declares its own `Option`. Change the type of `answer` to the local `Option[i32]` to see why matching names and fields are insufficient. The diagnostic points to both declarations. Restore the annotation before continuing.
 
 ## When does the work run?
 
@@ -95,9 +95,19 @@ The two exercises have the totals shown above. The other examples print `42`.
 * For `Option`, [skip a division by zero](fallback/simple.ava), [follow the expected payload type](fallback/widths.ava) and [try leading dots](fallback/shorthand.ava) where the enum is already known.
 * For `Result`, compare [a name with a wildcard](recovery/compare.ava), inspect [the scope of the error](recovery/shadow.ava) with `show typed` and [use catch as an identifier](recovery/identifier.ava).
 
+### How many bytes were sent before the write failed?
+
+[A partial write](recovery/partial-write.ava) models the results of two operations. Both can report `IoError.Denied`. A failed read returns through `map_err(CopyFailure.Read)?`. Only the write failure needs a count, so the `catch` block in `finish` combines the cause with the local `sent` value.
+
+```sh
+./ava run examples/outcomes/recovery/partial-write.ava
+```
+
+The programme checks a failed read and a successful write before reporting 42 bytes sent. Change the count in `let failed = copy(Result.Ok(42), denied)` to 17 and run again. The output follows the count even though the cause stays the same.
+
 ## Which function returns?
 
-A postfix `?` extracts the successful payload or returns the failure from the nearest function. An `Option` requires an `Option` result. A `Result` requires a `Result` with the same error type. The successful type can change.
+A postfix `?` extracts the successful payload or returns the failure from the nearest function, including an anonymous function. An `Option` requires an `Option` result. A `Result` requires a `Result` with the same error type. The successful type can change. An incompatible callback result is a type error, even when the enclosing function could return that failure.
 
 ```sh
 ./ava run examples/outcomes/propagation/decoder.ava
@@ -181,6 +191,8 @@ Expect `42` and `217`, the same values printed by the two source runs. Try chang
 
 ### Which names belong in the interface?
 
+The [scoring library](libraries/points.ava) can publish a parameter of type `Option[i32]`. On a copy, try `pub fn score(d: Option[i32] = Option.None) -> i32 { d ?? 0 }`. The interface writer still rejects enum defaults. Pass `Option.None` explicitly or publish a wrapper that calls `score(Option.None)`. The commands below use the original library directory from the preceding example.
+
 ```sh
 ./ava show interface "$src/keys.ava" --as-library --module acme.keys
 ./ava run "$src/aliases.ava" --no-prelude
@@ -205,6 +217,7 @@ All three print `42`. [Six matches](records/matches.ava) and [the shorter versio
 | Programme | Result | Experiment |
 |---|---:|---|
 | [Deferred reader](records/reader.ava) | 42 | The first probe supplies 12. Move `read(1)?` above `checked(a)?` to reach a zero divisor. Compare the two indirect calls in the IR. |
+| [Keep the position](records/position.ava) | 42 | The deferred reader reports `Invalid(12)` for both `(12, 4)` and `(4, 12)`. Carrying `BadDigit` preserves the place too. Change `Place.Ones` to `Place.Tens` in the second call to `checked`. The programme now returns 5. |
 | [Which error wins?](records/exercise.ava) | 112 | Make the same move to get 7. Keep the new order and replace `Option.Some(12)` with `Option.None` or `Option.Some(0)` to get 0 or 7. |
 | [All hundred pairs](records/property.ava) | 42 | Decode the tens and ones of every integer from 0 to 99. Check the position and value of the first invalid digit for `(-1, 10)` and `(9, 10)`. |
 | [Check each operation](records/operations.ava) | 42 | Exchange only the two `map_err` arguments here and in [copy.ava](constructors/copy.ava). The sum remains 42 in copy. The first individual check here reports 1. |

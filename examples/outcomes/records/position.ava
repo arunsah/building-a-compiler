@@ -1,0 +1,45 @@
+// Section 13 with the position from Section 12. Two different reads can both supply 12.
+import "../libraries/digits.ava" { BadDigit, Place }
+
+enum ReadError { Denied, Incomplete, Invalid(BadDigit) }
+
+fn checked(n: i32, place: Place) -> Result[i32, BadDigit] {
+    if n >= 0 and n <= 9 { return Result.Ok(n) }
+    Result.Err(BadDigit { place, found = n })
+}
+
+fn record(read: fn(i32) -> Result[Option[i32], ReadError]) -> Result[Option[i32], ReadError] {
+    let head = read(0)?
+    let a = head ?? { return Result.Ok(Option.None) }
+    let tens = checked(a, Place.Tens).map_err(ReadError.Invalid)?
+
+    let tail = read(1)?
+    let b = tail ?? { return Result.Err(ReadError.Incomplete) }
+    let ones = checked(b, Place.Ones).map_err(ReadError.Invalid)?
+    Result.Ok(Option.Some(tens * 10 + ones))
+}
+
+// Keep only a validation error, then check its position and its original value.
+fn invalid(outcome: Result[Option[i32], ReadError]) -> Option[BadDigit] {
+    let error = outcome.err()?
+    match error {
+        ReadError.Invalid(bad) -> Option.Some(bad),
+        _ -> Option.None,
+    }
+}
+
+fn main() -> i32 {
+    let first = record(fn(i) { Result.Ok(Option.Some(if i == 0 { 12 } else { 4 })) })
+    let second = record(fn(i) { Result.Ok(Option.Some(if i == 0 { 4 } else { 12 })) })
+    let a = invalid(first) ?? { return 1 }
+    let b = invalid(second) ?? { return 2 }
+    if a.found != 12 or b.found != 12 { return 3 }
+    match a.place {
+        Place.Tens -> (),
+        Place.Ones -> { return 4 },
+    }
+    match b.place {
+        Place.Tens -> 5,
+        Place.Ones -> 42,
+    }
+}
