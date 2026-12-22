@@ -1,0 +1,16 @@
+// Replace catch error with catch _ and trace which binding each use of error reads.
+fn score(r: Result[i32, i32]) -> i32 {
+    let error = 5
+    let n = r catch error {
+        if error == 0 { return 7 }
+        error * 2
+    } + 1
+    n + error
+}
+
+fn main() -> i32 {
+    let a = score(.Ok(10))
+    let b = score(.Err(3))
+    let c = score(.Err(0))
+    a + b + c
+}

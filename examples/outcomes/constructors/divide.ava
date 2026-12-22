@@ -1,0 +1,35 @@
+// The caller supplies the result of reading the divisor. Try Result.Ok(0) and Result.Err(IoError.Missing).
+@derive(Equal)
+enum IoError { Missing, Denied }
+@derive(Equal)
+enum MathError { ZeroDivisor, Overflow }
+@derive(Equal)
+enum DivideError { Io(IoError), Math(MathError) }
+
+fn divide(a: i32, b: i32) -> Result[i32, MathError] {
+    if b == 0 { return Result.Err(MathError.ZeroDivisor) }
+    if a == (-2147483647 - 1) and b == -1 {
+        return Result.Err(MathError.Overflow)
+    }
+    Result.Ok(a / b)
+}
+
+fn calculate(a: i32, input: Result[i32, IoError]) -> Result[i32, DivideError] {
+    let read = input.map_err(DivideError.Io)
+    let b: i32 = match read {
+        Result.Ok(n) -> n,
+        Result.Err(e) -> { return Result.Err(e) },
+    }
+    divide(a, b).map_err(DivideError.Math)
+}
+
+fn main() -> i32 {
+    let input: Result[i32, IoError] = Result.Ok(2)
+    match calculate(84, input) {
+        Result.Ok(n) -> n,
+        Result.Err(e) -> match e {
+            DivideError.Io(_) -> 1,
+            DivideError.Math(_) -> 2,
+        },
+    }
+}

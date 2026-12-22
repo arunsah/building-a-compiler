@@ -1,0 +1,31 @@
+// Read and Write accept the same error. Each callback records which operation failed.
+enum IoError { Denied }
+enum CopyError { Read(IoError), Write(IoError) }
+
+fn copy(input: Result[i32, IoError], output: Result[void, IoError]) -> Result[i32, CopyError] {
+    let n: i32 = match input.map_err(CopyError.Read) {
+        Result.Ok(count) -> count,
+        Result.Err(e) -> { return Result.Err(e) },
+    }
+    match output.map_err(CopyError.Write) {
+        Result.Ok(_) -> Result.Ok(n),
+        Result.Err(e) -> Result.Err(e),
+    }
+}
+
+fn observe(r: Result[i32, CopyError]) -> i32 {
+    match r {
+        Result.Ok(n) -> n,
+        Result.Err(e) -> match e {
+            CopyError.Read(_) -> 10,
+            CopyError.Write(_) -> 32,
+        },
+    }
+}
+
+fn main() -> i32 {
+    let a = observe(copy(Result.Err(IoError.Denied), Result.Err(IoError.Denied)))
+    let b = observe(copy(Result.Ok(0), Result.Err(IoError.Denied)))
+    let c = observe(copy(Result.Ok(0), Result.Ok(())))
+    a + b + c
+}

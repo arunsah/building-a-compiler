@@ -1,0 +1,12 @@
+// The fallback has the payload type. In u8 the sum of 250 and 10 wraps to 4.
+fn value(x: Option[u8]) -> u8 {
+    x ?? 250 + 10
+}
+
+fn main() -> i32 {
+    let outer: Option[Option[i32]] = .Some(.None)
+    let inner = outer ?? .Some(100)
+    let pair: Option[(i32, i32)] = .None
+    let (a, b) = pair ?? (10, 20)
+    a + b + (inner ?? 8) + (value(.None) as i32)
+}

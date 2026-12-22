@@ -1,0 +1,10 @@
+// Success and failure can each carry unit. Only the failure runs the recovery block.
+fn main() -> i32 {
+    var seen = 0
+    let success: Result[void, i32] = .Ok(())
+    let failure: Result[void, i32] = .Err(42)
+    success catch _ { seen += 1 }
+    failure catch error { seen += error }
+    let empty: Result[i32, void] = .Err(())
+    empty catch reason { let _ = reason; seen }
+}

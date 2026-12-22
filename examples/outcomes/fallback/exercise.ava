@@ -1,0 +1,13 @@
+// Which calls add one? Move + 1 outside the entire fallback and compare the totals.
+fn score(first: Option[i32], second: Option[i32]) -> i32 {
+    var seen = 0
+    let n = first ?? { seen += 1; second ?? { return 7 } } + 1
+    seen * 100 + n
+}
+
+fn main() -> i32 {
+    let a = score(.Some(0), .Some(9))
+    let b = score(.None, .Some(4))
+    let c = score(.None, .None)
+    a + b + c
+}

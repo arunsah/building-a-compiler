@@ -1,0 +1,15 @@
+// Each evaluated operand appends its number to seen. A present zero stops the search.
+fn trace(first: Option[i32], second: Option[i32]) -> i32 {
+    var seen = 0
+    let value = { seen = seen * 10 + 1; first } ??
+                { seen = seen * 10 + 2; second } ??
+                { seen = seen * 10 + 3; 42 }
+    seen * 100 + value
+}
+
+fn main() -> i32 {
+    if trace(.Some(0), .Some(9)) != 100 { return 1 }
+    if trace(.None, .Some(7)) != 1207 { return 2 }
+    if trace(.None, .None) != 12342 { return 3 }
+    42
+}

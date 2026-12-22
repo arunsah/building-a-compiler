@@ -1,0 +1,14 @@
+// Use a name to inspect the error or _ to choose the same answer for every error.
+fn recover(x: Result[i32, u8]) -> i32 {
+    x catch e { (e as i32) + 35 }
+}
+
+fn ignore(x: Result[i32, u8]) -> i32 {
+    x catch _ { 42 }
+}
+
+fn main() -> i32 {
+    if recover(.Ok(0)) != 0 { return 1 }
+    if ignore(.Err(7)) != 42 { return 2 }
+    recover(.Err(7))
+}

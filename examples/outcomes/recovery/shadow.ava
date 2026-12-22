@@ -1,0 +1,10 @@
+// The error payload hides the outer 5 only inside the recovery block.
+fn score(r: Result[i32, i32]) -> i32 {
+    let error = 5
+    let n = r catch error { error + 1 }
+    n + error
+}
+
+fn main() -> i32 {
+    score(.Err(6)) + score(.Ok(25))
+}

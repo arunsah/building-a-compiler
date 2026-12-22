@@ -1,0 +1,9 @@
+// The constructor receives one tuple. Its two elements share the same type.
+enum Packet[T] { Item(T) }
+
+fn wrap[T, U](x: T, f: fn((T, T)) -> U) -> U { f((x, x)) }
+
+fn main() -> i32 {
+    let value = wrap(21i32, Packet.Item)
+    match value { Packet.Item(p) -> p.0 + p.1 }
+}

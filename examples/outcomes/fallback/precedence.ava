@@ -1,0 +1,18 @@
+// Compare the two ways to group the addition, then try the bitwise and Boolean operators.
+fn inside(x: Option[i32], limit: i32) -> i32 {
+    x ?? limit + 1
+}
+
+fn outside(x: Option[i32], limit: i32) -> i32 {
+    (x ?? limit) + 1
+}
+
+fn main() -> i32 {
+    if inside(.Some(41), 7) != 41 { return 1 }
+    if inside(.None, 7) != 8 { return 2 }
+    if outside(.None, 7) != 8 { return 3 }
+    let x: Option[i32] = .Some(0)
+    if x ?? 2 | 1 != 0 { return 4 }
+    let flag: Option[bool] = .Some(false)
+    if flag ?? false or true { outside(.Some(41), 7) } else { 5 }
+}

@@ -1,0 +1,9 @@
+// Some(42) skips the division. Try .None to reach the zero divisor.
+fn choose(x: Option[i32], divisor: i32) -> i32 {
+    x ?? 12 / divisor
+}
+
+fn main() -> i32 {
+    let n = choose(.Some(42), 0)
+    n
+}

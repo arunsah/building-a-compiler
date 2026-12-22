@@ -1,0 +1,21 @@
+// Treat a closed input as empty, count the recovery and return early on denial.
+enum ReadError { Closed, Denied }
+
+fn read_count(count: Result[i32, ReadError]) -> i32 {
+    var recovered = 0
+    let n = count catch error {
+        recovered += 1
+        match error {
+            ReadError.Closed -> 0,
+            ReadError.Denied -> { return -1 },
+        }
+    }
+    n + recovered * 100
+}
+
+fn main() -> i32 {
+    if read_count(.Ok(0)) != 0 { return 1 }
+    if read_count(.Err(.Closed)) != 100 { return 2 }
+    if read_count(.Err(.Denied)) != -1 { return 3 }
+    read_count(.Ok(42))
+}

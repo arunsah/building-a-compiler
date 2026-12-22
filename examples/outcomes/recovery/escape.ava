@@ -1,0 +1,15 @@
+// The early return exits the anonymous function. Execution continues in main.
+fn decide(x: Result[bool, u8]) -> i32 {
+    if x catch _ { false } { return 42 }
+    0
+}
+
+fn main() -> i32 {
+    let x: Result[i32, u8] = .Err(8)
+    let f = fn(r: Result[i32, u8]) -> i32 {
+        r catch e { return e as i32 } + 1
+    }
+    if f(x) != 8 { return 1 }
+    if decide(.Err(7)) != 0 { return 2 }
+    decide(.Ok(true))
+}

@@ -1,0 +1,24 @@
+// A declared or expected type tells the checker which enum owns each leading dot.
+enum Issue { Invalid }
+
+fn lookup(ok: bool) -> Option[i32] {
+    if ok { .Some(42) } else { .None }
+}
+
+fn check(ok: bool) -> Result[i32, Issue] {
+    if ok { .Ok(42) } else { .Err(.Invalid) }
+}
+
+fn main() -> i32 {
+    let a: Option[i32] = .Some(42)
+    let b: Option[i32] = .None
+    let c: Result[i32, Issue] = .Ok(42)
+    let d: Result[i32, Issue] = .Err(.Invalid)
+    if (b ?? 7) != 7 or (lookup(false) ?? 9) != 9 { return 1 }
+    if (d.ok() ?? 10) != 10 or (c.ok() ?? 0) != 42 { return 2 }
+    if (check(false).ok() ?? 11) != 11 { return 3 }
+    match check(true) {
+        .Ok(n) -> if n == (a ?? 0) { lookup(true) ?? 0 } else { 4 },
+        .Err(_) -> 5,
+    }
+}

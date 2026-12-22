@@ -1,0 +1,16 @@
+// map_err supplies IoError as the input to Failure.Io, so E becomes IoError.
+enum Failure[E] { Io(E), BadDigit(i32) }
+enum IoError { Denied }
+
+fn main() -> i32 {
+    let r: Result[i32, IoError] = Result.Err(IoError.Denied)
+    let mapped = r.map_err(Failure.Io)
+
+    match mapped {
+        Result.Ok(_) -> 0,
+        Result.Err(e) -> match e {
+            Failure.Io(_) -> 42,
+            Failure.BadDigit(_) -> 1,
+        },
+    }
+}

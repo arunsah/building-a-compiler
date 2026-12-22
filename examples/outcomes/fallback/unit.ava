@@ -1,0 +1,9 @@
+// A present unit value skips the increment, just as a present integer would.
+fn main() -> i32 {
+    var count = 0
+    let present: Option[void] = .Some(())
+    let absent: Option[void] = .None
+    present ?? { count += 1 }
+    absent ?? { count += 42 }
+    count
+}

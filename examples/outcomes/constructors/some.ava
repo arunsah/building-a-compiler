@@ -1,0 +1,9 @@
+// Passing Some as a callback wraps the present value in another Option.
+fn main() -> i32 {
+    let a: Option[i32] = Option.Some(42)
+    let b = a.map(Option.Some)
+    match b {
+        Option.Some(c) -> match c { Option.Some(n) -> n, Option.None -> 2 },
+        Option.None -> 1,
+    }
+}

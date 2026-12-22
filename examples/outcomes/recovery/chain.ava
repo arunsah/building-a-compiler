@@ -1,0 +1,12 @@
+// Each block binds its own error. The first produces a Result for the second catch.
+fn main() -> i32 {
+    var seen = 0
+    let error = 5
+    let x: Result[Result[i32, i32], i32] = .Err(7)
+    let first = { seen += 1; x } catch error {
+        .Err(error * 2)
+    } catch error {
+        error + 22
+    }
+    first + seen + error
+}

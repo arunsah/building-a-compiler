@@ -1,0 +1,16 @@
+// Each use of convert supplies the error type that Failure.Io needs.
+enum Failure[E] { Io(E), BadDigit(i32) }
+enum IoError { Denied }
+
+fn convert[T](r: Result[i32, T]) -> Result[i32, Failure[T]] {
+    let mapped = r.map_err(Failure.Io)
+    mapped
+}
+
+fn main() -> i32 {
+    let r: Result[i32, IoError] = Result.Err(IoError.Denied)
+    match convert(r) {
+        Result.Ok(_) -> 0,
+        Result.Err(e) -> match e { Failure.Io(_) -> 42, Failure.BadDigit(_) -> 1 },
+    }
+}

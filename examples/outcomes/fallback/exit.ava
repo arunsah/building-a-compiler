@@ -1,0 +1,9 @@
+// The return inside the fallback leaves score before the addition.
+fn score(x: Option[i32]) -> i32 {
+    let n = x ?? { return 7 }
+    n + 1
+}
+
+fn main() -> i32 {
+    score(.Some(34)) + score(.None)
+}

@@ -53,3 +53,44 @@ Find `struct BadDigit` inside `checked`. The match constructs it on the missing 
 | [Explicit discard](discard/explicit.ava) | 42 | Replace `let _ = save(false)` with `save(false);`. Then restore it and try `lookup();`. Both changes fail checking. |
 | [Repeated wildcards](discard/repeat.ava) | 42 | Use `show typed` to find the single local binding in main and `show ir` to find both calls to save. |
 | [Generic discard](discard/generic.ava) | 42 | Replace `is_ok()` with `ok()`. The checker identifies `value;` in the generic body and the call that supplied an Option. |
+
+## Which operation failed?
+
+[divide.ava](constructors/divide.ava) accepts the outcome of reading a divisor. Replace `Result.Ok(2)` with `Result.Err(IoError.Missing)` to get `1` or `Result.Ok(0)` to get `2`. In [copy.ava](constructors/copy.ava) the same `IoError.Denied` can arise twice. Passing `CopyError.Read` or `CopyError.Write` to `map_err` preserves where it happened.
+
+All the constructor examples print `42`. Try these changes one at a time.
+
+| Programme | Experiment |
+| --- | --- |
+| [Inferred error type](constructors/inferred.ava) | Write `Failure[IoError].Io` explicitly. Then try `Failure[bool].Io`. |
+| [Outer generic function](constructors/outer.ava) | Follow `T` from `convert` to the input of `Failure.Io`. |
+| [Later argument](constructors/later.ava) | Change `21i32` to `21u8` and cast the sum to `i32`. |
+| [Partially known result](constructors/partial.ava) | Find the two different types that determine `Record[A, B]`. |
+| [Tuple input](constructors/nested.ava) | Compare one tuple parameter with the two parameters in `later.ava`. |
+| [Nested option](constructors/some.ava) | Try `a.map(Result.Ok)`. Which type argument is missing? |
+
+## What runs on the missing or failed path?
+
+Use `??` for an absent `Option` and `catch` for a failed `Result`. In [nested.ava](recovery/nested.ava), `Ok(None)` gives zero, `Err(7)` returns −7 immediately and `Ok(Some(42))` gives 42.
+
+Compare each pair. Both forms of each example produce identical IR.
+
+```sh
+./ava show ir examples/outcomes/fallback/match.ava
+./ava show ir examples/outcomes/fallback/chain.ava
+./ava show ir examples/outcomes/recovery/match.ava
+./ava show ir examples/outcomes/recovery/recover.ava
+```
+
+| Question | Option | Result |
+| --- | --- | --- |
+| Which operands run? | [Record each step](fallback/chain.ava) | [Recover twice](recovery/chain.ava) |
+| Where does the addition belong? | [Group the fallback](fallback/precedence.ava) | [Move the closing brace](recovery/precedence.ava) |
+| Which function returns early? | [Leave score](fallback/exit.ava) | [Leave the anonymous function](recovery/escape.ava) |
+| What if the payload is unit? | [Count missing values](fallback/unit.ava) | [Handle a unit error](recovery/unit.ava) |
+| Can we change the total? | [Move the addition](fallback/exercise.ava) (`112` → `113`) | [Replace the binding with `_`](recovery/exercise.ava) (`35` → `48`) |
+
+The two exercises have the totals shown above. The other examples print `42`.
+
+* For `Option`, [skip a division by zero](fallback/simple.ava), [follow the expected payload type](fallback/widths.ava) and [try leading dots](fallback/shorthand.ava) where the enum is already known.
+* For `Result`, compare [a name with a wildcard](recovery/compare.ava), inspect [the scope of the error](recovery/shadow.ava) with `show typed` and [use catch as an identifier](recovery/identifier.ava).

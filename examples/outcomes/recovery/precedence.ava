@@ -1,0 +1,15 @@
+// Outside the braces the addition runs on both paths. Inside it runs only on failure.
+fn outside(r: Result[i32, u8]) -> i32 {
+    r catch _ { 0 } + 1
+}
+
+fn inside(r: Result[i32, u8]) -> i32 {
+    r catch _ { 0 + 1 }
+}
+
+fn main() -> i32 {
+    if inside(.Ok(41)) != 41 { return 2 }
+    if outside(.Err(7)) != 1 { return 3 }
+    if inside(.Err(7)) != 1 { return 4 }
+    outside(.Ok(41))
+}

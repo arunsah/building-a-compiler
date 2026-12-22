@@ -1,0 +1,11 @@
+// The callback takes an i32 and a u8, fixing both type arguments of Record.
+enum Record[A, B] { Pair(A, B) }
+
+fn make[T, U](a: T, f: fn(T, u8) -> Record[T, U]) -> Record[T, U] {
+    f(a, 2)
+}
+
+fn main() -> i32 {
+    let value = make(40i32, Record.Pair)
+    match value { Record.Pair(x, y) -> x + (y as i32) }
+}

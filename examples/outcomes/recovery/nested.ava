@@ -1,0 +1,10 @@
+// Handle the read error first. Only a successful but missing count becomes zero.
+fn count(input: Result[Option[i32], u8]) -> i32 {
+    input catch code { return -(code as i32) } ?? 0
+}
+
+fn main() -> i32 {
+    if count(.Ok(.None)) != 0 { return 1 }
+    if count(.Err(7)) != -7 { return 2 }
+    count(.Ok(.Some(42)))
+}

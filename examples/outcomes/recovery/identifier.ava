@@ -1,0 +1,10 @@
+// The word catch can still name a function and a field.
+struct Score { catch: i32 }
+
+fn catch(n: i32) -> i32 { n + 1 }
+
+fn main() -> i32 {
+    let record = Score { catch = 41 }
+    let value = record.catch
+    catch(value)
+}

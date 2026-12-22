@@ -1,0 +1,9 @@
+// The second argument supplies T. The constructor then gives U the type Packet[i32].
+enum Packet[T] { Pair(T, T) }
+
+fn apply[T, U](f: fn(T, T) -> U, x: T) -> U { f(x, x) }
+
+fn main() -> i32 {
+    let value = apply(Packet.Pair, 21i32)
+    match value { Packet.Pair(a, b) -> a + b }
+}

@@ -345,6 +345,7 @@ typedef enum {
     TOKEN_PERCENT_ASSIGN,
     TOKEN_BIT_AND,
     TOKEN_BIT_AND_ASSIGN,
+    TOKEN_FALLBACK,
     TOKEN_BIT_OR,
     TOKEN_BIT_OR_ASSIGN,
     TOKEN_BIT_XOR,
@@ -684,6 +685,7 @@ static const FixedSpelling symbols[] = {
     {"*",  TOKEN_STAR},        {"*=",  TOKEN_STAR_ASSIGN},
     {"%",  TOKEN_PERCENT},     {"%=",  TOKEN_PERCENT_ASSIGN},
     {"&",  TOKEN_BIT_AND},     {"&=",  TOKEN_BIT_AND_ASSIGN},
+    {"??", TOKEN_FALLBACK},
     {"|",  TOKEN_BIT_OR},      {"|=",  TOKEN_BIT_OR_ASSIGN},
     {"^",  TOKEN_BIT_XOR},     {"^=",  TOKEN_BIT_XOR_ASSIGN},
     {"~",  TOKEN_BIT_NOT},
@@ -709,6 +711,8 @@ static bool scan_symbol(Lexer *lexer, Token *token) {
             end++;
         }
         length = end - start;
+    } else if (first == '?' && source->length - start >= 2 && source->bytes[start + 1] == '?') {
+        length = 2;
     } else if (first == '.' && source->length - start >= 2 && source->bytes[start + 1] == '.') {
         length = 2;
         if (source->length - start >= 3 &&
@@ -956,6 +960,8 @@ typedef enum {
     EXPR_CALL,
     EXPR_UNARY,
     EXPR_BINARY,
+    EXPR_FALLBACK,
+    EXPR_CATCH,
     EXPR_CAST,
     EXPR_BLOCK,
     EXPR_IF,
@@ -998,6 +1004,7 @@ typedef struct {
     size_t operand;
     size_t left;
     size_t right;
+    size_t catch_name; // Index of the binding pattern, including a written wildcard.
     TypeSyntaxIndex target_type;
     Block block;
     size_t condition_index;
@@ -2436,6 +2443,7 @@ enum {
     PREC_OR,
     PREC_AND,
     PREC_COMPARE,
+    PREC_FALLBACK,
     PREC_BIT_OR,
     PREC_BIT_XOR,
     PREC_BIT_AND,
@@ -2460,6 +2468,7 @@ static const struct {
     {TOKEN_GREATER,       PREC_COMPARE},
     {TOKEN_GREATER_EQUAL, PREC_COMPARE},
 
+    {TOKEN_FALLBACK,      PREC_FALLBACK},
     {TOKEN_BIT_OR,        PREC_BIT_OR},
     {TOKEN_BIT_XOR,       PREC_BIT_XOR},
     {TOKEN_BIT_AND,       PREC_BIT_AND},
@@ -3090,6 +3099,22 @@ static bool parse_structure_literal(Parser *parser, size_t path, size_t *index) 
     return ok;
 }
 
+// The postfix loop has already checked the line boundary. Keep indices
+// across the block parse, since its expressions can move the node array.
+static bool parse_catch(Parser *parser, size_t *index) {
+    Expression node = {.kind = EXPR_CATCH, .token = parser->current, .left = *index};
+    Expression name = {.kind = EXPR_LEAF};
+    if (!advance_token(parser) ||
+        !take_token(parser, TOKEN_IDENTIFIER, "expected an error name or '_' after 'catch'",
+                    &name.token)) return false;
+    if (parser->current.kind != TOKEN_LEFT_BRACE)
+        return declaration_error(parser->lexer.source, parser->current,
+                                 "expected '{' after the catch binding");
+    return append_expression(parser->expressions, name, &node.catch_name)
+        && parse_block_expression(parser, &node.right)
+        && append_expression(parser->expressions, node, index);
+}
+
 static bool parse_postfix_chain(Parser *parser, size_t *index, const char *expected,
                                 bool before_body) {
     bool path = parser->current.kind == TOKEN_IDENTIFIER;
@@ -3112,6 +3137,11 @@ static bool parse_postfix_chain(Parser *parser, size_t *index, const char *expec
     while (!at_expression_boundary(parser) || parser->current.kind == TOKEN_DOT) {
         size_t left = *index;
         switch (parser->current.kind) {
+        case TOKEN_IDENTIFIER:
+            if (!spelling_equals(parser->lexer.source, &parser->current, "catch")) return true;
+            if (!parse_catch(parser, index)) return false;
+            path = false;
+            break;
         case TOKEN_DOT:
             if (!parse_member(parser, left, index)) return false;
             if (parser->expressions->nodes[*index].kind != EXPR_MEMBER) path = false;
@@ -3233,7 +3263,8 @@ static bool parse_expression(Parser *parser, int minimum, size_t *index,
         }
 
         size_t right;
-        int right_minimum = precedence + 1;
+        // The second fallback belongs to the right operand of the first.
+        int right_minimum = op.kind == TOKEN_FALLBACK ? precedence : precedence + 1;
         if (!parse_expression(parser, right_minimum, &right,
                               "expected an expression after binary operator")) {
             return false;
@@ -3249,7 +3280,7 @@ static bool parse_expression(Parser *parser, int minimum, size_t *index,
         }
 
         Expression binary = {
-            .kind = EXPR_BINARY,
+            .kind = op.kind == TOKEN_FALLBACK ? EXPR_FALLBACK : EXPR_BINARY,
             .token = op,
             .left = left,
             .right = right,
@@ -5307,6 +5338,7 @@ static size_t count_bindings(const Function *function) {
     for (size_t i = 0; i < expressions->count; i++) {
         const Expression *node = &expressions->nodes[i];
         if (node->kind == EXPR_CONST) count++; // A request can have no name.
+        if (node->kind == EXPR_CATCH) count++; // At most one error binding.
         if (node->kind == EXPR_MATCH && node->operand != SIZE_MAX) {
             for (size_t j = 0; j < node->arm_count; j++) {
                 const Expression *pattern = &expressions->nodes[node->arms[j].test];
@@ -5782,6 +5814,11 @@ static ValueFlow expression_flow(const Function *function, size_t index) {
     case EXPR_UNARY:
     case EXPR_CAST:
         return expression_flow(function, node->operand);
+
+    case EXPR_CATCH:
+    case EXPR_FALLBACK:
+        // The present path continues even if the fallback returns.
+        return expression_flow(function, node->left);
 
     case EXPR_BINARY: {
         ValueFlow left = expression_flow(function, node->left);
@@ -7161,17 +7198,24 @@ static bool private_field(const Sources *sources, Token at, const Field *field) 
     return false;
 }
 
+// The enclosing call owns the inference slots and the syntax of the
+// formal argument. Together they can resolve one callback input at a time.
+typedef struct {
+    struct CallInference *call;
+    TypeSyntaxIndex syntax;
+} FieldContext;
+
 static bool infer_fields(const Source *source, Function *scope, ActiveBindings *active,
                          Expression *node, const Expression *path, size_t owner, TypeId expected,
-                         const TypeScope *outer);
+                         const FieldContext *inference, const Variant *constructor);
 
 static bool constructor_value(const Source *, Function *, ActiveBindings *, Expression *,
-                              const Expression *, size_t, size_t, TypeId, const TypeScope *);
+                              const Expression *, size_t, size_t, TypeId, const FieldContext *);
 
 // An explicit owner must name a type, not a shadowing local. A leading
 // dot uses a single expected declaration and never scans imports.
 static bool check_constructor(const Source *source, Function *fn, ActiveBindings *active,
-                              Expression *node, TypeId expected, const TypeScope *outer,
+                              Expression *node, TypeId expected, const FieldContext *inference,
                               bool *handled) {
     *handled = false;
     bool call = node->kind == EXPR_CALL;
@@ -7218,7 +7262,7 @@ static bool check_constructor(const Source *source, Function *fn, ActiveBindings
             return declaration_error(source, name->token, "expected a positional payload in parentheses");
         *handled = true;
         return constructor_value(source, fn, active, node, path, owner, k,
-                                 hint ? result_hint : TYPE_UNKNOWN, outer);
+                                 hint ? expected : TYPE_UNKNOWN, inference);
     }
     if (call && node->argument_count != node->ordinary_argument_count)
         return declaration_error(source, name->token, "variant constructors take no context");
@@ -7256,14 +7300,14 @@ static bool check_constructor(const Source *source, Function *fn, ActiveBindings
         if (!decl->fields[i].has_default && !supplied(node, node->argument_count, i))
             return call_error(&c->sources, name->token, "missing payload field", decl->fields[i].name);
     if (decl->type_parameter_count)
-        return infer_fields(source, fn, active, node, path, owner, expected, outer);
+        return infer_fields(source, fn, active, node, path, owner, expected, inference, NULL);
     node->type = decl->id;
     return true;
 }
 
 static bool check_structure_literal(const Source *source, Function *scope,
                                     ActiveBindings *active, Expression *node, TypeId expected,
-                                    const TypeScope *outer) {
+                                    const FieldContext *inference) {
     const Compilation *c = active->compilation;
     const Sources *sources = &c->sources;
     const Expression *path = NULL;
@@ -7343,9 +7387,9 @@ static bool check_structure_literal(const Source *source, Function *scope,
         if (path && scope->impl_id && spelling_equals(source, &path->token, "Self")) {
             if (path->type_argument_count) return reject_type_arguments(source, path);
             expected = scope->receiver_type;
-            outer = NULL;
+            inference = NULL;
         }
-        return infer_fields(source, scope, active, node, path, declaration, expected, outer);
+        return infer_fields(source, scope, active, node, path, declaration, expected, inference, NULL);
     }
     node->type = decl->id;
     return true;
@@ -7838,6 +7882,14 @@ static bool alternatives(const Expression *node) {
     return node->kind == EXPR_BINARY && node->token.kind == TOKEN_BIT_OR;
 }
 
+// A match arm and a catch block both introduce immutable payload names.
+static void bind_payload_name(Function *fn, ActiveBindings *active, Expression *part) {
+    Statement let = {.keyword = part->token};
+    let.keyword.kind = TOKEN_LET;
+    part->binding_index = record_binding(&fn->bindings, active, &let, part->token, part->type, 0);
+    fn->bindings.items[part->binding_index].pattern_binding = true;
+}
+
 // Bind only after identifying the variant. A field default is irrelevant
 // here: this is a read from the selected value, never a new construction.
 static bool payload_pattern(const Source *source, Function *fn, ActiveBindings *active,
@@ -7875,10 +7927,7 @@ static bool payload_pattern(const Source *source, Function *fn, ActiveBindings *
         if (is_discard(source, part)) continue;
         if (shared) return declaration_error(source, part->token, "alternatives cannot introduce bindings");
         if (!check_declaration_name(source, &fn->bindings, active, start, part->token)) return false;
-        Statement let = {.keyword = part->token};
-        let.keyword.kind = TOKEN_LET;
-        part->binding_index = record_binding(&fn->bindings, active, &let, part->token, part->type, 0);
-        fn->bindings.items[part->binding_index].pattern_binding = true;
+        bind_payload_name(fn, active, part);
     }
     return true;
 }
@@ -8282,6 +8331,34 @@ static bool visit_expression(const Source *source, Function *function,
             s->calculation = b->initialiser_count;
         }
         return true;
+    }
+    case EXPR_CATCH:
+    case EXPR_FALLBACK: {
+        if (!visit_expression(source, function, active, node->left, TYPE_UNKNOWN)) return false;
+        TypeId owner = function->expressions.nodes[node->left].type;
+        const TypeTable *types = &active->compilation->types;
+        const TypeEntry *entry = type_entry(types, owner);
+        bool catches = node->kind == EXPR_CATCH;
+        OutcomeRole role = catches ? types->result : types->option;
+        if (!entry || entry->kind != KIND_STRUCTURE ||
+            entry->index + 1 != role.owner || entry->argument_count != (catches ? 2u : 1u))
+            return declaration_error(source, node->token, catches
+                ? "left operand of catch must be a core Result"
+                : "left operand of ?? must be a core Option");
+
+        // Only the recovery block sees the payload name. Restore visibility
+        // even if checking the block fails. The permanent binding index survives.
+        node->type = entry->arguments[0];
+        size_t saved = active->count;
+        if (catches) {
+            Expression *name = &function->expressions.nodes[node->catch_name];
+            name->type = entry->arguments[1];
+            if (!is_discard(source, name)) bind_payload_name(function, active, name);
+        }
+        bool ok = visit_expected_expression(source, function, active, node->right,
+                                            node->type, catches ? "the catch block" : "the fallback");
+        active->count = saved;
+        return ok;
     }
     case EXPR_MATCH:
         return check_match(source, function, active, node, expected, 0);
@@ -10716,6 +10793,11 @@ static InputStage input_stage(const CallInference *m, Function *caller, const In
             needs_integer_type(child, result->value_index)) return INTEGER_FALLBACK;
         return READY_BODY;
     }
+    // A later typed argument can determine the constructor's payload.
+    // Like a lambda, check a member with a partial signature after values.
+    if (node->kind == EXPR_MEMBER && !node->inferred_variant &&
+        signature_for(&m->c->types, in->formal) && !type_ready(m, in->formal))
+        return READY_BODY;
     if (node->kind == EXPR_STRUCT && !type_ready(m, in->formal)) {
         if (node->base_index == SIZE_MAX && !structure_for(m->c, in->formal))
             return WAIT_INPUT;
@@ -10973,13 +11055,18 @@ static bool solve_inputs(CallInference *m, const Source *source, Function *calle
             if (!input_hint(m, next->formal, next->syntax, &hint)) return false;
             if (needs_integer_type(caller, next->value))
                 supply_integer_type(caller, next->value, is_integer(hint) ? hint : TYPE_I32);
-            if (!hint && structure_for(m->c, next->formal)) {
+            // A qualified constructor may know its input even when the
+            // callback's result is still an open type parameter.
+            bool member = node->kind == EXPR_MEMBER && !node->inferred_variant &&
+                          signature_for(&m->c->types, next->formal);
+            if (!hint && (member || structure_for(m->c, next->formal))) {
+                FieldContext inference = {m, next->syntax};
                 bool constructor;
                 if (!check_constructor(source, caller, active, node, next->formal,
-                                       &m->scope, &constructor)) return false;
+                                       &inference, &constructor)) return false;
                 if (!constructor) {
                     if (node->kind == EXPR_STRUCT) {
-                        if (!check_structure_literal(source, caller, active, node, next->formal, &m->scope))
+                        if (!check_structure_literal(source, caller, active, node, next->formal, &inference))
                             return false;
                     } else if (!visit_expression(source, caller, active, next->value, hint)) return false;
                 }
@@ -11048,7 +11135,7 @@ static bool infer_call(const Source *source, Function *caller, ActiveBindings *a
 // request a value from the selected application's default row during lowering.
 static bool infer_fields(const Source *source, Function *scope, ActiveBindings *active,
                          Expression *node, const Expression *path, size_t owner, TypeId expected,
-                         const TypeScope *outer) {
+                         const FieldContext *inference, const Variant *constructor) {
     Compilation *c = active->compilation;
     const Structure *decl = &c->program.structures[owner];
     Function head = structure_header(decl);
@@ -11058,11 +11145,31 @@ static bool infer_fields(const Source *source, Function *scope, ActiveBindings *
     bool ok = m.scope.arguments && m.origins;
     if (!ok) perror("calloc");
     if (ok && path) ok = explicit_types(c, scope, path, &head, m.scope.arguments, m.origins);
-    if (ok && outer) {
+    const Signature *sig = constructor ? signature_for(&c->types, expected) : NULL;
+    if (ok && sig) {
+        // Copy the header before input_hint can grow the type table.
+        Signature callback = *sig;
+        expected = callback.result;
+        if (inference) {
+            const TypeSyntax *syntax = ungroup_type(&c->program.types, inference->syntax);
+            if (callback.count != constructor->count || syntax->kind != TYPE_SYNTAX_FUNCTION ||
+                syntax->input_count != callback.count)
+                ok = declaration_error(source, node->token, "wrong number of constructor inputs");
+            for (size_t i = 0; ok && i < callback.count; i++) {
+                TypeId known;
+                const Field *field = &decl->fields[constructor->first + i];
+                ok = input_hint(inference->call, callback.parameters[i], syntax->inputs[i].type, &known)
+                  && match_type(&m, field->type_kind, known, node->token);
+            }
+        }
+    }
+    if (ok && inference) {
+        const TypeScope *outer = &inference->call->scope;
         // A surrounding generic call may know the owner before it knows
         // every argument. Transfer only the constraints it already has.
         const TypeEntry *hint = type_entry(&c->types, expected);
-        if (hint && hint->index == decl->representative) {
+        if (hint && hint->kind == KIND_STRUCTURE &&
+            hint->index == decl->representative && hint->argument_count == m.scope.count) {
             for (size_t i = 0; ok && i < m.scope.count; i++) {
                 TypeId arg = hint->arguments[i];
                 if (inference_slot(*outer, arg)) arg = outer->arguments[arg - outer->first];
@@ -11090,18 +11197,19 @@ static bool infer_fields(const Source *source, Function *scope, ActiveBindings *
     return ok;
 }
 
-// A positional variant in value position needs a callable address. Let
-// the usual owner inference complete the explicit or expected type first.
+// A positional variant in value position needs a callable address.
+// Resolve the owner from the whole callback signature before caching it.
 static bool constructor_value(const Source *source, Function *caller, ActiveBindings *active,
                               Expression *node, const Expression *path, size_t owner, size_t k,
-                              TypeId expected, const TypeScope *outer) {
+                              TypeId expected, const FieldContext *inference) {
     Compilation *c = active->compilation;
     Program *p = &c->program;
     const Structure *decl = &p->structures[owner];
     const Variant *v = &decl->enumeration->variants[k];
     TypeId result = decl->id;
     if (decl->type_parameter_count) {
-        if (!infer_fields(source, caller, active, node, path, owner, expected, outer)) return false;
+        if (!infer_fields(source, caller, active, node, path, owner, expected, inference, v))
+            return false;
         result = node->type;
     }
     node->is_function_ref = true;
@@ -13376,6 +13484,7 @@ typedef struct {
 static void print_function(const TreePrinter *parent, size_t index, int depth);
 
 static void print_statements(const TreePrinter *printer, const Block *block, int depth);
+static void print_pattern(const TreePrinter *printer, size_t index);
 
 static void print_expression(const TreePrinter *printer, size_t index, int depth) {
     const Expression *node = &printer->function->expressions.nodes[index];
@@ -13435,6 +13544,13 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
         break;
     case EXPR_UNARY:
         label = "unary";
+        break;
+    case EXPR_CATCH:
+        label = "catch";
+        spelling = NULL;
+        break;
+    case EXPR_FALLBACK:
+        label = "fallback";
         break;
     case EXPR_BINARY:
         label = "binary";
@@ -13622,6 +13738,14 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
     case EXPR_CAST:
         print_expression(printer, node->operand, depth + 1);
         break;
+    case EXPR_CATCH:
+        print_expression(printer, node->left, depth + 1);
+        print_indent(depth + 1);
+        print_pattern(printer, node->catch_name);
+        putchar('\n');
+        print_expression(printer, node->right, depth + 1);
+        break;
+    case EXPR_FALLBACK:
     case EXPR_BINARY:
         print_expression(printer, node->left, depth + 1);
         print_expression(printer, node->right, depth + 1);
@@ -16316,6 +16440,62 @@ static bool extract_bindings(Lowering *l, const Expression *p, TypeId owner, siz
     return true;
 }
 
+// A payload read requires the true successor of a test on this subject.
+// Leave the other edge open so the caller can patch it by instruction index.
+static bool enter_payload(Lowering *l, Token at, TypeId owner, size_t subject,
+                          size_t variant, TypeId type, size_t *branch, size_t *value) {
+    IrFunction *ir = l->program;
+    IrInstruction test = {.opcode = IR_IS_VARIANT, .token = at, .type = TYPE_BOOL,
+                          .operand = subject, .enum_type = owner, .variant = variant};
+    size_t condition;
+    if (!emit_result(ir, test, &condition)) return false;
+    *branch = ir->count;
+    IrInstruction split = {.opcode = IR_BRANCH, .token = at,
+                           .operand = condition, .target = *branch + 1};
+    if (!emit_ir(ir, split) || !start_block(l, TYPE_UNKNOWN, NULL)) return false;
+    IrInstruction get = {.opcode = IR_PAYLOAD, .token = at, .type = type,
+                         .operand = subject, .enum_type = owner, .variant = variant, .position = 0};
+    return emit_result(ir, get, value);
+}
+
+// Fallback and catch share the success path. Only a named catch needs
+// another test and a payload read before entering the recovery block.
+static bool lower_recovery(Lowering *l, const Expression *node, size_t *result) {
+    size_t subject;
+    if (!lower_expression(l, node->left, &subject)) return false;
+    if (l->terminated) return true;
+
+    IrFunction *ir = l->program;
+    const Expression *nodes = l->function->expressions.nodes;
+    TypeId owner = nodes[node->left].type;
+    const TypeTable *types = ir->owner->types;
+    const Expression *name = node->kind == EXPR_CATCH ? &nodes[node->catch_name] : NULL;
+    OutcomeRole role = name ? types->result : types->option;
+    TypeId join = node->type == TYPE_UNIT ? TYPE_UNKNOWN : node->type;
+    size_t branch, value, success, recovery = SIZE_MAX;
+    if (!enter_payload(l, node->token, owner, subject, role.success, node->type, &branch, &value) ||
+        !jump_to_join(l, join, value, &success)) return false;
+
+    ir->instructions[branch].otherwise = ir->count;
+    if (!start_block(l, TYPE_UNKNOWN, NULL)) return false;
+    bool binds = name && !is_discard(l->source, name);
+    if (binds && !enter_payload(l, name->token, owner, subject, role.failure, name->type,
+                                &branch, &l->locations[name->binding_index])) return false;
+    if (!lower_expression(l, node->right, &value)) return false;
+    if (!l->terminated && !jump_to_join(l, join, value, &recovery)) return false;
+
+    if (binds) {
+        // Neither Ok nor Err. No valid Result can reach this block.
+        ir->instructions[branch].otherwise = ir->count;
+        IrInstruction invalid = {.opcode = IR_INVALID_VARIANT, .token = node->token,
+                                 .result = IR_NO_VALUE};
+        if (!start_block(l, TYPE_UNKNOWN, NULL) || !emit_ir(ir, invalid)) return false;
+    }
+    ir->instructions[success].target = ir->count;
+    if (recovery != SIZE_MAX) ir->instructions[recovery].target = ir->count;
+    return start_block(l, join, result);
+}
+
 static bool lower_match(Lowering *l, const Expression *node, size_t *result) {
     TypeId owner = TYPE_UNKNOWN, tag = TYPE_UNKNOWN;
     size_t key = 0;
@@ -17116,6 +17296,8 @@ static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
         }
         return lower_expression(lowering, node->operand, result);
     }
+    if (node->kind == EXPR_FALLBACK || node->kind == EXPR_CATCH)
+        return lower_recovery(lowering, node, result);
     if (node->kind == EXPR_MATCH) return lower_match(lowering, node, result);
     if (node->kind == EXPR_IF) {
         return lower_if(lowering, index, result);
