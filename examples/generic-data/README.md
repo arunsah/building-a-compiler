@@ -230,6 +230,8 @@ Run each block from the repository root with `./ava` built from this checkout. K
 | [Aliases](interfaces/use-bundle.ava) | 42 | The [bundle](interfaces/bundle.ava) re-exports [two declarations](interfaces/family.ava). Duo supplies one type argument. Maybe and Choice refer to one enum. |
 | [Concrete wrapper](interfaces/use-wrapper.ava) | 42 | The [library](interfaces/wrapper.ava) keeps its generic helper private. Only score needs a public symbol. |
 | [Receipts](interfaces/use-review.ava) | 42 | Inspect the [provider](interfaces/review.ava). Finding is public, Stamp describes a private field, and Scratch disappears from the interface. |
+| [Callback result](interfaces/use-callback.ava) | 42 | The [library](interfaces/callback.ava) never constructs a box. Its link name still describes the result of the callback. |
+| [Boxed keys](interfaces/use-boxed.ava) | 42 | The [source library](interfaces/boxed.ava) ignores the revision when comparing keys. Try publishing it below. |
 
 ```sh
 src=examples/generic-data/interfaces
@@ -243,6 +245,28 @@ cp "$src/client.ava" "$out/"
 ```
 
 The interpreter prints 42. The client can generate all the comparisons locally, so the link command needs only its own object. Try [the callback graph](interfaces/graph.ava) as a library root with `--module acme.graph`. Follow the reference from Ticket back to itself and find Stamp in the callback's context.
+
+### What can the interface reproduce?
+
+Compile the callback provider before the client. Only the generated declaration and the object go into the client directory.
+
+```sh
+src=examples/generic-data/interfaces
+out=$(mktemp -d)
+./ava emit obj "$src/callback.ava" "$out/callback.o" --as-library --module acme.callback
+cp "$src/use-callback.ava" "$out/"
+./ava emit obj "$out/use-callback.ava" "$out/client.o"
+./ava link "$out/client.o" "$out/callback.o" "$out/app"
+```
+
+The executable returns 42 on x86-64 Linux. Now try a comparison with a dependency two fields deep.
+
+```sh
+./ava run "$src/use-boxed.ava"
+./ava emit obj "$src/boxed.ava" "$out/boxed.o" --as-library --module acme.boxed
+```
+
+The interpreter prints 42. The last command deliberately fails with `cannot regenerate handwritten equality for 'Key'`. Neither output is created. Try replacing the handwritten implementation with `@derive(Equal)` on `Key`. Publication now succeeds, but comparing different revisions gives false and the source program returns 0.
 
 ### Who calculates the field default?
 

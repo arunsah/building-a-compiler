@@ -1,0 +1,8 @@
+// Different revisions of the same key compare equal when we have the source.
+import "./boxed.ava" { Key, Box, Receipt }
+
+fn main() -> i32 {
+    let a = Receipt { item = Box { item = Key { id = 1, revision = 2 } } }
+    let b = Receipt { item = Box { item = Key { id = 1, revision = 3 } } }
+    if a == b { 42 } else { 0 }
+}

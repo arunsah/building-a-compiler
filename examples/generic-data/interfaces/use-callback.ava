@@ -1,0 +1,10 @@
+// A client can supply its own constructor after the provider has been compiled.
+import "./callback.ava" { Box, Callback, keep }
+
+fn make() -> Box[u8] { Box { item = 7u8 } }
+
+fn main() -> i32 {
+    let c = Callback { f = make }
+    if c.f().item != 7 { return 1 }
+    keep(c)
+}

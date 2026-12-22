@@ -1664,6 +1664,8 @@ typedef struct {
     Function *defaults; // Checked concrete view, owned by the type entry.
     AggregateType *application; // Separate storage survives growth of entries.
     StructureState planning;
+    bool link_seen; // The symbol walk also follows callbacks and unused type arguments.
+    bool comparison_checked; // This applied type's equality can be regenerated.
     ObjectLayout layout;
 } TypeEntry;
 
@@ -23440,6 +23442,42 @@ static bool symbol_owner(ByteBuffer *out, const Compilation *c, const Structure 
     return emit_byte(out, '.') && symbol_token(out, &c->sources, canonical_name(decl));
 }
 
+// A callback occupies one word, but its signature is part of the link name.
+// Follow only types reached from Ava symbols. Mark each application before
+// descending so a callback can refer back to its owner.
+static bool prepare_link_type(Compilation *c, TypeId id, size_t depth) {
+    TypeTable *table = &c->types;
+    const TypeEntry *entry = type_entry(table, id);
+    if (!entry || entry->link_seen) return true;
+    if (depth > MAX_LINK_NESTING) {
+        fputs("ava: type nested too deeply in link name\n", stderr);
+        return false;
+    }
+    table->entries[id - FIRST_DYNAMIC].link_seen = true;
+
+    // Preparing another application may move the type and signature tables.
+    // Keep the separately allocated child lists and scalar IDs across calls.
+    const Signature *sig = signature_for(table, id);
+    if (sig) {
+        Signature fn = *sig;
+        for (size_t i = 0; i < fn.count; i++)
+            if (!prepare_link_type(c, fn.parameters[i], depth + 1)) return false;
+        return prepare_link_type(c, fn.result, depth + 1);
+    }
+    size_t count = entry->argument_count;
+    const TypeId *arguments = entry->arguments;
+    if (!prepare_shape(c, id, 0)) return false;
+    for (size_t i = 0; i < count; i++)
+        if (!prepare_link_type(c, arguments[i], depth + 1)) return false;
+    const AggregateType *shape = aggregate_for(table, id);
+    if (!shape) return true; // A type parameter has no fields of its own.
+    count = shape->count;
+    const TypeId *fields = shape->elements;
+    for (size_t i = 0; i < count; i++)
+        if (!prepare_link_type(c, fields[i], depth + 1)) return false;
+    return true;
+}
+
 static bool symbol_signature(SymbolWriter *writer,
                              const Signature *sig, size_t depth);
 
@@ -23459,7 +23497,8 @@ static bool symbol_type(SymbolWriter *writer, TypeId type, size_t depth) {
     if (decl) {
         const TypeEntry *entry = type_entry(&c->types, type);
         const AggregateType *shape = aggregate_for(&c->types, type);
-        if (!shape) return false;
+        if (!shape)
+            return call_error(&c->sources, decl->name, "missing type description for", decl->name);
         // Two applications can have the same declaration and different types.
         size_t index = type - FIRST_DYNAMIC;
         if (!writer->numbers) {
@@ -23915,21 +23954,22 @@ static bool include_interface_type(Compilation *c, TypeId type) {
     return include_interface_type(c, sig->result);
 }
 
-// A field comparison may be a handwritten operation, even inside a tuple.
-// Each derived owner will validate its own fields when its turn arrives.
-static bool describable_comparison(const Compilation *c, TypeId type, Token at) {
-    const AggregateType *tuple = tuple_for(&c->types, type);
-    if (tuple) {
-        for (size_t i = 0; i < tuple->count; i++)
-            if (!describable_comparison(c, tuple->elements[i], at)) return false;
-    } else {
-        const Structure *owner = structure_for(c, type);
-        if (owner && !owner->derive_impl) {
-            call_error(&c->sources, at, "cannot regenerate handwritten equality for", owner->name);
-            fputs("help: distribute source or expose a named comparison function\n", stderr);
-            return false;
-        }
+// Follow the fields actually compared, after substitution. Box[Key] can
+// need Key.equal even when Box[T] is derived. A marker may never store T.
+static bool describable_comparison(Compilation *c, TypeId type, Token at) {
+    const TypeEntry *entry = type_entry(&c->types, type);
+    if (!entry || entry->comparison_checked) return true;
+    const Structure *owner = structure_for(c, type);
+    if (owner && !owner->derive_impl) {
+        call_error(&c->sources, at, "cannot regenerate handwritten equality for", owner->name);
+        fputs("help: distribute source or expose a named comparison function\n", stderr);
+        return false;
     }
+    const AggregateType *fields = aggregate_for(&c->types, type);
+    if (!fields) return true; // An open parameter is checked by the client.
+    for (size_t i = 0; i < fields->count; i++)
+        if (!describable_comparison(c, fields->elements[i], at)) return false;
+    c->types.entries[type - FIRST_DYNAMIC].comparison_checked = true;
     return true;
 }
 
@@ -25421,6 +25461,16 @@ static int process_program(Compilation *compilation, ParsedAction action,
                 !check_function(compilation, function->requirement, NULL)) return 1;
             if (!check_function(compilation, function, NULL)) return 1;
         }
+        // Planning the interface selects exported methods too. A shape found
+        // only in a link name can still queue field defaults and bounds.
+        if (action != SHOW_LAYOUT) {
+            if (compilation->library_module && !plan_interface(compilation)) return 1;
+            for (size_t i = 0; i < program->count; i++) {
+                const Function *fn = &program->functions[i];
+                if ((fn->is_ava_export || is_external_ava(fn)) &&
+                    !prepare_link_type(compilation, fn->signature_id, 0)) return 1;
+            }
+        }
         if (!complete_instances(compilation) || !check_field_bounds(compilation)) return 1;
         // No active checker holds a pointer into the declaration table now.
         for (size_t i = 0; i < program->pending_count; i++)
@@ -25430,7 +25480,6 @@ static int process_program(Compilation *compilation, ParsedAction action,
             print_layouts(compilation);
             return 0;
         }
-        if (compilation->library_module && !plan_interface(compilation)) return 1;
         if (action == SHOW_CALLS) {
             print_calls(compilation);
         } else {

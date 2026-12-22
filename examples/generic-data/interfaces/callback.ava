@@ -1,0 +1,5 @@
+// Only the callback signature mentions Box[u8]. The provider never makes a box.
+pub struct Box[T] { pub item: T }
+pub struct Callback { pub f: fn() -> Box[u8] }
+
+pub fn keep(c: Callback) -> i32 { 42 }

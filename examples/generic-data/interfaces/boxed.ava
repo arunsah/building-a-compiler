@@ -1,0 +1,12 @@
+// This source library needs a handwritten comparison. Publishing it as a
+// declaration-only interface would lose the rule that revisions are ignored.
+pub struct Key { pub id: i32, pub revision: i32 }
+impl Equal for Key {
+    fn equal(self, other: Self) -> bool { self.id == other.id }
+}
+
+@derive(Equal)
+pub struct Box[T] { pub item: T }
+
+@derive(Equal)
+pub struct Receipt { pub item: Box[Key] }
