@@ -1,0 +1,23 @@
+// Change b to Pick.Second(y). The first two tests turn false and the result becomes 12.
+struct Key { id: i32, revision: i32 }
+
+impl Equal for Key {
+    fn equal(self, other: Self) -> bool { self.id == other.id }
+}
+
+@derive(Equal)
+enum Pick { First(Key), Second(Key), Tie }
+
+fn main() -> i32 {
+    let x = Key { id = 7, revision = 1 }
+    let y = Key { id = 7, revision = 2 }
+    let a = Pick.First(x)
+    let b = Pick.First(y)
+    let c = Pick.Second(y)
+    var total = 0
+    if a == b { total += 1 }
+    if b != c { total += 2 }
+    if c == Pick.Second(x) { total += 4 }
+    if Pick.Tie != a { total += 8 }
+    total
+}

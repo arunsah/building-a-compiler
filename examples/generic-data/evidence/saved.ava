@@ -1,0 +1,15 @@
+// A guard replaces the local with Idle. Both arms examine the saved pair.
+enum Work { Idle, Pair(i32, i32) }
+
+fn score(var work: Work) -> i32 {
+    match work {
+        .Pair(x, y) if {
+            work = Work.Idle
+            x > y
+        } -> x - y,
+        .Pair(x, y) -> x + y,
+        .Idle -> 0,
+    }
+}
+
+fn main() -> i32 { score(.Pair(19, 23)) }

@@ -1,0 +1,22 @@
+// The saved winner survives the reassignment to the default tie.
+enum Decision[T] { Winner(T), Tie }
+struct Entry { id: u8, points: i32 }
+struct Round { result: Decision[Entry] = .Winner(Entry { id = 7, points = 21 }) }
+
+fn score(d: Decision[Entry]) -> i32 {
+    match d { .Winner(e) -> e.points, .Tie -> 0 }
+}
+
+fn relay(d: Decision[Entry]) -> Decision[Entry] { d }
+
+fn pick() -> Decision[Entry] with (current: Decision[Entry] = .Tie) {
+    current
+}
+
+fn main() -> i32 {
+    const round = Round {}
+    var result = relay(round.result)
+    let saved = pick() with (current = result)
+    result = pick()
+    score(saved) + score(result) + score(relay(saved))
+}

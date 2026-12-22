@@ -1,0 +1,10 @@
+// A unit field consumes no payload word. Its expression still executes.
+enum Job { Empty, Done(()) }
+fn finish(job: Job) -> i32 {
+    match job { .Done(_) -> 41, .Empty -> 0 }
+}
+fn main() -> i32 {
+    var count = 0
+    let result = finish(.Done({ count += 1; () }))
+    result + count
+}

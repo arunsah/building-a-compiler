@@ -1,0 +1,15 @@
+// Busy supplies its own delay and retry flag. NotFound uses both defaults.
+enum HttpStatus(@tag code: u16, retry: bool = false, delay: u16 = 0) {
+    Ok = (200),
+    NotFound = (code = 404),
+    Busy = (503, delay = 30, retry = true),
+}
+
+fn main() -> i32 {
+    const missing = HttpStatus.NotFound.code
+    var status = HttpStatus.Ok
+    if status.retry or status.delay != 0 { return 1 }
+    status = HttpStatus.Busy
+    if not status.retry { return 2 }
+    (status.code - missing + status.delay) as i32
+}

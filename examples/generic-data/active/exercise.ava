@@ -1,0 +1,24 @@
+// Replace const first with let first and inspect when the indirect call executes.
+enum Task {
+    Done,
+    Values(i32, i32),
+    Apply(fn(i32) -> i32),
+}
+
+fn twice(n: i32) -> i32 { n + n }
+
+fn score(task: Task) -> i32 {
+    match task {
+        .Done -> 0,
+        .Values(x, y) -> x + y,
+        .Apply(f) -> f(10),
+    }
+}
+
+fn main() -> i32 {
+    const first = score(.Apply(twice))
+    var task = Task.Values(9, 13)
+    let saved = task
+    task = Task.Done
+    first + score(saved) + score(task)
+}

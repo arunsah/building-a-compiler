@@ -1,0 +1,13 @@
+// The field has a logical position and no numbered IR result.
+enum Job { Empty, Done(()) }
+
+fn finish(marker: ()) -> i32 { 42 }
+
+fn read(job: Job) -> i32 {
+    match job {
+        .Done(marker) -> finish(marker),
+        .Empty -> 0,
+    }
+}
+
+fn main() -> i32 { read(.Done(())) }

@@ -1,0 +1,8 @@
+// The same addition produces 260 in u16 and 4 in u8.
+fn widen(n: u16) -> u16 { n }
+
+fn main() -> i32 {
+    let wide = widen(const { 250 + 10 })
+    let narrow: u8 = const { 250 + 10 }
+    (wide as i32) + (narrow as i32)
+}

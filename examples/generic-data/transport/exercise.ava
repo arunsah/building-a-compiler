@@ -1,0 +1,17 @@
+// Replace .Some(27) with .None. The same three result slots now hold the tie and two zeros.
+enum Option[T] { None, Some(T) }
+enum Decision[T] { Winner(T), Tie }
+
+fn play(a: i32, b: i32, c: i32, d: i32, e: i32, extra: Option[u8])
+    -> Decision[(i32, i32)] {
+    let total = a + b + c + d + e
+    match extra {
+        .Some(n) -> .Winner((total, n as i32)),
+        .None -> .Tie,
+    }
+}
+
+fn main() -> i32 {
+    let result = play(1, 2, 3, 4, 5, .Some(27))
+    match result { .Winner(p) -> p.0 + p.1, .Tie -> 0 }
+}

@@ -1,0 +1,10 @@
+// Inspect the offsets of Tick and Pixel with show layout. Their first payload fields start at bytes 8 and 4.
+enum Sample {
+    Empty,
+    Tick(u64),
+    Pixel(i32, i32, i32),
+}
+
+fn main() -> i32 {
+    size_of[Sample]() as i32
+}

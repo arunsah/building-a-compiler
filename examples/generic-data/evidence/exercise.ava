@@ -1,0 +1,14 @@
+// Each winner needs its own successful test before the two values can be added.
+enum Decision[T] { Winner(T), Tie }
+
+fn combine(a: Decision[i32], b: Decision[i32]) -> i32 {
+    match a {
+        .Tie -> 0,
+        .Winner(x) -> match b {
+            .Tie -> x,
+            .Winner(y) -> x + y,
+        },
+    }
+}
+
+fn main() -> i32 { combine(.Winner(19), .Winner(23)) }

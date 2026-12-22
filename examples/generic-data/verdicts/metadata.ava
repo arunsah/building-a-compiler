@@ -1,0 +1,16 @@
+// Changing the policy does not change the identity of either alternative.
+struct Policy { points: i32, retry: bool = false }
+
+@derive(Equal)
+enum Outcome(info: Policy = .{ points = 21 }) {
+    Win = (),
+    Bonus = (),
+    Draw = (.{ points = 0, retry = true }),
+}
+
+fn main() -> i32 {
+    let a = Outcome.Win
+    let b = Outcome.Bonus
+    if a == b or not Outcome.Draw.info.retry { return 1 }
+    a.info.points + b.info.points
+}

@@ -1,0 +1,24 @@
+// Change the order of the Click fields. Follow x and y by name.
+enum Event {
+    Close,
+    Done(()),
+    Move(i32, i32),
+    Drag((i32, i32)),
+    Click { x: i32, y: i32, button: u8 = 1 },
+}
+
+fn decode(event: Event) -> i32 {
+    match event {
+        .Close | .Done(_) -> 0,
+        .Move(x, y) -> x * 10 + y,
+        .Drag(point) -> {
+            let (x, y) = point
+            x * 10 + y
+        },
+        .Click { y, button = _, x } -> x * 10 + y,
+    }
+}
+
+fn main() -> i32 {
+    decode(.Click { x = 4, y = 2 })
+}

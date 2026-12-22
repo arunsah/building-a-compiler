@@ -1,0 +1,18 @@
+// Adding a separate arm for 4 after the addition makes that arm unreachable.
+fn points(bits: u8) -> i32 {
+    const READ: u8 = 1
+    const WRITE: u8 = 2
+    match bits {
+        READ | WRITE -> 10,
+        const { READ | WRITE } -> 20,
+        const { 250 + 10 } -> 30,
+        _ -> 0,
+    }
+}
+
+fn main() -> i32 {
+    let a = points(2)
+    let b = points(3)
+    let c = points(4)
+    a + b + c
+}

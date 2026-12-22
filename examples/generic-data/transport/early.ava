@@ -1,0 +1,20 @@
+// An error returned in registers must become a three-word outer result.
+enum Result[T, E] { Ok(T), Err(E) }
+fn read(ok: bool) -> Result[i32, u8] {
+    if ok { .Ok(19) } else { .Err(7) }
+}
+fn pair(ok: bool) -> Result[(i32, i32), u8] {
+    let n = match read(ok) {
+        .Ok(value) -> value,
+        .Err(code) -> { return .Err(code) },
+    }
+    return .Ok((n, 23))
+}
+fn score(r: Result[(i32, i32), u8]) -> i32 {
+    match r { .Ok(p) -> p.0 + p.1, .Err(code) -> code as i32 }
+}
+fn main() -> i32 {
+    let a = pair(true)
+    let b = pair(false)
+    score(a) + score(b)
+}

@@ -1,0 +1,14 @@
+// Compare an explicit type argument, an expected type and a constant function value.
+enum Decision[T] { Winner(T), Tie }
+
+fn points(d: Decision[i32]) -> i32 {
+    match d { .Winner(n) -> n, .Tie -> 0 }
+}
+
+fn main() -> i32 {
+    let first = Decision[i32].Winner
+    let second: fn(i32) -> Decision[i32] = .Winner
+    const saved: fn(i32) -> Decision[i32] = Decision.Winner
+    const a = points(saved(2))
+    a + points(first(19)) + points(second(21))
+}

@@ -1,0 +1,27 @@
+// The rules need scores alone. Keep the type of the entries with the caller.
+pub struct Round[T] {
+    pub left: T,
+    pub right: T,
+    pub entry_bytes: usize = size_of[T](),
+}
+
+@derive(Equal)
+pub enum Decision[T] {
+    Winner(T),
+    Tie,
+}
+
+@derive(Equal)
+pub enum Verdict(@tag code: u8, replay: bool = false) {
+    Qualified = (1),
+    BelowCut = (2),
+    Draw = (3, replay = true),
+}
+
+pub fn classify(result: Decision[i32], minimum: i32 = 40) -> Verdict {
+    match result {
+        .Winner(points) if points >= minimum -> .Qualified,
+        .Winner(_) -> .BelowCut,
+        .Tie -> .Draw,
+    }
+}

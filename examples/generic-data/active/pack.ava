@@ -1,0 +1,2 @@
+pub enum Box[T] { Full(T), Empty }
+pub fn constructor() -> fn(i32) -> Box[i32] { Box[i32].Full }

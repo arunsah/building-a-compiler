@@ -1,0 +1,14 @@
+// Two false flags belong to distinct variants.
+@derive(Equal)
+enum Verdict(@tag code: u8, replay: bool = false) {
+    Qualified = (1),
+    BelowCut = (2),
+    Draw = (3, replay = true),
+}
+
+fn main() -> i32 {
+    let a = Verdict.Qualified
+    let b = Verdict.BelowCut
+    if a.replay == b.replay and a != b { return 42 }
+    0
+}

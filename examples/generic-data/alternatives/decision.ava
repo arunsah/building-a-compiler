@@ -1,0 +1,19 @@
+// Compare inference from the winner with the explicit types used for a tie.
+struct Entry[T] { item: T, score: i32 }
+enum Decision[T] { Winner(T), Tie }
+
+fn compete[T](a: Entry[T], b: Entry[T]) -> Decision[Entry[T]] {
+    if a.score > b.score { return .Winner(a) }
+    if b.score > a.score { return .Winner(b) }
+    return .Tie
+}
+
+fn main() -> i32 {
+    let a = Entry { item = 7u8, score = 39 }
+    let b = Entry { item = 9u8, score = 42 }
+    let result = compete(a, b)
+    let winner = Decision.Winner(b)
+    let draw = Decision[Entry[u8]].Tie
+    let again: Decision[Entry[u8]] = .Tie
+    size_of[Decision[Entry[u8]]]() as i32
+}

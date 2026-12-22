@@ -1,0 +1,14 @@
+// Replace 3 with 258u16 as u8. The conversion produces the code already assigned to BelowCut.
+enum Verdict(@tag code: u8, replay: bool = false, delay: u16 = 0) {
+    Qualified = (1),
+    BelowCut = (2),
+    Draw = (3, delay = 30, replay = true),
+}
+
+fn main() -> i32 {
+    var a = Verdict.Draw
+    let b = a
+    a = Verdict.BelowCut
+    if not b.replay or a.replay { return 0 }
+    (b.delay as i32) + (a.code as i32) * (b.code as i32)
+}

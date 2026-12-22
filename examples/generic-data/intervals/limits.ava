@@ -1,0 +1,19 @@
+// Check coverage at both ends of the signed and unsigned 64-bit domains.
+fn signed(n: i64) -> i32 {
+    match n {
+        -9223372036854775808..0 -> 10,
+        0..=9223372036854775807 -> 20,
+    }
+}
+
+fn unsigned(n: u64) -> i32 {
+    match n {
+        0..18446744073709551615 -> 4,
+        18446744073709551615..=18446744073709551615 -> 8,
+    }
+}
+
+fn main() -> i32 {
+    if signed(-1) != 10 or signed(0) != 20 { return 1 }
+    signed(-9223372036854775808) + signed(9223372036854775807) + unsigned(18446744073709551614) + unsigned(18446744073709551615)
+}

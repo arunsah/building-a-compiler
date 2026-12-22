@@ -1,0 +1,18 @@
+// Two revisions of the same key compare equal. Only two comparisons invoke Key.equal.
+struct Key { id: i32, revision: i32 }
+
+impl Equal for Key {
+    fn equal(self, other: Self) -> bool { self.id == other.id }
+}
+
+@derive(Equal)
+enum Decision[T] { Winner(T), Tie }
+
+fn main() -> i32 {
+    let a = Decision.Winner(Key { id = 7, revision = 1 })
+    let b = Decision.Winner(Key { id = 7, revision = 2 })
+    let c = Decision.Winner(Key { id = 8, revision = 1 })
+    let draw: Decision[Key] = .Tie
+    if a == b and a != c and a != draw and draw == draw { return 42 }
+    0
+}

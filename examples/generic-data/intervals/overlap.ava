@@ -1,0 +1,13 @@
+// The singleton 42 takes priority. Move it below the overlapping range to make it unreachable.
+fn score(byte: u8) -> i32 {
+    match byte {
+        42 -> 10,
+        40..50 -> 20,
+        0..40 | 50..=255 -> 1,
+    }
+}
+
+fn main() -> i32 {
+    if score(42) != 10 { return 0 }
+    score(40) + score(49) + score(39) + score(50)
+}

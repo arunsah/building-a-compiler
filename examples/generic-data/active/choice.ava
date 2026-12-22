@@ -1,0 +1,23 @@
+// Change choose(false) to choose(true) and look for twice in the runtime IR.
+enum Work {
+    Idle,
+    Pair(i32, i32),
+    Apply(fn(i32) -> i32),
+}
+
+fn twice(n: i32) -> i32 { n + n }
+
+fn choose(use_callback: bool) -> Work {
+    if use_callback { .Apply(twice) } else { .Idle }
+}
+
+const JOB = choose(false)
+
+fn main() -> i32 {
+    const selected = JOB
+    match selected {
+        .Idle -> 42,
+        .Pair(x, y) -> x + y,
+        .Apply(f) -> f(21),
+    }
+}

@@ -1,0 +1,22 @@
+// A callback returning three words must get its own destination.
+enum Decision[T] { Winner(T), Tie }
+
+fn decide(a: i32, b: i32) -> Decision[(i32, i32)] {
+    if a == b { .Tie } else { .Winner((a, b)) }
+}
+
+fn relay(a: i32, b: i32) -> Decision[(i32, i32)] with (bonus: i32 = 0) {
+    let f = decide
+    f(a + bonus, b)
+}
+
+fn points(d: Decision[(i32, i32)]) -> i32 {
+    match d { .Winner(p) -> p.0 + p.1, .Tie -> 0 }
+}
+
+fn main() -> i32 {
+    let saved: fn(i32, i32) -> Decision[(i32, i32)] with (bonus: i32) = relay
+    let a = relay(17, 23) with (bonus = 2)
+    let b = saved(21, 23) with (bonus = 2)
+    points(a) + points(b)
+}

@@ -1,0 +1,14 @@
+// Compare these record and unit effects with events.ava.
+struct Click { x: i32, y: i32, button: u8 = 1 }
+fn done(value: ()) -> void {}
+
+fn main() -> i32 {
+    var n = 1
+    let click = Click {
+        y = { n += 1; n },
+        x = { n *= 2; n },
+    }
+    done({ n += 1; () })
+    if click.button != 1 { return 0 }
+    100 * click.x + 10 * click.y + n
+}

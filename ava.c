@@ -16,6 +16,7 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <stdbool.h>
+#include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -314,6 +315,8 @@ typedef enum {
     TOKEN_LEFT_PAREN,
     TOKEN_AT,
     TOKEN_DOT,
+    TOKEN_RANGE,
+    TOKEN_RANGE_INCLUSIVE,
     TOKEN_ELLIPSIS,
     TOKEN_RIGHT_PAREN,
     TOKEN_LEFT_BRACKET,
@@ -674,6 +677,7 @@ static const FixedSpelling symbols[] = {
     {">>", TOKEN_SHIFT_RIGHT}, {">>=", TOKEN_SHIFT_RIGHT_ASSIGN},
     {"/", TOKEN_SLASH},        {"/=", TOKEN_SLASH_ASSIGN},
     {",", TOKEN_COMMA},
+    {"..", TOKEN_RANGE},       {"..=", TOKEN_RANGE_INCLUSIVE},
     {".", TOKEN_DOT},          {"...", TOKEN_ELLIPSIS},
     {":",  TOKEN_COLON},       {";",   TOKEN_SEMICOLON},
     {"-=", TOKEN_MINUS_ASSIGN},
@@ -705,9 +709,10 @@ static bool scan_symbol(Lexer *lexer, Token *token) {
             end++;
         }
         length = end - start;
-    } else if (first == '.' && source->length - start >= 3 &&
-               source->bytes[start + 1] == '.' && source->bytes[start + 2] == '.') {
-        length = 3;
+    } else if (first == '.' && source->length - start >= 2 && source->bytes[start + 1] == '.') {
+        length = 2;
+        if (source->length - start >= 3 &&
+            (source->bytes[start + 2] == '.' || source->bytes[start + 2] == '=')) length = 3;
     }
 
     *token = (Token){
@@ -859,6 +864,7 @@ typedef enum {
 
 typedef struct {
     TypeSyntaxKind kind;
+    TypeId ordinal_type; // Private, compiler-chosen tag width.
     size_t self_impl; // Nonzero only for Self written inside an impl.
     Token first;
     Token last;
@@ -952,8 +958,16 @@ typedef enum {
     EXPR_BINARY,
     EXPR_CAST,
     EXPR_BLOCK,
-    EXPR_IF
+    EXPR_IF,
+    EXPR_CONST,
+    EXPR_MATCH
 } ExpressionKind;
+
+// These indices never change after parsing. A checked view keeps its own
+// resolved alternatives and binding indices on the referenced expressions.
+typedef struct {
+    size_t test, guard, body; // SIZE_MAX means no guard.
+} MatchArm;
 
 typedef struct {
     bool named;
@@ -991,6 +1005,16 @@ typedef struct {
     bool has_else;
     size_t else_index;
     size_t binding_index;
+    Statement *required; // Owned anonymous initialiser, if any.
+    Statement *label;    // A fixed integer pattern has a separate lifetime.
+    size_t local_request; // One-based request for a referenced local const.
+    size_t label_id;
+    MatchArm *arms;
+    size_t arm_count;
+    bool inferred_variant; // Dot without an owner, resolved from context.
+    size_t alternative; // One-based index for a checked payload enum constructor.
+    bool variant_literal;
+    const struct Enumeration *property_owner;
     TypeId member_owner; // Owner selected by a receiver or qualified path.
     bool is_module_constant;
     size_t constant_index;
@@ -1029,6 +1053,8 @@ typedef struct {
     bool is_parameter;
     bool is_contextual;
     bool is_mutable;
+    const Statement *constant_decl;
+    bool pattern_binding;
     size_t calculation; // Several names may share a single saved result.
     size_t first;       // First scalar component within that result.
 } Binding;
@@ -1111,6 +1137,7 @@ typedef struct Function {
     TypeScope type_scope; // Also visible to nested anonymous functions.
     Token name; // The fn token for an anonymous function.
     struct Function *requirement; // Owned, with Self substituted in the trait's scope.
+    size_t constructor; // One-based positional variant, result_kind owns the type.
     const struct Structure *derived; // Borrowed by a generated equality method.
     bool is_requirement; // A header owned by a trait, with no executable body.
     size_t owner_count; // Leading type parameters supplied by the impl.
@@ -1176,6 +1203,7 @@ typedef enum {
 
 typedef struct {
     bool is_public;
+    bool metadata; // Checked by the constant evaluator, absent from name lookup.
     InitialiserState state;
     Statement declaration;
     Function scope;
@@ -1214,6 +1242,24 @@ typedef struct {
     size_t count;
 } InlinePath;
 
+typedef struct {
+    Token name;
+    enum { EMPTY_CASE, POSITIONAL_CASE, NAMED_CASE } form;
+    size_t first, count; // Slice of the owner's fields. Index zero is the tag.
+    size_t constant; // Associated constant holding the nominal value.
+    size_t *properties; // Constant indices, except the tag itself.
+} Variant;
+
+typedef struct Enumeration {
+    bool has_payload; // Also true for a generic owner with only empty cases.
+    bool explicit_tag;
+    size_t tag_index; // SIZE_MAX for a plain or colon declaration.
+    Field *properties;
+    size_t count, capacity;
+    Variant *variants;
+    size_t length, allocated;
+} Enumeration;
+
 typedef struct Structure {
     Token name;
     TypeParameter *type_parameters;
@@ -1233,6 +1279,7 @@ typedef struct Structure {
     Field *fields;
     size_t field_count;
     size_t field_capacity;
+    Enumeration *enumeration;
     size_t derive_impl; // One-based index of an attached request, or zero.
     Function defaults; // Own the expression trees, as for parameter defaults.
     // Associated names never participate in field layout.
@@ -1580,6 +1627,7 @@ typedef struct {
 } ComponentRange;
 
 typedef struct {
+    const Enumeration *alternatives; // Borrowed from the nominal declaration.
     TypeId *elements; // Immediate children in tuple or declaration order.
     size_t count;
     ComponentRange *ranges; // Relative to the start of this aggregate.
@@ -1829,6 +1877,9 @@ static void free_function(Function *function) {
     for (size_t i = 0; i < function->expressions.count; i++) {
         Expression *node = &function->expressions.nodes[i];
         free(node->dependencies);
+        free(node->required);
+        free(node->label);
+        if (!function->syntax) free(node->arms);
         if (!function->syntax) free(node->type_arguments);
         if (node->kind == EXPR_BLOCK) {
             free(node->block.statements);
@@ -1908,6 +1959,7 @@ static bool make_checked_view(Function *fn, Function *syntax, TypeScope scope) {
         const Expression *src = &syntax->expressions.nodes[i];
         Expression *dst = &fn->expressions.nodes[i];
         *dst = *src;
+        dst->required = dst->label = NULL;
         fn->expressions.count++; // Cleanup includes this record if allocation fails.
         if (src->kind == EXPR_BLOCK) {
             if (!checked_block(&dst->block, &src->block)) return false;
@@ -1969,6 +2021,13 @@ static void free_program(Program *program) {
         }
         free(program->structures[i].type_parameters);
         free(program->structures[i].aliases);
+        Enumeration *e = program->structures[i].enumeration;
+        if (e) {
+            for (size_t j = 0; j < e->length; j++) free(e->variants[j].properties);
+            free(e->variants);
+            free(e->properties);
+            free(e);
+        }
         free(program->structures[i].fields);
         free(program->structures[i].members.items);
         free_function(&program->structures[i].defaults);
@@ -2526,20 +2585,6 @@ static bool starts_inferred_literal(const Parser *parser) {
 static bool parse_argument(Parser *parser, Argument *argument) {
     if (!parse_argument_label(parser, &argument->label)) return false;
     argument->named = argument->label.length != 0;
-    // Keep a leading-dot path separate from an expression like span.end.
-    // Conditional imports already use .name for a different purpose.
-    if (!parser->in_condition && parser->current.kind == TOKEN_DOT && !starts_inferred_literal(parser)) {
-        Expression path = {.kind = EXPR_LEAF, .token = parser->current};
-        if (!advance_token(parser)) return false;
-        if (parser->current.kind != TOKEN_IDENTIFIER)
-            return declaration_error(parser->lexer.source, parser->current, "expected a field after '.'");
-        if (!parse_type(parser, TYPE_INDEPENDENT, "expected a field path", &path.target_type))
-            return false;
-        const TypeSyntax *part = type_node(&parser->program->types, path.target_type);
-        if (part->kind != TYPE_SYNTAX_NAME && part->kind != TYPE_SYNTAX_QUALIFIED)
-            return declaration_error(parser->lexer.source, path.token, "expected a field path");
-        return append_expression(parser->expressions, path, &argument->value_index);
-    }
     return parse_expression(parser, PREC_LOWEST, &argument->value_index,
                             "expected an argument expression");
 }
@@ -2781,9 +2826,111 @@ static bool parse_parenthesised_expression(Parser *parser, size_t *index, bool p
     return false;
 }
 
+// Keep match(x) available as a call. A parenthesised subject needs a
+// following arm list. A block subject must itself be parenthesised.
+static bool starts_match(const Parser *p, bool before_body) {
+    Lexer l = p->lexer;
+    Token t;
+    if (!next_token(&l, &t)) return false;
+    if (before_body && (t.kind == TOKEN_LEFT_BRACE || t.kind == TOKEN_LEFT_PAREN)) return false;
+    if (t.kind == TOKEN_LEFT_PAREN) {
+        size_t depth = 1;
+        while (depth) {
+            if (!next_token(&l, &t) || t.kind == TOKEN_EOF) return false;
+            if (t.kind == TOKEN_LEFT_PAREN) depth++;
+            if (t.kind == TOKEN_RIGHT_PAREN) depth--;
+        }
+        if (!next_token(&l, &t)) return false;
+    }
+    return t.kind == TOKEN_LEFT_BRACE || t.kind == TOKEN_IDENTIFIER ||
+           t.kind == TOKEN_TRUE || t.kind == TOKEN_FALSE || t.kind == TOKEN_INTEGER ||
+           t.kind == TOKEN_IF || t.kind == TOKEN_NOT || t.kind == TOKEN_CONST;
+}
+
+static bool range_operator(TokenKind kind) {
+    return kind == TOKEN_RANGE || kind == TOKEN_RANGE_INCLUSIVE;
+}
+
+// A range binds more tightly than an alternative. Arithmetic inside a
+// const block still uses the entire expression grammar.
+static bool parse_case(Parser *p, size_t *index) {
+    Token bar = {0};
+    for (;;) {
+        size_t item;
+        if (!parse_expression(p, PREC_BIT_OR + 1, &item, "expected a pattern")) return false;
+        if (range_operator(p->current.kind)) {
+            Expression range = {.kind = EXPR_BINARY, .token = p->current, .left = item};
+            if (!advance_token(p) ||
+                !parse_expression(p, PREC_BIT_OR + 1, &range.right, "expected an upper bound") ||
+                !append_expression(p->expressions, range, &item)) return false;
+        }
+        if (bar.kind == TOKEN_BIT_OR) {
+            Expression choice = {.kind = EXPR_BINARY, .token = bar, .left = *index, .right = item};
+            if (!append_expression(p->expressions, choice, index)) return false;
+        } else *index = item;
+        if (p->current.kind != TOKEN_BIT_OR) return true;
+        bar = p->current;
+        if (!advance_token(p)) return false;
+    }
+}
+
+static bool parse_match(Parser *p, size_t *index) {
+    Expression node = {.kind = EXPR_MATCH, .token = p->current, .operand = SIZE_MAX};
+    if (!advance_token(p)) return false;
+    if (p->current.kind != TOKEN_LEFT_BRACE &&
+        !parse_condition(p, &node.operand, "expected a match subject")) return false;
+    if (!expect_token(p, TOKEN_LEFT_BRACE, "expected '{' before match arms")) return false;
+    size_t capacity = 0;
+    bool saved = p->ignore_line_breaks;
+    p->ignore_line_breaks = true;
+    while (p->current.kind != TOKEN_RIGHT_BRACE) {
+        MatchArm arm = {.guard = SIZE_MAX};
+        if (node.operand == SIZE_MAX) {
+            if (!parse_expression(p, PREC_LOWEST, &arm.test, "expected a match arm")) goto fail;
+        } else if (!parse_case(p, &arm.test)) goto fail;
+        if (p->current.kind == TOKEN_IF) {
+            if (node.operand == SIZE_MAX) {
+                declaration_error(p->lexer.source, p->current, "a condition arm cannot have a guard");
+                goto fail;
+            }
+            if (!advance_token(p) ||
+                !parse_expression(p, PREC_LOWEST, &arm.guard, "expected a guard")) goto fail;
+        }
+        if (!expect_token(p, TOKEN_ARROW, "expected '->' before arm result") ||
+            !parse_expression(p, PREC_LOWEST, &arm.body, "expected an arm result")) goto fail;
+        if (node.arm_count == capacity) {
+            MatchArm *items = grow_type_array(node.arms, &capacity, sizeof *items);
+            if (!items) goto fail;
+            node.arms = items;
+        }
+        node.arms[node.arm_count++] = arm;
+        if (p->current.kind != TOKEN_COMMA) break;
+        if (!advance_token(p)) goto fail;
+    }
+    p->ignore_line_breaks = saved;
+    if (!node.arm_count) {
+        declaration_error(p->lexer.source, node.token, "expected at least one match arm");
+        goto fail;
+    }
+    if (expect_token(p, TOKEN_RIGHT_BRACE, "expected ',' or '}' after match arm") &&
+        append_expression(p->expressions, node, index)) return true;
+fail:
+    free(node.arms);
+    p->ignore_line_breaks = saved;
+    return false;
+}
+
 static bool parse_primary(Parser *parser, size_t *index, const char *expected) {
     const Source *source = parser->lexer.source;
     Token token = parser->current;
+    if (token.kind == TOKEN_CONST) {
+        Expression node = {.kind = EXPR_CONST, .token = token};
+        if (!advance_token(parser)) return false;
+        if (parser->current.kind != TOKEN_LEFT_BRACE)
+            return declaration_error(source, parser->current, "expected '{' after 'const'");
+        return parse_block_expression(parser, &node.operand)
+            && append_expression(parser->expressions, node, index);
+    }
     if (token.kind == TOKEN_FN) return parse_anonymous_function(parser, index);
 
     // Preserve unsafe blocks and ordinary uses of the identifier abi.
@@ -2928,8 +3075,18 @@ static bool parse_structure_literal(Parser *parser, size_t path, size_t *index) 
 static bool parse_postfix_chain(Parser *parser, size_t *index, const char *expected,
                                 bool before_body) {
     bool path = parser->current.kind == TOKEN_IDENTIFIER;
-    if (starts_inferred_literal(parser)) {
+    if (path && !parser->in_condition &&
+        spelling_equals(parser->lexer.source, &parser->current, "match") &&
+        starts_match(parser, before_body)) {
+        if (!parse_match(parser, index)) return false;
+    } else if (starts_inferred_literal(parser)) {
         if (!parse_structure_literal(parser, SIZE_MAX, index)) return false;
+    } else if (!parser->in_condition && parser->current.kind == TOKEN_DOT) {
+        Expression name = {.kind = EXPR_LEAF, .inferred_variant = true};
+        if (!advance_token(parser) ||
+            !take_token(parser, TOKEN_IDENTIFIER, "expected a name after '.'", &name.token) ||
+            !append_expression(parser->expressions, name, index)) return false;
+        path = true;
     } else if (!parse_primary(parser, index, expected)) return false;
     path = path && parser->expressions->nodes[*index].kind == EXPR_LEAF;
 
@@ -3327,7 +3484,13 @@ static bool parse_statement(Parser *parser, Statement *statement) {
     Token token = parser->current;
 
     switch (token.kind) {
-    case TOKEN_CONST:
+    case TOKEN_CONST: {
+        Lexer look = parser->lexer;
+        Token next;
+        if (!next_token(&look, &next)) return false;
+        if (next.kind == TOKEN_LEFT_BRACE) return parse_expression_entry(parser, statement);
+        return parse_declaration(parser, statement, true);
+    }
     case TOKEN_LET:
     case TOKEN_VAR:
         return parse_declaration(parser, statement, true);
@@ -4429,6 +4592,281 @@ static bool parse_module_constant(Parser *parser, ModuleConstant *constant) {
     return false;
 }
 
+static bool append_impl(Program *program, ImplBlock block);
+
+// Parse every supplied value in its own constant scope. Only the variant
+// declarations enter the associated namespace. No metadata names leak out.
+static bool enum_constant(Parser *p, Token name, TypeSyntaxIndex type,
+                          size_t impl, size_t *index) {
+    ModuleConstant entry = {.is_public = impl != 0, .metadata = !impl};
+    entry.scope.module_id = p->module_id;
+    entry.scope.impl_id = impl;
+    entry.scope.name = name;
+    entry.declaration = (Statement){.kind = STMT_DECLARATION, .name = name,
+        .keyword = name, .has_type = true, .type = type};
+    entry.declaration.keyword.kind = TOKEN_CONST;
+    *index = p->program->constant_count;
+    if (!append_module_constant(p->program, &entry)) return false;
+    p->expressions = &p->program->constants[*index].scope.expressions;
+    return true;
+}
+
+static bool parse_metadata(Parser *p, Enumeration *e, Field *tag) {
+    const Source *source = p->lexer.source;
+    if (!advance_token(p)) return false;
+    bool defaults = false;
+    while (p->current.kind != TOKEN_RIGHT_PAREN) {
+        bool marked = p->current.kind == TOKEN_AT;
+        if (marked) {
+            if (e->explicit_tag)
+                return declaration_error(source, p->current, "only one enum tag is allowed");
+            if (!advance_token(p)) return false;
+            if (p->current.kind != TOKEN_IDENTIFIER || !spelling_equals(source, &p->current, "tag"))
+                return declaration_error(source, p->current, "expected @tag");
+            if (!advance_token(p)) return false;
+        }
+        Field field = {.is_public = true};
+        if (!take_token(p, TOKEN_IDENTIFIER, "expected a metadata name", &field.name) ||
+            !expect_token(p, TOKEN_COLON, "expected ':' after metadata name") ||
+            !parse_type(p, TYPE_INDEPENDENT, "expected metadata type", &field.type)) return false;
+        for (size_t i = 0; i < e->count; i++)
+            if (same_name(source, field.name, e->properties[i].name))
+                return declaration_error(source, field.name, "duplicate metadata name");
+        if (p->current.kind == TOKEN_ASSIGN) {
+            if (marked) return declaration_error(source, field.name, "a tag cannot have a default");
+            defaults = field.has_default = true;
+            if (!advance_token(p) || !enum_constant(p, field.name, field.type, 0, &field.default_index) ||
+                !parse_expression(p, PREC_LOWEST,
+                    &p->program->constants[field.default_index].declaration.value_index,
+                    "expected a metadata default")) return false;
+        } else if (defaults) {
+            return declaration_error(source, field.name, "required metadata after a default");
+        }
+        if (marked) {
+            e->tag_index = e->count;
+            e->explicit_tag = true;
+            tag->type = field.type;
+        }
+        if (e->count == e->capacity) {
+            Field *fields = grow_type_array(e->properties, &e->capacity, sizeof *fields);
+            if (!fields) return false;
+            e->properties = fields;
+        }
+        e->properties[e->count++] = field;
+        if (p->current.kind != TOKEN_COMMA) break;
+        if (!advance_token(p)) return false;
+    }
+    if (!e->count) return declaration_error(source, p->current, "empty metadata list");
+    return expect_token(p, TOKEN_RIGHT_PAREN, "expected ')' after metadata");
+}
+
+static bool parse_variant_arguments(Parser *p, Enumeration *e, Variant *v, size_t *tag) {
+    const Source *source = p->lexer.source;
+    v->properties = calloc(e->count, sizeof *v->properties);
+    if (!v->properties) return false;
+    for (size_t i = 0; i < e->count; i++) v->properties[i] = SIZE_MAX;
+    if (p->current.kind == TOKEN_ASSIGN) {
+        if (!advance_token(p) ||
+            !expect_token(p, TOKEN_LEFT_PAREN, "expected '(' before metadata arguments")) return false;
+        bool named = false;
+        size_t next = 0;
+        while (p->current.kind != TOKEN_RIGHT_PAREN) {
+            Token at = p->current, label = {0};
+            if (!parse_argument_label(p, &label)) return false;
+            size_t index = next++;
+            if (label.length) {
+                named = true;
+                for (index = 0; index < e->count; index++)
+                    if (same_name(source, e->properties[index].name, label)) break;
+                if (index == e->count) return declaration_error(source, label, "unknown metadata name");
+            } else if (named) return declaration_error(source, at, "positional argument after named argument");
+            if (index >= e->count) return declaration_error(source, at, "too many metadata arguments");
+            if (v->properties[index] != SIZE_MAX)
+                return declaration_error(source, at, "duplicate metadata argument");
+            Field field = e->properties[index];
+            size_t id;
+            if (index == e->tag_index) {
+                id = v->constant;
+                p->expressions = &p->program->constants[id].scope.expressions;
+            } else if (!enum_constant(p, field.name, field.type, 0, &id)) return false;
+            v->properties[index] = id;
+            if (!parse_expression(p, PREC_LOWEST, index == e->tag_index ? tag :
+                                  &p->program->constants[id].declaration.value_index,
+                                  "expected metadata argument")) return false;
+            if (p->current.kind != TOKEN_COMMA) break;
+            if (!advance_token(p)) return false;
+        }
+        if (!expect_token(p, TOKEN_RIGHT_PAREN, "expected ')' after metadata arguments")) return false;
+    }
+    for (size_t i = 0; i < e->count; i++) {
+        if (v->properties[i] != SIZE_MAX) continue;
+        if (!e->properties[i].has_default)
+            return declaration_error(source, v->name, "missing required metadata argument");
+        v->properties[i] = e->properties[i].default_index;
+    }
+    return true;
+}
+
+// Keep the spelling of each constructor. Move(x, y) and Drag((x, y))
+// can share a layout without accepting the same arguments.
+static bool parse_payload(Parser *p, Structure *decl, Variant *v) {
+    bool named = p->current.kind == TOKEN_LEFT_BRACE;
+    if (!named && p->current.kind != TOKEN_LEFT_PAREN) return true;
+    const Source *source = p->lexer.source;
+    if (decl->enumeration->explicit_tag)
+        return declaration_error(source, v->name, "payloads require implicit tags");
+    decl->enumeration->has_payload = true;
+    v->form = named ? NAMED_CASE : POSITIONAL_CASE;
+    v->first = decl->field_count;
+    TokenKind end = named ? TOKEN_RIGHT_BRACE : TOKEN_RIGHT_PAREN;
+    if (!advance_token(p)) return false;
+    while (p->current.kind != end) {
+        Field f = {.name = v->name, .is_public = decl->is_public};
+        if (named) {
+            if (!take_token(p, TOKEN_IDENTIFIER, "expected a payload field", &f.name) ||
+                !expect_token(p, TOKEN_COLON, "expected ':' after field name")) return false;
+            for (size_t j = 0; j < v->count; j++)
+                if (same_name(source, f.name, decl->fields[v->first + j].name))
+                    return declaration_error(source, f.name, "duplicate payload field");
+        }
+        if (!parse_type(p, TYPE_INDEPENDENT, "expected a payload type", &f.type)) return false;
+        if (p->current.kind == TOKEN_ASSIGN) {
+            if (!named) return declaration_error(source, f.name, "only named payloads have defaults");
+            f.has_default = true;
+            p->expressions = &decl->defaults.expressions;
+            if (!advance_token(p) ||
+                !parse_expression(p, PREC_LOWEST, &f.default_index, "expected a field default"))
+                return false;
+        }
+        if (decl->field_count == decl->field_capacity) {
+            Field *items = grow_type_array(decl->fields, &decl->field_capacity, sizeof *items);
+            if (!items) return false;
+            decl->fields = items;
+        }
+        decl->fields[decl->field_count++] = f;
+        v->count++;
+        if (p->current.kind != TOKEN_COMMA) break;
+        if (!advance_token(p)) return false;
+    }
+    if (!v->count) return declaration_error(source, v->name, "write an empty variant without delimiters");
+    return expect_token(p, end, "expected ',' or end of payload");
+}
+
+static bool finish_variant(Parser *p, Variant *v, size_t ordinal, size_t value, bool numeric) {
+    Program *program = p->program;
+    // Appending an argument can move the constants array.
+    ModuleConstant *item = &program->constants[v->constant];
+    p->expressions = &item->scope.expressions;
+    if (!numeric) {
+        Expression number = {.kind = EXPR_LEAF, .token = v->name,
+                             .has_magnitude = true, .magnitude = ordinal};
+        number.token.kind = TOKEN_INTEGER;
+        if (!append_expression(p->expressions, number, &value)) return false;
+    }
+    Expression literal = {.kind = EXPR_STRUCT, .base_index = SIZE_MAX, .variant_literal = true,
+                          .token = v->name, .argument_count = 1};
+    literal.arguments = calloc(1, sizeof *literal.arguments);
+    if (!literal.arguments) return false;
+    literal.arguments[0].value_index = value;
+    if (!append_expression(p->expressions, literal, &item->declaration.value_index)) {
+        free(literal.arguments);
+        return false;
+    }
+    return true;
+}
+
+static bool parse_enum(Parser *p, Structure *decl) {
+    Program *program = p->program;
+    const Source *source = p->lexer.source;
+    Enumeration *e = decl->enumeration = calloc(1, sizeof *e);
+    decl->fields = calloc(1, sizeof *decl->fields);
+    if (!e || !decl->fields) return false;
+    e->tag_index = SIZE_MAX;
+    decl->field_count = decl->field_capacity = 1;
+    decl->defaults.module_id = p->module_id;
+    decl->defaults.name = decl->name;
+    Field *tag = decl->fields;
+    tag->name = decl->name;
+    tag->name.length = 0; // No source field denotes the representation.
+    if (p->current.kind == TOKEN_LEFT_BRACKET) {
+        if (!parse_type_parameter_list(p, &decl->type_parameters, &decl->type_parameter_count))
+            return false;
+        e->has_payload = true;
+    }
+    if (p->current.kind == TOKEN_LEFT_PAREN && !parse_metadata(p, e, tag)) return false;
+    if (p->current.kind == TOKEN_COLON) {
+        if (e->count) return declaration_error(source, p->current, "use @tag or a colon tag, not both");
+        e->explicit_tag = true;
+        if (!advance_token(p) ||
+            !parse_type(p, TYPE_INDEPENDENT, "expected a tag type", &tag->type)) return false;
+    }
+    if (e->explicit_tag) {
+        if (decl->type_parameter_count)
+            return declaration_error(source, decl->name, "generic enums use implicit tags");
+        const TypeSyntax *t = type_node(&program->types, tag->type);
+        TypeId id = lookup_type(source, t->first);
+        if (t->kind != TYPE_SYNTAX_NAME || !is_integer(id) || id == TYPE_USIZE)
+            return declaration_error(source, t->first, "expected a fixed-width integer tag");
+    }
+    if (!expect_token(p, TOKEN_LEFT_BRACE, "expected '{' before enum variants")) return false;
+    TypeSyntax self = {.kind = TYPE_SYNTAX_NAME, .first = decl->name, .last = decl->name};
+    ImplBlock block = {.module_id = p->module_id, .trait_path = NO_TYPE_SYNTAX};
+    if (e->explicit_tag && (!append_type(&program->types, self, &block.target) ||
+                            !append_impl(program, block))) return false;
+    size_t impl = program->impl_count;
+    while (p->current.kind != TOKEN_RIGHT_BRACE) {
+        if (e->length == e->allocated) {
+            Variant *items = grow_type_array(e->variants, &e->allocated, sizeof *items);
+            if (!items) return false;
+            e->variants = items;
+        }
+        size_t ordinal = e->length++;
+        Variant *v = &e->variants[ordinal];
+        *v = (Variant){0};
+        if (!take_token(p, TOKEN_IDENTIFIER, "expected a variant", &v->name)) return false;
+        for (size_t k = 0; k < ordinal; k++)
+            if (same_name(source, v->name, e->variants[k].name))
+                return declaration_error(source, v->name, "duplicate associated name");
+        for (size_t k = 0; k < e->count; k++)
+            if (same_name(source, v->name, e->properties[k].name))
+                return declaration_error(source, v->name, "variant conflicts with metadata");
+        if (!parse_payload(p, decl, v)) return false;
+        if (e->explicit_tag && !enum_constant(p, v->name, block.target, impl, &v->constant))
+            return false;
+        size_t value = 0;
+        if (e->count) {
+            if (!parse_variant_arguments(p, e, v, &value)) return false;
+        } else if (e->explicit_tag) {
+            if (!expect_token(p, TOKEN_ASSIGN, "expected an explicit tag") ||
+                !parse_expression(p, PREC_LOWEST, &value, "expected a tag expression")) return false;
+        } else if (p->current.kind == TOKEN_ASSIGN)
+            return declaration_error(source, p->current, "explicit tags need a tag type");
+        if (e->explicit_tag && !finish_variant(p, v, ordinal, value, true)) return false;
+        if (p->current.kind != TOKEN_COMMA) break;
+        if (!advance_token(p)) return false;
+    }
+    if (!e->length) return declaration_error(source, decl->name, "an enum needs a variant");
+    if (!e->explicit_tag) {
+        size_t last = e->length - 1;
+        self.ordinal_type = last <= UINT8_MAX ? TYPE_U8 : last <= UINT16_MAX ? TYPE_U16 :
+                            last <= UINT32_MAX ? TYPE_U32 : TYPE_U64;
+        if (!e->has_payload) {
+            if (!append_type(&program->types, (TypeSyntax){.kind = TYPE_SYNTAX_NAME,
+                             .first = decl->name, .last = decl->name}, &block.target) ||
+                !append_impl(program, block)) return false;
+            for (size_t i = 0; i < e->length; i++) {
+                Variant *v = &e->variants[i];
+                if (!enum_constant(p, v->name, block.target, program->impl_count, &v->constant) ||
+                    !finish_variant(p, v, i, 0, false)) return false;
+            }
+        }
+        // Parsing payloads can move the field array.
+        if (!append_type(&program->types, self, &decl->fields[0].type)) return false;
+    }
+    p->expressions = NULL;
+    return advance_token(p);
+}
+
 // Publish the zeroed entry first. free_program owns even a partial declaration.
 static bool parse_structure(Parser *parser, bool is_public, Token module) {
     Program *program = parser->program;
@@ -4440,9 +4878,11 @@ static bool parse_structure(Parser *parser, bool is_public, Token module) {
     }
     Structure *decl = &program->structures[program->structure_count++];
     *decl = (Structure){.module_id = parser->module_id, .is_public = is_public};
+    bool is_enum = !module.length && spelling_equals(parser->lexer.source, &parser->current, "enum");
     if (!advance_token(parser) ||
         !take_token(parser, TOKEN_IDENTIFIER, "expected a structure name", &decl->name))
         return false;
+    if (is_enum) return parse_enum(parser, decl);
     if (module.length) {
         decl->external_module = module;
         decl->external_name = decl->name;
@@ -4689,7 +5129,8 @@ static bool parse_declarations(Compilation *compilation, size_t module_id) {
 
         Token first = parser.current;
         if (first.kind == TOKEN_IDENTIFIER &&
-            spelling_equals(parser.lexer.source, &first, "struct")) {
+            (spelling_equals(parser.lexer.source, &first, "struct") ||
+             spelling_equals(parser.lexer.source, &first, "enum"))) {
             if (!parse_structure(&parser, is_public, (Token){0})) return false;
             if (request.derive.length) {
                 Structure *decl = &program->structures[program->structure_count - 1];
@@ -4809,6 +5250,15 @@ static size_t count_bindings(const Function *function) {
     size_t count = function->parameter_count + count_declarations(expressions, &function->body);
     for (size_t i = 0; i < expressions->count; i++) {
         const Expression *node = &expressions->nodes[i];
+        if (node->kind == EXPR_CONST) count++; // A request can have no name.
+        if (node->kind == EXPR_MATCH && node->operand != SIZE_MAX) {
+            for (size_t j = 0; j < node->arm_count; j++) {
+                const Expression *pattern = &expressions->nodes[node->arms[j].test];
+                // Alternatives joined by | cannot introduce bindings.
+                if (pattern->kind == EXPR_CALL || pattern->kind == EXPR_STRUCT)
+                    count += pattern->argument_count;
+            }
+        }
         if (node->kind == EXPR_BLOCK)
             count += count_declarations(expressions, &node->block);
     }
@@ -4835,6 +5285,7 @@ static size_t record_binding(Bindings *bindings, ActiveBindings *active,
         .is_contextual = statement->is_contextual,
         .type = type,
         .is_mutable = statement->keyword.kind == TOKEN_VAR,
+        .constant_decl = statement->keyword.kind == TOKEN_CONST ? statement : NULL,
         .calculation = statement->calculation,
         .first = first
     };
@@ -5028,6 +5479,12 @@ static bool check_assignment_name(const Source *source, Function *function,
     fwrite(&source->bytes[name.start], 1, name.length, stderr);
     fputs("'\n", stderr);
 
+    if (binding->pattern_binding) {
+        fprintf(stderr, "%s:%zu:%zu: note: bound by this pattern\n",
+                source->path, binding->name.line, binding->name.column);
+        fputs("help: copy this value into a local variable before modifying it\n", stderr);
+        return false;
+    }
     fprintf(stderr, "%s:%zu:%zu: note: declared here using '",
             source->path, keyword.line, keyword.column);
     fwrite(&source->bytes[keyword.start], 1, keyword.length, stderr);
@@ -5288,6 +5745,15 @@ static ValueFlow expression_flow(const Function *function, size_t index) {
     case EXPR_BLOCK:
         return block_flow(function, &node->block);
 
+    case EXPR_CONST:
+        return FLOW_VALUE;
+    case EXPR_MATCH:
+        if (node->operand != SIZE_MAX && expression_flow(function, node->operand) == FLOW_EXITS)
+            return FLOW_EXITS;
+        for (size_t i = 0; i < node->arm_count; i++)
+            if (expression_flow(function, node->arms[i].body) == FLOW_VALUE) return FLOW_VALUE;
+        return FLOW_EXITS;
+
     case EXPR_IF:
         if (expression_flow(function, node->condition_index) == FLOW_EXITS) {
             return FLOW_EXITS;
@@ -5315,6 +5781,16 @@ static bool needs_integer_type(Function *function, size_t index) {
     const Expression *node = &function->expressions.nodes[index];
     if (node->kind == EXPR_UNARY && node->token.kind != TOKEN_NOT) {
         return needs_integer_type(function, node->operand);
+    }
+    if (node->kind == EXPR_MATCH) {
+        bool reaches = false;
+        for (size_t i = 0; i < node->arm_count; i++) {
+            size_t body = node->arms[i].body;
+            if (expression_flow(function, body) == FLOW_EXITS) continue;
+            if (!needs_integer_type(function, body)) return false;
+            reaches = true;
+        }
+        return reaches;
     }
     if (node->kind == EXPR_IF && node->has_else) {
         ValueFlow then_flow = expression_flow(function, node->then_index);
@@ -5358,6 +5834,14 @@ static void supply_integer_type(Function *function, size_t index, TypeId type) {
     const Expression *node = &function->expressions.nodes[index];
     if (node->kind == EXPR_UNARY && node->token.kind != TOKEN_NOT) {
         supply_integer_type(function, node->operand, type);
+        return;
+    }
+    if (node->kind == EXPR_MATCH) {
+        for (size_t i = 0; i < node->arm_count; i++) {
+            size_t body = node->arms[i].body;
+            if (expression_flow(function, body) == FLOW_VALUE)
+                supply_integer_type(function, body, type);
+        }
         return;
     }
     if (node->kind == EXPR_IF) {
@@ -5616,8 +6100,16 @@ static bool plan_components(TypeTable *table, AggregateType *shape) {
         perror("calloc");
         return false;
     }
-    size_t first = 0;
+    // Each alternative starts just past the tag. Empty alternatives
+    // contribute no children. The largest active range sets the stride.
+    size_t first = 0, largest = 0, next = 0;
+    const Enumeration *e = shape->alternatives;
     for (size_t i = 0; i < shape->count; i++) {
+        while (e && next < e->length && !e->variants[next].count) next++;
+        if (e && next < e->length && i == e->variants[next].first) {
+            first = 1;
+            next++;
+        }
         TypeId type = shape->elements[i];
         const AggregateType *child = aggregate_for(table, type);
         size_t count = type == TYPE_UNIT ? 0 : 1;
@@ -5628,8 +6120,9 @@ static bool plan_components(TypeTable *table, AggregateType *shape) {
         }
         shape->ranges[i] = (ComponentRange){.first = first, .count = count};
         first += count;
+        if (first > largest) largest = first;
     }
-    shape->component_count = first;
+    shape->component_count = largest;
     return true;
 }
 
@@ -5849,6 +6342,7 @@ static const ModuleName *qualifier_name(const Compilation *c, const Function *sc
 static const ModuleName *name_prefix(const Function *scope, const ActiveBindings *active,
                                      const Expression *node) {
     const Compilation *c = active->compilation;
+    if (node->inferred_variant) return NULL;
     if (node->kind == EXPR_MEMBER) {
         const Expression *left = &scope->expressions.nodes[node->base_index];
         const ModuleName *prefix = name_prefix(scope, active, left);
@@ -6521,6 +7015,7 @@ static const TypeSyntax *ungroup_type(const TypeNodes *types, TypeSyntaxIndex in
 }
 
 static TypeId type_from_syntax(const Source *source, const TypeSyntax *node) {
+    if (node->ordinal_type) return node->ordinal_type;
     if (node->kind == TYPE_SYNTAX_UNIT) return TYPE_UNIT;
     if (node->kind == TYPE_SYNTAX_NAME) return lookup_type(source, node->first);
     return TYPE_UNKNOWN;
@@ -6603,6 +7098,102 @@ static bool infer_fields(const Source *source, Function *scope, ActiveBindings *
                          Expression *node, const Expression *path, size_t owner, TypeId expected,
                          const TypeScope *outer);
 
+static bool constructor_value(const Source *, Function *, ActiveBindings *, Expression *,
+                              const Expression *, size_t, size_t, TypeId, const TypeScope *);
+
+// An explicit owner must name a type, not a shadowing local. A leading
+// dot uses a single expected declaration and never scans imports.
+static bool check_constructor(const Source *source, Function *fn, ActiveBindings *active,
+                              Expression *node, TypeId expected, const TypeScope *outer,
+                              bool *handled) {
+    *handled = false;
+    bool call = node->kind == EXPR_CALL;
+    bool braces = node->kind == EXPR_STRUCT && node->base_index != SIZE_MAX;
+    const Expression *name = call ? &fn->expressions.nodes[node->callee_index] :
+                             braces ? &fn->expressions.nodes[node->base_index] : node;
+    Compilation *c = active->compilation;
+    const Expression *path = NULL;
+    size_t owner;
+    const Signature *hint = !call && !braces ? signature_for(&c->types, expected) : NULL;
+    TypeId result_hint = hint ? hint->result : expected;
+    if (name->inferred_variant) {
+        const TypeEntry *entry = type_entry(&c->types, result_hint);
+        if (!entry || entry->kind != KIND_STRUCTURE ||
+            !c->program.structures[entry->index].enumeration)
+            return declaration_error(source, name->token, "a leading variant needs an expected enum");
+        owner = entry->index;
+    } else if (name->kind == EXPR_MEMBER) {
+        path = &fn->expressions.nodes[name->base_index];
+        const ModuleName *entry = name_prefix(fn, active, path);
+        if (!entry || entry->kind != NAME_STRUCTURE) return true;
+        owner = entry->target;
+    } else return true;
+
+    Structure *decl = &c->program.structures[owner];
+    const Enumeration *e = decl->enumeration;
+    if (!e) return true;
+    size_t k = 0;
+    while (k < e->length && !same_spelling(&c->sources, name->token, e->variants[k].name)) k++;
+    if (k == e->length) {
+        if (!path) return call_error(&c->sources, name->token, "unknown variant", name->token);
+        return true; // An ordinary associated member can still have this owner.
+    }
+    const Variant *v = &e->variants[k];
+    if (name->type_argument_count) return reject_type_arguments(source, name);
+    if (path && path->type_argument_count > decl->type_parameter_count)
+        return declaration_error(source, path->token, "too many enum type arguments");
+    if (v->form == EMPTY_CASE && (call || braces))
+        return declaration_error(source, name->token, "an empty variant takes no delimiters");
+    if (v->form == NAMED_CASE && !braces)
+        return declaration_error(source, name->token, "expected a named payload in braces");
+    if (v->form == POSITIONAL_CASE && !call) {
+        if (braces)
+            return declaration_error(source, name->token, "expected a positional payload in parentheses");
+        *handled = true;
+        return constructor_value(source, fn, active, node, path, owner, k,
+                                 hint ? result_hint : TYPE_UNKNOWN, outer);
+    }
+    if (call && node->argument_count != node->ordinary_argument_count)
+        return declaration_error(source, name->token, "variant constructors take no context");
+    if (call && node->argument_count != v->count)
+        return declaration_error(source, name->token, "wrong number of payload arguments");
+    *handled = true;
+    if (!e->has_payload) {
+        node->is_module_constant = true;
+        node->constant_index = v->constant;
+        node->type = decl->id;
+        return true;
+    }
+
+    node->alternative = k + 1;
+    for (size_t i = 0; i < node->argument_count; i++) {
+        Argument *a = &node->arguments[i];
+        size_t slot = v->first + i;
+        if (braces) {
+            slot = v->first;
+            while (slot < v->first + v->count &&
+                   !same_spelling(&c->sources, a->label, decl->fields[slot].name)) slot++;
+            if (slot == v->first + v->count)
+                return call_error(&c->sources, a->label, "unknown payload field", a->label);
+            if (supplied(node, i, slot))
+                return call_error(&c->sources, a->label, "duplicate payload field", a->label);
+        } else if (a->named) {
+            return declaration_error(source, a->label, "positional payloads have no labels");
+        }
+        a->parameter_index = slot;
+        if (!decl->type_parameter_count &&
+            !visit_expected_expression(source, fn, active, a->value_index,
+                                       decl->fields[slot].type_kind, "the payload field")) return false;
+    }
+    for (size_t i = v->first; i < v->first + v->count; i++)
+        if (!decl->fields[i].has_default && !supplied(node, node->argument_count, i))
+            return call_error(&c->sources, name->token, "missing payload field", decl->fields[i].name);
+    if (decl->type_parameter_count)
+        return infer_fields(source, fn, active, node, path, owner, expected, outer);
+    node->type = decl->id;
+    return true;
+}
+
 static bool check_structure_literal(const Source *source, Function *scope,
                                     ActiveBindings *active, Expression *node, TypeId expected,
                                     const TypeScope *outer) {
@@ -6624,6 +7215,18 @@ static bool check_structure_literal(const Source *source, Function *scope,
         declaration = entry->target;
     }
     const Structure *decl = &c->program.structures[declaration];
+    if (decl->enumeration) {
+        if (!node->variant_literal)
+            return declaration_error(source, node->token, "construct an enum through a declared variant");
+        size_t argument = node->arguments[0].value_index;
+        TypeId tag = decl->fields[0].type_kind;
+        node->type = decl->id;
+        if (!decl->enumeration->explicit_tag) {
+            scope->expressions.nodes[argument].type = tag;
+            return true;
+        }
+        return visit_expected_expression(source, scope, active, argument, tag, "the enum tag");
+    }
     if (path && path->type_argument_count > decl->type_parameter_count)
         return declaration_error(source, path->token, "too many structure type arguments");
 
@@ -6900,6 +7503,18 @@ static bool set_projection_type(const Source *source, const Compilation *c,
             fputs("'\n", stderr);
             return false;
         }
+        const Enumeration *e = decl->enumeration;
+        if (e) {
+            for (size_t i = 0; i < e->count; i++) {
+                if (!same_spelling(&c->sources, e->properties[i].name, node->token)) continue;
+                node->kind = EXPR_PROJECT;
+                node->property_owner = e;
+                node->position = i;
+                node->type = e->properties[i].type_kind;
+                return true;
+            }
+            return call_error(&c->sources, node->token, "unknown enum property", node->token);
+        }
         size_t index = field_index(&c->sources, decl, node->token);
         if (index == SIZE_MAX)
             return call_error(&c->sources, node->token, "unknown field", node->token);
@@ -7027,6 +7642,9 @@ static bool check_assignment_target(const Source *source, Function *function,
     // Each step has its own type but writes to the same root binding.
     if (!check_assignment_target(source, function, active, target->base_index)) return false;
     const Expression *base = &function->expressions.nodes[target->base_index];
+    const Structure *owner = structure_for(active->compilation, base->type);
+    if (owner && owner->enumeration)
+        return declaration_error(source, target->token, "enum properties are immutable");
     target->binding_index = base->binding_index;
     return set_projection_type(source, active->compilation, function->module_id,
                                base->type, target);
@@ -7139,9 +7757,249 @@ static bool check_comparison(const Source *source, Function *function,
     return true;
 }
 
+static bool is_discard(const Source *, const Expression *);
+
+typedef struct {
+    TypeId type;
+    const Enumeration *cases;
+    bool *covered;
+    size_t count, remaining;
+    bool useful;
+} Coverage;
+
+static bool alternatives(const Expression *node) {
+    return node->kind == EXPR_BINARY && node->token.kind == TOKEN_BIT_OR;
+}
+
+// Bind only after identifying the variant. A field default is irrelevant
+// here: this is a read from the selected value, never a new construction.
+static bool payload_pattern(const Source *source, Function *fn, ActiveBindings *active,
+                            Expression *p, const Variant *v, TypeId type, bool shared) {
+    if ((v->form == POSITIONAL_CASE && p->kind != EXPR_CALL) ||
+        (v->form == NAMED_CASE && p->kind != EXPR_STRUCT) ||
+        (v->form == EMPTY_CASE && (p->kind == EXPR_CALL || p->kind == EXPR_STRUCT)))
+        return declaration_error(source, p->token, "pattern does not match the variant shape");
+    if (p->argument_count != v->count ||
+        (p->kind == EXPR_CALL && p->ordinary_argument_count != p->argument_count))
+        return declaration_error(source, p->token, "bind or discard every payload field");
+    Compilation *c = active->compilation;
+    const Structure *owner = structure_for(c, type);
+    const AggregateType *shape = aggregate_for(&c->types, type);
+    size_t start = active->count;
+    for (size_t i = 0; i < p->argument_count; i++) {
+        Argument *arg = &p->arguments[i];
+        size_t slot = v->first + i;
+        if (v->form == NAMED_CASE) {
+            slot = v->first;
+            while (slot < v->first + v->count &&
+                   !same_spelling(&c->sources, arg->label, owner->fields[slot].name)) slot++;
+            if (slot == v->first + v->count)
+                return call_error(&c->sources, arg->label, "unknown payload field", arg->label);
+            if (supplied(p, i, slot))
+                return call_error(&c->sources, arg->label, "duplicate payload field", arg->label);
+        } else if (arg->named)
+            return declaration_error(source, arg->label, "positional patterns have no labels");
+        arg->parameter_index = slot;
+        Expression *part = &fn->expressions.nodes[arg->value_index];
+        if (part->kind != EXPR_LEAF || part->token.kind != TOKEN_IDENTIFIER ||
+            part->inferred_variant || part->type_argument_count)
+            return declaration_error(source, part->token, "expected a binding name or '_'");
+        part->type = shape ? shape->elements[slot] : owner->fields[slot].type_kind;
+        if (is_discard(source, part)) continue;
+        if (shared) return declaration_error(source, part->token, "alternatives cannot introduce bindings");
+        if (!check_declaration_name(source, &fn->bindings, active, start, part->token)) return false;
+        Statement let = {.keyword = part->token};
+        let.keyword.kind = TOKEN_LET;
+        part->binding_index = record_binding(&fn->bindings, active, &let, part->token, part->type, 0);
+        fn->bindings.items[part->binding_index].pattern_binding = true;
+    }
+    return true;
+}
+
+static bool check_initialiser(const Source *, Function *, ActiveBindings *,
+                              const Statement *, TypeId *);
+
+static bool check_calculation(const Source *source, Function *fn, ActiveBindings *active,
+                              Statement **out, Token at, size_t value, TypeId expected) {
+    Statement *s = calloc(1, sizeof *s);
+    if (!s) return false;
+    *out = s;
+    s->name = s->keyword = at;
+    s->keyword.kind = TOKEN_CONST;
+    s->value_index = value;
+    s->declared_type = expected;
+    return check_initialiser(source, fn, active, s, &s->declared_type);
+}
+
+static bool check_endpoint(const Source *source, Function *fn, ActiveBindings *active,
+                           size_t index, TypeId type) {
+    Expression *p = &fn->expressions.nodes[index];
+    bool literal = p->kind == EXPR_LEAF && p->token.kind == TOKEN_INTEGER;
+    bool negative = p->kind == EXPR_UNARY && p->token.kind == TOKEN_MINUS &&
+                    fn->expressions.nodes[p->operand].token.kind == TOKEN_INTEGER;
+    if (!literal && !negative && p->kind != EXPR_CONST && !is_name_expression(p))
+        return declaration_error(source, p->token, "use const { ... } for a calculated label");
+    if (!check_calculation(source, fn, active, &p->label, p->token, index, type))
+        return false;
+    if (!literal && !negative && p->kind != EXPR_CONST && !p->is_module_constant &&
+        (p->kind != EXPR_LEAF || !fn->bindings.items[p->binding_index].constant_decl))
+        return declaration_error(source, p->token, "expected a constant label, use a guard for a runtime value");
+    return true;
+}
+
+static bool check_pattern(const Source *source, Function *fn, ActiveBindings *active,
+                          Coverage *coverage, size_t index, bool guarded, bool shared) {
+    Expression *p = &fn->expressions.nodes[index];
+
+    if (!coverage->remaining && !shared)
+        return declaration_error(source, p->token, "unreachable match arm");
+    if (alternatives(p))
+        return check_pattern(source, fn, active, coverage, p->left, guarded, true) &&
+               check_pattern(source, fn, active, coverage, p->right, guarded, true);
+    if (is_discard(source, p)) {
+        if (shared) return declaration_error(source, p->token, "use '_' as a separate arm");
+        coverage->useful = coverage->remaining != 0;
+        if (!guarded) coverage->remaining = 0;
+        return true;
+    }
+    if (is_integer(coverage->type)) {
+        if (range_operator(p->token.kind)) {
+            if (!check_endpoint(source, fn, active, p->left, coverage->type) ||
+                !check_endpoint(source, fn, active, p->right, coverage->type)) return false;
+        } else if (!check_endpoint(source, fn, active, index, coverage->type)) return false;
+        coverage->useful = true; // Compare numeric values only after evaluation.
+        return true;
+    }
+    size_t which;
+    if (!coverage->cases) {
+        if (p->kind != EXPR_LEAF || (p->token.kind != TOKEN_TRUE && p->token.kind != TOKEN_FALSE))
+            return declaration_error(source, p->token, "expected true, false or '_'");
+        which = p->token.kind == TOKEN_TRUE;
+    } else {
+        Compilation *c = active->compilation;
+        const Expression *name = p;
+        if (p->kind == EXPR_CALL) name = &fn->expressions.nodes[p->callee_index];
+        if (p->kind == EXPR_STRUCT && p->base_index != SIZE_MAX)
+            name = &fn->expressions.nodes[p->base_index];
+        if (name->kind == EXPR_MEMBER) {
+            const Expression *path = &fn->expressions.nodes[name->base_index];
+            const ModuleName *base = name_prefix(fn, active, path);
+            const TypeEntry *entry = type_entry(&c->types, coverage->type);
+            if (!base || base->kind != NAME_STRUCTURE || base->target != entry->index)
+                return declaration_error(source, name->token, "variant belongs to a different enum");
+            if (path->type_argument_count) {
+                TypeId id;
+                if (!resolve_member_owner(c, fn, base, path, &id) ||
+                    !check_expected_type(c, path->token, coverage->type, id, "the pattern owner"))
+                    return false;
+            }
+        } else if (!name->inferred_variant)
+            return declaration_error(source, name->token, "expected an enum variant or '_'");
+        if (name->type_argument_count) return reject_type_arguments(source, name);
+        const Variant *v = coverage->cases->variants;
+        for (which = 0; which < coverage->count; which++)
+            if (same_spelling(&c->sources, name->token, v[which].name)) break;
+        if (which == coverage->count)
+            return call_error(&c->sources, name->token, "unknown variant", name->token);
+        if (!payload_pattern(source, fn, active, p, &v[which], coverage->type, shared)) return false;
+        p->alternative = which + 1;
+        p->constant_index = v[which].constant;
+    }
+    p->type = coverage->type;
+    if (coverage->covered[which]) return true;
+    coverage->useful = true;
+    if (!guarded) {
+        coverage->covered[which] = true;
+        coverage->remaining--;
+    }
+    return true;
+}
+
+static size_t add_positions(ResultInference *, size_t, size_t);
+static bool collect_result(const Source *, Function *, ActiveBindings *, size_t, size_t, bool);
+static bool finish_position(const Source *, ActiveBindings *, size_t);
+
+static bool check_match(const Source *source, Function *fn, ActiveBindings *active,
+                        Expression *node, TypeId expected, size_t outer) {
+    size_t saved = active->count;
+    size_t position = outer;
+    if (!expected && !outer) {
+        position = add_positions(&active->results, 0, 1);
+        if (!position) return false;
+    }
+    Coverage coverage = {0};
+    Expression *nodes = fn->expressions.nodes;
+    if (node->operand != SIZE_MAX) {
+        if (!visit_expected_expression(source, fn, active, node->operand,
+                                       TYPE_UNKNOWN, "the match subject")) return false;
+        coverage.type = nodes[node->operand].type;
+        const Structure *owner = structure_for(active->compilation, coverage.type);
+        coverage.cases = owner ? owner->enumeration : NULL;
+        if (!coverage.cases && coverage.type != TYPE_BOOL && !is_integer(coverage.type))
+            return declaration_error(source, node->token, "expected an enum, integer or Boolean subject");
+        coverage.count = coverage.remaining = coverage.cases ? coverage.cases->length : 2;
+        coverage.covered = calloc(coverage.count, sizeof *coverage.covered);
+        if (!coverage.covered) return false;
+    }
+    bool ok = false;
+    bool reaches = false;
+    for (size_t i = 0; i < node->arm_count; i++) {
+        MatchArm arm = node->arms[i];
+        active->count = saved;
+        if (node->operand == SIZE_MAX) {
+            bool fallback = is_discard(source, &nodes[arm.test]);
+            if (fallback != (i + 1 == node->arm_count)) {
+                declaration_error(source, nodes[arm.test].token, "a subjectless match needs a final '_' arm");
+                goto done;
+            }
+            if (!fallback && !visit_expected_expression(source, fn, active, arm.test,
+                                                        TYPE_BOOL, "a match condition")) goto done;
+        } else {
+            coverage.useful = false;
+            if (!check_pattern(source, fn, active, &coverage, arm.test,
+                               arm.guard != SIZE_MAX, false)) goto done;
+            if (!coverage.useful) {
+                declaration_error(source, nodes[arm.test].token, "unreachable match arm");
+                goto done;
+            }
+        }
+        if (arm.guard != SIZE_MAX && !visit_expected_expression(source, fn, active, arm.guard,
+                                                                TYPE_BOOL, "the match guard")) goto done;
+        if (expected) {
+            if (!visit_expected_expression(source, fn, active, arm.body, expected, "a match arm"))
+                goto done;
+        } else if (!collect_result(source, fn, active, arm.body, position, false)) goto done;
+        if (expression_flow(fn, arm.body) != FLOW_EXITS) reaches = true;
+    }
+    // Integer coverage waits for the fixed values of both endpoints.
+    if (coverage.remaining && !is_integer(coverage.type)) {
+        size_t i = 0;
+        while (coverage.covered[i]) i++;
+        if (coverage.cases)
+            call_error(&active->compilation->sources, node->token, "missing unguarded case",
+                       coverage.cases->variants[i].name);
+        else declaration_error(source, node->token, i ? "missing case 'true'" : "missing case 'false'");
+        goto done;
+    }
+    if (reaches && !outer) {
+        if (!expected && !finish_position(source, active, position)) goto done;
+        node->type = expected ? expected : active->results.positions[position].type;
+    }
+    ok = true;
+done:
+    free(coverage.covered);
+    active->count = saved;
+    return ok;
+}
+
 static bool visit_expression(const Source *source, Function *function,
                              ActiveBindings *active, size_t index, TypeId expected) {
     Expression *node = &function->expressions.nodes[index];
+
+    bool constructor;
+    if (!check_constructor(source, function, active, node, expected, NULL, &constructor))
+        return false;
+    if (constructor) return true;
 
     switch (node->kind) {
     case EXPR_ANONYMOUS_FUNCTION:
@@ -7227,6 +8085,12 @@ static bool visit_expression(const Source *source, Function *function,
         TypeId target_kind = type_from_syntax(source, syntax);
         if (syntax->kind == TYPE_SYNTAX_NAME && syntax->self_impl)
             target_kind = function->receiver_type;
+        if (target_kind == TYPE_UNKNOWN && syntax->kind == TYPE_SYNTAX_NAME) {
+            const Compilation *c = active->compilation;
+            const ModuleName *name = visible_name(c, function->module_id, target, false);
+            if (name && name->kind == NAME_STRUCTURE && c->program.structures[name->target].enumeration)
+                return declaration_error(source, target, "cannot cast into an enum");
+        }
         if (target_kind == TYPE_UNKNOWN) {
             fprintf(stderr, "%s:%zu:%zu: error: unknown type '",
                     source->path, target.line, target.column);
@@ -7247,6 +8111,16 @@ static bool visit_expression(const Source *source, Function *function,
 
         const Expression *operand = &function->expressions.nodes[node->operand];
         if (expression_flow(function, node->operand) == FLOW_VALUE) {
+            const Structure *owner = structure_for(active->compilation, operand->type);
+            if (owner && owner->enumeration) {
+                if (!owner->enumeration->explicit_tag)
+                    return declaration_error(source, target, "this enum has no public numeric tag");
+                if (owner->fields[0].type_kind != target_kind)
+                    return declaration_error(source, target, "cast to the declared tag type first");
+                node->type = target_kind;
+                node->property_owner = owner->enumeration;
+                return true;
+            }
             if (!is_integer(operand->type)) {
                 Token at = operand->token;
                 fprintf(stderr, "%s:%zu:%zu: error: 'as' requires an integer operand\n",
@@ -7329,6 +8203,21 @@ static bool visit_expression(const Source *source, Function *function,
                             : TYPE_UNIT;
         return true;
     }
+    case EXPR_CONST: {
+        bool root = !in_required_initialiser(active);
+        if (!check_calculation(source, function, active, &node->required, node->token,
+                               node->operand, expected)) return false;
+        Statement *s = node->required;
+        node->type = s->declared_type;
+        if (root) {
+            Bindings *b = &function->bindings;
+            b->initialisers[b->initialiser_count++] = s;
+            s->calculation = b->initialiser_count;
+        }
+        return true;
+    }
+    case EXPR_MATCH:
+        return check_match(source, function, active, node, expected, 0);
     case EXPR_IF: {
         if (!visit_expected_expression(source, function, active, node->condition_index,
                                        TYPE_BOOL, "the if condition")) {
@@ -7404,6 +8293,11 @@ static bool visit_expected_expression(const Source *source, Function *function,
 }
 
 static void note_constant(const Source *source, Token name) {
+    if (name.kind == TOKEN_CONST) {
+        fprintf(stderr, "%s:%zu:%zu: note: while evaluating this const block\n",
+                source->path, name.line, name.column);
+        return;
+    }
     if (name.kind == TOKEN_LEFT_PAREN) {
         fprintf(stderr, "%s:%zu:%zu: note: while evaluating this const pattern\n",
                 source->path, name.line, name.column);
@@ -7688,7 +8582,9 @@ static bool collect_result(const Source *source, Function *function, ActiveBindi
         return visit_expression(source, function, active, index, TYPE_UNKNOWN);
     }
 
-    if (node->kind == EXPR_BLOCK) {
+    if (node->kind == EXPR_MATCH) {
+        if (!check_match(source, function, active, node, TYPE_UNKNOWN, position)) return false;
+    } else if (node->kind == EXPR_BLOCK) {
         if (!visit_block(source, function, active, &node->block, TYPE_UNKNOWN, position))
             return false;
         if (!block_result(&node->block) &&
@@ -8434,6 +9330,8 @@ static bool prepare_shape(Compilation *c, TypeId id, size_t depth) {
         AggregateType *shape = calloc(1, sizeof *shape);
         if (!shape) { perror("calloc"); return false; }
         table->entries[slot].application = shape;
+        if (decl->enumeration && decl->enumeration->has_payload)
+            shape->alternatives = decl->enumeration;
         shape->count = decl->field_count;
         if (shape->count) {
             shape->elements = calloc(shape->count, sizeof *shape->elements);
@@ -8477,6 +9375,8 @@ static bool record_structure_shapes(Compilation *c) {
     for (size_t i = 0; i < count; i++) {
         const Structure *decl = &c->program.structures[i];
         AggregateType *shape = &table->structure_shapes[i];
+        if (decl->enumeration && decl->enumeration->has_payload)
+            shape->alternatives = decl->enumeration;
         shape->count = decl->field_count;
         if (!shape->count) continue;
         shape->elements = calloc(shape->count, sizeof *shape->elements);
@@ -8517,11 +9417,19 @@ static bool resolve_structures(Compilation *c) {
     for (size_t i = 0; i < program->structure_count; i++) {
         Structure *decl = &program->structures[i];
         const Source *source = &c->sources.items[decl->name.source_id];
+        Enumeration *e = decl->enumeration;
+        for (size_t j = 0; e && j < e->count; j++) {
+            Field *property = &e->properties[j];
+            if (!resolve_type(c, decl->module_id, decl->scope, property->type,
+                              &property->type_kind)) return false;
+            if (decl->is_public && !public_value_type(c, property->type_kind, property->name,
+                                                      "metadata exposes private type")) return false;
+        }
         for (size_t j = 0; j < decl->field_count; j++) {
             Field *field = &decl->fields[j];
             for (size_t k = 0; k < j; k++) {
                 Token previous = decl->fields[k].name;
-                if (same_name(source, field->name, previous))
+                if (!decl->enumeration && same_name(source, field->name, previous))
                     return duplicate_name(source, "field", field->name, previous);
             }
             if (!resolve_type(c, decl->module_id, decl->scope,
@@ -8591,6 +9499,40 @@ static bool layout_overflow(const Compilation *c, TypeId id, Token at) {
 
 // Call after checking containment. This walk interns no types, so entries
 // stay put across recursive calls. The caller borrows the offset array.
+static bool layout_of(Compilation *c, TypeId id, ObjectLayout *out);
+
+// Place a whole payload at its own natural alignment. This matters
+// even when its first field has a smaller alignment than a later one.
+static bool layout_alternatives(Compilation *c, const AggregateType *shape,
+                                const Structure *decl, ObjectLayout *layout, uint64_t limit) {
+    ObjectLayout tag;
+    if (!layout_of(c, shape->elements[0], &tag)) return false;
+    layout->size = tag.size;
+    layout->alignment = tag.alignment;
+    const Enumeration *e = shape->alternatives;
+    for (size_t k = 0; k < e->length; k++) {
+        const Variant *v = &e->variants[k];
+        uint64_t used = 0, alignment = 1;
+        for (size_t i = v->first; i < v->first + v->count; i++) {
+            ObjectLayout field;
+            if (!layout_of(c, shape->elements[i], &field)) return false;
+            if (!align_size(used, field.alignment, limit, &used) || field.size > limit - used)
+                return layout_overflow(c, decl->id, v->name);
+            layout->offsets[i] = used;
+            used += field.size;
+            if (field.alignment > alignment) alignment = field.alignment;
+        }
+        uint64_t base;
+        if (!align_size(tag.size, alignment, limit, &base) ||
+            !align_size(used, alignment, limit, &used) || used > limit - base)
+            return layout_overflow(c, decl->id, v->name);
+        for (size_t i = v->first; i < v->first + v->count; i++) layout->offsets[i] += base;
+        if (layout->size < base + used) layout->size = base + used;
+        if (layout->alignment < alignment) layout->alignment = alignment;
+    }
+    return true;
+}
+
 static bool layout_of(Compilation *c, TypeId id, ObjectLayout *out) {
     if (id == TYPE_UNIT) {
         *out = (ObjectLayout){.alignment = 1};
@@ -8626,6 +9568,13 @@ static bool layout_of(Compilation *c, TypeId id, ObjectLayout *out) {
     }
 
     uint64_t limit = UINT64_MAX >> (64 - c->target->pointer_width);
+    if (shape->alternatives) {
+        if (!layout_alternatives(c, shape, decl, &layout, limit)) {
+            free(layout.offsets);
+            return false;
+        }
+        count = 0; // The common final rounding step still applies.
+    }
     for (size_t i = 0; i < count; i++) {
         TypeId type = shape->elements[i];
         ObjectLayout child;
@@ -9169,14 +10118,20 @@ static bool resolve_member_owner(Compilation *c, const Function *scope, const Mo
 
 // Walk the prefix first. The next offset is relative to the selected
 // field's own type. Reuse the normal visibility and field lookup rules.
-static bool offset_path(Compilation *c, const Function *caller, TypeSyntaxIndex path,
+static bool offset_path(Compilation *c, const Function *caller, const Expression *part,
                         TypeId *type, uint64_t *offset) {
-    const TypeSyntax *part = type_node(&c->program.types, path);
-    if (part->kind == TYPE_SYNTAX_QUALIFIED &&
-        !offset_path(c, caller, part->child, type, offset)) return false;
-    const Source *source = &c->sources.items[part->last.source_id];
-    Expression field = {.token = part->last};
+    const Source *source = &c->sources.items[part->token.source_id];
+    if (part->kind == EXPR_MEMBER) {
+        if (!offset_path(c, caller, &caller->expressions.nodes[part->base_index], type, offset))
+            return false;
+    } else if (!part->inferred_variant) {
+        return declaration_error(source, part->token, "expected a field path beginning with '.'");
+    }
+    if (part->type_argument_count) return reject_type_arguments(source, part);
+    Expression field = {.token = part->token};
     if (!set_projection_type(source, c, caller->module_id, *type, &field)) return false;
+    if (field.property_owner)
+        return declaration_error(source, field.token, "enum metadata has no field offset");
     // The template can validate each field name and its visibility before
     // substitution determines padding and byte offsets.
     if (!is_template(caller)) {
@@ -9208,10 +10163,10 @@ static bool check_layout_query(Compilation *c, Function *caller, Expression *cal
         call->magnitude = 0;
         const Argument *arg = &call->arguments[0];
         const Expression *path = &caller->expressions.nodes[arg->value_index];
-        if (arg->named || path->kind != EXPR_LEAF || path->token.kind != TOKEN_DOT)
+        if (arg->named)
             return declaration_error(source, path->token, "expected a field path beginning with '.'");
         // A type parameter alone promises no fields, even in an unused body.
-        if (!offset_path(c, caller, path->target_type, &type, &call->magnitude)) return false;
+        if (!offset_path(c, caller, path, &type, &call->magnitude)) return false;
         if (is_template(caller)) return true;
     } else {
         if (is_template(caller)) return true;
@@ -9880,9 +10835,16 @@ static bool solve_inputs(CallInference *m, const Source *source, Function *calle
             if (!input_hint(m, next->formal, next->syntax, &hint)) return false;
             if (needs_integer_type(caller, next->value))
                 supply_integer_type(caller, next->value, is_integer(hint) ? hint : TYPE_I32);
-            if (!hint && node->kind == EXPR_STRUCT && structure_for(m->c, next->formal)) {
-                if (!check_structure_literal(source, caller, active, node, next->formal, &m->scope))
-                    return false;
+            if (!hint && structure_for(m->c, next->formal)) {
+                bool constructor;
+                if (!check_constructor(source, caller, active, node, next->formal,
+                                       &m->scope, &constructor)) return false;
+                if (!constructor) {
+                    if (node->kind == EXPR_STRUCT) {
+                        if (!check_structure_literal(source, caller, active, node, next->formal, &m->scope))
+                            return false;
+                    } else if (!visit_expression(source, caller, active, next->value, hint)) return false;
+                }
             } else if (!visit_expression(source, caller, active, next->value, hint)) return false;
         }
         if (expression_flow(caller, next->value) != FLOW_EXITS &&
@@ -9987,6 +10949,56 @@ static bool infer_fields(const Source *source, Function *scope, ActiveBindings *
                  prepare_shape(c, node->type, 0);
     free_inference_inputs(&m);
     return ok;
+}
+
+// A positional variant in value position needs a callable address. Let
+// the usual owner inference complete the explicit or expected type first.
+static bool constructor_value(const Source *source, Function *caller, ActiveBindings *active,
+                              Expression *node, const Expression *path, size_t owner, size_t k,
+                              TypeId expected, const TypeScope *outer) {
+    Compilation *c = active->compilation;
+    Program *p = &c->program;
+    const Structure *decl = &p->structures[owner];
+    const Variant *v = &decl->enumeration->variants[k];
+    TypeId result = decl->id;
+    if (decl->type_parameter_count) {
+        if (!infer_fields(source, caller, active, node, path, owner, expected, outer)) return false;
+        result = node->type;
+    }
+    node->is_function_ref = true;
+    for (size_t i = 0; i < p->instance_count; i++) {
+        const Function *fn = p->instances[i].body;
+        if (fn->constructor == k + 1 && fn->result_kind == result) {
+            node->function_index = p->count + i;
+            node->type = fn->signature_id;
+            return true;
+        }
+    }
+    const AggregateType *shape = aggregate_for(&c->types, result);
+    if (!shape || !shape->alternatives) return false;
+    Signature sig = {.abi = ABI_AVA, .result = result};
+    if (!allocate_inputs(&sig, v->count, v->count)) return false;
+    for (size_t i = 0; i < v->count; i++) sig.parameters[i] = shape->elements[v->first + i];
+    if (!intern_signature(c, sig, &node->type)) return false;
+    if (is_template(caller)) return true; // Only a concrete body can take an address.
+    Function *fn = reserve_instance(p, source, SIZE_MAX, node->token, &node->function_index);
+    if (!fn) return false;
+    fn->name = v->name;
+    fn->module_id = decl->module_id;
+    fn->constructor = k + 1;
+    fn->result_kind = result;
+    fn->signature_id = node->type;
+    fn->implementation = IMPL_SOURCE;
+    fn->abi = ABI_AVA;
+    fn->parameters = calloc(v->count, sizeof *fn->parameters);
+    if (v->count && !fn->parameters) return false;
+    fn->parameter_count = fn->ordinary_parameter_count = v->count;
+    const Signature *saved = signature_for(&c->types, node->type);
+    for (size_t i = 0; i < v->count; i++) {
+        fn->parameters[i].type_kind = saved->parameters[i];
+        fn->parameters[i].name = v->name;
+    }
+    return true;
 }
 
 // Allocate Self once per trait, after parsing has finished growing the array.
@@ -10736,7 +11748,7 @@ static bool bind_module_names(Compilation *compilation) {
 
     for (size_t i = 0; i < program->constant_count; i++) {
         const ModuleConstant *constant = &program->constants[i];
-        if (constant->scope.impl_id) continue;
+        if (constant->scope.impl_id || constant->metadata) continue;
         Module *module = &modules->items[constant->scope.module_id];
         Token name = constant->declaration.name;
         ModuleName entry = {
@@ -10789,6 +11801,16 @@ static bool add_associated_name(Compilation *c, size_t impl_id, ModuleName membe
     const ModuleName *owner = c->program.impls[impl_id - 1].owner;
     TypeMembers *members = owner->kind == NAME_PRIMITIVE
         ? &c->primitives[owner->target].members : &c->program.structures[owner->target].members;
+    if (owner->kind == NAME_STRUCTURE) {
+        const Enumeration *e = c->program.structures[owner->target].enumeration;
+        if (e && e->has_payload)
+            for (size_t i = 0; i < e->length; i++)
+                if (same_spelling(&c->sources, member.name, e->variants[i].name))
+                    return call_error(&c->sources, member.name, "duplicate associated name", member.name);
+        for (size_t i = 0; e && i < e->count; i++)
+            if (same_spelling(&c->sources, member.name, e->properties[i].name))
+                return call_error(&c->sources, member.name, "member conflicts with metadata", member.name);
+    }
     member.exact_owner = c->program.impls[impl_id - 1].closed;
     const ModuleName *earlier = NULL;
     for (size_t i = 0; i < members->count; i++) {
@@ -11145,6 +12167,8 @@ static bool publish_structure(Compilation *c, Structure *decl, const Module *roo
         if (same_spelling(&c->sources, entry->name, preferred)) original = entry;
     }
     if (!first) return true;
+    if (decl->enumeration)
+        return call_error(&c->sources, first->site, "cannot yet publish enum", decl->name);
     if (decl->type_parameter_count)
         return call_error(&c->sources, first->site, "cannot publish generic structure", decl->name);
     if (!decl->external_module.length && !original && another) {
@@ -11600,6 +12624,7 @@ static bool complete_instances(Compilation *c) {
         }
         size_t i = next++;
         Function *body = p->instances[i].body;
+        if (body->constructor) continue; // Its definition is generated during lowering.
         if (body->intrinsic_kind == INTRINSIC_EQUAL) continue; // No source body.
         if (body->is_anonymous) continue; // Already checked in its enclosing scope.
         p->checking_instance = i + 1;
@@ -11657,7 +12682,7 @@ static void print_scope_calls(const Compilation *compilation, const Function *ca
     const Expressions *expressions = &caller->expressions;
     for (size_t j = 0; j < expressions->count; j++) {
         const Expression *call = &expressions->nodes[j];
-        if (call->layout_type) continue; // No executable call.
+        if (call->layout_type || call->alternative) continue; // No executable call.
         if (call->kind != EXPR_CALL && !call->calls_equality) continue;
         Token at = call->token;
         const Source *file = &compilation->sources.items[at.source_id];
@@ -11717,6 +12742,11 @@ static const Token *owner_name(const Program *program, const Function *scope) {
 }
 
 static void print_owner(const Compilation *c, const Function *scope) {
+    if (scope->constructor) {
+        write_checked_type(stdout, c, scope->result_kind);
+        putchar('.');
+        return;
+    }
     const Token *name = owner_name(&c->program, scope);
     if (!name) return;
     if (scope->receiver_type && (scope->owner_count || scope->derived ||
@@ -11809,7 +12839,7 @@ static void print_layouts(const Compilation *c) {
         const ObjectLayout *layout = &entry->layout;
         if (decl) {
             if (c->modules.count > 1) printf("module %zu ", decl->module_id);
-            fputs("struct ", stdout);
+            fputs(decl->enumeration ? "enum " : "struct ", stdout);
         } else {
             fputs("tuple ", stdout);
         }
@@ -11817,7 +12847,21 @@ static void print_layouts(const Compilation *c) {
         printf("  size %" PRIu64 "  align %" PRIu64 "\n", layout->size, layout->alignment);
         for (size_t j = 0; j < shape->count; j++) {
             printf("  +%" PRIu64 "  ", layout->offsets[j]);
-            if (decl) {
+            if (shape->alternatives && j) {
+                const Enumeration *e = shape->alternatives;
+                for (size_t k = 0; k < e->length; k++) {
+                    const Variant *v = &e->variants[k];
+                    if (j < v->first || j >= v->first + v->count) continue;
+                    print_spelling(&c->sources.items[v->name.source_id], v->name);
+                    putchar('.');
+                    if (v->form == NAMED_CASE) {
+                        Token name = decl->fields[j].name;
+                        print_spelling(&c->sources.items[name.source_id], name);
+                    } else printf("%zu", j - v->first);
+                    break;
+                }
+            } else if (decl && decl->enumeration) fputs("<tag>", stdout);
+            else if (decl) {
                 Token name = decl->fields[j].name;
                 print_spelling(&c->sources.items[name.source_id], name);
             } else {
@@ -11825,6 +12869,8 @@ static void print_layouts(const Compilation *c) {
             }
             fputs(": ", stdout);
             write_checked_type(stdout, c, shape->elements[j]);
+            if (shape->alternatives)
+                printf("  components (%zu, %zu)", shape->ranges[j].first, shape->ranges[j].count);
             putchar('\n');
         }
     }
@@ -11844,13 +12890,14 @@ static void print_signatures(const Compilation *compilation) {
         const Source *source = &compilation->sources.items[decl->name.source_id];
         if (show_modules) printf("module %zu ", decl->module_id);
         if (decl->is_public) fputs("pub ", stdout);
-        printf("struct [%zu] ", i);
+        printf("%s [%zu] ", decl->enumeration ? "enum" : "struct", i);
         print_spelling(source, decl->name);
         printf(" (type %u)\n", decl->id);
         for (size_t j = 0; j < decl->field_count; j++) {
             const Field *field = &decl->fields[j];
             fputs(field->is_public ? "  pub " : "  ", stdout);
-            print_spelling(source, field->name);
+            if (decl->enumeration) fputs("<tag>", stdout);
+            else print_spelling(source, field->name);
             fputs(": ", stdout);
             write_checked_type(stdout, compilation, field->type_kind);
             if (field->has_default) fputs(" = ...", stdout);
@@ -11970,6 +13017,29 @@ static void print_checked_value(const Compilation *c, Value value, const Value *
     const AggregateType *shape = aggregate_for(&c->types, value.type);
     if (shape) {
         const Structure *decl = structure_for(c, value.type);
+        if (shape->alternatives) {
+            size_t which = components[value.first].bits;
+            assert(which < shape->alternatives->length);
+            const Variant *v = &shape->alternatives->variants[which];
+            write_checked_type(stdout, c, value.type);
+            putchar('.');
+            print_spelling(&c->sources.items[v->name.source_id], v->name);
+            if (v->form == EMPTY_CASE) return;
+            bool named = v->form == NAMED_CASE;
+            fputs(named ? " { " : "(", stdout);
+            for (size_t i = 0; i < v->count; i++) {
+                if (i) fputs(", ", stdout);
+                if (named) {
+                    Token name = decl->fields[v->first + i].name;
+                    print_spelling(&c->sources.items[name.source_id], name);
+                    fputs(" = ", stdout);
+                }
+                Value item = saved_element(&c->types, components, value, shape, v->first + i);
+                print_checked_value(c, item, components);
+            }
+            fputs(named ? " }" : ")", stdout);
+            return;
+        }
         if (decl) {
             write_checked_type(stdout, c, value.type);
             fputs(shape->count ? " { " : " {", stdout);
@@ -11980,7 +13050,8 @@ static void print_checked_value(const Compilation *c, Value value, const Value *
             if (i) fputs(", ", stdout);
             if (decl) {
                 Token name = decl->fields[i].name;
-                print_spelling(&c->sources.items[name.source_id], name);
+                if (decl->enumeration) fputs("<tag>", stdout);
+                else print_spelling(&c->sources.items[name.source_id], name);
                 fputs(" = ", stdout);
             }
             Value item = saved_element(&c->types, components, value, shape, i);
@@ -12014,6 +13085,10 @@ static void print_statements(const TreePrinter *printer, const Block *block, int
 
 static void print_expression(const TreePrinter *printer, size_t index, int depth) {
     const Expression *node = &printer->function->expressions.nodes[index];
+    if (node->inferred_variant) {
+        print_named_token(printer->source, depth, "inferred member", node->token);
+        return;
+    }
     if (node->kind == EXPR_LEAF && node->token.kind == TOKEN_DOT) {
         print_indent(depth);
         fputs("field path .", stdout);
@@ -12043,8 +13118,16 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
         spelling = NULL;
         break;
     case EXPR_CALL:
-        label = node->is_indirect ? "indirect call" : "call";
+        label = node->alternative ? "variant" : node->is_indirect ? "indirect call" : "call";
         if (!printer->checked || node->is_indirect) spelling = NULL;
+        break;
+    case EXPR_CONST:
+        label = "const expression";
+        spelling = NULL;
+        break;
+    case EXPR_MATCH:
+        label = node->operand == SIZE_MAX ? "match conditions" : "match";
+        spelling = NULL;
         break;
     case EXPR_IF:
         label = "if";
@@ -12104,6 +13187,8 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
             fputs(" [bound ", stdout);
             print_spelling(&printer->checked->sources.items[name.source_id], name);
             putchar(']');
+        } else if (node->alternative) {
+            printf(" [variant %zu]", node->alternative - 1);
         } else if (node->calls_equality || node->is_function_ref ||
                    (node->kind == EXPR_CALL && !node->is_indirect)) {
             printf(" [function %zu]", node->function_index);
@@ -12207,6 +13292,24 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
                 printf("forward [binding %zu] -> [parameter %zu]\n",
                        pair.binding_index, pair.parameter_index);
             }
+        }
+        break;
+    case EXPR_CONST:
+        print_expression(printer, node->operand, depth + 1);
+        break;
+    case EXPR_MATCH:
+        if (node->operand != SIZE_MAX) print_expression(printer, node->operand, depth + 1);
+        for (size_t i = 0; i < node->arm_count; i++) {
+            MatchArm arm = node->arms[i];
+            print_indent(depth + 1);
+            puts("arm");
+            print_expression(printer, arm.test, depth + 2);
+            if (arm.guard != SIZE_MAX) {
+                print_indent(depth + 2);
+                puts("guard");
+                print_expression(printer, arm.guard, depth + 3);
+            }
+            print_expression(printer, arm.body, depth + 2);
         }
         break;
     case EXPR_IF:
@@ -12348,6 +13451,7 @@ static void print_statements(const TreePrinter *printer, const Block *block, int
 
 typedef enum {
     IR_UNSUPPORTED,
+    IR_MATCH_FAIL, // Evaluation only, before proving integer coverage.
     IR_UNAVAILABLE,
     IR_PARAM,
     IR_FUNCTION_REF,
@@ -12357,6 +13461,10 @@ typedef enum {
     IR_DEFAULT,
     IR_FIELD_DEFAULT,
     IR_MODULE_CONST,
+    IR_VARIANT,
+    IR_IS_VARIANT,
+    IR_PAYLOAD,
+    IR_INVALID_VARIANT, // No remaining variant of a well-formed value.
     IR_AGGREGATE,
     IR_PROJECT,
     IR_CONST,
@@ -12414,6 +13522,8 @@ typedef struct {
 
 typedef struct {
     IrOpcode opcode;
+    TypeId enum_type; // Concrete owner of a test or extraction.
+    size_t variant;   // Declaration order. Payload positions are variant-relative.
     TypeId callee_type; // IR_CALL_INDIRECT expects this signature in operand.
     union {
         size_t function_index;  // Reference, direct call or parameter default.
@@ -12446,6 +13556,8 @@ typedef struct {
     const Token *default_name; // Borrow the parameter or field name.
     size_t default_index; // Expression in the declaring scope.
     bool field_default;
+    const Function *label_scope;       // Borrow the concrete checked body.
+    struct IrProgram *label_queue;     // Only open while lowering required labels.
     const Statement *module_constant;   // Borrow the checked declaration.
     SavedValue *constants; // One owned result per scheduled initialiser.
     size_t constant_count;
@@ -12526,7 +13638,7 @@ static TypeId selected_type(const IrFunction *body, IrLocation loc, ComponentRan
     for (size_t i = 0; i < loc.depth; i++) {
         const AggregateType *shape = ir_aggregate(body->owner, type);
         size_t field = loc.fields[i];
-        if (!shape || field >= shape->count) return TYPE_UNKNOWN;
+        if (!shape || shape->alternatives || field >= shape->count) return TYPE_UNKNOWN;
         ComponentRange child = shape->ranges[field];
         range->first += child.first;
         range->count = child.count;
@@ -12616,6 +13728,13 @@ static void print_type_parameters(const Source *source, const TypeNodes *types,
 static void print_function(const TreePrinter *parent, size_t index, int depth) {
     TreePrinter printer = *parent;
     const Function *function = &printer.program->functions[index];
+    if (function->constructor) {
+        print_indent(depth);
+        fputs("constructor ", stdout);
+        print_ir_name(printer.checked, index, function->name);
+        putchar('\n');
+        return;
+    }
     printer.function = function;
     if (is_template(function)) {
         printer.runtime = printer.evaluation = NULL;
@@ -12689,6 +13808,50 @@ static void print_structure(const Compilation *c, const Structure *decl,
     if (decl->derive_impl)
         print_named_type(source, &c->program.types, 0, "@derive",
                          c->program.impls[decl->derive_impl - 1].trait_path);
+    const Enumeration *e = decl->enumeration;
+    if (e) {
+        print_named_token(source, 0, decl->is_public ? "pub enum" : "enum", decl->name);
+        if (e->explicit_tag && e->tag_index == SIZE_MAX)
+            print_named_type(source, &c->program.types, 1, "tag", decl->fields[0].type);
+        for (size_t i = 0; i < e->count; i++) {
+            const Field *f = &e->properties[i];
+            print_named_token(source, 1, i == e->tag_index ? "@tag" : "property", f->name);
+            print_named_type(source, &c->program.types, 2, "type", f->type);
+            if (f->has_default) {
+                const ModuleConstant *d = &c->program.constants[f->default_index];
+                printer.function = &d->scope;
+                print_expression(&printer, d->declaration.value_index, 2);
+            }
+        }
+        for (size_t i = 0; i < e->length; i++) {
+            const Variant *v = &e->variants[i];
+            print_named_token(source, 1, "variant", v->name);
+            for (size_t j = 0; j < v->count; j++) {
+                const Field *field = &decl->fields[v->first + j];
+                if (v->form == NAMED_CASE) print_named_token(source, 2, "field", field->name);
+                print_named_type(source, &c->program.types, 2, "payload", field->type);
+                if (field->has_default) {
+                    printer.function = &decl->defaults;
+                    print_expression(&printer, field->default_index, 3);
+                }
+            }
+            for (size_t j = 0; j < e->count || (!j && e->explicit_tag); j++) {
+                bool tag = !e->count || j == e->tag_index;
+                size_t id = tag ? v->constant : v->properties[j];
+                const ModuleConstant *item = &c->program.constants[id];
+                if (e->count) {
+                    if (e->properties[j].has_default && id == e->properties[j].default_index)
+                        continue;
+                    print_named_token(source, 2, "argument", e->properties[j].name);
+                }
+                printer.function = &item->scope;
+                size_t expr = item->declaration.value_index;
+                if (tag) expr = printer.function->expressions.nodes[expr].arguments[0].value_index;
+                print_expression(&printer, expr, e->count ? 3 : 2);
+            }
+        }
+        return;
+    }
     print_named_token(source, 0, decl->is_public ? "pub struct" : "struct", decl->name);
     print_type_parameters(source, &c->program.types, 0, decl->type_parameters,
                           decl->type_parameter_count);
@@ -12745,7 +13908,8 @@ static void free_ir_function(IrFunction *function) {
         if (instruction->opcode == IR_LOAD || instruction->opcode == IR_STORE)
             free(instruction->location.fields);
         if (instruction->opcode == IR_CALL || instruction->opcode == IR_CALL_INDIRECT ||
-            instruction->opcode == IR_LINUX_SYSCALL || instruction->opcode == IR_AGGREGATE)
+            instruction->opcode == IR_LINUX_SYSCALL || instruction->opcode == IR_AGGREGATE ||
+            instruction->opcode == IR_VARIANT)
             free(instruction->arguments);
     }
     if (function->defaults) {
@@ -12793,13 +13957,17 @@ static bool is_comparison(IrOpcode opcode) {
 // A store or jump may carry an aggregate without defining a new value.
 // A typed block parameter does define one, even for a tuple of units.
 static TypeId ir_result_type(const IrInstruction *op) {
-    if (op->opcode == IR_STORE || op->opcode == IR_BRANCH ||
+    if (op->opcode == IR_STORE || op->opcode == IR_BRANCH || op->opcode == IR_MATCH_FAIL ||
         op->opcode == IR_JUMP || op->opcode == IR_RETURN ||
         op->type == TYPE_UNIT) return TYPE_UNKNOWN;
     return is_comparison(op->opcode) ? TYPE_BOOL : op->type;
 }
 
 static void print_constant_name(const Compilation *c, size_t index, Token name) {
+    if (index >= c->program.constant_count) {
+        printf("@label%zu", index - c->program.constant_count);
+        return;
+    }
     printf("@c%zu.", index);
     print_owner(c, &c->program.constants[index].scope);
     print_spelling(&c->sources.items[name.source_id], name);
@@ -12833,6 +14001,14 @@ static void print_ir_arguments(const IrInstruction *instruction) {
 // and the constructor's operands in declaration order.
 static void print_ir_aggregate(const Compilation *c, const IrInstruction *op) {
     const Structure *decl = structure_for(c, op->type);
+    if (decl && decl->enumeration) {
+        printf("    %%%zu = enum ", op->result);
+        write_checked_type(stdout, c, op->type);
+        fputs(" tag ", stdout);
+        print_ir_argument(op->arguments[0]);
+        putchar('\n');
+        return;
+    }
     printf("    %%%zu = %s ", op->result, decl ? "struct" : "tuple");
     write_checked_type(stdout, c, op->type);
     if (!decl) {
@@ -12935,6 +14111,9 @@ static void print_ir(const Compilation *c, size_t index, const IrFunction *progr
             }
             puts(":");
             break;
+        case IR_MATCH_FAIL:
+            puts("    match_fail");
+            break;
         case IR_BRANCH:
             printf("    branch %%%zu, block%zu, block%zu\n", instruction.operand,
                    instruction.target, instruction.otherwise);
@@ -12978,6 +14157,33 @@ static void print_ir(const Compilation *c, size_t index, const IrFunction *progr
             putchar(' ');
             print_constant_name(c, id, entry->calculation.name);
             putchar('\n');
+            break;
+        }
+        case IR_INVALID_VARIANT:
+            puts("    invalid_variant");
+            break;
+        case IR_VARIANT:
+        case IR_IS_VARIANT:
+        case IR_PAYLOAD: {
+            TypeId owner = instruction.opcode == IR_VARIANT ? instruction.type : instruction.enum_type;
+            const Enumeration *e = ir_aggregate(program->owner, owner)->alternatives;
+            Token name = e->variants[instruction.variant].name;
+            fputs("    ", stdout);
+            if (instruction.result != IR_NO_VALUE) printf("%%%zu = ", instruction.result);
+            if (instruction.opcode == IR_VARIANT) fputs("variant ", stdout);
+            else if (instruction.opcode == IR_IS_VARIANT) fputs("is_variant ", stdout);
+            else {
+                fputs("payload.", stdout);
+                write_checked_type(stdout, c, instruction.type);
+                putchar(' ');
+            }
+            if (instruction.opcode != IR_VARIANT) printf("%%%zu, ", instruction.operand);
+            write_checked_type(stdout, c, owner);
+            putchar('.');
+            print_spelling(&sources->items[name.source_id], name);
+            if (instruction.opcode == IR_VARIANT) print_ir_arguments(&instruction);
+            else if (instruction.opcode == IR_PAYLOAD) printf(", %zu\n", instruction.position);
+            else putchar('\n');
             break;
         }
         case IR_AGGREGATE:
@@ -13103,6 +14309,7 @@ typedef struct {
 typedef struct {
     size_t start;
     size_t end;
+    size_t incoming, predecessor; // predecessor matters only for one incoming edge.
     size_t successors[2];
     size_t successor_count;
     bool reachable;
@@ -13126,6 +14333,9 @@ static bool add_edge(const IrFunction *program, ControlFlow *flow, size_t pc,
         return false;
     }
     BasicBlock *block = &flow->blocks[flow->block_at[pc]];
+    BasicBlock *destination = &flow->blocks[flow->block_at[target]];
+    destination->incoming++; // Count both edges even when the targets agree.
+    destination->predecessor = flow->block_at[pc];
     block->successors[block->successor_count++] = flow->block_at[target];
     return true;
 }
@@ -13136,6 +14346,7 @@ static bool verify_unit_form(const IrInstruction *instruction, size_t pc) {
     case IR_PARAM:
     case IR_CALL:
     case IR_CALL_INDIRECT:
+    case IR_PAYLOAD:
     case IR_PROJECT:
     case IR_MODULE_CONST:
     case IR_DEFAULT:
@@ -13188,14 +14399,19 @@ static bool build_flow(const IrFunction *program, ControlFlow *flow) {
             flow->blocks[block].start = pc;
         }
         flow->block_at[pc] = block;
-        terminated = op == IR_BRANCH || op == IR_JUMP || op == IR_RETURN;
+        terminated = op == IR_BRANCH || op == IR_JUMP || op == IR_RETURN ||
+                     op == IR_MATCH_FAIL || op == IR_INVALID_VARIANT;
         if (terminated) flow->blocks[block].end = pc;
 
         if (instruction.type == TYPE_UNIT) {
             if (!verify_unit_form(&instruction, pc)) return false;
             continue;
         }
-        if (op == IR_BRANCH) continue;
+        if (op == IR_INVALID_VARIANT) {
+            if (instruction.type != TYPE_UNKNOWN || instruction.result != IR_NO_VALUE) return false;
+            continue;
+        }
+        if (op == IR_BRANCH || op == IR_MATCH_FAIL) continue;
         if ((op == IR_BLOCK || op == IR_JUMP) && instruction.type == TYPE_UNKNOWN) {
             size_t field = op == IR_BLOCK ? instruction.result : instruction.operand;
             if (field != IR_NO_VALUE) {
@@ -13211,12 +14427,13 @@ static bool build_flow(const IrFunction *program, ControlFlow *flow) {
                 op != IR_CALL_INDIRECT && op != IR_LOAD && op != IR_STORE &&
                 op != IR_BLOCK && op != IR_JUMP && op != IR_RETURN &&
                 op != IR_DEFAULT && op != IR_FIELD_DEFAULT && op != IR_MODULE_CONST &&
-                op != IR_UNAVAILABLE && op != IR_PROJECT) {
+                op != IR_UNAVAILABLE && op != IR_PROJECT && op != IR_PAYLOAD) {
                 fprintf(stderr, "IR error at instruction %zu: invalid function operation\n", pc);
                 return false;
             }
         } else if (ir_aggregate(program->owner, instruction.type)) {
-            if (op != IR_AGGREGATE && op != IR_PROJECT && op != IR_LOAD && op != IR_STORE &&
+            if (op != IR_AGGREGATE && op != IR_PROJECT && op != IR_VARIANT && op != IR_PAYLOAD &&
+                op != IR_LOAD && op != IR_STORE &&
                 op != IR_PARAM && op != IR_CALL && op != IR_CALL_INDIRECT && op != IR_DEFAULT &&
                 op != IR_BLOCK && op != IR_JUMP && op != IR_RETURN &&
                 op != IR_FIELD_DEFAULT && op != IR_MODULE_CONST && op != IR_UNAVAILABLE) {
@@ -13406,7 +14623,7 @@ static bool verify_function_ref(const IrFunction *caller, size_t pc) {
 // The caller has checked the length. Unit still occupies one position.
 static bool verify_operands(const IrInstruction *op, const TypeId *types,
                             const ControlFlow *flow, size_t pc) {
-    bool constructor = op->opcode == IR_AGGREGATE;
+    bool constructor = op->opcode == IR_AGGREGATE || op->opcode == IR_VARIANT;
     const char *item = constructor ? "field" : "argument";
     for (size_t i = 0; i < op->argument_count; i++) {
         TypeId expected = types[i];
@@ -13437,12 +14654,59 @@ static bool verify_arguments(const IrInstruction *op, const Signature *sig,
     return verify_operands(op, sig->parameters, flow, pc);
 }
 
+// Availability tells us that the value exists. Only the incoming
+// successful test tells us which of its alternatives is active.
+static bool proved_payload(const IrFunction *fn, const ControlFlow *flow, size_t pc) {
+    const IrInstruction *read = &fn->instructions[pc];
+    const BasicBlock *block = &flow->blocks[flow->block_at[pc]];
+    if (block->start == 0 || block->incoming != 1) return false;
+    size_t end = flow->blocks[block->predecessor].end;
+    const IrInstruction *edge = &fn->instructions[end];
+    if (edge->opcode != IR_BRANCH || edge->target != block->start ||
+        !verify_operand(flow, end, edge->operand, TYPE_BOOL)) return false;
+    const IrInstruction *test = &fn->instructions[flow->definitions[edge->operand].pc];
+    return test->opcode == IR_IS_VARIANT && test->operand == read->operand &&
+           test->enum_type == read->enum_type && test->variant == read->variant;
+}
+
+static bool verify_variant(const IrFunction *fn, const ControlFlow *flow, size_t pc) {
+    const IrInstruction *op = &fn->instructions[pc];
+    TypeId owner = op->opcode == IR_VARIANT ? op->type : op->enum_type;
+    const AggregateType *shape = ir_aggregate(fn->owner, owner);
+    const Enumeration *e = shape ? shape->alternatives : NULL;
+    if (!e || op->variant >= e->length) {
+        fprintf(stderr, "IR error at instruction %zu: invalid enum owner or variant\n", pc);
+        return false;
+    }
+    const Variant *v = &e->variants[op->variant];
+    if (op->opcode == IR_VARIANT) {
+        if (op->argument_count != v->count || (v->count && !op->arguments)) {
+            fprintf(stderr, "IR error at instruction %zu: wrong payload arity\n", pc);
+            return false;
+        }
+        return !v->count || verify_operands(op, shape->elements + v->first, flow, pc);
+    }
+    if (!verify_operand(flow, pc, op->operand, owner)) return false;
+    if (op->opcode == IR_IS_VARIANT) {
+        if (op->type == TYPE_BOOL) return true;
+        fprintf(stderr, "IR error at instruction %zu: variant test must produce bool\n", pc);
+        return false;
+    }
+    if (op->position >= v->count || op->type != shape->elements[v->first + op->position]) {
+        fprintf(stderr, "IR error at instruction %zu: invalid payload field or type\n", pc);
+        return false;
+    }
+    if (proved_payload(fn, flow, pc)) return true;
+    fprintf(stderr, "IR error at instruction %zu: payload needs a unique successful variant test\n", pc);
+    return false;
+}
+
 static bool verify_aggregate_operation(const IrFunction *program, const ControlFlow *flow,
                                        size_t pc) {
     const IrInstruction *op = &program->instructions[pc];
     if (op->opcode == IR_AGGREGATE) {
         const AggregateType *shape = ir_aggregate(program->owner, op->type);
-        if (!shape || op->argument_count != shape->count ||
+        if (!shape || shape->alternatives || op->argument_count != shape->count ||
             (shape->count && !op->arguments)) {
             fprintf(stderr, "IR error at instruction %zu: constructor does not match aggregate type\n",
                     pc);
@@ -13455,7 +14719,7 @@ static bool verify_aggregate_operation(const IrFunction *program, const ControlF
     if (!value_available(flow, pc, op->operand)) return false;
     TypeId base = flow->definitions[op->operand].type;
     const AggregateType *shape = ir_aggregate(program->owner, base);
-    if (!shape || op->position >= shape->count) {
+    if (!shape || shape->alternatives || op->position >= shape->count) {
         fprintf(stderr, "IR error at instruction %zu: invalid aggregate selection .%zu\n",
                 pc, op->position);
         return false;
@@ -13556,6 +14820,11 @@ static bool verify_instructions(const IrFunction *program, const ControlFlow *fl
             memcpy(initialised, block->initialised, program->local_count * sizeof *initialised);
         }
         if (op == IR_BLOCK || op == IR_PARAM) continue;
+        if (op == IR_INVALID_VARIANT) continue;
+        if (op == IR_VARIANT || op == IR_IS_VARIANT || op == IR_PAYLOAD) {
+            if (!verify_variant(program, flow, pc)) return false;
+            continue;
+        }
         if (op == IR_AGGREGATE || op == IR_PROJECT) {
             if (!verify_aggregate_operation(program, flow, pc)) return false;
             continue;
@@ -13606,6 +14875,14 @@ static bool verify_instructions(const IrFunction *program, const ControlFlow *fl
             if (!verify_call_site(program, flow, pc, stage)) return false;
             continue;
         }
+        if (op == IR_MATCH_FAIL) {
+            if (stage != IR_UNRESOLVED || !is_integer(type) ||
+                !verify_operand(flow, pc, instruction.operand, type)) {
+                fputs("IR error: unexpected match failure edge\n", stderr);
+                return false;
+            }
+            continue;
+        }
         if (op == IR_BRANCH) {
             if (!verify_operand(flow, pc, instruction.operand, TYPE_BOOL)) return false;
             continue;
@@ -13633,7 +14910,7 @@ static bool verify_instructions(const IrFunction *program, const ControlFlow *fl
 
         switch (instruction.opcode) {
         case IR_UNAVAILABLE:
-            if (!program->initialiser) {
+            if (!program->initialiser && !program->label_scope) {
                 fputs("IR error: unavailable value in runtime program\n", stderr);
                 return false;
             }
@@ -14023,6 +15300,10 @@ static void write_body_name(const Sources *sources, const IrFunction *body) {
 
 static void print_calculation_name(const Sources *sources, const IrCalculation *entry) {
     const IrFunction *body = &entry->calculation;
+    if (body->label_scope) {
+        fprintf(stderr, "label at %zu:%zu", body->name.line, body->name.column);
+        return;
+    }
     write_body_name(sources, body);
     if (body->default_name) {
         fputc('.', stderr);
@@ -14132,7 +15413,8 @@ static void print_call_trace(const Sources *sources, const Interpreter *vm) {
         Token at = frame->call_site;
         const Source *source = &sources->items[at.source_id];
         if (frame->pending) {
-            const char *kind = frame->pending->calculation.module_constant ? "constant" : "default";
+            const char *kind = frame->pending->calculation.label_scope ? "pattern" :
+                               frame->pending->calculation.module_constant ? "constant" : "default";
             fprintf(stderr, "%s:%zu:%zu: note: requested %s '", source->path, at.line, at.column, kind);
             print_calculation_name(sources, frame->pending);
             fputs("' here\n", stderr);
@@ -14167,8 +15449,17 @@ static void copy_in_frame(Frame *frame, Value *to, const Value *from) {
 static void construct_aggregate(Frame *frame, const IrInstruction *op) {
     const AggregateType *shape = ir_aggregate(frame->function->owner, op->type);
     Value *result = &frame->values[op->result];
-    for (size_t i = 0; i < shape->count; i++) {
-        ComponentRange range = shape->ranges[i];
+    size_t first = 0;
+    if (op->opcode == IR_VARIANT) {
+        // A loop may revisit the same result number. Retire every cell
+        // of the previous alternative before installing the new one.
+        Value *cells = frame->components + result->first;
+        memset(cells, 0, shape->component_count * sizeof *cells);
+        cells[0] = make_value(shape->elements[0], op->variant);
+        first = shape->alternatives->variants[op->variant].first;
+    }
+    for (size_t i = 0; i < op->argument_count; i++) {
+        ComponentRange range = shape->ranges[first + i];
         if (!range.count) continue;
         Value *input = &frame->values[op->arguments[i].index];
         Value *to = frame->components + result->first + range.first;
@@ -14179,7 +15470,12 @@ static void construct_aggregate(Frame *frame, const IrInstruction *op) {
 static void project_element(Frame *frame, const IrInstruction *op) {
     Value *base = &frame->values[op->operand];
     const AggregateType *shape = ir_aggregate(frame->function->owner, base->type);
-    ComponentRange range = shape->ranges[op->position];
+    size_t field = op->position;
+    if (op->opcode == IR_PAYLOAD) {
+        assert(frame->components[base->first].bits == op->variant);
+        field += shape->alternatives->variants[op->variant].first;
+    }
+    ComponentRange range = shape->ranges[field];
     // A unit has no result number. An empty aggregate already has its type.
     if (!range.count) return;
     Value *from = frame->components + base->first + range.first;
@@ -14218,6 +15514,23 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
         switch (instruction.opcode) {
         case IR_BLOCK:
             continue;
+        case IR_IS_VARIANT: {
+            Value tag = frame->components[values[instruction.operand].first];
+            values[instruction.result] = make_value(TYPE_BOOL, tag.bits == instruction.variant);
+            continue;
+        }
+        case IR_INVALID_VARIANT:
+            if (phase) fputs("IR error: invalid variant in exhaustive match\n", stderr);
+            return false;
+        case IR_MATCH_FAIL:
+            if (phase) {
+                Token at = instruction.token;
+                fprintf(stderr, "%s:%zu:%zu: compile-time error: no matching arm for ",
+                        source->path, at.line, at.column);
+                write_value(stderr, values[instruction.operand]);
+                fputc('\n', stderr);
+            }
+            return false;
         case IR_BRANCH:
             frame->pc = values[instruction.operand].bits ? instruction.target : instruction.otherwise;
             continue;
@@ -14229,9 +15542,11 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
                 copy_in_frame(frame, &values[parameter], &values[instruction.operand]);
             }
             continue;
+        case IR_VARIANT:
         case IR_AGGREGATE:
             construct_aggregate(frame, &instruction);
             continue;
+        case IR_PAYLOAD:
         case IR_PROJECT:
             project_element(frame, &instruction);
             continue;
@@ -14605,6 +15920,190 @@ static bool lower_if (Lowering *lowering, size_t index, size_t *result) {
     return start_block(lowering, join_type, result);
 }
 
+static bool emit_projection(IrFunction *, size_t, size_t, TypeId, Token, size_t *);
+static bool lower_request(Lowering *, IrInstruction, size_t *);
+
+// Both comparisons in a range can fail. Patch every such edge to the
+// next alternative or, after the last one, to the next arm.
+static void patch_misses(IrFunction *ir, size_t *failure) {
+    while (*failure != SIZE_MAX) {
+        IrInstruction *test = &ir->instructions[*failure];
+        *failure = test->otherwise;
+        test->otherwise = ir->count;
+    }
+}
+
+// Only scalar tests here. Payload reads need a proved success edge.
+static bool lower_tests(Lowering *l, size_t index, TypeId owner, size_t key, TypeId tag,
+                        size_t *success, size_t *failure) {
+    const Expression *p = &l->function->expressions.nodes[index];
+    IrFunction *ir = l->program;
+    if (owner && alternatives(p)) {
+        if (!lower_tests(l, p->left, owner, key, tag, success, failure)) return false;
+        patch_misses(ir, failure);
+        return start_block(l, TYPE_UNKNOWN, NULL) &&
+               lower_tests(l, p->right, owner, key, tag, success, failure);
+    }
+    size_t condition;
+    if (!owner) {
+        if (!lower_expression(l, index, &condition)) return false;
+        if (l->terminated) return true;
+    } else if (is_integer(owner)) {
+        const Expression *nodes = l->function->expressions.nodes;
+        bool range = range_operator(p->token.kind);
+        const Expression *first = range ? &nodes[p->left] : p;
+        size_t label;
+        IrInstruction request = {.opcode = IR_MODULE_CONST, .type = owner,
+                                 .constant_index = first->label_id, .token = first->token};
+        if (!lower_request(l, request, &label)) return false;
+        IrInstruction cmp = {.opcode = range ? IR_GE : IR_EQ, .type = owner,
+                             .left = key, .right = label, .token = p->token};
+        if (!emit_result(ir, cmp, &condition)) return false;
+        if (range) {
+            IrInstruction lower = {.opcode = IR_BRANCH, .operand = condition, .token = p->token,
+                                   .target = ir->count + 1, .otherwise = *failure};
+            *failure = ir->count;
+            if (!emit_ir(ir, lower) || !start_block(l, TYPE_UNKNOWN, NULL)) return false;
+            request.constant_index = nodes[p->right].label_id;
+            request.token = nodes[p->right].token;
+            cmp.opcode = p->token.kind == TOKEN_RANGE ? IR_LT : IR_LE;
+            if (!lower_request(l, request, &cmp.right) ||
+                !emit_result(ir, cmp, &condition)) return false;
+        }
+    } else if (owner == TYPE_BOOL) {
+        condition = key;
+        if (p->token.kind == TOKEN_FALSE) {
+            IrInstruction invert = {.opcode = IR_NOT, .type = TYPE_BOOL, .operand = key,
+                                    .token = p->token};
+            if (!emit_result(ir, invert, &condition)) return false;
+        }
+    } else if (tag == TYPE_UNKNOWN) {
+        IrInstruction test = {.opcode = IR_IS_VARIANT, .type = TYPE_BOOL, .token = p->token,
+                              .enum_type = owner, .operand = key, .variant = p->alternative - 1};
+        if (!emit_result(ir, test, &condition)) return false;
+    } else {
+        size_t variant, code;
+        IrInstruction value = {.opcode = IR_MODULE_CONST, .type = owner,
+                               .constant_index = p->constant_index, .token = p->token};
+        if (!lower_request(l, value, &variant) ||
+            !emit_projection(ir, variant, 0, tag, p->token, &code)) return false;
+        IrInstruction eq = {.opcode = IR_EQ, .type = tag, .left = key, .right = code, .token = p->token};
+        if (!emit_result(ir, eq, &condition)) return false;
+    }
+    // Link the still-unpatched true edges through their instruction indices.
+    IrInstruction branch = {.opcode = IR_BRANCH, .operand = condition, .token = p->token,
+                            .target = *success, .otherwise = *failure};
+    *failure = *success = ir->count;
+    return emit_ir(ir, branch);
+}
+
+// Only named fields need an extraction. A unit field still needs proof.
+static bool binds_payload(const Lowering *l, const Expression *p) {
+    for (size_t i = 0; i < p->argument_count; i++) {
+        const Expression *part = &l->function->expressions.nodes[p->arguments[i].value_index];
+        if (!is_discard(l->source, part)) return true;
+    }
+    return false;
+}
+
+static bool extract_bindings(Lowering *l, const Expression *p, TypeId owner, size_t subject) {
+    const AggregateType *shape = ir_aggregate(l->program->owner, owner);
+    const Variant *v = &shape->alternatives->variants[p->alternative - 1];
+    for (size_t i = 0; i < p->argument_count; i++) {
+        const Argument *arg = &p->arguments[i];
+        const Expression *part = &l->function->expressions.nodes[arg->value_index];
+        if (is_discard(l->source, part)) continue;
+        IrInstruction get = {.opcode = IR_PAYLOAD, .type = part->type, .token = part->token,
+                             .operand = subject, .enum_type = owner, .variant = p->alternative - 1,
+                             .position = arg->parameter_index - v->first};
+        if (!emit_result(l->program, get, &l->locations[part->binding_index])) return false;
+    }
+    return true;
+}
+
+static bool lower_match(Lowering *l, const Expression *node, size_t *result) {
+    TypeId owner = TYPE_UNKNOWN, tag = TYPE_UNKNOWN;
+    size_t key = 0;
+    IrFunction *ir = l->program;
+    const Expression *nodes = l->function->expressions.nodes;
+    if (node->operand != SIZE_MAX) {
+        size_t subject;
+        if (!lower_expression(l, node->operand, &subject)) return false;
+        if (l->terminated) return true;
+        owner = nodes[node->operand].type;
+        key = subject;
+        if (owner != TYPE_BOOL && !is_integer(owner)) {
+            const AggregateType *shape = aggregate_for(ir->owner->types, owner);
+            if (!shape->alternatives) {
+                tag = shape->elements[0];
+                if (!emit_projection(ir, subject, 0, tag, node->token, &key)) return false;
+            }
+        }
+    }
+    size_t *jumps = calloc(node->arm_count, sizeof *jumps);
+    if (!jumps) return false;
+    bool ok = false;
+    size_t count = 0;
+    TypeId join = node->type == TYPE_UNIT ? TYPE_UNKNOWN : node->type;
+    for (size_t i = 0; i < node->arm_count; i++) {
+        MatchArm arm = node->arms[i];
+        size_t failure = SIZE_MAX, guard = SIZE_MAX;
+        // Required calculations may call this function before coverage
+        // is settled. Only resolved lowering may elide its final test.
+        bool pending = is_integer(owner) && !l->resolved;
+        const Expression *p = &nodes[arm.test];
+        bool binds = owner && p->alternative && binds_payload(l, p);
+        if ((pending || binds || i + 1 < node->arm_count) && !is_discard(l->source, p)) {
+            size_t success = SIZE_MAX;
+            if (!lower_tests(l, arm.test, owner, key, tag, &success, &failure)) goto done;
+            if (l->terminated) break;
+            while (success != SIZE_MAX) {
+                size_t next = ir->instructions[success].target;
+                ir->instructions[success].target = ir->count;
+                success = next;
+            }
+            if (!start_block(l, TYPE_UNKNOWN, NULL)) goto done;
+        }
+        if (binds && !extract_bindings(l, p, owner, key)) goto done;
+        if (arm.guard != SIZE_MAX) {
+            size_t condition;
+            if (!lower_expression(l, arm.guard, &condition)) goto done;
+            if (!l->terminated) {
+                guard = ir->count;
+                IrInstruction test = {.opcode = IR_BRANCH, .token = nodes[arm.guard].token,
+                                      .operand = condition, .target = guard + 1};
+                if (!emit_ir(ir, test) || !start_block(l, TYPE_UNKNOWN, NULL)) goto done;
+            }
+        }
+        if (!l->terminated) {
+            size_t value;
+            if (!lower_expression(l, arm.body, &value)) goto done;
+            if (!l->terminated && !jump_to_join(l, join, value, &jumps[count++])) goto done;
+        }
+        if (failure == SIZE_MAX && guard == SIZE_MAX) break;
+        patch_misses(ir, &failure);
+        if (guard != SIZE_MAX) ir->instructions[guard].otherwise = ir->count;
+        if (!start_block(l, TYPE_UNKNOWN, NULL)) goto done;
+        if (i + 1 == node->arm_count && binds) {
+            IrInstruction invalid = {.opcode = IR_INVALID_VARIANT, .token = p->token,
+                                     .result = IR_NO_VALUE};
+            if (!emit_ir(ir, invalid)) goto done;
+            l->terminated = true;
+        }
+        if (i + 1 == node->arm_count && pending) {
+            IrInstruction miss = {.opcode = IR_MATCH_FAIL, .type = owner, .token = node->token,
+                                  .operand = key, .result = IR_NO_VALUE};
+            if (!emit_ir(ir, miss)) goto done;
+            l->terminated = true;
+        }
+    }
+    for (size_t i = 0; i < count; i++) ir->instructions[jumps[i]].target = ir->count;
+    ok = !count || start_block(l, join, result);
+done:
+    free(jumps);
+    return ok;
+}
+
 static bool lower_logical(Lowering *lowering, const Expression *node, size_t *result) {
     IrFunction *program = lowering->program;
     size_t left;
@@ -14650,17 +16149,26 @@ static bool emit_saved(IrFunction *body, Token at, Value value, const Value *com
     IrInstruction op = {.type = value.type, .token = at};
     const AggregateType *shape = ir_aggregate(body->owner, value.type);
     if (shape) {
+        size_t first = 0;
         op.opcode = IR_AGGREGATE;
         op.argument_count = shape->count;
-        if (shape->count) {
-            op.arguments = calloc(shape->count, sizeof *op.arguments);
+        if (shape->alternatives) {
+            op.opcode = IR_VARIANT;
+            op.variant = components[value.first].bits;
+            if (op.variant >= shape->alternatives->length) return false;
+            const Variant *v = &shape->alternatives->variants[op.variant];
+            first = v->first;
+            op.argument_count = v->count;
+        }
+        if (op.argument_count) {
+            op.arguments = calloc(op.argument_count, sizeof *op.arguments);
             if (!op.arguments) {
                 perror("calloc");
                 return false;
             }
         }
-        for (size_t i = 0; i < shape->count; i++) {
-            Value item = saved_element(body->owner->types, components, value, shape, i);
+        for (size_t i = 0; i < op.argument_count; i++) {
+            Value item = saved_element(body->owner->types, components, value, shape, first + i);
             size_t child;
             if (!emit_saved(body, at, item, components, &child)) {
                 free(op.arguments);
@@ -14698,10 +16206,50 @@ static bool lower_request(Lowering *lowering, IrInstruction request, size_t *res
                       entry->saved.components, result);
 }
 
+// Reserve space up front. Register local dependencies only on demand so
+// an unrelated invocation-dependent const never becomes a fixed label.
+static size_t queue_label(IrProgram *ir, const Function *scope, const Statement *s) {
+    size_t id = ir->module_constant_count++;
+    IrFunction *body = &ir->module_constants[id].calculation;
+    body->owner = body->label_queue = ir;
+    body->name = s->name;
+    body->label_scope = scope;
+    body->module_constant = s;
+    body->result_kind = s->declared_type;
+    return id;
+}
+
+static bool lower_pattern(Lowering *, size_t, size_t, bool);
+
+static bool request_local(Lowering *l, size_t index, const Statement *decl,
+                          Token at, size_t *result) {
+    Expression *init = &l->function->expressions.nodes[decl->value_index];
+    if (!init->local_request)
+        init->local_request = queue_label(l->program->label_queue, l->function, decl) + 1;
+    IrInstruction request = {.opcode = IR_MODULE_CONST, .type = decl->declared_type,
+                             .constant_index = init->local_request - 1, .token = at};
+    if (!lower_request(l, request, result)) return false;
+    if (!decl->has_pattern) return true;
+    // Project the correct part of a destructuring declaration. Do not
+    // expose these branch-local SSA results to a sibling branch.
+    size_t count = l->function->bindings.count;
+    size_t *temporary = calloc(count, sizeof *temporary);
+    if (!temporary) return false;
+    size_t *saved = l->locations;
+    l->locations = temporary;
+    bool ok = lower_pattern(l, decl->target_index, *result, false);
+    *result = temporary[index];
+    l->locations = saved;
+    free(temporary);
+    return ok;
+}
+
 static bool lower_binding_read(Lowering *lowering, size_t index, Token at, size_t *result) {
     const Binding *binding = &lowering->function->bindings.items[index];
     IrInstruction instruction = {.type = binding->type, .token = at};
     size_t location = lowering->locations[index];
+    if (location == SIZE_MAX && lowering->program->label_queue && binding->constant_decl)
+        return request_local(lowering, index, binding->constant_decl, at, result);
     if (location == SIZE_MAX && lowering->constants && binding->calculation) {
         const SavedValue *saved = &lowering->constants[binding->calculation - 1];
         if (saved->value.type != TYPE_UNKNOWN) {
@@ -14877,7 +16425,8 @@ static bool lower_call(Lowering *lowering, const Expression *node, size_t *resul
 }
 
 static bool lower_aggregate(Lowering *lowering, const Expression *node, size_t *result) {
-    bool named = node->kind == EXPR_STRUCT;
+    bool named = node->kind == EXPR_STRUCT || node->alternative;
+    size_t first = 0;
     size_t supplied_count = named ? node->argument_count : node->tuple.count;
     size_t count = supplied_count;
     const AggregateType *shape = NULL;
@@ -14891,9 +16440,16 @@ static bool lower_aggregate(Lowering *lowering, const Expression *node, size_t *
         shape = aggregate_for(ir->types, node->type);
         if (!shape) return false;
         count = shape->count;
+        if (node->alternative) {
+            const Variant *v = &shape->alternatives->variants[node->alternative - 1];
+            first = v->first;
+            count = v->count;
+        }
     }
     IrInstruction op = {
-        .opcode = IR_AGGREGATE, .type = node->type, .token = node->token,
+        .opcode = node->alternative ? IR_VARIANT : IR_AGGREGATE,
+        .variant = node->alternative ? node->alternative - 1 : 0,
+        .type = node->type, .token = node->token,
         .argument_count = count
     };
     if (count) {
@@ -14908,7 +16464,7 @@ static bool lower_aggregate(Lowering *lowering, const Expression *node, size_t *
     // declaration order, using the field positions recorded by the checker.
     for (size_t i = 0; i < supplied_count; i++) {
         size_t child = named ? node->arguments[i].value_index : node->tuple.elements[i];
-        size_t position = named ? node->arguments[i].parameter_index : i;
+        size_t position = named ? node->arguments[i].parameter_index - first : i;
         size_t value;
         bool ok = lower_expression(lowering, child, &value);
         if (!ok || lowering->terminated) {
@@ -14924,7 +16480,7 @@ static bool lower_aggregate(Lowering *lowering, const Expression *node, size_t *
             if (op.arguments[i].kind != IR_ARGUMENT_MISSING) continue;
             IrInstruction request = {
                 .opcode = IR_FIELD_DEFAULT, .structure_index = structure_index,
-                .position = i, .type = shape->elements[i], .token = node->token
+                .position = first + i, .type = shape->elements[first + i], .token = node->token
             };
             size_t value;
             if (!lower_request(lowering, request, &value)) {
@@ -14991,23 +16547,30 @@ static bool continue_equality(Lowering *lowering, Equality *test, Token at) {
     return true;
 }
 
+typedef struct { size_t left, right; } FieldPair;
+
 // Only tuples expand recursively. Each named field has one operation,
 // including a structure whose entire representation occupies zero cells.
-static bool compare_fields(Lowering *lowering, Equality *test, const AggregateType *shape,
-                           const Structure *decl, Token op, size_t left, size_t right) {
+static bool compare_parts(Lowering *lowering, Equality *test, const AggregateType *shape,
+                          const Structure *decl, Token op, size_t left, size_t right,
+                          const FieldPair *pairs, size_t first, size_t count) {
     IrFunction *program = lowering->program;
-    for (size_t i = 0; i < shape->count; i++) {
-        TypeId type = shape->elements[i];
+    for (size_t i = 0; i < count; i++) {
+        TypeId type = shape->elements[first + i];
         if (type == TYPE_UNIT) continue;
         const AggregateType *child = ir_tuple(program->owner, type);
         if (child && !child->needs_test) continue;
         Token at = decl ? decl->fields[i].name : op;
         if (!continue_equality(lowering, test, at)) return false;
         size_t a, b;
-        if (!emit_projection(program, left, i, type, at, &a) ||
-            !emit_projection(program, right, i, type, at, &b)) return false;
+        if (pairs) {
+            a = pairs[i].left;
+            b = pairs[i].right;
+        } else if (!emit_projection(program, left, i, type, at, &a) ||
+                   !emit_projection(program, right, i, type, at, &b)) return false;
         if (child) {
-            if (!compare_fields(lowering, test, child, NULL, at, a, b)) return false;
+            if (!compare_parts(lowering, test, child, NULL, at, a, b, NULL, 0, child->count))
+                return false;
             continue;
         }
         const TypeEntry *entry = type_entry(program->owner->types, type);
@@ -15030,7 +16593,7 @@ static bool lower_aggregate_equality(Lowering *lowering, const AggregateType *sh
     IrFunction *program = lowering->program;
     Equality test = {.equal = IR_NO_VALUE, .last_branch = SIZE_MAX};
     IrInstruction known = {.opcode = IR_CONST, .type = TYPE_BOOL, .token = op};
-    if (!compare_fields(lowering, &test, shape, decl, op, left, right)) return false;
+    if (!compare_parts(lowering, &test, shape, decl, op, left, right, NULL, 0, shape->count)) return false;
     if (test.equal == IR_NO_VALUE) {
         // Both operands finished. An empty field list has no mismatch.
         known.literal = 1;
@@ -15087,6 +16650,7 @@ static size_t local_field_slot(const Lowering *lowering, const Expression *field
     const Expression *root = field;
     *depth = 0;
     while (root->kind == EXPR_PROJECT) {
+        if (root->property_owner) return SIZE_MAX;
         (*depth)++;
         root = &lowering->function->expressions.nodes[root->base_index];
     }
@@ -15126,11 +16690,69 @@ static bool emit_field_access(Lowering *lowering, const Expression *field, IrOpc
     return ok;
 }
 
+// Evaluate the receiver once. The final arm is exhaustive because only
+// declared variants can construct a value. No table indexed by sparse codes.
+static bool lower_property(Lowering *l, const Expression *node, size_t *result) {
+    const Enumeration *e = node->property_owner;
+    bool cast = node->kind == EXPR_CAST;
+    size_t index = cast ? node->operand : node->base_index;
+    TypeId owner = l->function->expressions.nodes[index].type;
+    IrFunction *body = l->program;
+    TypeId tag = aggregate_for(body->owner->types, owner)->elements[0];
+    size_t value, key;
+    if (!lower_expression(l, index, &value)) return false;
+    if (l->terminated) return true;
+    if (cast || node->position == e->tag_index)
+        return emit_projection(body, value, 0, tag, node->token, result);
+    if (node->type == TYPE_UNIT) {
+        *result = LOWERED_UNIT;
+        return true;
+    }
+    if (!emit_projection(body, value, 0, tag, node->token, &key)) return false;
+    size_t *jumps = calloc(e->length, sizeof *jumps);
+    if (!jumps) return false;
+    bool ok = false;
+    for (size_t i = 0; i < e->length; i++) {
+        const Variant *variant = &e->variants[i];
+        size_t branch = 0, selected;
+        if (i + 1 < e->length) {
+            size_t alternative, code, matches;
+            IrInstruction request = {.opcode = IR_MODULE_CONST, .type = owner,
+                .constant_index = variant->constant, .token = node->token};
+            if (!lower_request(l, request, &alternative) ||
+                !emit_projection(body, alternative, 0, tag, node->token, &code)) goto done;
+            IrInstruction eq = {.opcode = IR_EQ, .type = tag, .left = key, .right = code,
+                                .token = node->token};
+            if (!emit_result(body, eq, &matches)) goto done;
+            branch = body->count;
+            IrInstruction test = {.opcode = IR_BRANCH, .operand = matches, .token = node->token,
+                                  .target = branch + 1};
+            if (!emit_ir(body, test) || !start_block(l, TYPE_UNKNOWN, NULL)) goto done;
+        }
+        IrInstruction request = {.opcode = IR_MODULE_CONST, .type = node->type,
+            .constant_index = variant->properties[node->position], .token = node->token};
+        if (!lower_request(l, request, &selected) ||
+            !jump_to_join(l, node->type, selected, &jumps[i])) goto done;
+        if (i + 1 < e->length) {
+            body->instructions[branch].otherwise = body->count;
+            if (!start_block(l, TYPE_UNKNOWN, NULL)) goto done;
+        }
+    }
+    for (size_t i = 0; i < e->length; i++) body->instructions[jumps[i]].target = body->count;
+    ok = start_block(l, node->type, result);
+done:
+    free(jumps);
+    return ok;
+}
+
 static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
     const Source *source = lowering->source;
     const Expressions *expressions = &lowering->function->expressions;
     const Expression *node = &expressions->nodes[index];
     IrInstruction instruction = {.type = node->type, .token = node->token};
+
+    if (node->alternative) return lower_aggregate(lowering, node, result);
+    if (node->property_owner) return lower_property(lowering, node, result);
 
     if (node->kind == EXPR_TUPLE || node->kind == EXPR_STRUCT)
         return lower_aggregate(lowering, node, result);
@@ -15191,6 +16813,15 @@ static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
         return lower_call(lowering, node, result);
     }
 
+    if (node->kind == EXPR_CONST) {
+        size_t slot = node->required->calculation;
+        if (slot && lowering->constants) {
+            const SavedValue *saved = &lowering->constants[slot - 1];
+            return emit_saved(lowering->program, node->token, saved->value, saved->components, result);
+        }
+        return lower_expression(lowering, node->operand, result);
+    }
+    if (node->kind == EXPR_MATCH) return lower_match(lowering, node, result);
     if (node->kind == EXPR_IF) {
         return lower_if(lowering, index, result);
     }
@@ -15350,7 +16981,7 @@ static bool lower_pattern(Lowering *lowering, size_t index, size_t value, bool a
 static bool lower_declaration(Lowering *lowering, const Statement *statement) {
     Token keyword = statement->keyword;
     // A nested const still runs when its enclosing calculation reaches it.
-    if (lowering->purpose != LOWER_EVALUATION &&
+    if (lowering->purpose != LOWER_EVALUATION && !lowering->program->label_scope &&
         keyword.kind == TOKEN_CONST && statement->calculation) return true;
 
     size_t value;
@@ -15644,6 +17275,78 @@ static bool emit_pop_count64(Lowering *lowering, size_t bits, size_t *result) {
         && emit_binary(lowering, IR_ADD, TYPE_U32, low_count, high_count, result);
 }
 
+// Each operand needs its own success edge. Save the field IDs before
+// short-circuiting can move a comparison into a different block.
+static bool read_equal_fields(Lowering *l, TypeId owner, const AggregateType *shape,
+                              size_t k, size_t subject, FieldPair *pairs, bool right) {
+    const Variant *v = &shape->alternatives->variants[k];
+    for (size_t i = 0; i < v->count; i++) {
+        IrInstruction get = {
+            .opcode = IR_PAYLOAD, .type = shape->elements[v->first + i], .token = v->name,
+            .operand = subject, .enum_type = owner, .variant = k, .position = i
+        };
+        if (!emit_result(l->program, get, right ? &pairs[i].right : &pairs[i].left))
+            return false;
+    }
+    return true;
+}
+
+static bool compare_variant(Lowering *l, TypeId owner, const AggregateType *shape,
+                            size_t k, size_t left, size_t right, Equality *test) {
+    const Variant *v = &shape->alternatives->variants[k];
+    IrInstruction check = {.opcode = IR_IS_VARIANT, .type = TYPE_BOOL, .token = v->name,
+                           .operand = right, .enum_type = owner, .variant = k};
+    // For a fieldless variant the second tag test is the complete answer.
+    if (!v->count)
+        return emit_result(l->program, check, &test->equal) && emit_return(l, test->equal);
+
+    FieldPair *pairs = calloc(v->count, sizeof *pairs);
+    if (!pairs) return false;
+    bool ok = read_equal_fields(l, owner, shape, k, left, pairs, false) &&
+              emit_result(l->program, check, &test->equal) &&
+              continue_equality(l, test, v->name) &&
+              read_equal_fields(l, owner, shape, k, right, pairs, true) &&
+              compare_parts(l, test, shape, NULL, v->name, left, right, pairs, v->first, v->count);
+    free(pairs);
+    if (!ok) return false;
+    if (test->equal == IR_NO_VALUE && !emit_literal(l, TYPE_BOOL, 1, &test->equal))
+        return false;
+    return emit_return(l, test->equal);
+}
+
+static bool lower_enum_equality(Lowering *l, TypeId owner, const AggregateType *shape,
+                                size_t left, size_t right) {
+    IrFunction *ir = l->program;
+    const Enumeration *e = shape->alternatives;
+    Equality test = {.equal = IR_NO_VALUE, .last_branch = SIZE_MAX};
+    for (size_t k = 0; k < e->length; k++) {
+        Token at = e->variants[k].name;
+        IrInstruction check = {.opcode = IR_IS_VARIANT, .type = TYPE_BOOL, .token = at,
+                               .operand = left, .enum_type = owner, .variant = k};
+        size_t condition;
+        if (!emit_result(ir, check, &condition)) return false;
+        size_t branch = ir->count;
+        IrInstruction enter = {.opcode = IR_BRANCH, .operand = condition, .token = at,
+                               .target = branch + 1};
+        if (!emit_ir(ir, enter) || !start_block(l, TYPE_UNKNOWN, NULL) ||
+            !compare_variant(l, owner, shape, k, left, right, &test)) return false;
+
+        // A failed left test tries another variant. A failed right test
+        // or an unequal field already settles the comparison.
+        ir->instructions[branch].otherwise = ir->count;
+        if (!start_block(l, TYPE_UNKNOWN, NULL)) return false;
+    }
+    IrInstruction invalid = {.opcode = IR_INVALID_VARIANT, .token = l->function->name,
+                             .result = IR_NO_VALUE};
+    if (!emit_ir(ir, invalid)) return false;
+    l->terminated = true;
+    if (test.last_branch == SIZE_MAX) return true;
+    patch_misses(ir, &test.last_branch);
+    size_t no;
+    return start_block(l, TYPE_UNKNOWN, NULL) && emit_literal(l, TYPE_BOOL, 0, &no) &&
+           emit_return(l, no);
+}
+
 // A saved Equal.equal needs an address. Its two immutable parameters
 // feed the same IR operations we use for the operator.
 static bool lower_equal_function(Lowering *lowering) {
@@ -15656,6 +17359,8 @@ static bool lower_equal_function(Lowering *lowering) {
     op.kind = TOKEN_EQUAL;
     const AggregateType *shape = ir_aggregate(ir->owner, type);
     if (shape) {
+        if (shape->alternatives)
+            return lower_enum_equality(lowering, type, shape, values[0], values[1]);
         const Structure *decl = lowering->function->derived;
         if (decl) op = decl->name;
         if (!lower_aggregate_equality(lowering, shape, decl, op, values[0], values[1], &result))
@@ -15701,6 +17406,28 @@ static bool lower_intrinsic(Lowering *lowering) {
     return emit_return(lowering, count);
 }
 
+// Addressable constructors have ordinary input instructions, a single
+// construction and a return. Unit arguments retain their logical index.
+static bool lower_constructor(Lowering *l) {
+    const Function *fn = l->function;
+    IrInstruction make = {.opcode = IR_VARIANT, .type = fn->result_kind, .token = fn->name,
+                          .variant = fn->constructor - 1, .argument_count = fn->parameter_count};
+    make.arguments = calloc(make.argument_count, sizeof *make.arguments);
+    if (make.argument_count && !make.arguments) return false;
+    size_t value;
+    for (size_t i = 0; i < make.argument_count; i++) {
+        IrInstruction param = {.opcode = IR_PARAM, .type = fn->parameters[i].type_kind,
+                               .parameter_index = i, .token = fn->name};
+        if (!emit_result(l->program, param, &value)) goto fail;
+        make.arguments[i] = lowered_argument(value);
+    }
+    if (!emit_result(l->program, make, &value)) goto fail;
+    return emit_return(l, value);
+fail:
+    free(make.arguments);
+    return false;
+}
+
 // Lower either a single initialiser or the entire function. The caller owns
 // the instruction and local-type arrays even if lowering stops with an error.
 static bool lower_function(const Source *source, const Function *function,
@@ -15710,6 +17437,7 @@ static bool lower_function(const Source *source, const Function *function,
         .source = source, .function = function, .program = program,
         .purpose = purpose, .resolved = resolved, .constants = constants
     };
+    if (function->constructor) return lower_constructor(&lowering);
     if (function->implementation == IMPL_INTRINSIC) return lower_intrinsic(&lowering);
 
     size_t count = function->bindings.count;
@@ -15759,6 +17487,11 @@ static bool evaluate_root(const Sources *sources, Interpreter *vm, IrCalculation
     print_call_trace(sources, vm);
     const IrFunction *body = &entry->calculation;
     Token at = body->default_name ? *body->default_name : body->name;
+    if (body->label_scope) {
+        fprintf(stderr, "%s:%zu:%zu: note: while resolving a fixed match label\n",
+                sources->items[at.source_id].path, at.line, at.column);
+        return false;
+    }
     const char *kind = body->module_constant ? "constant" : "default";
     fprintf(stderr, "%s:%zu:%zu: note: while evaluating %s '",
             sources->items[at.source_id].path, at.line, at.column, kind);
@@ -15882,6 +17615,7 @@ typedef enum {
     X64_STACK_ADDRESS, // Address of a private slot, with no link-time fixup.
     X64_GOT_LOAD,
     X64_RET,
+    X64_UD2,
     X64_SYSCALL,
     X64_PUSH, X64_POP, X64_ADD, X64_SUB, X64_IMUL, X64_MOVSXD,
     X64_MOVSX, X64_MOVZX,
@@ -16751,18 +18485,56 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
         IrInstruction instruction = ir->instructions[i];
         TypeId result_type = instruction.type;
         switch (instruction.opcode) {
-        case IR_AGGREGATE:
+        case IR_INVALID_VARIANT:
+            // An exhaustive dispatch cannot reach this block with a valid tag.
+            if (!emit_machine(machine, (MachineInstruction){
+                    .opcode = X64_UD2, .token = instruction.token})) return false;
+            continue;
+
+        case IR_IS_VARIANT:
+            if (!emit2(machine, X64_MOV, rax, value_slot(function, instruction.operand)) ||
+                !emit2(machine, X64_MOV, rcx, imm(instruction.variant)) ||
+                !emit2(machine, X64_CMP, rax, rcx) || !emit_boolean(machine, X64_SETE))
+                return false;
+            break;
+
+        case IR_VARIANT:
+        case IR_AGGREGATE: {
+            ComponentRange result = function->values[instruction.result];
+            size_t first = 0, written = 0;
+            if (instruction.opcode == IR_VARIANT) {
+                const AggregateType *shape = ir_aggregate(ir->owner, instruction.type);
+                first = shape->alternatives->variants[instruction.variant].first;
+                if (!emit2(machine, X64_MOV, rax, imm(instruction.variant)) ||
+                    !emit2(machine, X64_MOV, stack_slot(result.first), rax)) return false;
+                written = 1;
+            }
             for (size_t j = 0; j < instruction.argument_count; j++) {
-                ComponentRange to = field_slots(machine, instruction.result, j);
+                ComponentRange to = field_slots(machine, instruction.result, first + j);
                 // A unit argument has no value index. Its effects have already run.
                 if (!to.count) continue;
                 size_t source = instruction.arguments[j].index;
                 if (!move_components(machine, to, function->values[source])) return false;
+                written += to.count;
+            }
+            // Active components are consecutive even when the byte layout has
+            // padding. Retire spare words on every visit, including in loops.
+            if (instruction.opcode == IR_VARIANT && written < result.count) {
+                if (!emit2(machine, X64_MOV, rax, imm(0))) return false;
+                for (size_t j = written; j < result.count; j++)
+                    if (!emit2(machine, X64_MOV, stack_slot(result.first + j), rax)) return false;
             }
             continue;
+        }
 
+        case IR_PAYLOAD:
         case IR_PROJECT: {
-            ComponentRange from = field_slots(machine, instruction.operand, instruction.position);
+            size_t field = instruction.position;
+            if (instruction.opcode == IR_PAYLOAD) {
+                const AggregateType *shape = ir_aggregate(ir->owner, instruction.enum_type);
+                field += shape->alternatives->variants[instruction.variant].first;
+            }
+            ComponentRange from = field_slots(machine, instruction.operand, field);
             // A unit projection has no result number.
             if (from.count && !move_components(machine, function->values[instruction.result], from))
                 return false;
@@ -17260,6 +19032,7 @@ static bool valid_instruction(MachineInstruction instruction) {
     case X64_CDQ:
     case X64_CQO:
     case X64_RET:
+    case X64_UD2:
     case X64_SYSCALL:
         return first.kind == OPERAND_NONE && second.kind == OPERAND_NONE;
     }
@@ -17325,6 +19098,7 @@ static const char *site_name(IrOpcode op) {
     case IR_CALL_INDIRECT: return "indirect call";
     case IR_LINUX_SYSCALL: return "syscall";
     case IR_RETURN:        return "return";
+    case IR_INVALID_VARIANT: return "invalid variant trap";
     default:               return NULL;
     }
 }
@@ -17391,6 +19165,27 @@ enum {
 static bool forms_address(MachineInstruction op, MachineRegister id, size_t first) {
     return op.opcode == X64_STACK_ADDRESS && is_register64(op.first, id) &&
            op.second.kind == OPERAND_STACK && op.second.offset == (first + 1) * SLOT_BYTES;
+}
+
+// Compare each value range with its concrete formal. The same total
+// argument count can describe a scalar or the address of a wide enum.
+static bool verify_call_ranges(const IrFunction *body, const MachineFunction *fn,
+                               const IrInstruction *call, const Signature *sig) {
+    if (!sig || sig->count != call->argument_count || sig->result != call->type)
+        return false;
+    if (call->type != TYPE_UNIT &&
+        (call->result >= body->value_count || fn->value_types[call->result] != sig->result ||
+         fn->values[call->result].count != component_slots(body, sig->result))) return false;
+    for (size_t i = 0; i < sig->count; i++) {
+        TypeId type = sig->parameters[i];
+        IrArgument arg = call->arguments[i];
+        if (type == TYPE_UNIT) {
+            if (arg.kind != IR_ARGUMENT_UNIT) return false;
+        } else if (arg.kind != IR_ARGUMENT_VALUE || arg.index >= body->value_count ||
+                   fn->value_types[arg.index] != type ||
+                   fn->values[arg.index].count != component_slots(body, type)) return false;
+    }
+    return true;
 }
 
 // The selector emits a contiguous sequence of argument moves before each call.
@@ -17849,6 +19644,7 @@ static bool verify_body(const MachineProgram *program, size_t index,
         case X64_CALL:             expected = IR_CALL; break;
         case X64_CALL_INDIRECT:    expected = IR_CALL_INDIRECT; break;
         case X64_SYSCALL:          expected = IR_LINUX_SYSCALL; break;
+        case X64_UD2:              expected = IR_INVALID_VARIANT; break;
         case X64_RET:              expected = IR_RETURN; break;
         default: continue;
         }
@@ -17881,6 +19677,7 @@ static bool verify_body(const MachineProgram *program, size_t index,
                     kind, function->symbol, i);
             return false;
         }
+        if (expected == IR_INVALID_VARIANT) continue;
         if (expected == IR_LINUX_SYSCALL) {
             if (!verify_syscall(program, function, i, op)) return false;
             continue;
@@ -17907,6 +19704,11 @@ static bool verify_body(const MachineProgram *program, size_t index,
             }
         }
         const Signature *signature = call_signature(body->owner, op);
+        if (!verify_call_ranges(body, function, op, signature)) {
+            fprintf(stderr, "backend: invalid call ranges in %s at instruction %zu\n",
+                    function->symbol, i);
+            return false;
+        }
         size_t words = physical_argument_count(body, signature);
         if (!verify_call_arguments(program, function, i, op, words, addresses) ||
             !verify_call_result(program, function, i, op, signature->abi)) {
@@ -18585,6 +20387,8 @@ static bool encode_instruction(ByteBuffer *buffer, MachineInstruction instructio
             return encode_memory(buffer, 0x8b, first.reg, second);
         }
         return encode_mov(buffer, first, second);
+    case X64_UD2:
+        return emit_byte(buffer, 0x0f) && emit_byte(buffer, 0x0b);
     case X64_RET:
         return emit_byte(buffer, 0xc3);
     case X64_SYSCALL:
@@ -18966,6 +20770,7 @@ static const char *machine_name(MachineOpcode opcode) {
     case X64_IMUL: return "imul";
     case X64_CALL_INDIRECT:
     case X64_CALL: return "call";
+    case X64_UD2: return "ud2";
     case X64_RET: return "ret";
     case X64_SYSCALL: return "syscall";
     case MACHINE_LABEL: break;
@@ -22320,13 +24125,171 @@ static bool prepare_defaults(const Source *source, const Function *function, IrF
     return true;
 }
 
+// Visit concrete scopes after specialisation has stopped moving records.
+typedef bool (*ScopePass)(const Function *, IrProgram *, size_t *);
+
+static bool visit_scopes(const Program *program, IrProgram *ir, ScopePass pass, size_t *size) {
+    for (size_t i = 0; i < program->count; i++) {
+        const Function *fn = &program->functions[i];
+        if (is_template(fn)) continue;
+        if (!pass(fn, ir, size)) return false;
+        const Function *header = call_header(fn);
+        if (header != fn && !pass(header, ir, size)) return false;
+    }
+    for (size_t i = 0; i < program->constant_count; i++) {
+        const Function *scope = &program->constants[i].scope;
+        if (!is_template(scope) && !pass(scope, ir, size)) return false;
+    }
+    for (size_t i = 0; i < default_rows(ir->types); i++) {
+        const TypeEntry *owner = default_owner(ir->types, i);
+        const Structure *decl = &program->structures[owner ? owner->index : i];
+        const Function *scope = owner ? owner->defaults : &decl->defaults;
+        if (scope && !is_template(scope) && !pass(scope, ir, size)) return false;
+    }
+    return true;
+}
+
+static bool reserve_labels(const Function *fn, IrProgram *ir, size_t *capacity) {
+    size_t count = 0;
+    for (size_t i = 0; i < fn->expressions.count; i++) {
+        Expression *p = &fn->expressions.nodes[i];
+        if (!p->label) continue;
+        if (capacity) count++;
+        else p->label_id = queue_label(ir, fn, p->label);
+    }
+    if (count) {
+        for (size_t i = 0; i < fn->bindings.count; i++)
+            if (fn->bindings.items[i].constant_decl) count++;
+        if (SIZE_MAX - count < *capacity) return false;
+        *capacity += count;
+    }
+    return true;
+}
+
+// Signed order becomes unsigned order by flipping the sign bit. The
+// inverse operation is the same XOR, including at both limits of i64.
+typedef struct { uint64_t lo, hi; } Gap;
+typedef struct {
+    Gap *items, *scratch;
+    size_t count;
+    uint64_t flip, top;
+} Gaps;
+
+static bool subtract_case(Gaps *g, Gap test, bool guarded) {
+    size_t out = 0;
+    bool useful = false;
+    for (size_t i = 0; i < g->count; i++) {
+        Gap gap = g->items[i];
+        if (test.hi < gap.lo || gap.hi < test.lo) {
+            g->scratch[out++] = gap;
+            continue;
+        }
+        if (guarded) return true; // No guaranteed progress.
+        useful = true;
+        if (gap.lo < test.lo) g->scratch[out++] = (Gap){gap.lo, test.lo - 1};
+        if (test.hi < gap.hi) g->scratch[out++] = (Gap){test.hi + 1, gap.hi};
+    }
+    if (!guarded) {
+        Gap *swap = g->items;
+        g->items = g->scratch;
+        g->scratch = swap;
+        g->count = out;
+    }
+    return useful;
+}
+
+static uint64_t label_rank(const IrProgram *ir, const Expression *p, const Gaps *g) {
+    return ir->module_constants[p->label_id].saved.value.bits ^ g->flip;
+}
+
+static bool cover_case(const Expression *nodes, size_t index, const IrProgram *ir,
+                       Gaps *g, bool guarded, bool *useful) {
+    const Expression *p = &nodes[index];
+    if (alternatives(p))
+        return cover_case(nodes, p->left, ir, g, guarded, useful) &&
+               cover_case(nodes, p->right, ir, g, guarded, useful);
+    const Source *source = &ir->sources->items[p->token.source_id];
+    Gap test = {0, g->top};
+    if (range_operator(p->token.kind)) {
+        test.lo = label_rank(ir, &nodes[p->left], g);
+        test.hi = label_rank(ir, &nodes[p->right], g);
+        if (test.lo > test.hi)
+            return declaration_error(source, p->token, "reversed integer range");
+        if (p->token.kind == TOKEN_RANGE) {
+            if (test.lo == test.hi)
+                return declaration_error(source, p->token, "empty half-open range");
+            test.hi--;
+        }
+    } else if (!is_discard(source, p)) {
+        test.lo = test.hi = label_rank(ir, p, g);
+    }
+    if (subtract_case(g, test, guarded)) *useful = true;
+    return true;
+}
+
+static size_t case_count(const Expression *nodes, size_t index) {
+    const Expression *p = &nodes[index];
+    return alternatives(p) ? case_count(nodes, p->left) + case_count(nodes, p->right) : 1;
+}
+
+static bool integer_coverage(const Expression *nodes, const Expression *match, const IrProgram *ir) {
+    TypeId type = nodes[match->operand].type;
+    const Source *source = &ir->sources->items[match->token.source_id];
+    // Subtracting one interval can split at most one gap in two.
+    size_t capacity = 1;
+    for (size_t i = 0; i < match->arm_count; i++)
+        capacity += case_count(nodes, match->arms[i].test);
+    Gaps g = {.count = 1, .top = value_mask(type),
+              .flip = is_signed_integer(type) ? sign_bit(type) : 0};
+    g.items = calloc(capacity, sizeof(Gap));
+    g.scratch = calloc(capacity, sizeof(Gap));
+    bool ok = false;
+    if (!g.items || !g.scratch) goto done;
+    g.items[0] = (Gap){0, g.top};
+    for (size_t j = 0; j < match->arm_count; j++) {
+        MatchArm arm = match->arms[j];
+        bool useful = false;
+        if (!cover_case(nodes, arm.test, ir, &g, arm.guard != SIZE_MAX, &useful)) goto done;
+        if (!useful) {
+            declaration_error(source, nodes[arm.test].token, "unreachable match arm after evaluating labels");
+            goto done;
+        }
+    }
+    if (g.count) {
+        fprintf(stderr, "%s:%zu:%zu: error: missing unguarded case ", source->path,
+                match->token.line, match->token.column);
+        write_value(stderr, (Value){.type = type, .bits = g.items[0].lo ^ g.flip});
+        fputs(" (cover it explicitly or add an unguarded '_' arm)\n", stderr);
+        goto done;
+    }
+    ok = true;
+done:
+    free(g.items);
+    free(g.scratch);
+    return ok;
+}
+
+static bool check_labels(const Function *fn, IrProgram *ir, size_t *unused) {
+    (void)unused;
+    const Expression *nodes = fn->expressions.nodes;
+    for (size_t i = 0; i < fn->expressions.count; i++) {
+        const Expression *match = &nodes[i];
+        if (match->kind == EXPR_MATCH && match->operand != SIZE_MAX &&
+            is_integer(nodes[match->operand].type) && !integer_coverage(nodes, match, ir))
+            return false;
+    }
+    return true;
+}
+
 // Reserve every entry before lowering any body. A later declaration may
 // already be the target of a reference in an earlier one.
 static bool prepare_module_constants(const Program *program, IrProgram *ir) {
     size_t count = program->constant_count;
-    if (count == 0) return true;
+    size_t capacity = count;
+    if (!visit_scopes(program, ir, reserve_labels, &capacity)) return false;
+    if (capacity == 0) return true;
 
-    ir->module_constants = calloc(count, sizeof *ir->module_constants);
+    ir->module_constants = calloc(capacity, sizeof *ir->module_constants);
     if (!ir->module_constants) {
         perror("calloc");
         return false;
@@ -22401,6 +24364,7 @@ static bool prepare_field_defaults(const Program *program, IrProgram *ir) {
 static bool prepare_evaluation(const Sources *sources, const Program *program, IrProgram *ir) {
     if (!prepare_signatures(program, ir)) return false;
     if (!prepare_module_constants(program, ir)) return false;
+    if (!visit_scopes(program, ir, reserve_labels, NULL)) return false;
     if (!prepare_field_defaults(program, ir)) return false;
     for (size_t i = 0; i < ir->function_count; i++) {
         IrFunction *body = &ir->functions[i];
@@ -22415,12 +24379,13 @@ static bool prepare_evaluation(const Sources *sources, const Program *program, I
         if (!prepare_defaults(&sources->items[header->name.source_id], header, body)) return false;
     }
     for (size_t i = 0; i < ir->module_constant_count; i++) {
-        const Function *scope = &program->constants[i].scope;
-        if (is_template(scope)) continue;
         IrFunction *body = &ir->module_constants[i].calculation;
+        const Function *scope = body->label_scope ? body->label_scope : &program->constants[i].scope;
+        if (is_template(scope)) continue;
         const Source *source = &sources->items[body->name.source_id];
         if (!lower_function(source, scope, LOWER_MODULE_CONSTANT, NULL, NULL, body) ||
             !verify_ir(body, IR_UNRESOLVED)) return false;
+        body->label_queue = NULL;
     }
     return true;
 }
@@ -22716,6 +24681,26 @@ static bool check_interface_copies(const Compilation *c, const IrProgram *ir) {
     return true;
 }
 
+// Use the checked bits, including the effects of casts and narrow arithmetic.
+static bool unique_tags(const Compilation *c, const IrProgram *ir) {
+    for (size_t i = 0; i < c->program.structure_count; i++) {
+        const Enumeration *e = c->program.structures[i].enumeration;
+        if (!e || !e->explicit_tag) continue;
+        for (size_t j = 0; j < e->length; j++) {
+            const Variant *v = &e->variants[j];
+            uint64_t bits = ir->module_constants[v->constant].saved.components[0].bits;
+            for (size_t k = 0; k < j; k++) {
+                const Variant *other = &e->variants[k];
+                if (ir->module_constants[other->constant].saved.components[0].bits != bits) continue;
+                call_error(&c->sources, v->name, "duplicate enum tag for", v->name);
+                name_location(&c->sources, other->name, "note: first variant with this tag\n");
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 static bool process_bodies(Compilation *compilation, ParsedAction action,
                            const char *output_path) {
     const Sources *sources = &compilation->sources;
@@ -22727,7 +24712,9 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
         ok = process_ir(compilation, &evaluation, NULL, action, output_path);
     } else if (ok) {
         bool specialise = action == SHOW_TARGET_IR || needs_machine(action);
-        ok = evaluate_required(sources, &evaluation) && check_interface_copies(compilation, &evaluation);
+        ok = evaluate_required(sources, &evaluation) && unique_tags(compilation, &evaluation)
+            && visit_scopes(program, &evaluation, check_labels, NULL)
+            && check_interface_copies(compilation, &evaluation);
         if (ok && compilation->library_module &&
             (action == CHECK_PROGRAM || action == SHOW_INTERFACE || action == EMIT_OBJ)) {
             ok = prepare_interface(compilation, &evaluation);
@@ -22785,6 +24772,8 @@ static int process_program(Compilation *compilation, ParsedAction action,
         for (size_t i = 0; i < program->constant_count; i++) {
             const ModuleConstant *constant = &program->constants[i];
             const Statement *decl = &constant->declaration;
+            if (constant->metadata || constant->scope.expressions.nodes[decl->value_index].variant_literal)
+                continue;
             TreePrinter printer = {
                 .source = &sources->items[decl->name.source_id],
                 .program = program,

@@ -1,0 +1,11 @@
+// Build a mask from two destructured constant bindings and use it as one label.
+fn classify(bits: u8) -> i32 {
+    const (read, write) = (1u8, 2u8)
+    const both = read | write
+    match bits {
+        both -> 42,
+        _ -> 0,
+    }
+}
+
+fn main() -> i32 { classify(3) }

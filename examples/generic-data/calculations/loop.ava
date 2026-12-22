@@ -1,0 +1,12 @@
+// The inner calculation sees the current iteration's n.
+fn main() -> i32 {
+    const {
+        var n = 1
+        var total = 0
+        while n <= 6 {
+            total += const { 2 * n }
+            n += 1
+        }
+        total
+    }
+}

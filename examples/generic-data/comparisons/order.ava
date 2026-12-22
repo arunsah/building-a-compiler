@@ -1,0 +1,11 @@
+// Both operands run once, left to right, even when the tags differ.
+@derive(Equal)
+enum Pick { First(i32), Second(i32) }
+
+fn main() -> i32 {
+    var n = 0
+    let different = { n = n * 10 + 1; Pick.First(7) } !=
+                    { n = n * 10 + 2; Pick.Second(7) }
+    if different { return n }
+    0
+}

@@ -1,0 +1,15 @@
+// Change both the type argument and the literal suffix to u8 throughout. The size falls to 12.
+enum Message[T] {
+    Empty,
+    Data(T),
+    Point { x: i32, y: i32 },
+    Finished(()),
+}
+
+fn main() -> i32 {
+    let a = Message.Data(42u64)
+    let b: Message[u64] = .Point { y = 2, x = 4 }
+    let c: Message[u64] = .Finished(())
+    let d: Message[u64] = .Empty
+    size_of[Message[u64]]() as i32
+}

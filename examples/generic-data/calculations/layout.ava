@@ -1,0 +1,11 @@
+// Each concrete type supplies its own size when the label is calculated.
+fn fits[T](width: usize) -> i32 {
+    match width {
+        const { size_of[T]() } -> 1,
+        _ -> 0,
+    }
+}
+
+fn main() -> i32 {
+    40 + fits[u8](1) + fits[u32](4) + fits[u32](1)
+}

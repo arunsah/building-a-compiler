@@ -1,0 +1,17 @@
+// Only 0, 1 and 2 reach the third arm. Starting the last range at 4 leaves 3 uncovered.
+fn points(n: i8, bonus: bool) -> i32 {
+    match n {
+        -3..=3 if bonus -> 10,
+        -128..0 -> 20,
+        -2..=2 -> 30,
+        3..=127 -> 40,
+    }
+}
+
+fn main() -> i32 {
+    let a = points(-2, false)
+    let b = points(0, false)
+    let c = points(3, true)
+    let d = points(3, false)
+    a + b + c + d
+}

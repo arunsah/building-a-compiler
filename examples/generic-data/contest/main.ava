@@ -1,0 +1,74 @@
+// Compare two competitions and check the winning score at two thresholds.
+import "./rules.ava" { Round, Decision, Verdict, classify }
+
+@derive(Equal)
+struct Span { start: u32, end: u32 }
+
+struct Entry[T] {
+    item: T,
+    score: i32 = 0,
+}
+
+impl[T] Entry[T] {
+    fn award(var self, points: i32) -> Self with (bonus: i32 = 0) {
+        self.score += points + bonus
+        self
+    }
+}
+
+impl[T: Equal] Equal for Entry[T] {
+    fn equal(self, other: Self) -> bool {
+        self.item == other.item and self.score == other.score
+    }
+}
+
+fn compete[T](round: Round[Entry[T]]) -> Decision[Entry[T]] {
+    let a = round.left
+    let b = round.right
+    match {
+        a.score > b.score -> .Winner(a),
+        b.score > a.score -> .Winner(b),
+        _ -> .Tie,
+    }
+}
+
+// Send only the winning score or the tie across the library boundary.
+fn scores[T](result: Decision[Entry[T]]) -> Decision[i32] {
+    match result {
+        .Winner(e) -> .Winner(e.score),
+        .Tie -> .Tie,
+    }
+}
+
+fn enter(s: Span) -> Entry[Span] with (bonus: i32 = 0) {
+    let e = Entry { item = s }
+    e.award((s.end - s.start) as i32 * 2)
+}
+
+fn main() -> i32 {
+    let a = enter(Span { start = 22, end = 40 }) with (bonus = 6)
+    let b = enter(Span { start = 34, end = 52 }) with (bonus = 6)
+    if a == b or a.score != 42 or b.score != 42 { return 1 }
+
+    let spans = Round { left = a, right = b }
+    let draw = compete(spans)
+    if not classify(scores(draw)).replay { return 2 }
+
+    const low = Entry { item = 7u8 }.award(39)
+    let high = Entry { item = 9u8 }.award(42)
+    let bytes = Round { left = low, right = high }
+    if spans.entry_bytes != 12 or bytes.entry_bytes != 8 { return 8 }
+    let result = compete(bytes)
+    let expected: Decision[Entry[u8]] = .Winner(high)
+    if result != expected { return 3 }
+
+    let points = scores(result)
+    if classify(points) != Verdict.Qualified { return 4 }
+    if classify(points, minimum = 43) != Verdict.BelowCut { return 5 }
+
+    match result {
+        .Winner(e) if e.item == 9 -> e.score,
+        .Winner(_) -> 6,
+        .Tie -> 7,
+    }
+}

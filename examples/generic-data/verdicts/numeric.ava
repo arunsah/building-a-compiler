@@ -1,0 +1,7 @@
+// The HTTP code is 404. The Linux exit status is 148.
+enum HttpStatus: u16 { Ok = 200, NotFound = 404 }
+
+fn main() -> i32 {
+    let status = HttpStatus.NotFound
+    (status as u16) as i32
+}

@@ -1,0 +1,8 @@
+// Compare two values of the same enum. Remove the derive request to see which expression needs it.
+@derive(Equal)
+enum Outcome { Qualified, BelowCut, Draw }
+
+fn main() -> i32 {
+    let result = Outcome.Draw
+    if result == Outcome.Draw { 42 } else { 0 }
+}

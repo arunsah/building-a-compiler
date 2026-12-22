@@ -1,0 +1,6 @@
+// Change false to true to reach the zero divisor during compilation.
+fn main() -> i32 {
+    const {
+        if false { const { 1 / 0 } } else { 42 }
+    }
+}

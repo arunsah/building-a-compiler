@@ -1,0 +1,22 @@
+// The same property works on a constant and a reassigned variable.
+@derive(Equal)
+pub enum Verdict(@tag code: u8, replay: bool = false) {
+    Qualified = (1),
+    BelowCut = (2),
+    Draw = (3, replay = true),
+}
+
+fn classify(left: i32, right: i32, minimum: i32 = 40) -> Verdict {
+    if left == right { return Verdict.Draw }
+    if left >= minimum or right >= minimum { Verdict.Qualified }
+    else { Verdict.BelowCut }
+}
+
+fn main() -> i32 {
+    const replay = Verdict.Draw.replay
+    var result = classify(42, 39)
+    if result.replay or result != Verdict.Qualified { return 1 }
+    result = classify(42, 42)
+    if not replay or not result.replay { return 2 }
+    result.code as i32
+}

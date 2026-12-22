@@ -1,0 +1,18 @@
+// Change the second pair's leading 2 to 1 to expose the zero divisor in Probe.equal.
+struct Probe { n: i32 }
+
+impl Equal for Probe {
+    fn equal(self, other: Self) -> bool { 42 / self.n == 42 / other.n }
+}
+
+@derive(Equal)
+enum Packet { Pair(i32, Probe), Done(()), Empty }
+
+fn main() -> i32 {
+    let a = Packet.Pair(1, Probe { n = 0 })
+    let b = Packet.Pair(2, Probe { n = 0 })
+    let done = Packet.Done(())
+    if a == done or a == b { return 1 }
+    if done != done or done == Packet.Empty { return 2 }
+    42
+}

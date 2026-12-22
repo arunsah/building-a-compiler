@@ -1,0 +1,21 @@
+// The returning branch contributes no value to the join. The other branch wraps in u8.
+fn amount(flag: bool) -> u8 {
+    match flag {
+        true -> 250 + 10,
+        false -> { return 7 },
+    }
+}
+
+fn main() -> i32 {
+    let pair = match true {
+        true -> (250 + 10, 2),
+        false -> (4u8, 10u16),
+    }
+    var calls = 0
+    match true {
+        true -> { calls += 1 },
+        false -> (),
+    }
+    if pair.0 != 4u8 or pair.1 != 2u16 or calls != 1 { return 0 }
+    (amount(true) as i32) + (amount(false) as i32)
+}

@@ -1,0 +1,22 @@
+// Match a Boolean first. Compare with the payload version in ../contest/rules.ava.
+enum Verdict(@tag code: u8, replay: bool = false) {
+    Qualified = (1),
+    BelowCut = (2),
+    Draw = (3, replay = true),
+}
+
+fn classify(won: bool, points: i32, minimum: i32 = 40) -> Verdict {
+    match won {
+        true if points >= minimum -> .Qualified,
+        true -> .BelowCut,
+        false -> .Draw,
+    }
+}
+
+fn main() -> i32 {
+    const a = classify(true, 42)
+    let b = classify(true, 42, minimum = 43)
+    let c = classify(false, 42)
+    if not c.replay { return 0 }
+    100 * (a.code as i32) + 10 * (b.code as i32) + (c.code as i32)
+}

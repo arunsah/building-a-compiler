@@ -1,0 +1,13 @@
+// The boundary is 1 for u8 and 4 for u32.
+fn classify[T](n: u8) -> i32 {
+    const START: u8 = 0
+    match n {
+        START..const { size_of[T]() as u8 } -> 1,
+        const { size_of[T]() as u8 }..=255 -> 2,
+    }
+}
+
+fn main() -> i32 {
+    let pair = (3u8, 4u8)
+    10 * (classify[u8](0) + classify[u8](1) + classify[u32](pair.0)) + classify[u32](pair.1)
+}

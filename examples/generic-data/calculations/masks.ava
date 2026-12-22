@@ -1,0 +1,17 @@
+// READ | WRITE matches either constant. Wrapping the expression in a const block matches the combined value.
+const READ: u8 = 1
+const WRITE: u8 = 2
+
+fn classify(bits: u8) -> i32 {
+    match bits {
+        READ | WRITE -> 1,
+        const { READ | WRITE } -> 2,
+        _ -> 0,
+    }
+}
+
+fn main() -> i32 {
+    const both = classify(3)
+    if both != 2 or classify(0) != 0 { return 0 }
+    10 * (classify(1) + classify(2) + classify(3)) + both
+}

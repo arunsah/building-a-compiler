@@ -1,0 +1,26 @@
+// A failed guard changes the variable. The next arm still sees the original state.
+enum State { Ready, Waiting }
+
+fn trace(var state: State, enabled: bool) -> i32 {
+    var reads = 0
+    var guards = 0
+    let arm = match ({ reads += 1; state }) {
+        .Ready if {
+            guards += 1
+            state = State.Waiting
+            enabled
+        } -> 1,
+        .Ready -> 2,
+        .Waiting -> 3,
+    }
+    let after = match state { .Ready -> 0, .Waiting -> 1 }
+    if after != 1 { return 0 }
+    reads * 100 + guards * 10 + arm
+}
+
+fn main() -> i32 {
+    const hit = trace(.Ready, true)
+    if hit != 111 { return 1 }
+    if trace(.Waiting, true) != 103 { return 2 }
+    trace(.Ready, false)
+}

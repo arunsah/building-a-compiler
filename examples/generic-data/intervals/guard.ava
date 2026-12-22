@@ -1,0 +1,22 @@
+// A failed guard leaves its write visible. The next test uses the saved byte.
+fn category(var byte: u8, allow: bool) -> i32 {
+    var guards = 0
+    let code = match byte {
+        40..50 | 48..=52 if {
+            guards += 1
+            byte = 0
+            allow
+        } -> 1,
+        42..=52 -> 2,
+        _ -> 3,
+    }
+    10 * guards + code
+}
+
+fn main() -> i32 {
+    const a = category(49, false)
+    let b = category(49, true)
+    let c = category(40, false)
+    let d = category(53, true)
+    a + b + c + d
+}

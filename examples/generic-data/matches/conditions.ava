@@ -1,0 +1,18 @@
+// Tens count the tests reached. Units identify the selected arm.
+fn choose(ready: bool, attempts: i32, limit: i32) -> i32 {
+    var tests = 0
+    let arm = match {
+        { tests += 1; ready } -> 1,
+        { tests += 1; attempts >= limit } -> 2,
+        _ -> 3,
+    }
+    tests * 10 + arm
+}
+
+fn main() -> i32 {
+    const first = choose(true, 3, 3)
+    if first != 11 { return 1 }
+    if choose(false, 3, 3) != 22 { return 2 }
+    if choose(false, 2, 3) != 23 { return 3 }
+    42
+}

@@ -1,0 +1,22 @@
+// The three traces are 12, 11 and 3. Reloading the subject would turn 12 into 13.
+fn trace(var ready: bool, enabled: bool) -> i32 {
+    var tests = 0
+    let choice = match ready {
+        true if {
+            tests += 1
+            ready = false
+            enabled
+        } -> 1,
+        true -> 2,
+        false -> 3,
+    }
+    if ready { return 99 }
+    10 * tests + choice
+}
+
+fn main() -> i32 {
+    let a = trace(true, false)
+    let b = trace(true, true)
+    let c = trace(false, true)
+    a + b + c
+}

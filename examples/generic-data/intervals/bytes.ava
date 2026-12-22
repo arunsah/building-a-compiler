@@ -1,0 +1,14 @@
+// The first range excludes 128. The second includes 255. Move the second start to 129 to expose a gap.
+fn half(byte: u8) -> i32 {
+    match byte {
+        0..128 -> 1,
+        128..=255 -> 2,
+    }
+}
+
+fn main() -> i32 {
+    const left = half(127)
+    const right = half(128)
+    if left != 1 or right != 2 { return 0 }
+    10 * (half(0) + half(127) + half(128)) + half(255)
+}

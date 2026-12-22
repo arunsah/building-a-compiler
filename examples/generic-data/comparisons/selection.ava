@@ -1,0 +1,14 @@
+// An always-true equality method cannot make Blue match Red.
+enum Colour { Red, Blue }
+
+impl Equal for Colour {
+    fn equal(self, other: Self) -> bool { true }
+}
+
+fn main() -> i32 {
+    if Colour.Red != Colour.Blue { return 1 }
+    match Colour.Blue {
+        .Red -> 0,
+        .Blue -> 42,
+    }
+}

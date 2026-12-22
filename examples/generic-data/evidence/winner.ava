@@ -1,0 +1,14 @@
+// Inspect the successful test before reading the final winner.
+enum Decision[T] {
+    Winner(T),
+    Tie,
+}
+
+fn points(result: Decision[i32]) -> i32 {
+    match result {
+        .Tie -> 0,
+        .Winner(n) -> n,
+    }
+}
+
+fn main() -> i32 { points(.Winner(42)) }

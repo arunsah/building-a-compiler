@@ -1,0 +1,8 @@
+// Look for 36 in runtime IR. The addition still uses the input.
+fn square(n: i32) -> i32 { n * n }
+
+fn score(input: i32) -> i32 {
+    input + const { square(6) }
+}
+
+fn main() -> i32 { score(6) }

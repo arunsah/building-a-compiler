@@ -1,0 +1,19 @@
+// Reassigning a wide parameter must leave the caller's values intact.
+enum Work { Idle, Pair(i32, i32) }
+fn bump(var w: Work) -> Work {
+    match w {
+        .Pair(x, y) -> { w = Work.Pair(x + 1, y) },
+        .Idle -> (),
+    }
+    w
+}
+fn first(w: Work) -> i32 {
+    match w { .Pair(x, _) -> x, .Idle -> 0 }
+}
+fn main() -> i32 {
+    let original = Work.Pair(18, 23)
+    let a = bump(original)
+    let b = bump(a)
+    if first(original) != 18 or first(a) != 19 or first(b) != 20 { return 1 }
+    42
+}

@@ -1,0 +1,10 @@
+// The expected function type fixes the concrete Box.
+enum Box[T] { Full(T), Empty }
+fn wrap[T](n: T) -> Box[T] {
+    let f: fn(T) -> Box[T] = Box.Full
+    f(n)
+}
+fn main() -> i32 {
+    let a = wrap(42)
+    match a { .Full(n) -> n, .Empty -> 0 }
+}

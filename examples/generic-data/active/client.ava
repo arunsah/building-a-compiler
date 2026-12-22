@@ -1,0 +1,8 @@
+// Compare a constructor reference with a function returned by the imported module.
+import "./pack.ava" { Box, constructor }
+fn score(b: Box[i32]) -> i32 { match b { .Full(x) -> x, .Empty -> 0 } }
+fn main() -> i32 {
+    let make = Box[i32].Full
+    let other = constructor()
+    score(make(19)) + score(other(23))
+}

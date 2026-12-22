@@ -1,0 +1,27 @@
+// Compare two fields with one tuple field. The named initialisers run in source order and the unit expression increments n.
+enum Event {
+    Close,
+    Done(()),
+    Move(i32, i32),
+    Drag((i32, i32)),
+    Click { x: i32, y: i32, button: u8 = 1 },
+}
+
+fn accept(event: Event) -> void {}
+
+fn main() -> i32 {
+    let x = 4
+    let y = 2
+    let point = (x, y)
+    accept(.Close)
+    accept(.Move(x, y))
+    accept(.Drag(point))
+    accept(.Click { y, x })
+    var n = 1
+    accept(.Click {
+        y = { n += 1; n },
+        x = { n *= 2; n },
+    })
+    accept(.Done({ n += 1; () }))
+    n
+}

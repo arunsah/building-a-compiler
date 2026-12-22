@@ -1,0 +1,14 @@
+// Supply x and y in reverse order. The button field keeps its default.
+enum Event {
+    Close,
+    Click { x: i32, y: i32, button: u8 = 1 },
+}
+
+fn main() -> i32 {
+    let make: fn(i32, i32) -> Event = fn(x, y) { .Click { y, x } }
+    const event = make(20, 22)
+    match event {
+        .Click { x, y, button } if button == 1 -> x + y,
+        _ -> 0,
+    }
+}

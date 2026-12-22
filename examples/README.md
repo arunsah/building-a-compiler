@@ -864,8 +864,10 @@ Why does [a client that uses only the defaults](structures/libraries/contracts/c
 
 [Follow two imports to one specialisation](generics/distribution/source/main.ava), then [link the same client against three providers](generics/README.md#what-must-a-library-client-receive). In [scores.ava](generics/scores.ava), compare two spans by their endpoints, lengths and scores. [Inspect the calls](generics/README.md#when-does-the-last-scoring-body-disappear) to see which ones survive compilation.
 
-## Generic structures · Lesson 29
+## Generic structures, enums and pattern matching · Lesson 29
 
 [Start with two competitions](generic-data/entries.ava), then [compare the layouts of generic entries](generic-data/layout/entries.ava). See how [a later field determines an earlier callback's type](generic-data/inference/callback.ava) and [a single field default produces two sizes](generic-data/defaults/rounds.ava). The [walkthrough](generic-data/README.md) includes the expected results and small changes to try.
 
 [Map a span to its length](generic-data/members/members.ava), [let a function win a round](generic-data/conditional/callback.ava) and [compare the two rounds](generic-data/conditional/checkpoint.ava). The [equality examples](generic-data/README.md#when-does-an-entry-need-equality) show when an implementation needs a bound on its item.
+
+[Run the competition](generic-data/contest/main.ava) using [a generic decision and a verdict with metadata](generic-data/contest/rules.ava). Explore [guards](generic-data/matches/guard.ava), [computed patterns](generic-data/calculations/masks.ava), [range coverage](generic-data/intervals/exercise.ava) and [conditional equality](generic-data/comparisons/callback.ava). The [example guide](generic-data/README.md#enums-and-pattern-matching) follows the winning entry through the interpreter and the native calling convention.

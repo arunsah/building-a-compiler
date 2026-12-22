@@ -1,0 +1,37 @@
+// Three iterations return a pair, a callback and an empty value. The saved pair still contributes 42.
+enum Work {
+    Idle,
+    Pair(i32, i32),
+    Apply(fn(i32) -> i32),
+}
+
+fn twice(n: i32) -> i32 { n + n }
+
+fn next(i: i32) -> Work {
+    match i {
+        0 -> .Pair(19, 23),
+        1 -> .Apply(twice),
+        _ -> .Idle,
+    }
+}
+
+fn score(job: Work) -> i32 {
+    match job {
+        .Pair(a, b) -> a + b,
+        .Apply(f) -> f(21),
+        .Idle -> 0,
+    }
+}
+
+fn main() -> i32 {
+    var saved = Work.Idle
+    var total = 0
+    var i = 0
+    while i < 3 {
+        let job = next(i)
+        if i == 0 { saved = job }
+        total += score(job)
+        i += 1
+    }
+    total + score(saved)
+}

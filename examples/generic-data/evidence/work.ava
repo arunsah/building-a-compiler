@@ -1,0 +1,18 @@
+// When the first guard fails, the second arm tests the variant again.
+enum Work {
+    Idle,
+    Number(i32),
+    Pair(i32, i32),
+}
+
+fn score(work: Work) -> i32 {
+    match work {
+        .Pair(x, y) if x > y -> x - y,
+        .Pair(x, y) -> x + y,
+        _ -> 0,
+    }
+}
+
+fn main() -> i32 {
+    score(.Pair(19, 23))
+}
