@@ -1,0 +1,11 @@
+// The writer resolves both aliases and saves the private budget as a usize literal.
+import "core" { size_of as bytes, align_of as boundary }
+
+const BUDGET: usize = 32
+
+pub struct Plan[T] {
+    pub item: T,
+    pub width: usize = bytes[T](),
+    pub alignment: usize = boundary[T](),
+    pub count: usize = BUDGET / bytes[T](),
+}

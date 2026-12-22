@@ -1,0 +1,12 @@
+// Inserting a variant before Work changes its implicit tag.
+pub enum Job {
+    Idle,
+    Work { units: i32, rate: i32 = 6 },
+}
+
+pub fn price(job: Job) -> i32 {
+    match job {
+        .Idle -> 0,
+        .Work { units, rate } -> units * rate,
+    }
+}

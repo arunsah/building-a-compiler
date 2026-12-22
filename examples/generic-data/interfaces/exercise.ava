@@ -1,0 +1,16 @@
+// One declaration supports two independent applications of Decision.
+import "./types.ava" { Decision }
+
+@derive(Equal)
+struct Key { id: u8 }
+
+fn main() -> i32 {
+    let a = Decision.Winner(Key { id = 7 })
+    let b: Decision[Key] = .Tie
+    let c = Decision.Winner(7u8)
+    var total = 0
+    if a != b { total += 10 }
+    if c == c { total += 20 }
+    if a == a { total += 12 }
+    total
+}

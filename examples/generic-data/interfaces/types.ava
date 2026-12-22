@@ -1,0 +1,18 @@
+// These declarations travel in the interface. The caller chooses the entry type.
+pub struct Round[T] {
+    pub left: T,
+    pub right: T,
+}
+
+@derive(Equal)
+pub enum Decision[T] {
+    Winner(T),
+    Tie,
+}
+
+@derive(Equal)
+pub enum Verdict(@tag code: u8, replay: bool = false) {
+    Qualified = (1),
+    BelowCut = (2),
+    Draw = (3, replay = true),
+}

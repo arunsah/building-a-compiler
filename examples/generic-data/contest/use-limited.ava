@@ -1,0 +1,6 @@
+// The parameter of classify gives .Winner its type.
+import "./limited.ava" { classify }
+
+fn main() -> i32 {
+    if classify(.Winner(42)).code == 1 { 42 } else { 1 }
+}

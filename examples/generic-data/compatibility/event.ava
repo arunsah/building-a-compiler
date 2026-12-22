@@ -1,0 +1,12 @@
+// The symbol records the type argument and both named fields, in order.
+pub enum Event[T] {
+    Idle,
+    Move { x: T, y: usize = 2 },
+}
+
+pub fn score(event: Event[i32]) -> i32 {
+    match event {
+        .Idle -> 0,
+        .Move { x, y } -> (x as i32) + (y as i32),
+    }
+}

@@ -1,0 +1,10 @@
+// The assignment from Maybe to Choice needs no conversion.
+import "./bundle.ava" { Duo, Choice, Maybe }
+
+fn main() -> i32 {
+    let a = Duo[u8] { left = 19, right = 23 }
+    let x: Maybe[Duo[u8]] = .Some(a)
+    let y: Choice[Duo[u8]] = x
+    if x != y { return 1 }
+    match y { .Some(p) -> (p.left + p.right) as i32, .None -> 0 }
+}

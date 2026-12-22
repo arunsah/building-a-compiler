@@ -216,3 +216,116 @@ The register names refer to the private Ava calling convention for x86-64 Linux.
 | Programme | Result | Experiment |
 | --- | ---: | --- |
 | [The complete competition](contest/main.ava) | 42 | Exchange the two byte entries. The winner stays the same. Lower the second minimum from 43 to 42 to get 5. |
+
+## Compiling the library separately
+
+Run each block from the repository root with `./ava` built from this checkout. Keep `lib` beside the compiler. Each block creates a new directory because Ava refuses to overwrite output files. The provider writes an object and an interface with the same base name. Copying the caller into that directory makes its relative import read the generated interface.
+
+### Can the client invent a type?
+
+| Programme | Result | Experiment |
+| --- | ---: | --- |
+| [Pixels](interfaces/client.ava) | 42 | The [provider](interfaces/types.ava) has never seen a pixel. Remove the derive request from Pixel and inspect the comparison diagnostic. |
+| [Two applications](interfaces/exercise.ava) | 42 | Compare decisions containing a key and a byte. Inspect the two equality implementations in `show ir`. |
+| [Aliases](interfaces/use-bundle.ava) | 42 | The [bundle](interfaces/bundle.ava) re-exports [two declarations](interfaces/family.ava). Duo supplies one type argument. Maybe and Choice refer to one enum. |
+| [Concrete wrapper](interfaces/use-wrapper.ava) | 42 | The [library](interfaces/wrapper.ava) keeps its generic helper private. Only score needs a public symbol. |
+| [Receipts](interfaces/use-review.ava) | 42 | Inspect the [provider](interfaces/review.ava). Finding is public, Stamp describes a private field, and Scratch disappears from the interface. |
+
+```sh
+src=examples/generic-data/interfaces
+out=$(mktemp -d)
+./ava emit obj "$src/types.ava" "$out/types.o" --as-library --module acme.types
+cat "$out/types.ava"
+cp "$src/client.ava" "$out/"
+./ava run "$out/client.ava"
+./ava emit obj "$out/client.ava" "$out/client.o"
+./ava link "$out/client.o" "$out/pixels"
+```
+
+The interpreter prints 42. The client can generate all the comparisons locally, so the link command needs only its own object. Try [the callback graph](interfaces/graph.ava) as a library root with `--module acme.graph`. Follow the reference from Ticket back to itself and find Stamp in the callback's context.
+
+### Who calculates the field default?
+
+| Programme | Result | Experiment |
+| --- | ---: | --- |
+| [Pixels and headers](formulas/client.ava) | 42 | The [plan](formulas/plan.ava) resolves the aliases for two layout queries. The caller's own size_of returns 99. |
+| [Grouped denominator](formulas/exercise.ava) | 82 | In [Tile](formulas/tile.ava), remove the parentheses around the sum to get 118. |
+
+```sh
+src=examples/generic-data/formulas
+out=$(mktemp -d)
+./ava emit obj "$src/plan.ava" "$out/plan.o" --as-library --module acme.plan
+cat "$out/plan.ava"
+cp "$src/client.ava" "$out/"
+./ava show eval-ir "$out/client.ava"
+./ava show ir "$out/client.ava"
+./ava run "$out/client.ava"
+```
+
+Find `32usize` in the interface. The client supplies the missing sizes, 3 and 8. Look for the two divisions in evaluation IR and the saved counts, 10 and 4, in runtime IR. As a separate error experiment, add `let empty = Plan[()] { item = (), count = 7 }` inside main. Unit has size zero. Even an explicit override requires a valid default for that application.
+
+### Which changes invalidate an old caller?
+
+| Programme | Result | Experiment |
+| --- | ---: | --- |
+| [HTTP status](compatibility/client.ava) | 42 | Change the [provider's](compatibility/http.ava) tag from 503 to 502. Compare that with changing only the retry flag. |
+| [Generic event](compatibility/use-event.ava) | 42 | Change `x: T` to `x: u32` in [Event](compatibility/event.ava). The old object's link diagnostic identifies Event.Move.x. |
+| [Pricing a job](compatibility/exercise.ava) | 42 | In [Job](compatibility/job.ava), try changing the default rate, changing the calculation, or inserting a variant before Work. |
+
+```sh
+src=examples/generic-data/compatibility
+old=$(mktemp -d)
+new=$(mktemp -d)
+./ava emit obj "$src/http.ava" "$old/http.o" --as-library --module acme.http
+cp "$src/client.ava" "$old/"
+./ava emit obj "$old/client.ava" "$old/client.o"
+./ava show link-names "$old/client.ava"
+./ava link "$old/client.o" "$old/http.o" "$old/original"
+sed 's/retry = true/retry = false/' "$src/http.ava" > "$new/provider.ava"
+./ava emit obj "$new/provider.ava" "$new/http.o" --as-library --module acme.http
+./ava link "$old/client.o" "$new/http.o" "$new/relinked"
+cp "$src/client.ava" "$new/"
+./ava emit obj "$new/client.ava" "$new/client.o"
+./ava link "$new/client.o" "$new/http.o" "$new/rebuilt"
+```
+
+On x86-64 Linux the exit statuses are 42, 2 and 42. The original client has its own copy of the retry policy. Repeat with fresh directories and `sed 's/503/502/'` instead. The old client now fails to link. Look for `HttpStatus.Busy` in the diagnostic.
+
+### One competition, two builds
+
+| Programme | Result | Experiment |
+| --- | ---: | --- |
+| [Tickets](contest/no-equality.ava) | 42 | Compare scores and match a winner. Adding `if result != result { return 1 }` before the final match requires Equal on Ticket. |
+| [Inferred winner](contest/use-limited.ava) | 42 | The [limited root](contest/limited.ava) publishes only classify. Its parameter tells the checker which Winner to construct. |
+| [Two interfaces](contest/both.ava) | 42 | Import the types from the full interface and the operation from the limited one. Reverse the imports. Supply just one implementation at link time. |
+
+Use [the same client](contest/main.ava) with the [source rules](contest/rules.ava) and with the generated interface.
+
+```sh
+src=examples/generic-data/contest
+out=$(mktemp -d)
+./ava run "$src/main.ava"
+./ava build "$src/main.ava" "$out/whole"
+./ava emit obj "$src/rules.ava" "$out/rules.o" --as-library --module acme.rules
+cp "$src/main.ava" "$out/"
+./ava check "$out/main.ava"
+./ava show ir "$out/main.ava"
+./ava emit obj "$out/main.ava" "$out/client.o"
+./ava link "$out/client.o" "$out/rules.o" "$out/contest"
+./ava emit obj "$src/limited.ava" "$out/limited.o" --as-library --module acme.rules
+cp "$src/both.ava" "$out/"
+./ava emit obj "$out/both.ava" "$out/both.o"
+./ava link "$out/both.o" "$out/limited.o" "$out/both"
+```
+
+The source interpreter prints 42. Interpreting `"$out/main.ava"` instead stops at the first external call. Inspect `client.o` with `objdump -r` on Linux. Three relocations name the same classifier. The caller supplies 40, 40 and 43. Both library roots publish the same operation under `acme.rules`, so linking both provider objects together would duplicate its definition.
+
+Run the executables on x86-64 Linux. Each should return 42.
+
+```sh
+for app in "$out/whole" "$out/contest" "$out/both"; do
+    chmod +x "$app"
+    if "$app"; then result=0; else result=$?; fi
+    printf '%s returned %s\n' "$app" "$result"
+done
+```

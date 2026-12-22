@@ -1,0 +1,7 @@
+// The caller supplies y. Change its default and compare relinking with rebuilding.
+import "./event.ava" { Event, score }
+
+fn main() -> i32 {
+    let event = Event[i32].Move { x = 40 }
+    score(event)
+}

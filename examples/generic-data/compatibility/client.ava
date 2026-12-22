@@ -1,0 +1,9 @@
+// Return 1 for a code disagreement or 2 for a policy disagreement.
+import "./http.ava" { HttpStatus, busy, should_retry }
+
+fn main() -> i32 {
+    let value = busy()
+    if value.code != HttpStatus.Busy.code { return 1 }
+    if should_retry(value) != HttpStatus.Busy.retry { return 2 }
+    42
+}

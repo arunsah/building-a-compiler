@@ -1,0 +1,2 @@
+// Re-export one family under two spellings. It still has a single owner.
+pub import "./family.ava" { Pair as Duo, Choice, Choice as Maybe }

@@ -1247,6 +1247,8 @@ typedef struct {
     enum { EMPTY_CASE, POSITIONAL_CASE, NAMED_CASE } form;
     size_t first, count; // Slice of the owner's fields. Index zero is the tag.
     size_t constant; // Associated constant holding the nominal value.
+    uint64_t link_tag; // Evaluated bits, independent of the spelling of the expression.
+    size_t link_order; // Permutation of indices. Keep the source order for matching.
     size_t *properties; // Constant indices, except the tag itself.
 } Variant;
 
@@ -1271,6 +1273,7 @@ typedef struct Structure {
     Token external_module, external_name;
     Token *aliases;
     size_t alias_count, alias_capacity;
+    size_t representative; // First description of this published owner.
     Token interface_name; // Spelling in the interface being written.
     bool published, described;
     StructureState state; // Tracks containment by value, independent of defaults.
@@ -1657,6 +1660,7 @@ typedef struct {
     TypeId *arguments; // Owned for KIND_STRUCTURE, in parameter order.
     size_t argument_count;
     size_t default_row;
+    Token application_site; // First request for this set of field defaults.
     Function *defaults; // Checked concrete view, owned by the type entry.
     AggregateType *application; // Separate storage survives growth of entries.
     StructureState planning;
@@ -1793,7 +1797,9 @@ typedef enum {
     INTERFACE_SCALARS,
     INTERFACE_CALLBACKS,
     INTERFACE_TUPLES,
-    INTERFACE_STRUCTURES
+    INTERFACE_STRUCTURES,
+    INTERFACE_DATA,
+    INTERFACE_FORMULAS
 } InterfaceFormat;
 
 typedef struct {
@@ -1808,6 +1814,7 @@ typedef struct {
     Program program;
     TypeTable types;
     InterfaceFormat interface_format;
+    char layout_alias[48];
     LibraryRoots libraries;
     const Target *target;
     FeatureSetting features[FEATURE_COUNT];
@@ -3973,6 +3980,8 @@ static bool parse_anonymous_function(Parser *parser, size_t *index) {
     return append_expression(outer, node, index);
 }
 
+static bool parse_derive(Parser *parser, ImplBlock *request);
+static bool attach_derive(Program *program, ImplBlock request);
 static bool parse_structure(Parser *parser, bool is_public, Token module);
 static bool parse_impl(Parser *parser, const Function *external);
 
@@ -4006,13 +4015,19 @@ static bool parse_ava_group(Parser *parser, Program *program, const Function *he
             .abi_name = header->abi_name,
             .external_module = module
         };
+        ImplBlock request = {0};
+        if (parser->current.kind == TOKEN_AT && !parse_derive(parser, &request)) return false;
         member.is_public = parser->current.kind == TOKEN_PUB;
         if (member.is_public && !advance_token(parser)) return false;
         if (parser->current.kind == TOKEN_IDENTIFIER &&
-            spelling_equals(source, &parser->current, "struct")) {
-            if (!parse_structure(parser, member.is_public, module)) return false;
+            (spelling_equals(source, &parser->current, "struct") ||
+             spelling_equals(source, &parser->current, "enum"))) {
+            if (!parse_structure(parser, member.is_public, module) ||
+                !attach_derive(program, request)) return false;
             continue;
         }
+        if (request.derive.length)
+            return declaration_error(source, request.derive, "expected a type after @derive");
         if (!member.is_public && parser->current.kind == TOKEN_IDENTIFIER &&
             spelling_equals(source, &parser->current, "impl")) {
             if (!parse_impl(parser, &member)) return false;
@@ -4282,7 +4297,9 @@ static const char *const interface_prefixes[] = {
     [INTERFACE_SCALARS]   = INTERFACE_PREFIX("1"),
     [INTERFACE_CALLBACKS] = INTERFACE_PREFIX("2"),
     [INTERFACE_TUPLES]    = INTERFACE_PREFIX("3"),
-    [INTERFACE_STRUCTURES] = INTERFACE_PREFIX("4")
+    [INTERFACE_STRUCTURES] = INTERFACE_PREFIX("4"),
+    [INTERFACE_DATA] = INTERFACE_PREFIX("5"),
+    [INTERFACE_FORMULAS] = INTERFACE_PREFIX("6")
 };
 
 static bool check_interface_header(const Source *file, const Target *target) {
@@ -4600,6 +4617,7 @@ static bool enum_constant(Parser *p, Token name, TypeSyntaxIndex type,
                           size_t impl, size_t *index) {
     ModuleConstant entry = {.is_public = impl != 0, .metadata = !impl};
     entry.scope.module_id = p->module_id;
+    entry.scope.external_module = p->program->structures[p->program->structure_count - 1].external_module;
     entry.scope.impl_id = impl;
     entry.scope.name = name;
     entry.declaration = (Statement){.kind = STMT_DECLARATION, .name = name,
@@ -4784,6 +4802,7 @@ static bool parse_enum(Parser *p, Structure *decl) {
     e->tag_index = SIZE_MAX;
     decl->field_count = decl->field_capacity = 1;
     decl->defaults.module_id = p->module_id;
+    decl->defaults.external_module = decl->external_module;
     decl->defaults.name = decl->name;
     Field *tag = decl->fields;
     tag->name = decl->name;
@@ -4810,7 +4829,8 @@ static bool parse_enum(Parser *p, Structure *decl) {
     }
     if (!expect_token(p, TOKEN_LEFT_BRACE, "expected '{' before enum variants")) return false;
     TypeSyntax self = {.kind = TYPE_SYNTAX_NAME, .first = decl->name, .last = decl->name};
-    ImplBlock block = {.module_id = p->module_id, .trait_path = NO_TYPE_SYNTAX};
+    ImplBlock block = {.module_id = p->module_id, .trait_path = NO_TYPE_SYNTAX,
+                       .external_module = decl->external_module};
     if (e->explicit_tag && (!append_type(&program->types, self, &block.target) ||
                             !append_impl(program, block))) return false;
     size_t impl = program->impl_count;
@@ -4878,11 +4898,10 @@ static bool parse_structure(Parser *parser, bool is_public, Token module) {
     }
     Structure *decl = &program->structures[program->structure_count++];
     *decl = (Structure){.module_id = parser->module_id, .is_public = is_public};
-    bool is_enum = !module.length && spelling_equals(parser->lexer.source, &parser->current, "enum");
+    bool is_enum = spelling_equals(parser->lexer.source, &parser->current, "enum");
     if (!advance_token(parser) ||
         !take_token(parser, TOKEN_IDENTIFIER, "expected a structure name", &decl->name))
         return false;
-    if (is_enum) return parse_enum(parser, decl);
     if (module.length) {
         decl->external_module = module;
         decl->external_name = decl->name;
@@ -4903,6 +4922,7 @@ static bool parse_structure(Parser *parser, bool is_public, Token module) {
             }
         }
     }
+    if (is_enum) return parse_enum(parser, decl);
     if (parser->current.kind == TOKEN_LEFT_BRACKET &&
         !parse_type_parameter_list(parser, &decl->type_parameters, &decl->type_parameter_count))
         return false;
@@ -5029,6 +5049,18 @@ static bool append_impl(Program *program, ImplBlock block) {
 
 // Keep the trait path unresolved. The declaration can follow the request,
 // or arrive through a qualified import or a local alias.
+// Both source declarations and generated declarations use the ordinary
+// trait checker. Only a request attached to this owner can cross the boundary.
+static bool attach_derive(Program *program, ImplBlock request) {
+    if (!request.derive.length) return true;
+    Structure *decl = &program->structures[program->structure_count - 1];
+    TypeSyntax target = {.kind = TYPE_SYNTAX_NAME, .first = decl->name, .last = decl->name};
+    if (!append_type(&program->types, target, &request.target) ||
+        !append_impl(program, request)) return false;
+    decl->derive_impl = program->impl_count;
+    return true;
+}
+
 static bool parse_derive(Parser *parser, ImplBlock *request) {
     const Source *source = parser->lexer.source;
     request->derive = parser->current;
@@ -5132,13 +5164,7 @@ static bool parse_declarations(Compilation *compilation, size_t module_id) {
             (spelling_equals(parser.lexer.source, &first, "struct") ||
              spelling_equals(parser.lexer.source, &first, "enum"))) {
             if (!parse_structure(&parser, is_public, (Token){0})) return false;
-            if (request.derive.length) {
-                Structure *decl = &program->structures[program->structure_count - 1];
-                TypeSyntax target = {.kind = TYPE_SYNTAX_NAME, .first = decl->name, .last = decl->name};
-                if (!append_type(&program->types, target, &request.target) ||
-                    !append_impl(program, request)) return false;
-                decl->derive_impl = program->impl_count;
-            }
+            if (!attach_derive(program, request)) return false;
             continue;
         }
         if (request.derive.length)
@@ -5956,6 +5982,11 @@ static bool reserve_type(TypeTable *table, TypeKind kind) {
 }
 
 // The caller resolves aliases and orders arguments. No fields are needed here.
+static void record_application(TypeTable *table, TypeId id, Token site) {
+    TypeEntry *entry = &table->entries[id - FIRST_DYNAMIC];
+    if (!entry->application_site.length) entry->application_site = site;
+}
+
 static bool intern_structure(TypeTable *table, size_t declaration,
                              const TypeId *arguments, size_t count, TypeId *id) {
     if (declaration > UINT32_MAX || count > SIZE_MAX / sizeof *arguments) {
@@ -6000,10 +6031,24 @@ static bool reserve_structures(Compilation *c) {
     TypeTable *table = &c->types;
     for (size_t i = 0; i < c->program.structure_count; i++) {
         Structure *decl = &c->program.structures[i];
+        decl->representative = i;
+        if (decl->external_module.length) {
+            for (size_t j = 0; j < i; j++) {
+                const Structure *older = &c->program.structures[j];
+                if (!same_spelling(&c->sources, decl->external_module, older->external_module) ||
+                    !same_spelling(&c->sources, decl->external_name, older->external_name)) continue;
+                if (!!decl->enumeration != !!older->enumeration ||
+                    decl->type_parameter_count != older->type_parameter_count) {
+                    name_location(&c->sources, decl->name, "error: conflicting type declaration\n");
+                    name_location(&c->sources, older->name, "note: previous declaration here\n");
+                    return false;
+                }
+                decl->representative = j;
+                break;
+            }
+        }
         if (decl->type_parameter_count) {
             const Source *source = &c->sources.items[decl->name.source_id];
-            if (decl->external_module.length)
-                return declaration_error(source, decl->name, "external generic structures are not supported yet");
             size_t count = decl->type_parameter_count;
             decl->embedded = calloc(count, sizeof *decl->embedded);
             if (!decl->embedded) { perror("calloc"); return false; }
@@ -6031,17 +6076,9 @@ static bool reserve_structures(Compilation *c) {
             if (!ok) return false;
             continue;
         }
-        // Keep both descriptions for comparison after resolving field types.
-        if (decl->external_module.length) {
-            for (size_t j = 0; j < i; j++) {
-                const Structure *older = &c->program.structures[j];
-                if (same_spelling(&c->sources, decl->external_module, older->external_module) &&
-                    same_spelling(&c->sources, decl->external_name, older->external_name)) {
-                    decl->id = older->id;
-                    break;
-                }
-            }
-            if (decl->id) continue;
+        if (decl->representative != i) {
+            decl->id = c->program.structures[decl->representative].id;
+            continue;
         }
         if (!intern_structure(table, i, NULL, 0, &decl->id)) return false;
     }
@@ -9078,7 +9115,8 @@ static bool resolve_application_body(Compilation *c, size_t module_id, TypeScope
         }
         if (ok) ok = field_bound(c, p, args[i], path->last);
     }
-    if (ok) ok = intern_structure(&c->types, name->target, args, count, id);
+    if (ok) ok = intern_structure(&c->types, decl->representative, args, count, id);
+    if (ok) record_application(&c->types, *id, path->last);
     free(args);
     return ok && (c->types.resolving_fields || prepare_shape(c, *id, 0));
 }
@@ -9405,6 +9443,50 @@ static bool record_structure_shapes(Compilation *c) {
     return true;
 }
 
+static bool same_query_type(const Compilation *, TypeScope, TypeId, TypeScope, TypeId);
+
+static bool copy_error(const Compilation *c, Token here, Token prior, const char *message) {
+    call_error(&c->sources, here, message, here);
+    name_location(&c->sources, prior, "note: previous declaration here\n");
+    return false;
+}
+
+// Verify shape before shared storage is planned. Evaluated tags and metadata
+// are compared later, after constant evaluation has produced their values.
+static bool matching_descriptions(const Compilation *c, const Structure *a, const Structure *b) {
+    const Enumeration *p = a->enumeration, *q = b->enumeration;
+    if (!!a->derive_impl != !!b->derive_impl)
+        return copy_error(c, b->name, a->name, "conflicting derivation for");
+    for (size_t j = 0; j < a->type_parameter_count; j++) {
+        const TypeParameter *u = &a->type_parameters[j], *v = &b->type_parameters[j];
+        if (u->bound_count != v->bound_count ||
+            !same_query_type(c, a->scope, u->fallback, b->scope, v->fallback))
+            return copy_error(c, v->name, u->name, "conflicting generic parameter");
+        for (size_t k = 0; k < u->bound_count; k++)
+            if (u->bounds[k].trait != v->bounds[k].trait)
+                return copy_error(c, v->name, u->name, "conflicting bound on");
+    }
+    if (p) {
+        if (p->count != q->count || p->tag_index != q->tag_index ||
+            p->length != q->length || p->explicit_tag != q->explicit_tag)
+            return copy_error(c, b->name, a->name, "conflicting enum declaration");
+        for (size_t j = 0; j < p->count; j++) {
+            const Field *u = &p->properties[j], *v = &q->properties[j];
+            if (!same_spelling(&c->sources, u->name, v->name) ||
+                u->type_kind != v->type_kind || u->has_default != v->has_default)
+                return copy_error(c, v->name, u->name, "conflicting metadata field");
+        }
+        // Explicit tags can be reordered. Their evaluated mapping is checked later.
+        if (!p->explicit_tag) for (size_t j = 0; j < p->length; j++) {
+            const Variant *u = &p->variants[j], *v = &q->variants[j];
+            if (!same_spelling(&c->sources, u->name, v->name) ||
+                u->form != v->form || u->count != v->count)
+                return copy_error(c, v->name, u->name, "conflicting enum variant");
+        }
+    }
+    return true;
+}
+
 static bool resolve_structures(Compilation *c) {
     Program *program = &c->program;
     for (size_t i = 0; i < program->structure_count; i++) {
@@ -9447,13 +9529,17 @@ static bool resolve_structures(Compilation *c) {
 
     // Verify repeated external descriptions before planning storage.
     for (size_t i = 0; i < program->structure_count; i++) {
-        const Structure *b = &program->structures[i], *a = structure_for(c, b->id);
+        const Structure *b = &program->structures[i], *a = &program->structures[b->representative];
         if (a == b) continue;
+        if (!matching_descriptions(c, a, b)) return false;
         size_t j = 0;
         while (j < a->field_count && j < b->field_count) {
             const Field *x = &a->fields[j], *y = &b->fields[j];
+            // Payload fields inherit the visibility of the enum in each
+            // interface. Only a record field has its own access modifier.
             if (!same_spelling(&c->sources, x->name, y->name) ||
-                x->is_public != y->is_public || x->type_kind != y->type_kind ||
+                (!a->enumeration && x->is_public != y->is_public) ||
+                !same_query_type(c, a->scope, x->type_kind, b->scope, y->type_kind) ||
                 x->has_default != y->has_default) break;
             j++;
         }
@@ -10111,7 +10197,8 @@ static bool resolve_member_owner(Compilation *c, const Function *scope, const Mo
         }
         if (ok) ok = check_bounds(c, p, args[i], path->token);
     }
-    if (ok) ok = intern_structure(&c->types, base->target, args, count, id);
+    if (ok) ok = intern_structure(&c->types, decl->representative, args, count, id);
+    if (ok) record_application(&c->types, *id, path->token);
     free(args);
     return ok && prepare_shape(c, *id, 0);
 }
@@ -10924,7 +11011,7 @@ static bool infer_fields(const Source *source, Function *scope, ActiveBindings *
         // A surrounding generic call may know the owner before it knows
         // every argument. Transfer only the constraints it already has.
         const TypeEntry *hint = type_entry(&c->types, expected);
-        if (hint && hint->index == owner) {
+        if (hint && hint->index == decl->representative) {
             for (size_t i = 0; ok && i < m.scope.count; i++) {
                 TypeId arg = hint->arguments[i];
                 if (inference_slot(*outer, arg)) arg = outer->arguments[arg - outer->first];
@@ -10945,8 +11032,9 @@ static bool infer_fields(const Source *source, Function *scope, ActiveBindings *
                  solve_inputs(&m, source, scope, active, node);
     for (size_t i = 0; ok && i < m.scope.count; i++)
         ok = check_bounds(c, &decl->type_parameters[i], m.scope.arguments[i], node->token);
-    if (ok) ok = intern_structure(&c->types, owner, m.scope.arguments, m.scope.count, &node->type) &&
+    if (ok) ok = intern_structure(&c->types, decl->representative, m.scope.arguments, m.scope.count, &node->type) &&
                  prepare_shape(c, node->type, 0);
+    if (ok) record_application(&c->types, node->type, node->token);
     free_inference_inputs(&m);
     return ok;
 }
@@ -11961,7 +12049,9 @@ static bool bind_trait_impl(Compilation *c, size_t index) {
     if (block->trait == c->types.equal_trait && !decl &&
         (is_integer(type) || type == TYPE_BOOL || type == TYPE_UNIT))
         return declaration_error(source, target->last, "cannot replace builtin equality");
-    bool owns_type = decl && !decl->external_module.length && decl->module_id == block->module_id;
+    bool owns_type = decl && decl->module_id == block->module_id &&
+        (!decl->external_module.length ||
+         (block->derive.length && decl->derive_impl == (size_t)(block - program->impls) + 1));
     if (block->trait->module_id != block->module_id && !owns_type) {
         name_location(&c->sources, path->last,
                       "error: this module defines neither the trait nor the target type\n");
@@ -11988,6 +12078,9 @@ static bool check_overlap(Compilation *c) {
             if (other->trait != block->trait ||
                 owner_type(c, other->owner) != owner_type(c, block->owner)) continue;
             if (block->closed && other->closed && block->closed != other->closed) continue;
+            if (block->derive.length && other->derive.length &&
+                block->owner->target != other->owner->target &&
+                p->structures[block->owner->target].external_module.length) continue;
             Token at = type_node(&p->types, block->trait_path)->last;
             name_location(&c->sources, at, "error: duplicate implementation for this trait and type\n");
             Token previous = type_node(&p->types, other->trait_path)->last;
@@ -12167,10 +12260,6 @@ static bool publish_structure(Compilation *c, Structure *decl, const Module *roo
         if (same_spelling(&c->sources, entry->name, preferred)) original = entry;
     }
     if (!first) return true;
-    if (decl->enumeration)
-        return call_error(&c->sources, first->site, "cannot yet publish enum", decl->name);
-    if (decl->type_parameter_count)
-        return call_error(&c->sources, first->site, "cannot publish generic structure", decl->name);
     if (!decl->external_module.length && !original && another) {
         call_error(&c->sources, another->site, "ambiguous first publication of", decl->name);
         name_location(&c->sources, first->site, "note: another public alias here\n");
@@ -12457,6 +12546,24 @@ static bool check_public_types(const Compilation *c) {
 
 // Each field default starts with an empty lexical scope in the declaring
 // module. Bindings have stable indices but are invisible to sibling defaults.
+struct IrProgram;
+static bool layout_formula(const Compilation *, const Function *, size_t, Compilation *,
+                           FILE *, const struct IrProgram *);
+
+static bool external_field_default(const Compilation *c, const Structure *decl,
+                                   const Function *scope, const Field *field) {
+    if (!decl->external_module.length) return true;
+    const Source *source = &c->sources.items[field->name.source_id];
+    const char *prefix = interface_prefixes[INTERFACE_FORMULAS];
+    if (decl->type_parameter_count && field->type_kind == TYPE_USIZE &&
+        source->length >= strlen(prefix) && !memcmp(source->bytes, prefix, strlen(prefix))) {
+        if (layout_formula(c, scope, field->default_index, NULL, NULL, NULL)) return true;
+        return declaration_error(source, scope->expressions.nodes[field->default_index].token,
+                                 "unsupported external field formula");
+    }
+    return interface_data(c, scope, field->default_index);
+}
+
 static bool check_default_view(Compilation *c, const Structure *decl, Function *scope,
                                const TypeId *elements) {
     const Source *source = &c->sources.items[decl->name.source_id];
@@ -12470,7 +12577,7 @@ static bool check_default_view(Compilation *c, const Structure *decl, Function *
         };
         bool ok = visit_expected_expression(source, scope, &local, field->default_index,
                                             elements ? elements[j] : field->type_kind, "the field default") &&
-                  interface_data(c, scope, field->default_index);
+                  external_field_default(c, decl, scope, field);
         free_inference(&local.results);
         if (!ok) {
             name_location(&c->sources, field->name, "note: while checking this field default\n");
@@ -12482,12 +12589,88 @@ static bool check_default_view(Compilation *c, const Structure *decl, Function *
     return true;
 }
 
+// Compare type arguments in two different abstract scopes by position.
+// Never walk the fields of a named type here, only its nominal identity.
+static bool same_published_name(const Compilation *c, const Structure *a, const Structure *b) {
+    return a == b || (a->external_module.length && b->external_module.length &&
+           same_spelling(&c->sources, a->external_module, b->external_module) &&
+           same_spelling(&c->sources, a->external_name, b->external_name));
+}
+
+static bool same_query_type(const Compilation *c, TypeScope a, TypeId x, TypeScope b, TypeId y) {
+    if (x == y) return true;
+    const TypeEntry *p = type_entry(&c->types, x), *q = type_entry(&c->types, y);
+    if (!p || !q || p->kind != q->kind) return false;
+    if (p->kind == KIND_PARAMETER) return x - a.first == y - b.first;
+    if (p->kind == KIND_FUNCTION) {
+        const Signature *s = signature_for(&c->types, x), *t = signature_for(&c->types, y);
+        if (s->abi != t->abi || s->is_unsafe != t->is_unsafe || s->count != t->count ||
+            s->ordinary_count != t->ordinary_count ||
+            !same_query_type(c, a, s->result, b, t->result)) return false;
+        for (size_t i = 0; i < s->count; i++)
+            if (!same_query_type(c, a, s->parameters[i], b, t->parameters[i])) return false;
+        for (size_t i = 0; i < s->count - s->ordinary_count; i++)
+            if (!same_spelling(&c->sources, s->roles[i], t->roles[i])) return false;
+        return true;
+    }
+    if (p->kind == KIND_TUPLE) {
+        const AggregateType *s = tuple_for(&c->types, x), *t = tuple_for(&c->types, y);
+        if (s->count != t->count) return false;
+        for (size_t i = 0; i < s->count; i++)
+            if (!same_query_type(c, a, s->elements[i], b, t->elements[i])) return false;
+        return true;
+    }
+    if (!same_published_name(c, structure_for(c, x), structure_for(c, y)) ||
+        p->argument_count != q->argument_count) return false;
+    for (size_t i = 0; i < p->argument_count; i++)
+        if (!same_query_type(c, a, p->arguments[i], b, q->arguments[i])) return false;
+    return true;
+}
+
+static bool same_formula(const Compilation *c, const Structure *a, size_t i,
+                         const Structure *b, size_t j) {
+    const Expression *x = &a->defaults.expressions.nodes[i];
+    const Expression *y = &b->defaults.expressions.nodes[j];
+    if (x->kind != y->kind || x->type != y->type) return false;
+    if (x->kind == EXPR_CALL && x->layout_type && y->layout_type)
+        return checked_function(&c->program, x->function_index)->intrinsic_kind ==
+               checked_function(&c->program, y->function_index)->intrinsic_kind &&
+               same_query_type(c, a->scope, x->layout_type, b->scope, y->layout_type);
+    if (x->kind == EXPR_BINARY)
+        return x->token.kind == y->token.kind && same_formula(c, a, x->left, b, y->left) &&
+               same_formula(c, a, x->right, b, y->right);
+    return x->kind == EXPR_LEAF && x->token.kind == TOKEN_INTEGER &&
+           y->token.kind == TOKEN_INTEGER && x->magnitude == y->magnitude;
+}
+
+static bool check_formula_copies(const Compilation *c, size_t index) {
+    const Structure *b = &c->program.structures[index];
+    if (!b->external_module.length || !b->type_parameter_count) return true;
+    for (size_t i = 0; i < index; i++) {
+        const Structure *a = &c->program.structures[i];
+        if (!same_published_name(c, a, b)) continue;
+        if (a->type_parameter_count != b->type_parameter_count || a->field_count != b->field_count)
+            return call_error(&c->sources, b->name, "conflicting generic declaration", b->name);
+        for (size_t j = 0; j < b->field_count; j++) {
+            const Field *x = &a->fields[j], *y = &b->fields[j];
+            if (!x->has_default && !y->has_default) continue;
+            if (x->has_default && y->has_default &&
+                same_formula(c, a, x->default_index, b, y->default_index)) continue;
+            call_error(&c->sources, y->name, "conflicting field formula", y->name);
+            name_location(&c->sources, x->name, "note: previous field here\n");
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool check_field_defaults(Compilation *c) {
     for (size_t i = 0; i < c->program.structure_count; i++) {
         Structure *decl = &c->program.structures[i];
         if (decl->type_parameter_count && !begin_abstract_check(&decl->defaults, decl->scope))
             return false;
         if (!check_default_view(c, decl, &decl->defaults, NULL)) return false;
+        if (!check_formula_copies(c, i)) return false;
     }
     return true;
 }
@@ -17521,7 +17704,12 @@ static bool evaluate_required(const Sources *sources, IrProgram *evaluation) {
             IrCalculation *row = evaluation->field_defaults[i];
             if (!row) continue;
             for (size_t j = 0; ok && j < default_shape(evaluation->types, i)->count; j++) {
-                if (row[j].calculation.field_default) ok = evaluate_root(sources, &vm, &row[j]);
+                if (!row[j].calculation.field_default) continue;
+                ok = evaluate_root(sources, &vm, &row[j]);
+                const TypeEntry *owner = default_owner(evaluation->types, i);
+                if (!ok && owner && owner->application_site.length)
+                    name_location(sources, owner->application_site,
+                                  "note: default required by this type application\n");
             }
         }
     }
@@ -22116,7 +22304,8 @@ typedef struct {
     size_t definitions;
     const char *difference;
     LinkField owner;
-    LinkField fields[MAX_LINK_NESTING];
+    size_t argument[MAX_LINK_NESTING];
+    LinkField fields[MAX_LINK_NESTING], payload[MAX_LINK_NESTING];
 } LinkScan;
 
 static void print_link_field(LinkField field);
@@ -22157,11 +22346,74 @@ static bool read_link_type(const char **p, size_t depth, bool print, LinkScan *s
             }
         }
         LinkField name = next_link_field(p);
-        if (!name.start || !link_count(p, 'f', &count)) return false;
-        if (print) {
-            print_link_field(name);
-            fputs(" {", stderr);
+        if (!name.start) return false;
+        if (print) print_link_field(name);
+        LinkField shape = next_link_field(p);
+        if (field_count(shape, 'g', &count)) {
+            if (!count) return false;
+            if (print) fputc('[', stderr);
+            for (size_t i = 0; i < count; i++) {
+                const char *at = *p;
+                if (print && i) fputs(", ", stderr);
+                if (!read_link_type(p, depth + 1, print, scan)) return false;
+                if (scan && scan->difference && at <= scan->difference && scan->difference < *p) {
+                    scan->owner = name;
+                    scan->argument[depth] = i + 1;
+                }
+            }
+            if (print) fputc(']', stderr);
+            shape = next_link_field(p);
         }
+        if (field_equals(shape, "enum")) {
+            if (print) fputs(": ", stderr);
+            LinkField width = next_link_field(p);
+            bool integer = false;
+            for (TypeId t = TYPE_UNIT; t < FIRST_DYNAMIC; t++)
+                if (is_integer(t) && t != TYPE_USIZE && field_equals(width, type_names[t]))
+                    integer = true;
+            if (!integer || !link_count(p, 'v', &count) || !count) return false;
+            if (print) print_link_field(width);
+            if (scan && scan->difference && shape.start <= scan->difference &&
+                scan->difference < *p) scan->owner = name;
+            for (size_t i = 0; i < count; i++) {
+                const char *start = *p;
+                LinkField variant = next_link_field(p);
+                size_t value, fields;
+                if (!variant.start || !link_count(p, 'd', &value)) return false;
+                LinkField form = next_link_field(p);
+                bool named = field_equals(form, "named"), empty = field_equals(form, "empty");
+                if ((!named && !empty && !field_equals(form, "pos")) ||
+                    !link_count(p, 'f', &fields) || (empty && fields)) return false;
+                if (print) {
+                    fputs(i ? ", " : " { ", stderr);
+                    print_link_field(variant);
+                    fprintf(stderr, " = %zu", value);
+                    if (!empty) fputs(named ? " { " : "(", stderr);
+                }
+                for (size_t j = 0; j < fields; j++) {
+                    const char *at = *p;
+                    if (print && j) fputs(", ", stderr);
+                    LinkField field = {0};
+                    if (named) {
+                        field = next_link_field(p);
+                        if (!field.start) return false;
+                        if (print) { print_link_field(field); fputs(": ", stderr); }
+                    }
+                    if (!read_link_type(p, depth + 1, print, scan)) return false;
+                    if (scan && scan->difference && at <= scan->difference && scan->difference < *p)
+                        scan->payload[depth] = field;
+                }
+                if (print && !empty) fputs(named ? " }" : ")", stderr);
+                if (scan && scan->difference && start <= scan->difference && scan->difference < *p) {
+                    scan->owner = name;
+                    scan->fields[depth] = variant;
+                }
+            }
+            if (print) fputs(" }", stderr);
+            return true;
+        }
+        if (!field_count(shape, 'f', &count)) return false;
+        if (print) fputs(" {", stderr);
         for (size_t i = 0; i < count; i++) {
             const char *start = *p;
             LinkField access = next_link_field(p);
@@ -22298,7 +22550,11 @@ static bool same_field_path(const LinkScan *a, const LinkScan *b) {
     if (a->owner.length != b->owner.length ||
         memcmp(a->owner.start, b->owner.start, a->owner.length)) return false;
     for (size_t i = 0; i < MAX_LINK_NESTING; i++) {
+        if (a->argument[i] != b->argument[i]) return false;
         LinkField x = a->fields[i], y = b->fields[i];
+        if (x.length != y.length || (x.length && memcmp(x.start, y.start, x.length))) return false;
+        x = a->payload[i];
+        y = b->payload[i];
         if (x.length != y.length || (x.length && memcmp(x.start, y.start, x.length))) return false;
     }
     return true;
@@ -22307,9 +22563,14 @@ static bool same_field_path(const LinkScan *a, const LinkScan *b) {
 static void print_field_path(const LinkScan *path) {
     print_link_field(path->owner);
     for (size_t i = 0; i < MAX_LINK_NESTING; i++) {
+        if (path->argument[i]) fprintf(stderr, "[argument %zu]", path->argument[i]);
         if (!path->fields[i].start) continue;
         fputc('.', stderr);
         print_link_field(path->fields[i]);
+        if (path->payload[i].start) {
+            fputc('.', stderr);
+            print_link_field(path->payload[i]);
+        }
     }
 }
 
@@ -23196,9 +23457,13 @@ static bool symbol_type(SymbolWriter *writer, TypeId type, size_t depth) {
 
     const Structure *decl = structure_for(c, type);
     if (decl) {
-        size_t index = type_entry(&c->types, type)->index;
+        const TypeEntry *entry = type_entry(&c->types, type);
+        const AggregateType *shape = aggregate_for(&c->types, type);
+        if (!shape) return false;
+        // Two applications can have the same declaration and different types.
+        size_t index = type - FIRST_DYNAMIC;
         if (!writer->numbers) {
-            writer->numbers = calloc(c->program.structure_count, sizeof *writer->numbers);
+            writer->numbers = calloc(c->types.count, sizeof *writer->numbers);
             if (!writer->numbers) {
                 perror("calloc");
                 return false;
@@ -23209,14 +23474,40 @@ static bool symbol_type(SymbolWriter *writer, TypeId type, size_t depth) {
             return symbol_count_field(out, 'b', writer->numbers[index] - 1);
         size_t number = writer->count++;
         writer->numbers[index] = number + 1;
-        if (!symbol_count_field(out, 's', number) ||
-            !symbol_owner(out, c, decl) ||
-            !symbol_count_field(out, 'f', decl->field_count)) return false;
+        if (!symbol_count_field(out, 's', number) || !symbol_owner(out, c, decl)) return false;
+        if (entry->argument_count) {
+            if (!symbol_count_field(out, 'g', entry->argument_count)) return false;
+            for (size_t i = 0; i < entry->argument_count; i++)
+                if (!symbol_type(writer, entry->arguments[i], depth + 1)) return false;
+        }
+        const Enumeration *e = decl->enumeration;
+        if (e) {
+            if (!symbol_text(out, ".enum") || !symbol_type(writer, shape->elements[0], depth + 1) ||
+                !symbol_count_field(out, 'v', e->length)) return false;
+            for (size_t n = 0; n < e->length; n++) {
+                const Variant *v = &e->variants[e->variants[n].link_order];
+                const char *form = v->form == EMPTY_CASE ? ".empty" :
+                                   v->form == POSITIONAL_CASE ? ".pos" : ".named";
+                char tag[32];
+                snprintf(tag, sizeof tag, ".d%" PRIu64, v->link_tag);
+                if (!emit_byte(out, '.') || !symbol_token(out, &c->sources, v->name) ||
+                    !symbol_text(out, tag) || !symbol_text(out, form) ||
+                    !symbol_count_field(out, 'f', v->count)) return false;
+                for (size_t j = 0; j < v->count; j++) {
+                    size_t k = v->first + j;
+                    if (v->form == NAMED_CASE && (!emit_byte(out, '.') ||
+                        !symbol_token(out, &c->sources, decl->fields[k].name))) return false;
+                    if (!symbol_type(writer, shape->elements[k], depth + 1)) return false;
+                }
+            }
+            return true;
+        }
+        if (!symbol_count_field(out, 'f', decl->field_count)) return false;
         for (size_t i = 0; i < decl->field_count; i++) {
             const Field *field = &decl->fields[i];
             if (!symbol_text(out, field->is_public ? ".pub." : ".priv.") ||
                 !symbol_token(out, &c->sources, field->name) ||
-                !symbol_type(writer, field->type_kind, depth + 1)) return false;
+                !symbol_type(writer, shape->elements[i], depth + 1)) return false;
         }
         return true;
     }
@@ -23428,6 +23719,9 @@ static bool write_default_value(FILE *out, const Compilation *c, const Function 
             return true;
         }
     }
+    // A payload is an alternative, never a record containing all branches.
+    if (record && record->enumeration)
+        return call_error(&c->sources, at, "cannot publish this enum default", record->name);
     if (record && !open_structure(record) &&
         !same_spelling(&c->sources, record->external_module, scope->external_module)) {
         call_error(&c->sources, expr->token, "cannot publish a private value of", record->name);
@@ -23501,6 +23795,63 @@ static bool interface_constant(FILE *out, const Compilation *c, const IrProgram 
     return true;
 }
 
+// The same walk validates an imported expression, plans its type dependencies
+// or prints its resolved tree. Only the provider may fold a private constant.
+static bool include_interface_type(Compilation *c, TypeId type);
+static bool layout_formula(const Compilation *c, const Function *scope, size_t index,
+                           Compilation *plan, FILE *out, const IrProgram *ir) {
+    const Expression *e = &scope->expressions.nodes[index];
+    if (e->type != TYPE_USIZE) return false;
+    if (e->is_module_constant || (e->kind == EXPR_LEAF && e->token.kind == TOKEN_INTEGER)) {
+        if (e->is_module_constant && scope->external_module.length) return false;
+        if (out) {
+            uint64_t n = e->is_module_constant
+                ? ir->module_constants[e->constant_index].saved.value.bits : e->magnitude;
+            fprintf(out, "%" PRIu64 "usize", n);
+        }
+        return true;
+    }
+    if (e->kind == EXPR_CALL && e->layout_type) {
+        const Function *fn = checked_function(&c->program, e->function_index);
+        if (fn->intrinsic_kind != INTRINSIC_SIZE && fn->intrinsic_kind != INTRINSIC_ALIGN)
+            return false;
+        if (plan && !include_interface_type(plan, e->layout_type)) return false;
+        if (out) {
+            fprintf(out, "%s.%s[", c->layout_alias,
+                    fn->intrinsic_kind == INTRINSIC_SIZE ? "size_of" : "align_of");
+            write_checked_type(out, c, e->layout_type);
+            fputs("]()", out);
+        }
+        return true;
+    }
+    if (e->kind != EXPR_BINARY) return false;
+    char op;
+    switch (e->token.kind) {
+    case TOKEN_PLUS:    op = '+'; break;
+    case TOKEN_MINUS:   op = '-'; break;
+    case TOKEN_STAR:    op = '*'; break;
+    case TOKEN_SLASH:   op = '/'; break;
+    case TOKEN_PERCENT: op = '%'; break;
+    default: return false;
+    }
+    if (out) fputc('(', out);
+    if (!layout_formula(c, scope, e->left, plan, out, ir)) return false;
+    if (out) fprintf(out, " %c ", op);
+    if (!layout_formula(c, scope, e->right, plan, out, ir)) return false;
+    if (out) fputc(')', out);
+    return true;
+}
+
+static bool interface_field_default(FILE *out, const Compilation *c, const IrProgram *ir,
+                                    const Structure *decl, size_t j) {
+    const Field *f = &decl->fields[j];
+    if (decl->type_parameter_count)
+        return layout_formula(c, &decl->defaults, f->default_index, NULL, out, ir);
+    size_t row = (size_t)(decl - c->program.structures);
+    return interface_value(out, c, &decl->defaults, f->name, f->type_kind,
+                           f->default_index, &ir->field_defaults[row][j]);
+}
+
 // Never distribute the defaults for a closed constructor. A whole saved
 // value of that type can still appear in another declaration.
 static bool interface_field(FILE *out, const Compilation *c, const IrProgram *ir,
@@ -23514,9 +23865,7 @@ static bool interface_field(FILE *out, const Compilation *c, const IrProgram *ir
     }
     if (open && field->has_default) {
         if (out) fputs(" = ", out);
-        size_t i = (size_t)(decl - c->program.structures);
-        if (!interface_value(out, c, &decl->defaults, field->name, field->type_kind,
-                             field->default_index, &ir->field_defaults[i][j])) return false;
+        if (!interface_field_default(out, c, ir, decl, j)) return false;
     }
     if (out) fputs(",\n", out);
     return true;
@@ -23524,7 +23873,6 @@ static bool interface_field(FILE *out, const Compilation *c, const IrProgram *ir
 
 // A tuple can be hidden inside the signature of a callback.
 // The exported function itself does not count as a callback.
-static bool include_interface_type(Compilation *c, TypeId type);
 
 static bool include_interface_function(Compilation *c, size_t index) {
     Function *decl = &c->program.functions[index];
@@ -23539,14 +23887,17 @@ static bool include_interface_function(Compilation *c, size_t index) {
 // and inspect its fields and members once, in the worklist below.
 static bool include_interface_type(Compilation *c, TypeId type) {
     const TypeEntry *entry = type_entry(&c->types, type);
-    if (!entry) return true;
+    if (!entry || entry->kind == KIND_PARAMETER) return true;
     if (entry->kind == KIND_STRUCTURE) {
         Structure *decl = &c->program.structures[entry->index];
-        if (decl->type_parameter_count)
-            return call_error(&c->sources, decl->name, "cannot publish generic structure", decl->name);
-        c->interface_format = INTERFACE_STRUCTURES;
-        if (decl->interface_name.length) return true;
-        decl->interface_name = decl->name;
+        if (decl->type_parameter_count || decl->enumeration || decl->derive_impl) {
+            if (c->interface_format < INTERFACE_DATA) c->interface_format = INTERFACE_DATA;
+        } else if (c->interface_format < INTERFACE_STRUCTURES)
+            c->interface_format = INTERFACE_STRUCTURES;
+        if (!decl->interface_name.length) decl->interface_name = decl->name;
+        // An argument can be absent from every field and still name a type.
+        for (size_t j = 0; j < entry->argument_count; j++)
+            if (!include_interface_type(c, entry->arguments[j])) return false;
         return true;
     }
     const AggregateType *tuple = tuple_for(&c->types, type);
@@ -23562,6 +23913,84 @@ static bool include_interface_type(Compilation *c, TypeId type) {
     for (size_t i = 0; i < sig->count; i++)
         if (!include_interface_type(c, sig->parameters[i])) return false;
     return include_interface_type(c, sig->result);
+}
+
+// A field comparison may be a handwritten operation, even inside a tuple.
+// Each derived owner will validate its own fields when its turn arrives.
+static bool describable_comparison(const Compilation *c, TypeId type, Token at) {
+    const AggregateType *tuple = tuple_for(&c->types, type);
+    if (tuple) {
+        for (size_t i = 0; i < tuple->count; i++)
+            if (!describable_comparison(c, tuple->elements[i], at)) return false;
+    } else {
+        const Structure *owner = structure_for(c, type);
+        if (owner && !owner->derive_impl) {
+            call_error(&c->sources, at, "cannot regenerate handwritten equality for", owner->name);
+            fputs("help: distribute source or expose a named comparison function\n", stderr);
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool include_description(Compilation *c, const Structure *decl) {
+    for (size_t i = 0; i < decl->type_parameter_count; i++) {
+        const TypeParameter *p = &decl->type_parameters[i];
+        for (size_t j = 0; j < p->bound_count; j++)
+            if (p->bounds[j].trait != c->types.equal_trait)
+                return call_error(&c->sources, p->name, "cannot publish trait bound on", p->name);
+        if (p->default_type != NO_TYPE_SYNTAX && !include_interface_type(c, p->fallback))
+            return false;
+    }
+    const Enumeration *e = decl->enumeration;
+    for (size_t i = 0; e && i < e->count; i++)
+        if (!include_interface_type(c, e->properties[i].type_kind)) return false;
+    for (size_t j = 0; j < decl->field_count; j++) {
+        const Field *field = &decl->fields[j];
+        if (!include_interface_type(c, field->type_kind)) return false;
+        if (decl->derive_impl && !describable_comparison(c, field->type_kind, field->name))
+            return false;
+        if (field->has_default && decl->type_parameter_count && (e || open_structure(decl))) {
+            if (field->type_kind == TYPE_USIZE &&
+                layout_formula(c, &decl->defaults, field->default_index, c, NULL, NULL)) {
+                c->interface_format = INTERFACE_FORMULAS;
+                continue;
+            }
+            call_error(&c->sources, field->name, "cannot publish generic field default", field->name);
+            fputs("help: supply the source or expose a concrete wrapper\n", stderr);
+            return false;
+        }
+    }
+    return true;
+}
+
+// The declaration recreates these associated constants on the receiving side.
+static bool variant_constant(const Structure *decl, const ModuleName *member) {
+    const Enumeration *e = decl->enumeration;
+    if (!e || e->has_payload || member->kind != NAME_CONSTANT) return false;
+    for (size_t i = 0; i < e->length; i++)
+        if (e->variants[i].constant == member->target) return true;
+    return false;
+}
+
+static bool alias_taken(const Compilation *c, const char *alias) {
+    const Module *root = &c->modules.items[0];
+    for (size_t i = 0; i < root->name_count; i++) {
+        const ModuleName *n = &root->names[i];
+        if (n->is_public && spelling_equals(&c->sources.items[n->name.source_id], &n->name, alias))
+            return true;
+    }
+    for (size_t i = 0; i < c->program.structure_count; i++) {
+        const Structure *s = &c->program.structures[i];
+        if (!s->described) continue;
+        Token name = s->interface_name;
+        if (spelling_equals(&c->sources.items[name.source_id], &name, alias)) return true;
+        for (size_t j = 0; j < s->type_parameter_count; j++) {
+            name = s->type_parameters[j].name;
+            if (spelling_equals(&c->sources.items[name.source_id], &name, alias)) return true;
+        }
+    }
+    return false;
 }
 
 // A structure reached only through a result can still supply public methods.
@@ -23583,14 +24012,11 @@ static bool plan_interface(Compilation *c) {
             if (!decl->interface_name.length || decl->described) continue;
             decl->described = true;
             changed = true;
-            for (size_t j = 0; j < decl->field_count; j++) {
-                const Field *field = &decl->fields[j];
-                if (!include_interface_type(c, field->type_kind)) return false;
-            }
+            if (!include_description(c, decl)) return false;
             if (!decl->is_public && !decl->external_module.length) continue;
             for (size_t j = 0; j < decl->members.count; j++) {
                 const ModuleName *member = &decl->members.items[j];
-                if (!member->is_public) continue;
+                if (!member->is_public || variant_constant(decl, member)) continue;
                 if (member->kind == NAME_CONSTANT) {
                     const ModuleConstant *item = &c->program.constants[member->target];
                     if (!include_interface_type(c, item->scope.result_kind)) return false;
@@ -23601,6 +24027,12 @@ static bool plan_interface(Compilation *c) {
             }
         }
     } while (changed);
+    if (c->interface_format == INTERFACE_FORMULAS) {
+        size_t suffix = 0;
+        do {
+            snprintf(c->layout_alias, sizeof c->layout_alias, "layout%zu", suffix++);
+        } while (alias_taken(c, c->layout_alias));
+    }
     // Names from distinct source modules share a scope in the generated file.
     // Refuse a collision instead of printing an ambiguous signature.
     for (size_t i = 0; i < c->program.structure_count; i++) {
@@ -23637,6 +24069,97 @@ static bool check_published_function(const Compilation *c, const IrProgram *ir, 
     return true;
 }
 
+static void write_type_parameters(FILE *out, const Compilation *c, const Structure *decl) {
+    if (!decl->type_parameter_count) return;
+    fputc('[', out);
+    for (size_t i = 0; i < decl->type_parameter_count; i++) {
+        const TypeParameter *p = &decl->type_parameters[i];
+        if (i) fputs(", ", out);
+        write_interface_name(out, &c->sources, p->name);
+        if (p->bound_count) fputs(": Equal", out);
+        if (p->default_type != NO_TYPE_SYNTAX) {
+            fputs(" = ", out);
+            write_checked_type(out, c, p->fallback);
+        }
+    }
+    fputc(']', out);
+}
+
+static bool metadata_value(FILE *out, const Compilation *c, const IrProgram *ir, size_t id) {
+    const ModuleConstant *m = &c->program.constants[id];
+    return interface_value(out, c, &m->scope, m->declaration.name, m->scope.result_kind,
+                           m->declaration.value_index, &ir->module_constants[id]);
+}
+
+// Store evaluated metadata by variant. Private helpers need not be in scope
+// in the importing file. An implicit tag is never printed as a public code.
+static bool interface_enum(FILE *out, const Compilation *c, const IrProgram *ir,
+                           const Structure *decl) {
+    const Enumeration *e = decl->enumeration;
+    if (out && e->explicit_tag && !e->count) {
+        fputs(": ", out);
+        write_checked_type(out, c, decl->fields[0].type_kind);
+    }
+    if (out && e->count) fputc('(', out);
+    for (size_t j = 0; j < e->count; j++) {
+        const Field *property = &e->properties[j];
+        if (out) {
+            if (j) fputs(", ", out);
+            if (j == e->tag_index) fputs("@tag ", out);
+            write_interface_name(out, &c->sources, property->name);
+            fputs(": ", out);
+            write_checked_type(out, c, property->type_kind);
+        }
+        if (property->has_default) {
+            if (out) fputs(" = ", out);
+            if (!metadata_value(out, c, ir, property->default_index)) return false;
+        }
+    }
+    if (out) fputs(e->count ? ") {\n" : " {\n", out);
+    for (size_t k = 0; k < e->length; k++) {
+        const Variant *v = &e->variants[k];
+        if (out) {
+            fputs("        ", out);
+            write_interface_name(out, &c->sources, v->name);
+            if (v->form == POSITIONAL_CASE) fputc('(', out);
+            if (v->form == NAMED_CASE) fputs(" { ", out);
+        }
+        for (size_t i = 0; i < v->count; i++) {
+            size_t index = v->first + i;
+            const Field *f = &decl->fields[index];
+            if (out) {
+                if (i) fputs(", ", out);
+                if (v->form == NAMED_CASE) {
+                    write_interface_name(out, &c->sources, f->name);
+                    fputs(": ", out);
+                }
+                write_checked_type(out, c, f->type_kind);
+            }
+            if (f->has_default) {
+                if (out) fputs(" = ", out);
+                if (!interface_field_default(out, c, ir, decl, index)) return false;
+            }
+        }
+        if (out && v->form == POSITIONAL_CASE) fputc(')', out);
+        if (out && v->form == NAMED_CASE) fputs(" }", out);
+        if (out && (e->explicit_tag || e->count)) fputs(e->count ? " = (" : " = ", out);
+        for (size_t j = 0; j < e->count || (!j && e->explicit_tag); j++) {
+            if (out && j) fputs(", ", out);
+            if (!e->count || j == e->tag_index) {
+                const IrCalculation *tag = &ir->module_constants[v->constant];
+                if (tag->state != CALC_EVALUATED || !tag->saved.components) return false;
+                Value value = tag->saved.components[0];
+                if (out) {
+                    write_value(out, value);
+                    fputs(type_names[value.type], out);
+                }
+            } else if (!metadata_value(out, c, ir, v->properties[j])) return false;
+        }
+        if (out) fputs(e->count ? "),\n" : ",\n", out);
+    }
+    return true;
+}
+
 static bool prepare_interface(const Compilation *c, const IrProgram *ir) {
     const Module *root = &c->modules.items[0];
     for (size_t i = 0; i < root->name_count; i++) {
@@ -23648,12 +24171,16 @@ static bool prepare_interface(const Compilation *c, const IrProgram *ir) {
         const Structure *decl = &c->program.structures[i];
         if (!decl->described) continue;
         bool open = decl->is_public && open_structure(decl);
-        for (size_t j = 0; j < decl->field_count; j++)
-            if (!interface_field(NULL, c, ir, decl, j, open)) return false;
+        if (decl->enumeration) {
+            if (!interface_enum(NULL, c, ir, decl)) return false;
+        } else {
+            for (size_t j = 0; j < decl->field_count; j++)
+                if (!interface_field(NULL, c, ir, decl, j, open)) return false;
+        }
         if (!decl->is_public && !decl->external_module.length) continue;
         for (size_t j = 0; j < decl->members.count; j++) {
             const ModuleName *member = &decl->members.items[j];
-            if (!member->is_public) continue;
+            if (!member->is_public || variant_constant(decl, member)) continue;
             if (member->kind == NAME_CONSTANT) {
                 if (!interface_constant(NULL, c, ir, member->target)) return false;
             } else if (!check_published_function(c, ir, member->target)) return false;
@@ -23739,7 +24266,9 @@ static bool write_interface_structure(FILE *out, const Compilation *c,
     const Sources *src = &c->sources;
     Token local = decl->interface_name;
     Token canonical = decl->external_module.length ? decl->external_name : local;
-    fputs(decl->published ? "    pub struct " : "    struct ", out);
+    if (decl->derive_impl) fputs("    @derive(Equal)\n", out);
+    fputs(decl->published ? "    pub " : "    ", out);
+    fputs(decl->enumeration ? "enum " : "struct ", out);
     write_interface_name(out, src, canonical);
     bool alias = !same_spelling(src, canonical, local);
     if (alias) {
@@ -23759,16 +24288,21 @@ static bool write_interface_structure(FILE *out, const Compilation *c,
         fputs(", ", out);
         write_interface_name(out, src, n->name);
     }
-    fputs(" {\n", out);
-    bool open = decl->is_public && open_structure(decl);
-    for (size_t i = 0; i < decl->field_count; i++)
-        if (!interface_field(out, c, ir, decl, i, open)) return false;
+    write_type_parameters(out, c, decl);
+    if (decl->enumeration) {
+        if (!interface_enum(out, c, ir, decl)) return false;
+    } else {
+        fputs(" {\n", out);
+        bool open = decl->is_public && open_structure(decl);
+        for (size_t i = 0; i < decl->field_count; i++)
+            if (!interface_field(out, c, ir, decl, i, open)) return false;
+    }
     fputs("    }\n", out);
     if (!decl->is_public && !decl->external_module.length) return true;
     bool opened = false;
     for (size_t i = 0; i < decl->members.count; i++) {
         const ModuleName *m = &decl->members.items[i];
-        if (!m->is_public) continue;
+        if (!m->is_public || variant_constant(decl, m)) continue;
         if (!opened) {
             fputs("    impl ", out);
             write_interface_name(out, src, local);
@@ -23808,6 +24342,8 @@ static bool write_interface(FILE *out, const Compilation *c,
     bool first = true;
 
     fprintf(out, "%s%s\n", interface_prefixes[c->interface_format], c->target->name);
+    if (c->interface_format == INTERFACE_FORMULAS)
+        fprintf(out, "import \"core\" as %s\n", c->layout_alias);
     for (size_t i = 0; i < count; i++) {
         InterfaceModule provider = provider_at(c, i);
         if (!provider.length) continue;
@@ -24653,12 +25189,46 @@ static bool same_saved_value(const Compilation *c, const SavedValue *a, const Sa
     return true;
 }
 
+static bool matching_enum_values(const Compilation *c, const IrProgram *ir,
+                                 const Enumeration *a, const Enumeration *b) {
+    const IrCalculation *values = ir->module_constants;
+    for (size_t i = 0; i < a->count; i++) {
+        const Field *x = &a->properties[i], *y = &b->properties[i];
+        if (x->has_default && !same_saved_value(c, &values[x->default_index].saved,
+                                                 &values[y->default_index].saved))
+            return copy_error(c, y->name, x->name, "conflicting metadata default");
+    }
+    for (size_t i = 0; i < a->length; i++) {
+        const Variant *x = &a->variants[a->variants[i].link_order];
+        const Variant *y = &b->variants[b->variants[i].link_order];
+        if (x->link_tag != y->link_tag || !same_spelling(&c->sources, x->name, y->name))
+            return copy_error(c, y->name, x->name, "conflicting enum tag for");
+        for (size_t k = 0; k < a->count; k++) {
+            if (k == a->tag_index) continue;
+            if (!same_saved_value(c, &values[x->properties[k]].saved,
+                                   &values[y->properties[k]].saved)) {
+                name_location(&c->sources, y->name, "error: conflicting metadata for '");
+                write_diagnostic_name(&c->sources, y->name);
+                fputc('.', stderr);
+                write_diagnostic_name(&c->sources, b->properties[k].name);
+                fputs("'\n", stderr);
+                name_location(&c->sources, x->name, "note: previous variant here\n");
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 static bool check_interface_copies(const Compilation *c, const IrProgram *ir) {
     for (size_t i = 0; i < c->program.structure_count; i++) {
         const Structure *b = &c->program.structures[i];
-        size_t first = type_entry(&c->types, b->id)->index;
+        size_t first = b->representative;
         if (i == first) continue;
         const Structure *a = &c->program.structures[first];
+        if (a->enumeration && !matching_enum_values(c, ir, a->enumeration, b->enumeration))
+            return false;
+        if (b->type_parameter_count) continue; // Compared as open field formulas.
         for (size_t j = 0; j < b->field_count; j++) {
             if (!b->fields[j].has_default) continue;
             if (same_saved_value(c, &ir->field_defaults[first][j].saved,
@@ -24685,17 +25255,28 @@ static bool check_interface_copies(const Compilation *c, const IrProgram *ir) {
 static bool unique_tags(const Compilation *c, const IrProgram *ir) {
     for (size_t i = 0; i < c->program.structure_count; i++) {
         const Enumeration *e = c->program.structures[i].enumeration;
-        if (!e || !e->explicit_tag) continue;
+        if (!e) continue;
         for (size_t j = 0; j < e->length; j++) {
-            const Variant *v = &e->variants[j];
-            uint64_t bits = ir->module_constants[v->constant].saved.components[0].bits;
-            for (size_t k = 0; k < j; k++) {
-                const Variant *other = &e->variants[k];
-                if (ir->module_constants[other->constant].saved.components[0].bits != bits) continue;
+            Variant *v = &e->variants[j];
+            v->link_order = j;
+            v->link_tag = j;
+            if (!e->explicit_tag) continue;
+            Value tag = ir->module_constants[v->constant].saved.components[0];
+            v->link_tag = tag.bits & value_mask(tag.type);
+            size_t k = j;
+            while (k) {
+                const Variant *other = &e->variants[e->variants[k - 1].link_order];
+                if (other->link_tag < v->link_tag) break;
+                if (other->link_tag > v->link_tag) {
+                    e->variants[k].link_order = e->variants[k - 1].link_order;
+                    k--;
+                    continue;
+                }
                 call_error(&c->sources, v->name, "duplicate enum tag for", v->name);
                 name_location(&c->sources, other->name, "note: first variant with this tag\n");
                 return false;
             }
+            e->variants[k].link_order = j;
         }
     }
     return true;
@@ -24715,12 +25296,18 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
         ok = evaluate_required(sources, &evaluation) && unique_tags(compilation, &evaluation)
             && visit_scopes(program, &evaluation, check_labels, NULL)
             && check_interface_copies(compilation, &evaluation);
+        // An explicit tag can depend on required evaluation in this compilation.
+        if (ok && (action == SHOW_LINK_NAMES || needs_machine(action) || action == SHOW_INTERFACE))
+            ok = prepare_ava_symbols(compilation);
         if (ok && compilation->library_module &&
             (action == CHECK_PROGRAM || action == SHOW_INTERFACE || action == EMIT_OBJ)) {
             ok = prepare_interface(compilation, &evaluation);
         }
-        if (ok) ok = prepare_runtime(compilation, &evaluation, &runtime, specialise);
-        if (ok && action == CHECK_PROGRAM) {
+        if (ok && action != SHOW_LINK_NAMES)
+            ok = prepare_runtime(compilation, &evaluation, &runtime, specialise);
+        if (ok && action == SHOW_LINK_NAMES) {
+            print_link_names(compilation);
+        } else if (ok && action == CHECK_PROGRAM) {
             puts("check ok");
         } else if (ok && action == SHOW_INTERFACE) {
             ok = write_interface(stdout, compilation, &evaluation);
@@ -24844,12 +25431,7 @@ static int process_program(Compilation *compilation, ParsedAction action,
             return 0;
         }
         if (compilation->library_module && !plan_interface(compilation)) return 1;
-        if (action == SHOW_LINK_NAMES || needs_machine(action) || action == SHOW_INTERFACE) {
-            if (!prepare_ava_symbols(compilation)) return 1;
-        }
-        if (action == SHOW_LINK_NAMES) {
-            print_link_names(compilation);
-        } else if (action == SHOW_CALLS) {
+        if (action == SHOW_CALLS) {
             print_calls(compilation);
         } else {
             ok = process_bodies(compilation, action, output_path);

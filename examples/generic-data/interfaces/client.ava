@@ -1,0 +1,17 @@
+// The provider never sees Pixel. Derive its equality here before comparing winners.
+import "./types.ava" { Decision, Round, Verdict }
+
+@derive(Equal)
+struct Pixel { red: u8, green: u8, blue: u8 }
+
+fn main() -> i32 {
+    let p = Pixel { red = 10, green = 12, blue = 20 }
+    let pair = Round { left = p, right = p }
+    let a = Decision.Winner(pair.left)
+    let b = Decision.Winner(pair.right)
+    if a != b or not Verdict.Draw.replay { return 1 }
+    match a {
+        .Winner(x) -> (x.red + x.green + x.blue) as i32,
+        .Tie -> 0,
+    }
+}

@@ -1,0 +1,7 @@
+// A private dependency reachable only through the callback's context.
+struct Stamp { generation: u32 }
+struct Ticket {
+    resume: fn(Ticket) -> i32 with (previous: Stamp),
+}
+pub struct Receipt { ticket: Ticket, pub points: i32 }
+pub fn total(r: Receipt) -> i32 { r.points }

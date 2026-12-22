@@ -1,0 +1,16 @@
+// The widths and alignments come from the client types, despite the local size_of.
+import "./plan.ava" { Plan }
+
+struct Pixel { red: u8, green: u8, blue: u8 }
+struct Header { kind: u8, count: u32 }
+
+fn size_of[T]() -> usize { 99 }
+
+fn main() -> i32 {
+    const a = Plan { item = Pixel { red = 1, green = 2, blue = 3 } }
+    const b = Plan { item = Header { kind = 1, count = 2 } }
+    if (a.width, a.alignment, a.count) != (3usize, 1usize, 10usize) { return 1 }
+    if (b.width, b.alignment, b.count) != (8usize, 4usize, 4usize) { return 2 }
+    if size_of[Pixel]() != 99 { return 3 }
+    (a.count * b.alignment + 2) as i32
+}

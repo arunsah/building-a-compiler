@@ -1,0 +1,4 @@
+// Link the wrapper object to supply the body of score.
+import "./wrapper.ava" { score }
+
+fn main() -> i32 { score(42) }

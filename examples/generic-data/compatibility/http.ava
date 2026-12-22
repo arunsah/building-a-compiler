@@ -1,0 +1,8 @@
+// The code identifies the variant. The retry policy is ordinary metadata.
+pub enum HttpStatus(@tag code: u16, retry: bool = false) {
+    Ok = (200),
+    Busy = (503, retry = true),
+}
+
+pub fn busy() -> HttpStatus { HttpStatus.Busy }
+pub fn should_retry(status: HttpStatus) -> bool { status.retry }

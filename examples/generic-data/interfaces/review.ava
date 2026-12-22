@@ -1,0 +1,16 @@
+// Publish a generic conclusion. Keep the representation of the evidence local.
+pub enum Finding[T] { Found(T), Missing }
+
+struct Stamp[T] { value: T }
+struct Scratch[T] { value: T }
+
+pub struct Receipt { stamp: Stamp[i32] }
+
+pub fn issue(n: i32) -> Receipt {
+    let tmp = Scratch { value = n + 1 }
+    Receipt { stamp = Stamp { value = tmp.value } }
+}
+
+pub fn read(receipt: Receipt) -> Finding[i32] {
+    .Found(receipt.stamp.value)
+}

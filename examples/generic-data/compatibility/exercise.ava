@@ -1,0 +1,7 @@
+// The caller supplies the default rate. The library evaluates the multiplication.
+import "./job.ava" { Job, price }
+
+fn main() -> i32 {
+    let job = Job.Work { units = 7 }
+    price(job)
+}

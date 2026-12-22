@@ -1,0 +1,8 @@
+// Both imports describe the same published Decision[i32].
+import "./rules.ava" { Decision, Verdict }
+import "./limited.ava" { classify }
+
+fn main() -> i32 {
+    let points: Decision[i32] = .Winner(42)
+    if classify(points) == Verdict.Qualified { 42 } else { 1 }
+}

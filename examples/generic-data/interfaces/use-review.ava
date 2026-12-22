@@ -1,0 +1,16 @@
+// Only the library can inspect the stamp inside a receipt.
+import "./review.ava" { Finding, issue, read }
+
+struct Token { id: u8 }
+
+fn main() -> i32 {
+    let local = Finding.Found(Token { id = 1 })
+    let start = match local {
+        .Found(t) -> t.id as i32,
+        .Missing -> 0,
+    }
+    match read(issue(40)) {
+        .Found(n) -> n + start,
+        .Missing -> 0,
+    }
+}

@@ -1,0 +1,22 @@
+// Scores and patterns do not compare the entries.
+import "./rules.ava" { Decision, Round, classify }
+
+struct Ticket { number: u8, score: i32 }
+
+fn pick(r: Round[Ticket]) -> Decision[Ticket] {
+    match {
+        r.left.score > r.right.score -> .Winner(r.left),
+        r.right.score > r.left.score -> .Winner(r.right),
+        _ -> .Tie,
+    }
+}
+
+fn main() -> i32 {
+    let a = Ticket { number = 7, score = 39 }
+    let b = Ticket { number = 9, score = 42 }
+    let result = pick(Round { left = a, right = b })
+    match result {
+        .Winner(t) if classify(.Winner(t.score)).code == 1 -> t.score,
+        _ -> 0,
+    }
+}

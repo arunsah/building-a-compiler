@@ -1,0 +1,11 @@
+// The two denominators are 4 and 12. Integer division leaves capacities 8 and 2.
+import "./tile.ava" { Tile }
+
+struct Pixel { red: u8, green: u8, blue: u8 }
+struct Header { kind: u8, count: u32 }
+
+fn main() -> i32 {
+    const p = Tile { item = Pixel { red = 1, green = 2, blue = 3 } }
+    const h = Tile { item = Header { kind = 1, count = 2 } }
+    (p.capacity * 10 + h.capacity) as i32
+}

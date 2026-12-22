@@ -1,0 +1,6 @@
+// Omit B to use the type supplied for A.
+@derive(Equal)
+pub struct Pair[A: Equal, B = A] { pub left: A, pub right: B }
+
+@derive(Equal)
+pub enum Choice[T] { None, Some(T) }

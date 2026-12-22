@@ -1,0 +1,7 @@
+// Keep the sum together when writing the denominator into the interface.
+const BUDGET: usize = 32
+
+pub struct Tile[T] {
+    pub item: T,
+    pub capacity: usize = BUDGET / (size_of[T]() + align_of[T]()),
+}

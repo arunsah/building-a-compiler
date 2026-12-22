@@ -1,0 +1,2 @@
+// Publish only the operation. Its signature still needs two named types.
+pub import "./rules.ava" { classify }

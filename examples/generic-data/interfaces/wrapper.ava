@@ -1,0 +1,12 @@
+// Only the concrete score crosses this boundary.
+struct Entry[T] { item: T, points: i32 }
+enum Decision[T] { Winner(T), Tie }
+
+fn points[T](d: Decision[Entry[T]]) -> i32 {
+    match d { .Winner(e) -> e.points, .Tie -> 0 }
+}
+
+pub fn score(n: i32) -> i32 {
+    let e = Entry { item = 7u8, points = n }
+    points(Decision.Winner(e))
+}
