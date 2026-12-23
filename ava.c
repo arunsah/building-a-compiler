@@ -1327,11 +1327,22 @@ typedef struct {
     const struct ModuleName *owner; // Borrowed once module name tables are complete.
 } ImplBlock;
 
+typedef enum { CASE_TEST, CASE_BENCH } CaseKind;
+
+typedef struct {
+    CaseKind kind;
+    size_t module_id;
+    Token keyword, label;
+} SuiteCase;
+
 typedef struct {
     Function *functions;
     size_t count;
     size_t capacity;
     size_t main_index;
+
+    SuiteCase *cases;
+    size_t case_count, case_capacity;
 
     Instance *instances;
     size_t instance_count;
@@ -1559,6 +1570,8 @@ typedef struct {
     size_t capacity;
     size_t next_dependency;
     FolderMembers members;
+
+    size_t first_case, case_count; // Consecutive entries in Program.cases.
 
     // All constants parsed in this file, including private impl members.
     size_t first_constant;
@@ -1827,6 +1840,8 @@ typedef struct {
     Modules modules;
     CompilationKind kind;
     const char *library_module; // Borrowed from argv for a native Ava library.
+    bool case_list, case_exact;
+    const char *case_filter;
     bool no_prelude;
     bool has_core;
     size_t core_id;
@@ -2026,6 +2041,7 @@ static void free_instances(Program *p) {
 }
 
 static void free_program(Program *program) {
+    free(program->cases);
     free_instances(program);
     // The appended instances borrow syntax from earlier declarations.
     for (size_t i = program->count; i > 0; i--) {
@@ -4593,16 +4609,11 @@ static size_t dependency_count(const Module *module) {
     return module->kind == MODULE_FOLDER ? module->members.count : module->count;
 }
 
-static bool discover_root(Compilation *compilation, const char *root_path, bool folder) {
-    char *path = realpath(root_path, NULL);
-    if (!path) {
-        perror(root_path);
-        return false;
-    }
-
+// start_module takes ownership of path even if loading fails.
+static bool discover_canonical(Compilation *compilation, char *path, const char *root_path) {
     ModuleIds stack = {0};
     Modules *modules = &compilation->modules;
-    bool ok = start_module(compilation, &stack, path, folder ? NULL : root_path);
+    bool ok = start_module(compilation, &stack, path, root_path);
     while (ok && stack.count != 0) {
         size_t id = stack.items[stack.count - 1];
         Module *module = &modules->items[id];
@@ -4617,6 +4628,73 @@ static bool discover_root(Compilation *compilation, const char *root_path, bool 
     }
     free(stack.items);
     return ok;
+}
+
+static bool discover_root(Compilation *compilation, const char *root_path, bool folder) {
+    char *path = realpath(root_path, NULL);
+    if (!path) {
+        perror(root_path);
+        return false;
+    }
+
+    return discover_canonical(compilation, path, folder ? NULL : root_path);
+}
+
+// A directory selects individual files. It never creates a folder namespace.
+static bool suite_paths(const char *path, FolderMembers *files) {
+    struct stat info;
+    if (stat(path, &info) != 0) {
+        perror(path);
+        return false;
+    }
+    if (S_ISDIR(info.st_mode)) {
+        if (!read_folder(path, files)) return false;
+    } else {
+        char *file = realpath(path, NULL);
+        if (!file) {
+            perror(path);
+            return false;
+        }
+        if (append_file(files, file)) return true;
+        free(file);
+        return false;
+    }
+    for (size_t i = 0; i < files->count; i++) {
+        FolderMember *file = &files->items[i];
+        char *canonical = realpath(file->path, NULL);
+        if (!canonical) {
+            perror(file->path);
+            return false;
+        }
+        free(file->path);
+        file->path = canonical;
+    }
+    if (files->count > 1)
+        qsort(files->items, files->count, sizeof(FolderMember), compare_members);
+    return true;
+}
+
+// Earlier roots can import later ones. Keep the selection order even when
+// discovery has already assigned a different order to the module IDs.
+static bool select_roots(Compilation *c, FolderMembers *files, ModuleIds *roots) {
+    Modules *modules = &c->modules;
+    for (size_t i = 0; i < files->count; i++) {
+        char *path = files->items[i].path;
+        if (roots->count) {
+            size_t last = roots->items[roots->count - 1];
+            if (string_equals(path, modules->items[last].canonical_path)) continue;
+        }
+        size_t id = 0;
+        while (id < modules->count &&
+               !string_equals(path, modules->items[id].canonical_path)) id++;
+        if (id == modules->count) {
+            // The module owns the canonical path. Its source borrows it.
+            files->items[i].path = NULL;
+            if (!discover_canonical(c, path, path)) return false;
+        }
+        if (!push_module_id(roots, id)) return false;
+    }
+    return true;
 }
 
 // Finish the application first. An explicit import may already have loaded core.
@@ -5209,8 +5287,79 @@ static bool parse_impl(Parser *parser, const Function *external) {
     return advance_token(parser);
 }
 
+// Compare labels only within their own file. The quoted tokens borrow its bytes.
+static bool append_case(Program *program, const Source *source, SuiteCase item) {
+    for (size_t i = program->case_count; i > 0; i--) {
+        const SuiteCase *prior = &program->cases[i - 1];
+        // All declarations in a module are parsed together.
+        if (prior->module_id != item.module_id) break;
+        if (prior->kind == item.kind && same_name(source, prior->label, item.label)) {
+            declaration_error(source, item.label, item.kind == CASE_TEST
+                ? "duplicate test label" : "duplicate benchmark label");
+            fprintf(stderr, "%s:%zu:%zu: note: first declared here\n",
+                    source->path, prior->label.line, prior->label.column);
+            return false;
+        }
+    }
+    if (program->case_count == program->case_capacity) {
+        if (program->case_capacity > SIZE_MAX / sizeof(SuiteCase) / 2) {
+            fputs("too many tests and benchmarks\n", stderr);
+            return false;
+        }
+        size_t next = program->case_capacity ? program->case_capacity * 2 : 8;
+        SuiteCase *items = realloc(program->cases, next * sizeof *items);
+        if (!items) {
+            perror("realloc");
+            return false;
+        }
+        program->cases = items;
+        program->case_capacity = next;
+    }
+    program->cases[program->case_count++] = item;
+    return true;
+}
+
+static bool parse_case_body(Parser *parser, CaseKind kind, Function *body) {
+    parser->expressions = &body->expressions;
+    if (parser->current.kind == TOKEN_ARROW) {
+        if (kind == CASE_BENCH)
+            return declaration_error(parser->lexer.source, parser->current,
+                                     "a benchmark cannot declare a result");
+        if (!advance_token(parser) ||
+            !parse_type(parser, TYPE_AFTER_ARROW, "expected a test result type",
+                        &body->return_type)) return false;
+    }
+    return parse_block(parser, &body->body);
+}
+
+// Inactive cases still have to parse. Their nested functions and type syntax
+// belong to the temporary program, while their labels survive for discovery.
+static bool parse_suite_case(Parser *parser, CaseKind kind) {
+    const Source *source = parser->lexer.source;
+    SuiteCase item = {.kind = kind, .module_id = parser->module_id,
+                      .keyword = parser->current};
+    if (!advance_token(parser) ||
+        !take_token(parser, TOKEN_STRING, "expected a quoted label", &item.label))
+        return false;
+    if (item.label.length == 2)
+        return declaration_error(source, item.label, "expected a nonempty label");
+
+    Program *program = parser->program;
+    Program inactive = {0};
+    Function body = {.module_id = item.module_id, .name = item.label,
+                     .return_type = NO_TYPE_SYNTAX};
+    parser->program = &inactive;
+    bool ok = parse_case_body(parser, kind, &body);
+    parser->program = program;
+    parser->expressions = NULL;
+    free_function(&body);
+    free_program(&inactive);
+    return ok && append_case(program, source, item);
+}
+
 static bool parse_declarations(Compilation *compilation, size_t module_id) {
     Module *module = &compilation->modules.items[module_id];
+    module->first_case = compilation->program.case_count;
     module->first_constant = compilation->program.constant_count;
     const Sources *sources = &compilation->sources;
     Program *program = &compilation->program;
@@ -5261,8 +5410,19 @@ static bool parse_declarations(Compilation *compilation, size_t module_id) {
             if (!parse_impl(&parser, NULL)) return false;
             continue;
         }
+        if (first.kind == TOKEN_IDENTIFIER) {
+            bool test = spelling_equals(parser.lexer.source, &first, "test");
+            if (test || spelling_equals(parser.lexer.source, &first, "bench")) {
+                if (is_public)
+                    return declaration_error(parser.lexer.source, first,
+                                             "tests and benchmarks cannot be public");
+                if (!parse_suite_case(&parser, test ? CASE_TEST : CASE_BENCH)) return false;
+                continue;
+            }
+        }
         if (!parse_definition(&parser, is_public, &request)) return false;
     }
+    module->case_count = program->case_count - module->first_case;
     module->constant_count = program->constant_count - module->first_constant;
     return true;
 }
@@ -25876,17 +26036,22 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
     return ok;
 }
 
-static int process_program(Compilation *compilation, ParsedAction action,
-                           const char *output_path) {
-    const Sources *sources = &compilation->sources;
+static bool parse_modules(Compilation *compilation) {
     const Modules *modules = &compilation->modules;
-    Program *program = &compilation->program;
     // Keep function indices in discovery order. Export binding will use
     // the separate dependency-first completion order.
     for (size_t i = 0; i < modules->count; i++) {
         if (modules->items[i].kind == MODULE_FOLDER) continue;
-        if (!parse_declarations(compilation, i)) return 1;
+        if (!parse_declarations(compilation, i)) return false;
     }
+    return true;
+}
+
+static int process_program(Compilation *compilation, ParsedAction action,
+                           const char *output_path) {
+    const Sources *sources = &compilation->sources;
+    Program *program = &compilation->program;
+    if (!parse_modules(compilation)) return 1;
 
     bool ok = true;
     if (action == SHOW_SYNTAX) {
@@ -26033,6 +26198,7 @@ static int show_source(const Source *file) {
 static int usage(void) {
     fputs("Usage: ava check SOURCE_FILE\n"
           "       ava run SOURCE_FILE\n"
+          "       ava {test|bench} PATH --list [--filter TEXT | --exact LABEL]\n"
           "       ava emit {bin|obj} SOURCE_FILE OUTPUT_FILE\n"
           "       ava build SOURCE_FILE [OBJECT_FILE ...] OUTPUT_FILE\n"
           "       ava link OBJECT_FILE [OBJECT_FILE ...] OUTPUT_FILE\n"
@@ -26367,8 +26533,67 @@ static void show_config(const Compilation *compilation) {
     puts(build->count ? "" : "(none)");
 }
 
+// Labels are slices of source text, with quotes and no terminating zero.
+static bool matches_label(const Source *source, Token label, const char *filter, bool exact) {
+    if (!filter) return true;
+    const unsigned char *bytes = source->bytes + label.start + 1;
+    size_t n = label.length - 2;
+    size_t length = strlen(filter);
+    if (length > n || (exact && length != n)) return false;
+    for (size_t i = 0; i <= n - length; i++)
+        if (memcmp(bytes + i, filter, length) == 0) return true;
+    return false;
+}
+
+static bool list_cases(const Compilation *c, const ModuleIds *roots, CaseKind kind) {
+    size_t count = 0;
+    const char *name = kind == CASE_TEST ? "test" : "bench";
+    for (size_t i = 0; i < roots->count; i++) {
+        size_t id = roots->items[i];
+        const Module *module = &c->modules.items[id];
+        const Source *source = &c->sources.items[module->source_id];
+        for (size_t j = 0; j < module->case_count; j++) {
+            const SuiteCase *item = &c->program.cases[module->first_case + j];
+            if (item->kind != kind ||
+                !matches_label(source, item->label, c->case_filter, c->case_exact)) continue;
+            printf("%s:%zu: %s ", source->path, item->keyword.line, name);
+            print_spelling(source, item->label);
+            putchar('\n');
+            count++;
+        }
+    }
+    if (!count)
+        fprintf(stderr, "ava %s: %s\n", name, c->case_filter
+                ? "no matching cases" : "no cases found");
+    return count != 0;
+}
+
+static int process_suite(Compilation *c, const char *path, CaseKind kind) {
+    if (!c->case_list || c->kind == COMPILE_LIBRARY) {
+        fputs("expected test|bench PATH --list [--filter TEXT | --exact LABEL]\n", stderr);
+        return 2;
+    }
+    FolderMembers files = {0};
+    ModuleIds roots = {0};
+    bool ok = configure_libraries(c) && suite_paths(path, &files)
+           && select_roots(c, &files, &roots)
+           && (c->no_prelude || discover_core(c))
+           && parse_modules(c) && list_cases(c, &roots, kind);
+    free_members(&files);
+    free(roots.items);
+    return ok ? 0 : 2;
+}
+
 static int dispatch(Compilation *compilation, int argc, char *argv[]) {
     const char *command = argv[1];
+    if (string_equals(command, "test") || string_equals(command, "bench")) {
+        if (argc != 3) {
+            fputs("expected one file or directory\n", stderr);
+            return 2;
+        }
+        return process_suite(compilation, argv[2],
+                             string_equals(command, "test") ? CASE_TEST : CASE_BENCH);
+    }
     if (compilation->kind == COMPILE_LIBRARY &&
         !string_equals(command, "check") && !string_equals(command, "show") &&
         !(string_equals(command, "emit") && argc >= 3 && string_equals(argv[2], "obj"))) {
@@ -26438,10 +26663,25 @@ static bool read_options(Compilation *compilation, int *argc, char **argv) {
     const char *arch = NULL;
     const char *os = NULL;
     int count = 2;
+    bool suite = string_equals(argv[1], "test") || string_equals(argv[1], "bench");
     bool options = true;
     for (int i = 2; i < *argc; i++) {
         if (options && string_equals(argv[i], "--")) {
             options = false;
+        } else if (options && suite && string_equals(argv[i], "--list")) {
+            if (compilation->case_list) {
+                fputs("duplicate --list option\n", stderr);
+                return false;
+            }
+            compilation->case_list = true;
+        } else if (options && suite && (string_equals(argv[i], "--filter") ||
+                                        string_equals(argv[i], "--exact"))) {
+            if (compilation->case_filter) {
+                fputs("use only one --filter or --exact option\n", stderr);
+                return false;
+            }
+            compilation->case_exact = string_equals(argv[i], "--exact");
+            if (!take_option(*argc, argv, &i, &compilation->case_filter)) return false;
         } else if (options && string_equals(argv[i], "--no-prelude")) {
             compilation->no_prelude = true;
         } else if (options && string_equals(argv[i], "--as-library")) {
@@ -26534,7 +26774,7 @@ int main(int argc, char *argv[]) {
     if (argc < 2) return usage();
 
     Compilation compilation = {0};
-    int status = 1;
+    int status = (string_equals(argv[1], "test") || string_equals(argv[1], "bench")) ? 2 : 1;
     if (read_options(&compilation, &argc, argv)) {
         status = dispatch(&compilation, argc, argv);
     }

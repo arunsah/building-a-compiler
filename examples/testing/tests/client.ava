@@ -1,0 +1,6 @@
+// A separate file sees the public API. Select this file to list only its case.
+import "../math/arithmetic.ava" as arithmetic
+
+test "public answer" { let value = arithmetic.answer() }
+
+fn main() -> i32 { arithmetic.answer() }

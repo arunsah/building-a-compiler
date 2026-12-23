@@ -883,3 +883,7 @@ Why does [a client that uses only the defaults](structures/libraries/contracts/c
 [Propagate the first bad digit](outcomes/propagation/decoder.ava) with `?`, [convert two error types](outcomes/propagation/divide.ava) and [return from an anonymous function](outcomes/boundaries/callback.ava). The [outcome guide](outcomes/README.md#which-function-returns) follows propagation through constant evaluation, [a failed guard](outcomes/verification/guard.ava) and [a larger return value](outcomes/verification/transport.ava).
 
 [Pass a result between independent libraries](outcomes/README.md#which-library-owns-option) and inspect the method compiled into the client. Then [read a two-digit record](outcomes/records/reader.ava) and [check every valid pair](outcomes/records/property.ava). The [record examples](outcomes/README.md#when-should-we-read-the-second-digit) distinguish clean end, incomplete input and failure.
+
+## Test and benchmark discovery · Lesson 31
+
+[Reverse two decimal digits](testing/decimal.ava) and see why checking the sum can miss 90 wrong answers. [Keep functions called test and bench](testing/names.ava) and inspect their IR. The [discovery guide](testing/README.md) compares selecting a file, a directory and an exact label across two modules.

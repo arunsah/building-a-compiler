@@ -1,0 +1,4 @@
+import "./internal/helpers.ava" as helpers
+
+// The imported module also has a test called "two".
+test "two" { let value = helpers.two() }

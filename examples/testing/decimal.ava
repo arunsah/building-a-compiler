@@ -1,0 +1,42 @@
+// A complete pass through the valid digits can hide a mistake.
+// Swap the arguments to decode. The sum stays 4950 but the first mismatch is 1.
+import "../outcomes/libraries/digits.ava" { decode, BadDigit }
+
+fn example(n: i32) -> i32 {
+    decode(n / 10, n % 10) catch _ { -1 }
+}
+
+fn total() -> i32 {
+    var sum = 0
+    var n = 0
+    while n < 100 {
+        sum += example(n)
+        n += 1
+    }
+    sum
+}
+
+fn first_mismatch() -> i32 {
+    var n = 0
+    while n < 100 {
+        if example(n) != n { return n }
+        n += 1
+    }
+    -1
+}
+
+// These labels can be listed before we have a runner.
+// A colocated case can use the private helper above.
+test "decimal round trip" {
+    let first = first_mismatch()
+}
+
+// An explicit result allows a later test runner to observe a returned error.
+test "decimal valid digits" -> Result[void, BadDigit] {
+    let answer = decode(4, 2)?
+    Result.Ok(())
+}
+
+fn main() -> i32 {
+    total() // Change to first_mismatch() to check every result independently.
+}

@@ -1,0 +1,8 @@
+import "./geometry.ava" as geometry
+import "./internal/helpers.ava" as helpers
+
+pub fn answer() -> i32 { geometry.answer() + helpers.two() }
+
+test "answer" {}
+test "answer twice" {}
+bench "answer" {}

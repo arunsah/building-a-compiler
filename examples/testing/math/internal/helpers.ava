@@ -1,0 +1,4 @@
+pub fn two() -> i32 { 2 }
+
+// Importing this file supplies two(). Select internal/ to list its test.
+test "two" {}
