@@ -1,0 +1,25 @@
+import "std/benchmark" { measure_batch }
+
+struct Sequence { first: i32, step: i32 }
+
+// Each batch starts with the same two values. A change to n lasts only
+// for this invocation. Summing the first 1,024 odd numbers gives 1,048,576.
+fn sum(count: i32, initial: Sequence) -> i64 {
+    var n = initial.first
+    var total = 0i64
+    var i = 0
+    while i < count {
+        total += n as i64
+        n += initial.step
+        i += 1
+    }
+    total
+}
+
+const ODDS = Sequence { first = 1, step = 2 }
+
+bench "odd numbers" {
+    measure_batch(ODDS, sum,
+                  validate = fn() { sum(4, ODDS) == 16i64 },
+                  batch = 1024, warmup = 0, samples = 1)
+}

@@ -884,7 +884,7 @@ Why does [a client that uses only the defaults](structures/libraries/contracts/c
 
 [Pass a result between independent libraries](outcomes/README.md#which-library-owns-option) and inspect the method compiled into the client. Then [read a two-digit record](outcomes/records/reader.ava) and [check every valid pair](outcomes/records/property.ava). The [record examples](outcomes/README.md#when-should-we-read-the-second-digit) distinguish clean end, incomplete input and failure.
 
-## Testing and benchmark discovery · Lesson 31
+## Testing and benchmarking · Lesson 31
 
 [Reverse two decimal digits](testing/decimal.ava) and see why checking the sum can miss 90 wrong answers. [Keep functions called test and bench](testing/names.ava) and inspect their IR. The [discovery guide](testing/README.md) compares selecting a file, a directory and an exact label across two modules.
 
@@ -892,4 +892,4 @@ Why does [a client that uses only the defaults](structures/libraries/contracts/c
 
 [Check every pair of bytes](testing/properties/pairs.ava), [replay a counterexample](testing/properties/replay.ava) and [reduce a failing division to one divided by one](testing/properties/README.md). The faulty implementation passes 8,192 reconstruction checks. Which part of the specification did we leave out?
 
-[Run native benchmarks](benchmarks/README.md), compare [compile-time](benchmarks/inspection/folded.ava) and [runtime](benchmarks/inspection/runtime.ava) calls, then [reset the input for every batch](benchmarks/sequence.ava). The runner validates each workload and reports its last observation.
+[Run native benchmarks](benchmarks/README.md), compare [compile-time](benchmarks/inspection/folded.ava) and [runtime](benchmarks/inspection/runtime.ava) calls, then [reset the input for every batch](benchmarks/sequence.ava). Compare automatic calibration with [a fixed batch](benchmarks/settings/fixed.ava) and [a single sample without warmup](benchmarks/settings/reset.ava). Use `--raw` to inspect the measured batches in execution order.

@@ -1,0 +1,24 @@
+import "std/benchmark" { measure, measure_batch }
+
+fn ready() -> bool { true }
+fn work(i: i32) -> i32 { i }
+
+// These are valid i32 arguments. The runner checks the effective values
+// after resolving overrides. An explicit --samples 5 repairs this request.
+bench "even samples" {
+    measure(work, validate = ready, samples = 4)
+}
+
+bench "empty batch" {
+    measure(work, validate = ready, batch = 0)
+}
+
+// A faulty callback ignores the count. On an ordinary host increasing it
+// cannot make this batch reach the calibration target.
+fn ignores_count(count: i32, initial: i32) -> i64 {
+    initial as i64
+}
+
+bench "no progress" {
+    measure_batch(42, ignores_count, validate = ready)
+}

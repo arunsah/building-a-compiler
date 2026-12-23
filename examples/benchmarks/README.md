@@ -24,32 +24,58 @@ cc -std=c17 -Wall -Wextra -Werror -pedantic ava.c -o ava
 
 ## Follow the observations
 
-Native execution requires a Linux x86-64 host. Listing and checking also work on macOS.
+Run the native workloads on Linux x86-64. Listing and checking also work on macOS. Directory discovery looks only at the immediate files, so the examples below in subdirectories need a separate command.
 
 ```sh
-./ava bench examples/benchmarks
-./ava bench examples/benchmarks --exact "decimal sequence"
+./ava bench examples/benchmarks --raw
+./ava bench examples/benchmarks --batch 404 --warmup 2 --samples 5 --raw
 ```
 
-The compiler builds one executable for the selection. Each benchmark runs once in a fresh child process. At this checkpoint the runner validates once, runs two batches of two operations each and reports the last observation. Timing comes in the next section.
+Each selected case runs in a fresh process. After validation, the automatic run takes three pilot timings at each candidate batch size. Once their median reaches one millisecond, it fixes the count, warms up three times and measures nine batches. If the median stays below the target at 1,048,576 operations, calibration fails.
 
-| Entry | Inputs in each batch | Last observation |
+The second command skips calibration. It runs two untimed batches and measures five more. Predict the final sum by adding four complete cycles of 0 through 99 to the last four inputs.
+
+| Entry | Last four inputs in each batch | Last observation |
 | --- | --- | --- |
-| [decimal round trip](digits.ava) | 0, 1 | 1 |
-| [decimal sequence](sequence.ava) | 8, 9 | 17 |
+| [decimal round trip](digits.ava) | 0, 1, 2, 3 | 19,806 |
+| [decimal sequence](sequence.ava) | 8, 9, 10, 11 | 19,838 |
 
-Use `measure` for one operation per index. Use `measure_batch` to receive the count and a fresh copy of the initial state. The sequence validation also checks a four-operation batch beginning at 8. Its sum is 38.
+The report gives the median, minimum and maximum in ns/op. With `--raw` you also see pilot counts and the elapsed nanoseconds for each measured batch in execution order. Sort the five durations and divide the middle one by 404 to reproduce the median. A batch average cannot tell you how long the slowest individual operation took.
+
+## Choose settings in Ava or on the command line
+
+```sh
+./ava bench examples/benchmarks/settings --raw
+./ava bench examples/benchmarks/settings --exact "fixed cycle" --batch 800 --samples 7
+```
+
+[The fixed cycle](settings/fixed.ava) uses `measure` to call the workload once per index. Doubling the batch from 400 to 800 changes the observation from 19,800 to 39,600. [The odd-number sequence](settings/reset.ava) uses `measure_batch` to give the callback a count and a fresh copy of its initial state. Its one measured batch sums the first 1,024 odd numbers to 1,048,576.
+
+Each command-line flag overrides just the corresponding named argument.
+
+| Argument | Flag | Accepted settings |
+| --- | --- | --- |
+| `batch` | `--batch` | 1 to 1,048,576. Omit both for automatic calibration. |
+| `warmup` | `--warmup` | 0 to 1,000 |
+| `samples` | `--samples` | Odd counts from 1 to 31 |
 
 ## Deliberate failures
 
-The directory scan skips these nested examples. Each command below should exit with status 1.
+Each of these commands should exit with status 1.
 
 ```sh
-./ava bench examples/benchmarks/experiments/failures.ava
-./ava bench examples/benchmarks/experiments/failures.ava --fail-fast
-./ava bench examples/benchmarks/experiments/timeout.ava --timeout-ms 250
+./ava bench examples/benchmarks/experiments/failures.ava --batch 400
+./ava bench examples/benchmarks/experiments/failures.ava --batch 400 --fail-fast
+./ava bench examples/benchmarks/experiments/timeout.ava --timeout-ms 500
+./ava bench examples/benchmarks/experiments/rejected.ava
 ```
 
-[The first file](experiments/failures.ava) rejects invalid input, a missing measurement and a second request. Two more entries divide by zero, one during the workload and one after it. Only the final entry completes, with 21. With `--fail-fast` the runner stops after the invalid input.
+[The failure cases](experiments/failures.ava) cover invalid input, a missing measurement, a second request and division by zero during or after measurement. A late failure discards the entire timing report. Only the last case completes, with 83,800. With `--fail-fast` the runner stops after the invalid input.
 
-[The second file](experiments/timeout.ava) stalls during validation. The deadline covers the entire child process and resets for the next case. The default is 10,000 milliseconds per case.
+[The timeout](experiments/timeout.ava) stalls during validation. The deadline covers the entire child process and resets for the next case. The default is 10,000 milliseconds per case.
+
+[The rejected settings](experiments/rejected.ava) include an even sample count, an empty batch and a callback that ignores the requested count. Try repairing just the first case without editing its source.
+
+```sh
+./ava bench examples/benchmarks/experiments/rejected.ava --exact "even samples" --samples 5 --batch 400
+```

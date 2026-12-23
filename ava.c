@@ -1097,6 +1097,8 @@ typedef enum {
     INTRINSIC_NONE,
     INTRINSIC_TEST_FAIL,
     INTRINSIC_BENCH_EVENT,
+    INTRINSIC_BENCH_NOW,
+    INTRINSIC_BENCH_SETTING,
     INTRINSIC_POP_COUNT,
     INTRINSIC_LINUX_SYSCALL,
     INTRINSIC_SIZE, INTRINSIC_ALIGN, INTRINSIC_OFFSET,
@@ -1122,6 +1124,11 @@ static bool is_layout_query(IntrinsicKind kind) {
     return kind == INTRINSIC_SIZE || kind == INTRINSIC_ALIGN || kind == INTRINSIC_OFFSET;
 }
 
+static bool benchmark_service(IntrinsicKind kind) {
+    return kind == INTRINSIC_BENCH_EVENT || kind == INTRINSIC_BENCH_NOW ||
+           kind == INTRINSIC_BENCH_SETTING;
+}
+
 static BodyPlan implementation_plan(ImplementationKind implementation, IntrinsicKind intrinsic) {
     switch (implementation) {
     case IMPL_SOURCE:
@@ -1130,7 +1137,7 @@ static BodyPlan implementation_plan(ImplementationKind implementation, Intrinsic
     case IMPL_INTRINSIC:
         if (intrinsic == INTRINSIC_POP_COUNT || intrinsic == INTRINSIC_EQUAL) return BODY_LOCAL;
         if (intrinsic == INTRINSIC_LINUX_SYSCALL || intrinsic == INTRINSIC_TEST_FAIL ||
-            intrinsic == INTRINSIC_BENCH_EVENT)
+            benchmark_service(intrinsic))
             return BODY_AT_CALL;
         break;
     case IMPL_EXTERNAL:
@@ -1859,6 +1866,8 @@ typedef struct {
     bool case_list, case_exact, case_check, case_run, fail_fast;
     size_t test_steps;
     int timeout_ms;
+    int bench_batch, bench_warmup, bench_samples; // -1 means inherit from the source.
+    bool bench_raw;
     size_t *schedule; // Indices in Program.cases, in command-line selection order.
     size_t schedule_count, filtered;
     int suite_status;
@@ -9398,6 +9407,8 @@ static void identify_intrinsic(const Source *source, Function *function) {
     static const char *const names[] = {
         [INTRINSIC_TEST_FAIL] = "testing.fail",
         [INTRINSIC_BENCH_EVENT] = "benchmark.event",
+        [INTRINSIC_BENCH_NOW] = "benchmark.now",
+        [INTRINSIC_BENCH_SETTING] = "benchmark.setting",
         [INTRINSIC_POP_COUNT] = "bits.pop_count",
         [INTRINSIC_LINUX_SYSCALL] = "linux.syscall",
         [INTRINSIC_SIZE] = "layout.size",
@@ -9458,14 +9469,19 @@ static bool check_test_failure(const Compilation *c, const Function *fn) {
            p[1].type_kind == fn->type_scope.first && p[2].type_kind == fn->type_scope.first;
 }
 
-static bool check_benchmark_event(const Compilation *c, const Function *fn) {
+static bool check_benchmark_service(const Compilation *c, const Function *fn) {
     if (!testing_file(c, fn->module_id, "benchmark/benchmark.ava") ||
-        fn->is_public || fn->is_unsafe || fn->takes_path || fn->result_kind != TYPE_UNIT ||
-        fn->type_parameter_count || fn->abi != ABI_AVA || fn->parameter_count != 3)
-        return false;
+        fn->is_public || fn->is_unsafe || fn->takes_path || fn->type_parameter_count ||
+        fn->abi != ABI_AVA) return false;
     const Parameter *p = fn->parameters;
-    for (size_t i = 0; i < 3; i++)
+    for (size_t i = 0; i < fn->parameter_count; i++)
         if (p[i].has_default || p[i].is_mutable) return false;
+    if (fn->intrinsic_kind == INTRINSIC_BENCH_NOW)
+        return !fn->parameter_count && fn->result_kind == TYPE_I64;
+    if (fn->intrinsic_kind == INTRINSIC_BENCH_SETTING)
+        return fn->parameter_count == 2 && fn->result_kind == TYPE_I32 &&
+               p[0].type_kind == TYPE_U32 && p[1].type_kind == TYPE_I32;
+    if (fn->parameter_count != 3 || fn->result_kind != TYPE_UNIT) return false;
     const Structure *context = structure_for(c, p[0].type_kind);
     if (!context || !testing_file(c, context->module_id, "benchmark/context.ava")) return false;
     const Source *source = &c->sources.items[context->name.source_id];
@@ -9486,9 +9502,9 @@ static bool check_intrinsic(const Source *source, const TypeNodes *types,
         return declaration_error(source, function->name, "main cannot be an intrinsic");
     if (function->ordinary_parameter_count != function->parameter_count)
         return declaration_error(source, name, "an intrinsic cannot have contextual parameters");
-    if (function->intrinsic_kind == INTRINSIC_BENCH_EVENT)
-        return check_benchmark_event(c, function) || declaration_error(source, name,
-            "expected private std/benchmark operation (BenchmarkContext, u32, i64) -> void");
+    if (benchmark_service(function->intrinsic_kind))
+        return check_benchmark_service(c, function) || declaration_error(source, name,
+            "expected private std/benchmark operation with matching signature");
     if (function->intrinsic_kind == INTRINSIC_TEST_FAIL)
         return check_test_failure(c, function) || declaration_error(source, name,
             "expected private std/testing operation [T](TestContext, T, T) -> void");
@@ -14413,7 +14429,7 @@ typedef enum {
     IR_CALL,
     IR_CALL_INDIRECT,
     IR_TEST_FAIL,
-    IR_BENCH_EVENT,
+    IR_BENCH_SERVICE,
     IR_LINUX_SYSCALL,
     IR_DEFAULT,
     IR_FIELD_DEFAULT,
@@ -14867,7 +14883,7 @@ static void free_ir_function(IrFunction *function) {
         if (instruction->opcode == IR_LOAD || instruction->opcode == IR_STORE)
             free(instruction->location.fields);
         if (instruction->opcode == IR_CALL || instruction->opcode == IR_CALL_INDIRECT ||
-            instruction->opcode == IR_TEST_FAIL || instruction->opcode == IR_BENCH_EVENT ||
+            instruction->opcode == IR_TEST_FAIL || instruction->opcode == IR_BENCH_SERVICE ||
             instruction->opcode == IR_LINUX_SYSCALL ||
             instruction->opcode == IR_AGGREGATE ||
             instruction->opcode == IR_VARIANT)
@@ -15157,9 +15173,15 @@ static void print_ir(const Compilation *c, size_t index, const IrFunction *progr
             write_checked_type(stdout, c, instruction.type);
             printf(" %%%zu, %zu\n", instruction.operand, instruction.position);
             break;
-        case IR_BENCH_EVENT:
+        case IR_BENCH_SERVICE:
+            fputs("    ", stdout);
+            if (instruction.type != TYPE_UNIT) printf("%%%zu = ", instruction.result);
+            printf("benchmark.%s", c->program.functions[instruction.function_index].intrinsic_kind
+                   == INTRINSIC_BENCH_NOW ? "now" : instruction.type == TYPE_UNIT ? "event" : "setting");
+            print_ir_arguments(&instruction);
+            break;
         case IR_TEST_FAIL:
-            fputs(instruction.opcode == IR_TEST_FAIL ? "    test_fail" : "    benchmark_event", stdout);
+            fputs("    test_fail", stdout);
             print_ir_arguments(&instruction);
             break;
         case IR_LINUX_SYSCALL:
@@ -15311,7 +15333,7 @@ static bool verify_unit_form(const IrInstruction *instruction, size_t pc) {
     switch (instruction->opcode) {
     case IR_PARAM:
     case IR_TEST_FAIL:
-    case IR_BENCH_EVENT:
+    case IR_BENCH_SERVICE:
     case IR_CALL:
     case IR_CALL_INDIRECT:
     case IR_PAYLOAD:
@@ -15732,10 +15754,10 @@ static bool verify_call_site(const IrFunction *caller, const ControlFlow *flow,
         return true;
     }
 
-    if (op->opcode == IR_BENCH_EVENT) {
-        if (callee->intrinsic_kind != INTRINSIC_BENCH_EVENT || op->argument_count != 3 ||
-            op->type != TYPE_UNIT) {
-            fprintf(stderr, "IR error at instruction %zu: invalid benchmark event\n", pc);
+    if (op->opcode == IR_BENCH_SERVICE) {
+        if (!benchmark_service(callee->intrinsic_kind) ||
+            op->argument_count != callee->parameter_count || op->type != callee->result_kind) {
+            fprintf(stderr, "IR error at instruction %zu: invalid benchmark service\n", pc);
             return false;
         }
         return verify_arguments(op, ir_signature(owner, callee->signature_id), flow, pc);
@@ -15856,7 +15878,7 @@ static bool verify_instructions(const IrFunction *program, const ControlFlow *fl
             continue;
         }
         if (op == IR_CALL || op == IR_CALL_INDIRECT || op == IR_DEFAULT ||
-            op == IR_TEST_FAIL || op == IR_BENCH_EVENT) {
+            op == IR_TEST_FAIL || op == IR_BENCH_SERVICE) {
             if (!verify_call_site(program, flow, pc, stage)) return false;
             continue;
         }
@@ -16634,9 +16656,9 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
                 return false;
             }
             continue;
-        case IR_BENCH_EVENT:
+        case IR_BENCH_SERVICE:
             if (phase) name_location(sources, instruction.token,
-                                     "error: benchmark events require the native benchmark runner\n");
+                                     "error: benchmark services require the native benchmark runner\n");
             vm->stop = TEST_UNSUPPORTED;
             return false;
         case IR_TEST_FAIL: {
@@ -17573,7 +17595,7 @@ static bool lower_call(Lowering *lowering, const Expression *node, size_t *resul
         if (callee->intrinsic_kind == INTRINSIC_LINUX_SYSCALL)
             return lower_linux_syscall(lowering, node, result);
         call.opcode = callee->intrinsic_kind == INTRINSIC_TEST_FAIL ? IR_TEST_FAIL :
-                      callee->intrinsic_kind == INTRINSIC_BENCH_EVENT ? IR_BENCH_EVENT : IR_CALL;
+                      benchmark_service(callee->intrinsic_kind) ? IR_BENCH_SERVICE : IR_CALL;
         call.function_index = node->function_index;
         call.argument_count = callee->parameter_count;
     }
@@ -19586,6 +19608,15 @@ static bool receive_wide_argument(MachineProgram *machine, MachineOperand input,
     return true;
 }
 
+static const char *benchmark_symbol(IntrinsicKind kind) {
+    switch (kind) {
+    case INTRINSIC_BENCH_NOW:     return ".Lbench_now";
+    case INTRINSIC_BENCH_SETTING: return ".Lbench_setting";
+    case INTRINSIC_BENCH_EVENT:   return ".Lbench_event";
+    default: return NULL;
+    }
+}
+
 static bool emit_call(MachineProgram *machine, const IrInstruction *call) {
     const MachineFunction *fn = &machine->functions[machine->current_function];
     size_t physical = 0;
@@ -19625,7 +19656,9 @@ static bool emit_call(MachineProgram *machine, const IrInstruction *call) {
     const MachineFunction *callee = &machine->functions[call->function_index];
     return emit_machine(machine, (MachineInstruction){
         .opcode = X64_CALL,
-        .first = label(call->opcode == IR_BENCH_EVENT ? ".Lbench_event" : callee->symbol),
+        .first = label(call->opcode == IR_BENCH_SERVICE
+                       ? benchmark_symbol(machine->declarations->functions[call->function_index].intrinsic_kind)
+                       : callee->symbol),
         .token = call->token,
         .function_index = call->function_index
     });
@@ -19799,13 +19832,14 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
             if (!emit_popcnt(machine, instruction)) return false;
             break;
 
-        case IR_BENCH_EVENT:
+        case IR_BENCH_SERVICE:
             if (!machine->benchmark) {
-                fputs("benchmark events require the native benchmark runner\n", stderr);
+                fputs("benchmark services require the native benchmark runner\n", stderr);
                 return false;
             }
             if (!emit_call(machine, &instruction)) return false;
-            continue;
+            if (instruction.type == TYPE_UNIT) continue;
+            break;
         case IR_TEST_FAIL:
             fputs("test failures require the interpreter test runner\n", stderr);
             return false;
@@ -20042,8 +20076,9 @@ static bool has_trace_site(const MachineProgram *program, size_t i) {
     const MachineInstruction *call = &program->instructions[i];
     if (call->opcode == X64_CALL_INDIRECT) return true;
     return call->opcode == X64_CALL &&
-           !(program->benchmark && string_equals(call->first.label, ".Lbench_event")) &&
            call->function_index < program->function_count &&
+           !(program->benchmark && benchmark_service(
+               program->declarations->functions[call->function_index].intrinsic_kind)) &&
            !program->functions[call->function_index].external;
 }
 
@@ -20051,10 +20086,85 @@ static bool has_trace_site(const MachineProgram *program, size_t i) {
 // little-endian u32 selector to the child and one record back to the parent.
 // Keep the state in the startup frame. Ava leaves rbx untouched except in
 // fatal diagnostics, where execution never returns to the dispatcher.
+// AVB2 keeps the 20-byte completion prefix. Success appends five u64 fields
+// (batch, warmup, samples, pilots, pilot operations) and the ordered durations.
+// The child owns the bytes until its body returns. Slots grow downwards, the
+// wire record grows upwards. The two highest words are private bookkeeping.
 enum {
-    BENCH_FD = 3, BENCH_RECORD_SIZE = 20, BENCH_MAGIC = 0x31425641, // AVB1
-    BENCH_OK = 0, BENCH_INVALID = 1, BENCH_EMPTY = 2, BENCH_DUPLICATE = 3
+    BENCH_FD = 3, BENCH_MAGIC = 0x32425641, BENCH_PREFIX = 20,
+    BENCH_LIMIT = 31, BENCH_CAP = 1048576, BENCH_MAX_WARMUP = 1000,
+    BENCH_HEADER = BENCH_PREFIX + 5 * 8, BENCH_RECORD_SIZE = BENCH_HEADER + BENCH_LIMIT * 8
 };
+enum {
+    BENCH_OK = 0, BENCH_INVALID, BENCH_EMPTY, BENCH_DUPLICATE, BENCH_CONFIG, BENCH_CLOCK, BENCH_SHORT
+};
+enum {
+    SLOT_STATE = 0, SLOT_BYTES_USED = 1, SLOT_FIRST_NS = BENCH_LIMIT + 1,
+    SLOT_OPS, SLOT_PILOTS, SLOT_SAMPLES, SLOT_WARMUP, SLOT_BATCH, SLOT_OBSERVATION,
+    SLOT_ID, SLOT_MAGIC, BENCH_FRAME = ((SLOT_MAGIC + 2) / 2) * 16
+};
+
+// The private service returns -1 on failure. A signed nanosecond reading
+// fits through 9223372036 seconds plus 854775807 nanoseconds. Unsigned
+// comparisons also reject negative fields. syscall destroys rcx and r11.
+static bool emit_benchmark_clock(MachineProgram *m) {
+    MachineOperand rax = reg(X64_RAX, WIDTH_64), rcx = reg(X64_RCX, WIDTH_64);
+    MachineOperand rdi = reg(X64_RDI, WIDTH_64), rsi = reg(X64_RSI, WIDTH_64);
+    MachineOperand rdx = reg(X64_RDX, WIDTH_64), rbp = reg(X64_RBP, WIDTH_64);
+    MachineOperand rsp = reg(X64_RSP, WIDTH_64);
+    const uint64_t billion = 1000000000;
+    return emit1(m, MACHINE_LABEL, label(".Lbench_now"))
+        && emit1(m, X64_PUSH, rbp)
+        && emit2(m, X64_MOV, rbp, rsp)
+        && emit2(m, X64_SUB, rsp, imm(16))
+        && emit2(m, X64_MOV, rsi, rsp)
+        && emit2(m, X64_MOV, rdi, imm(1))   // CLOCK_MONOTONIC
+        && emit2(m, X64_MOV, rax, imm(228)) // Linux x86-64 clock_gettime
+        && emit0(m, X64_SYSCALL)
+        && emit2(m, X64_CMP, rax, imm(0))
+        && emit1(m, X64_JNE, label(".Lclock_failed"))
+        && emit2(m, X64_MOV, rax, stack_slot(1))
+        && emit2(m, X64_MOV, rdx, stack_slot(0))
+        && emit2(m, X64_CMP, rdx, imm(billion))
+        && emit1(m, X64_JAE, label(".Lclock_failed"))
+        && emit2(m, X64_MOV, rcx, imm(INT64_MAX / billion))
+        && emit2(m, X64_CMP, rax, rcx)
+        && emit1(m, X64_JE, label(".Lclock_boundary"))
+        && emit1(m, X64_JAE, label(".Lclock_failed"))
+        && emit1(m, X64_JMP, label(".Lclock_convert"))
+        && emit1(m, MACHINE_LABEL, label(".Lclock_boundary"))
+        && emit2(m, X64_CMP, rdx, imm(INT64_MAX % billion + 1))
+        && emit1(m, X64_JAE, label(".Lclock_failed"))
+        && emit1(m, MACHINE_LABEL, label(".Lclock_convert"))
+        && emit2(m, X64_MOV, rcx, imm(billion))
+        && emit2(m, X64_IMUL, rax, rcx)
+        && emit2(m, X64_ADD, rax, rdx)
+        && emit1(m, X64_JMP, label(".Lclock_return"))
+        && emit1(m, MACHINE_LABEL, label(".Lclock_failed"))
+        && emit2(m, X64_MOV, rax, imm(UINT64_MAX))
+        && emit1(m, MACHINE_LABEL, label(".Lclock_return"))
+        && emit2(m, X64_MOV, rsp, rbp)
+        && emit1(m, X64_POP, rbp)
+        && emit0(m, X64_RET);
+}
+
+// Only the supplied overrides need instructions. The second argument
+// already contains the value from source or the standard library default.
+static bool emit_benchmark_settings(MachineProgram *m, const Compilation *c) {
+    MachineOperand rax = reg(X64_RAX, WIDTH_64), rdi = reg(X64_RDI, WIDTH_64);
+    const int values[] = {c->bench_batch, c->bench_warmup, c->bench_samples};
+    const char *labels[] = {".Lbatch", ".Lwarmup", ".Lsamples"};
+    if (!emit1(m, MACHINE_LABEL, label(".Lbench_setting"))) return false;
+    for (size_t i = 0; i < 3; i++) {
+        if (values[i] < 0) continue;
+        if (!emit2(m, X64_CMP, rdi, imm(7 + i)) ||
+            !emit1(m, X64_JNE, label(labels[i])) ||
+            !emit2(m, X64_MOV, rax, imm(values[i])) ||
+            !emit0(m, X64_RET) ||
+            !emit1(m, MACHINE_LABEL, label(labels[i]))) return false;
+    }
+    return emit2(m, X64_MOV, rax, reg(X64_RSI, WIDTH_64)) && emit0(m, X64_RET);
+}
 
 // State machine shared by all specialisations of measure_batch in this child.
 // rdi holds the context, rsi the action and rdx the observed value.
@@ -20062,8 +20172,8 @@ static bool emit_benchmark_events(MachineProgram *m) {
     MachineOperand rbp = reg(X64_RBP, WIDTH_64), base = reg(X64_RBX, WIDTH_64);
     MachineOperand rax = reg(X64_RAX, WIDTH_64), rdi = reg(X64_RDI, WIDTH_64);
     MachineOperand rsi = reg(X64_RSI, WIDTH_64), rdx = reg(X64_RDX, WIDTH_64);
-    MachineOperand state = stack_slot(0), observation = stack_slot(1), id = stack_slot(2);
-    return emit1(m, MACHINE_LABEL, label(".Lbench_event"))
+    MachineOperand state = stack_slot(SLOT_STATE), id = stack_slot(SLOT_ID);
+    if (!(emit1(m, MACHINE_LABEL, label(".Lbench_event"))
         && emit1(m, X64_PUSH, rbp)
         && emit2(m, X64_MOV, rbp, base)
         && emit2(m, X64_MOV, rax, id)
@@ -20085,17 +20195,49 @@ static bool emit_benchmark_events(MachineProgram *m) {
         && emit1(m, X64_JE, label(".Lbench_invalid"))
         && emit2(m, X64_CMP, rsi, imm(2))
         && emit1(m, X64_JNE, label(".Lbench_finish"))
-        && emit2(m, X64_MOV, observation, rdx)
+        && emit2(m, X64_MOV, stack_slot(SLOT_OBSERVATION), rdx)
         && emit1(m, X64_JMP, label(".Lbench_resume"))
 
         && emit1(m, MACHINE_LABEL, label(".Lbench_finish"))
         && emit2(m, X64_CMP, rsi, imm(3))
-        && emit1(m, X64_JNE, label(".Lbench_error"))
+        && emit1(m, X64_JNE, label(".Lbench_fields"))
         && emit2(m, X64_MOV, rax, imm(2))
         && emit2(m, X64_MOV, state, rax)
         && emit1(m, MACHINE_LABEL, label(".Lbench_resume"))
         && emit1(m, X64_POP, rbp)
-        && emit0(m, X64_RET);
+        && emit0(m, X64_RET)
+
+        && emit1(m, MACHINE_LABEL, label(".Lbench_fields"))
+        && emit2(m, X64_CMP, rsi, imm(4))
+        && emit1(m, X64_JE, label(".Lbench_config"))
+        && emit2(m, X64_CMP, rsi, imm(5))
+        && emit1(m, X64_JE, label(".Lbench_clock"))
+        && emit2(m, X64_CMP, rsi, imm(6))
+        && emit1(m, X64_JE, label(".Lbench_short")))) return false;
+
+    // Append one of the five header fields or a bounded duration. Only
+    // this helper adjusts rbp. The saved caller frame is restored on return.
+    const char *labels[] = {".Lwarmup_field", ".Lsize_field", ".Lpilots_field",
+                            ".Lops_field", ".Lsample_field"};
+    for (size_t i = 0; i < 5; i++) {
+        if (!emit2(m, X64_CMP, rsi, imm(7 + i)) ||
+            !emit1(m, X64_JNE, label(labels[i])) ||
+            !emit2(m, X64_MOV, stack_slot(SLOT_BATCH - i), rdx) ||
+            !emit1(m, X64_JMP, label(".Lbench_resume")) ||
+            !emit1(m, MACHINE_LABEL, label(labels[i]))) return false;
+    }
+    MachineOperand rcx = reg(X64_RCX, WIDTH_64);
+    return emit2(m, X64_CMP, rsi, imm(12))
+        && emit1(m, X64_JNE, label(".Lbench_error"))
+        && emit2(m, X64_MOV, rax, stack_slot(SLOT_BYTES_USED))
+        && emit2(m, X64_CMP, rax, imm(BENCH_LIMIT * 8))
+        && emit1(m, X64_JAE, label(".Lbench_error"))
+        && emit2(m, X64_MOV, rcx, imm(8))
+        && emit2(m, X64_ADD, rcx, rax)
+        && emit2(m, X64_MOV, stack_slot(SLOT_BYTES_USED), rcx)
+        && emit2(m, X64_ADD, rbp, rax)
+        && emit2(m, X64_MOV, stack_slot(SLOT_FIRST_NS), rdx)
+        && emit1(m, X64_JMP, label(".Lbench_resume"));
 }
 
 // Keep ordinary frame slots aligned. The wire record begins four bytes
@@ -20108,7 +20250,7 @@ static bool emit_benchmark_report(MachineProgram *m) {
     // Restore the frame base before reusing rbx for the process exit status.
     MachineOperand status = reg(X64_RBX, WIDTH_64);
     return emit2(m, X64_MOV, rbp, status)
-        && emit2(m, X64_MOV, rax, stack_slot(0))
+        && emit2(m, X64_MOV, rax, stack_slot(SLOT_STATE))
         && emit2(m, X64_CMP, rax, imm(2))
         && emit1(m, X64_JE, label(".Lbench_ok"))
         && emit2(m, X64_MOV, rax, imm((uint64_t)BENCH_EMPTY << 32))
@@ -20116,25 +20258,37 @@ static bool emit_benchmark_report(MachineProgram *m) {
         && emit1(m, MACHINE_LABEL, label(".Lbench_invalid"))
         && emit2(m, X64_MOV, rax, imm((uint64_t)BENCH_INVALID << 32))
         && emit1(m, X64_JMP, label(".Lbench_failed"))
+        && emit1(m, MACHINE_LABEL, label(".Lbench_config"))
+        && emit2(m, X64_MOV, rax, imm((uint64_t)BENCH_CONFIG << 32))
+        && emit1(m, X64_JMP, label(".Lbench_failed"))
+        && emit1(m, MACHINE_LABEL, label(".Lbench_clock"))
+        && emit2(m, X64_MOV, rax, imm((uint64_t)BENCH_CLOCK << 32))
+        && emit1(m, X64_JMP, label(".Lbench_failed"))
+        && emit1(m, MACHINE_LABEL, label(".Lbench_short"))
+        && emit2(m, X64_MOV, rax, imm((uint64_t)BENCH_SHORT << 32))
+        && emit1(m, X64_JMP, label(".Lbench_failed"))
         && emit1(m, MACHINE_LABEL, label(".Lbench_duplicate"))
         && emit2(m, X64_MOV, rax, imm((uint64_t)BENCH_DUPLICATE << 32))
         && emit1(m, MACHINE_LABEL, label(".Lbench_failed"))
-        && emit2(m, X64_MOV, rcx, stack_slot(2))
+        && emit2(m, X64_MOV, rcx, stack_slot(SLOT_ID))
         && emit2(m, X64_OR, rax, rcx)
-        && emit2(m, X64_MOV, stack_slot(2), rax)
+        && emit2(m, X64_MOV, stack_slot(SLOT_ID), rax)
         && emit2(m, X64_XOR, rax, rax)
-        && emit2(m, X64_MOV, stack_slot(1), rax)
+        && emit2(m, X64_MOV, stack_slot(SLOT_OBSERVATION), rax)
+        && emit2(m, X64_MOV, rdx, imm(BENCH_PREFIX))
         && emit2(m, X64_MOV, status, imm(1))
         && emit1(m, X64_JMP, label(".Lbench_report"))
         && emit1(m, MACHINE_LABEL, label(".Lbench_ok"))
+        && emit2(m, X64_MOV, rdx, stack_slot(SLOT_BYTES_USED))
+        && emit2(m, X64_MOV, rcx, imm(BENCH_HEADER))
+        && emit2(m, X64_ADD, rdx, rcx)
         && emit2(m, X64_XOR, status, status)
         && emit1(m, MACHINE_LABEL, label(".Lbench_report"))
         && emit2(m, X64_MOV, rax, imm((uint64_t)BENCH_MAGIC << 32))
-        && emit2(m, X64_MOV, stack_slot(3), rax)
+        && emit2(m, X64_MOV, stack_slot(SLOT_MAGIC), rax)
         && emit2(m, X64_MOV, rsi, rbp)
-        && emit2(m, X64_MOV, rcx, imm(28))
+        && emit2(m, X64_MOV, rcx, imm((SLOT_MAGIC + 1) * 8 - 4))
         && emit2(m, X64_SUB, rsi, rcx)
-        && emit2(m, X64_MOV, rdx, imm(BENCH_RECORD_SIZE))
         && emit2(m, X64_MOV, rdi, imm(BENCH_FD))
         && emit1(m, MACHINE_LABEL, label(".Lbench_write"))
         && emit2(m, X64_MOV, rax, imm(LINUX_X64_WRITE))
@@ -20168,14 +20322,16 @@ static bool emit_benchmark_start(MachineProgram *m, const Compilation *c) {
     if (!(emit1(m, MACHINE_LABEL, label("_start"))
         && emit2(m, X64_MOV, rbp, rsp)
         && emit2(m, X64_MOV, reg(X64_RBX, WIDTH_64), rbp)
-        && emit2(m, X64_SUB, rsp, imm(32))
+        && emit2(m, X64_SUB, rsp, imm(BENCH_FRAME))
         && emit2(m, X64_XOR, rax, rax)
-        && emit2(m, X64_MOV, stack_slot(0), rax)
-        && emit2(m, X64_MOV, stack_slot(1), rax)
-        && emit2(m, X64_MOV, stack_slot(2), rax)
-        && emit2(m, X64_MOV, rdi, imm(BENCH_FD))
+        && emit2(m, X64_MOV, stack_slot(SLOT_STATE), rax)
+        && emit2(m, X64_MOV, stack_slot(SLOT_BYTES_USED), rax)
+        && emit2(m, X64_MOV, stack_slot(SLOT_ID), rax))) return false;
+    for (size_t i = SLOT_OPS; i <= SLOT_OBSERVATION; i++)
+        if (!emit2(m, X64_MOV, stack_slot(i), rax)) return false;
+    if (!(emit2(m, X64_MOV, rdi, imm(BENCH_FD))
         && emit2(m, X64_MOV, rsi, rbp)
-        && emit2(m, X64_MOV, rcx, imm(24))
+        && emit2(m, X64_MOV, rcx, imm((SLOT_ID + 1) * 8))
         && emit2(m, X64_SUB, rsi, rcx)
         && emit2(m, X64_MOV, rdx, imm(4))
         && emit1(m, MACHINE_LABEL, label(".Lbench_read"))
@@ -20191,10 +20347,12 @@ static bool emit_benchmark_start(MachineProgram *m, const Compilation *c) {
         && emit2(m, X64_ADD, rsi, rax)
         && emit2(m, X64_SUB, rdx, rax)
         && emit1(m, X64_JNE, label(".Lbench_read"))
-        && emit2(m, X64_MOV, rdi, stack_slot(2))
+        && emit2(m, X64_MOV, rdi, stack_slot(SLOT_ID))
         && emit2(m, X64_XOR, rbp, rbp) // End native traces at the case entry.
         && emit1(m, X64_CALL, label(".Lbench_dispatch"))
         && emit_benchmark_report(m)
+        && emit_benchmark_clock(m)
+        && emit_benchmark_settings(m, c)
         && emit_benchmark_events(m)
         && emit1(m, MACHINE_LABEL, label(".Lbench_dispatch")))) return false;
 
@@ -20515,7 +20673,7 @@ static const char *site_name(IrOpcode op) {
     case IR_CALL:          return "call";
     case IR_CALL_INDIRECT: return "indirect call";
     case IR_TEST_FAIL:     return "test failure";
-    case IR_BENCH_EVENT:   return "benchmark event";
+    case IR_BENCH_SERVICE:   return "benchmark service";
     case IR_LINUX_SYSCALL: return "syscall";
     case IR_RETURN:        return "return";
     case IR_INVALID_VARIANT: return "invalid variant trap";
@@ -21062,8 +21220,9 @@ static bool verify_body(const MachineProgram *program, size_t index,
         case X64_GOT_LOAD:
         case X64_FUNCTION_ADDRESS: expected = IR_FUNCTION_REF; break;
         case X64_CALL:
-            expected = program->benchmark && string_equals(item.first.label, ".Lbench_event")
-                     ? IR_BENCH_EVENT : IR_CALL;
+            expected = program->benchmark && item.function_index < program->function_count &&
+                       benchmark_service(body->owner->functions[item.function_index].intrinsic_kind)
+                     ? IR_BENCH_SERVICE : IR_CALL;
             break;
         case X64_CALL_INDIRECT:    expected = IR_CALL_INDIRECT; break;
         case X64_SYSCALL:          expected = IR_LINUX_SYSCALL; break;
@@ -21118,8 +21277,9 @@ static bool verify_body(const MachineProgram *program, size_t index,
             }
         } else {
             size_t target = op->function_index;
-            const char *symbol = expected == IR_BENCH_EVENT ? ".Lbench_event" :
-                                 program->functions[target].symbol;
+            const char *symbol = expected == IR_BENCH_SERVICE
+                               ? benchmark_symbol(body->owner->functions[target].intrinsic_kind)
+                               : program->functions[target].symbol;
             if (item.function_index != target || !symbol ||
                 !string_equals(item.first.label, symbol)) {
                 fprintf(stderr, "backend: wrong call target in %s at instruction %zu\n",
@@ -26840,6 +27000,7 @@ static int usage(void) {
           "       ava run SOURCE_FILE\n"
           "       ava test PATH [--fail-fast] [--steps N] [--filter TEXT | --exact LABEL]\n"
           "       ava bench PATH [--fail-fast] [--timeout-ms N] [--filter TEXT | --exact LABEL]\n"
+          "                      [--batch N] [--warmup N] [--samples N] [--raw]\n"
           "       ava {test|bench} PATH {--list|--check} [--filter TEXT | --exact LABEL]\n"
           "       ava emit {bin|obj} SOURCE_FILE OUTPUT_FILE\n"
           "       ava build SOURCE_FILE [OBJECT_FILE ...] OUTPUT_FILE\n"
@@ -27266,7 +27427,70 @@ static bool discover_service(Compilation *c) {
 
 typedef enum { BENCH_COMPLETE, BENCH_FAILED, BENCH_BROKEN } BenchmarkOutcome;
 
-static BenchmarkOutcome classify_benchmark(const unsigned char *data, size_t length,
+// Keep the original order for --raw. With at most 31 samples, insertion
+// sort on a private copy is enough. Divide only when formatting the report.
+typedef struct { int64_t min, median, max; } BenchmarkSummary;
+
+static BenchmarkSummary summarize_benchmark(const int64_t *elapsed, size_t count) {
+    assert(count && count <= BENCH_LIMIT && count % 2 == 1);
+    int64_t sorted[BENCH_LIMIT];
+    for (size_t i = 0; i < count; i++) {
+        size_t j = i;
+        while (j > 0 && sorted[j - 1] > elapsed[i]) {
+            sorted[j] = sorted[j - 1];
+            j--;
+        }
+        sorted[j] = elapsed[i];
+    }
+    return (BenchmarkSummary){sorted[0], sorted[count / 2], sorted[count - 1]};
+}
+
+// Accept the entire report before exposing a single timing. A missing
+// sample, bad setting or contradictory status invalidates the invocation.
+static BenchmarkOutcome report_benchmark(const Compilation *c, const unsigned char *data,
+                                         size_t length, int64_t observation) {
+    if (length < BENCH_HEADER) goto invalid;
+    uint64_t batch = read_u64_le(data + 20);
+    uint64_t warmup = read_u64_le(data + 28);
+    uint64_t samples = read_u64_le(data + 36);
+    uint64_t pilots = read_u64_le(data + 44);
+    uint64_t operations = read_u64_le(data + 52);
+    if (!batch || batch > BENCH_CAP || warmup > BENCH_MAX_WARMUP ||
+        samples > BENCH_LIMIT || samples % 2 == 0 ||
+        length != BENCH_HEADER + samples * 8 ||
+        (c->bench_batch >= 0 && (batch != (unsigned)c->bench_batch || pilots)) ||
+        (c->bench_warmup >= 0 && warmup != (unsigned)c->bench_warmup) ||
+        (c->bench_samples >= 0 && samples != (unsigned)c->bench_samples)) goto invalid;
+    // Doubling from one through 2^20 takes at most 21 groups of three.
+    if (pilots % 3 || pilots > 63 || operations > pilots * batch ||
+        (pilots && (operations < 3 * batch || operations < pilots))) goto invalid;
+    int64_t elapsed[BENCH_LIMIT];
+    for (size_t i = 0; i < samples; i++) {
+        uint64_t ns = read_u64_le(data + BENCH_HEADER + i * 8);
+        if (!ns || ns > INT64_MAX) goto invalid;
+        elapsed[i] = (int64_t)ns;
+    }
+    BenchmarkSummary s = summarize_benchmark(elapsed, samples);
+    printf("  Median %.2f ns/op   Minimum %.2f ns/op   Maximum %.2f ns/op\n",
+           (double)s.median / batch, (double)s.min / batch, (double)s.max / batch);
+    printf("  Batch %" PRIu64 " (%s)   Warmup %" PRIu64 "   Samples %" PRIu64 "   Target %s\n",
+           batch, pilots ? "automatic" : "fixed", warmup, samples, c->target->name);
+    if (c->bench_raw) {
+        if (pilots) fputs("  Target 1000000 ns\n", stdout);
+        printf("  Pilots %" PRIu64 "   Pilot operations %" PRIu64 "\n", pilots, operations);
+        fputs("  Elapsed (ns)", stdout);
+        for (size_t i = 0; i < samples; i++) printf(" %" PRId64, elapsed[i]);
+        putchar('\n');
+    }
+    printf("  completed (last observation = %" PRId64 ")", observation);
+    return BENCH_COMPLETE;
+invalid:
+    fputs("invalid benchmark samples or settings", stdout);
+    return BENCH_BROKEN;
+}
+
+static BenchmarkOutcome classify_benchmark(const Compilation *c, const unsigned char *data,
+                                            size_t length,
                                             uint32_t id, int status) {
     if (WIFSIGNALED(status)) {
         printf("signal %d", WTERMSIG(status));
@@ -27281,7 +27505,7 @@ static BenchmarkOutcome classify_benchmark(const unsigned char *data, size_t len
         printf("exit %d without a completion report", code);
         return code == 2 ? BENCH_BROKEN : BENCH_FAILED;
     }
-    if (length != BENCH_RECORD_SIZE) {
+    if (length < BENCH_PREFIX || length > BENCH_RECORD_SIZE) {
         fputs(length > BENCH_RECORD_SIZE ? "excess report data" : "incomplete report", stdout);
         return BENCH_BROKEN;
     }
@@ -27291,19 +27515,20 @@ static BenchmarkOutcome classify_benchmark(const unsigned char *data, size_t len
     }
     uint32_t outcome = read_u32_le(data + 8);
     uint64_t value = read_u64_le(data + 12);
-    if (outcome > BENCH_DUPLICATE || code != (outcome != BENCH_OK) ||
-        (outcome != BENCH_OK && value != 0)) {
+    if (outcome > BENCH_SHORT || code != (outcome != BENCH_OK) ||
+        (outcome != BENCH_OK && (value != 0 || length != BENCH_PREFIX))) {
         fputs("inconsistent completion report", stdout);
         return BENCH_BROKEN;
     }
-    if (outcome == BENCH_OK) {
-        printf("completed (last observation = %" PRId64 ")", signed_value(make_value(TYPE_I64, value)));
-        return BENCH_COMPLETE;
-    }
+    if (outcome == BENCH_OK)
+        return report_benchmark(c, data, length, signed_value(make_value(TYPE_I64, value)));
     static const char *const failures[] = {
         [BENCH_INVALID] = "preflight failed",
         [BENCH_EMPTY] = "missing completed measurement",
-        [BENCH_DUPLICATE] = "duplicate measurement request"
+        [BENCH_DUPLICATE] = "duplicate measurement request",
+        [BENCH_CONFIG] = "invalid benchmark settings (batch 1..1048576, warmup 0..1000, odd samples 1..31)",
+        [BENCH_CLOCK] = "monotonic clock failed or moved backwards",
+        [BENCH_SHORT] = "insufficient clock resolution"
     };
     fputs(failures[outcome], stdout);
     return BENCH_FAILED;
@@ -27326,7 +27551,8 @@ static bool stop_benchmark(pid_t child) {
     return true;
 }
 
-static BenchmarkOutcome supervise_benchmark(int fd, pid_t child, uint32_t id, int64_t deadline) {
+static BenchmarkOutcome supervise_benchmark(const Compilation *c, int fd, pid_t child,
+                                             uint32_t id, int64_t deadline) {
     unsigned char data[BENCH_RECORD_SIZE + 1];
     size_t length = 0;
     bool eof = false;
@@ -27347,7 +27573,7 @@ static BenchmarkOutcome supervise_benchmark(int fd, pid_t child, uint32_t id, in
             // Even a complete record and EOF do not guarantee process exit.
             int status;
             pid_t result = waitpid(child, &status, WNOHANG);
-            if (result == child) return classify_benchmark(data, length, id, status);
+            if (result == child) return classify_benchmark(c, data, length, id, status);
             if (result < 0) {
                 if (errno == EINTR) continue;
                 if (errno == ECHILD) {
@@ -27380,7 +27606,7 @@ static BenchmarkOutcome supervise_benchmark(int fd, pid_t child, uint32_t id, in
     return BENCH_BROKEN;
 }
 
-static BenchmarkOutcome launch_benchmark(const char *path, uint32_t id, int timeout_ms) {
+static BenchmarkOutcome launch_benchmark(const Compilation *c, const char *path, uint32_t id) {
     int pair[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) < 0) {
         perror("socketpair");
@@ -27409,7 +27635,7 @@ static BenchmarkOutcome launch_benchmark(const char *path, uint32_t id, int time
     }
     close(pair[1]);
     pair[1] = -1;
-    outcome = supervise_benchmark(pair[0], child, id, start + timeout_ms);
+    outcome = supervise_benchmark(c, pair[0], child, id, start + c->timeout_ms);
 done:
     if (pair[1] >= 0) close(pair[1]);
     close(pair[0]);
@@ -27425,7 +27651,7 @@ static int run_benchmarks(const Compilation *c, const char *path) {
         print_spelling(source, item->label);
         putchar('\n');
         fflush(stdout);
-        BenchmarkOutcome outcome = launch_benchmark(path, (uint32_t)(i + 1), c->timeout_ms);
+        BenchmarkOutcome outcome = launch_benchmark(c, path, (uint32_t)(i + 1));
         putchar('\n');
         if (outcome == BENCH_COMPLETE) completed++;
         else if (outcome == BENCH_FAILED) failed++;
@@ -27469,6 +27695,11 @@ static bool build_benchmarks(Compilation *c) {
 static int process_suite(Compilation *c, const char *path, CaseKind kind) {
     c->case_kind = kind;
     c->case_run = !c->case_list && !c->case_check;
+    bool timing = c->bench_batch >= 0 || c->bench_warmup >= 0 || c->bench_samples >= 0 || c->bench_raw;
+    if (timing && (kind != CASE_BENCH || !c->case_run)) {
+        fputs("timing options require benchmark execution\n", stderr);
+        return 2;
+    }
     if ((!c->case_run && (c->case_list == c->case_check || c->fail_fast ||
                           c->test_steps || c->timeout_ms)) ||
         (kind == CASE_BENCH && c->test_steps) || (kind == CASE_TEST && c->timeout_ms) ||
@@ -27584,6 +27815,33 @@ static bool read_options(Compilation *compilation, int *argc, char **argv) {
                 return false;
             }
             compilation->fail_fast = true;
+        } else if (options && suite && string_equals(argv[i], "--raw")) {
+            if (compilation->bench_raw) {
+                fputs("duplicate --raw option\n", stderr);
+                return false;
+            }
+            compilation->bench_raw = true;
+        } else if (options && suite && (string_equals(argv[i], "--batch") ||
+                   string_equals(argv[i], "--warmup") || string_equals(argv[i], "--samples"))) {
+            const char *option = argv[i], *text = NULL;
+            bool batch = string_equals(option, "--batch"), warmup = string_equals(option, "--warmup");
+            int *slot = batch ? &compilation->bench_batch : warmup ? &compilation->bench_warmup
+                                                                  : &compilation->bench_samples;
+            if (*slot >= 0) {
+                fprintf(stderr, "duplicate %s option\n", option);
+                return false;
+            }
+            if (!take_option(*argc, argv, &i, &text)) return false;
+            errno = 0;
+            uintmax_t n = strtoumax(text, NULL, 10);
+            unsigned limit = batch ? BENCH_CAP : warmup ? BENCH_MAX_WARMUP : BENCH_LIMIT;
+            if (errno || text[strspn(text, "0123456789")] || n > limit ||
+                (!warmup && !n) || (!warmup && !batch && n % 2 == 0)) {
+                fprintf(stderr, "expected %s%u..%u for %s\n", !warmup && !batch ? "odd " : "",
+                        warmup ? 0u : 1u, limit, option);
+                return false;
+            }
+            *slot = (int)n;
         } else if (options && suite && string_equals(argv[i], "--timeout-ms")) {
             const char *text = NULL;
             if (!take_option(*argc, argv, &i, &text)) return false;
@@ -27717,7 +27975,7 @@ static bool read_options(Compilation *compilation, int *argc, char **argv) {
 int main(int argc, char *argv[]) {
     if (argc < 2) return usage();
 
-    Compilation compilation = {0};
+    Compilation compilation = {.bench_batch = -1, .bench_warmup = -1, .bench_samples = -1};
     int status = (string_equals(argv[1], "test") || string_equals(argv[1], "bench")) ? 2 : 1;
     if (read_options(&compilation, &argc, argv)) {
         status = dispatch(&compilation, argc, argv);

@@ -1,0 +1,11 @@
+import "std/benchmark" { measure }
+
+// A known count makes the amount of work reproducible. Each batch sums
+// 0 through 99 four times, giving 19,800. With --batch 800 it gives 39,600.
+fn cycle(i: i32) -> i32 { i % 100 }
+
+bench "fixed cycle" {
+    measure(cycle,
+            validate = fn() { cycle(99) == 99 and cycle(100) == 0 },
+            batch = 400, warmup = 2, samples = 5)
+}

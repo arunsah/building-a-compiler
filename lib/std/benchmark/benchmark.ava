@@ -1,13 +1,28 @@
-// The handle belongs to the current invocation. Only the native runner
-// can begin a measurement, retain an observation or complete a request.
+// The runner owns the clock, command-line overrides and provisional report.
 import "./context.ava" { BenchmarkContext }
 
 builtin "benchmark.event" fn event(context: BenchmarkContext, action: u32, value: i64) -> void
+builtin "benchmark.now" fn now() -> i64
+builtin "benchmark.setting" fn setting(key: u32, fallback: i32) -> i32
 
+// Private protocol shared with the generated benchmark entry point.
 const BEGIN = 0u32
 const INVALID = 1u32
 const OBSERVE = 2u32
 const FINISH = 3u32
+const BAD_CONFIG = 4u32
+const CLOCK_ERROR = 5u32
+const TOO_SHORT = 6u32
+const BATCH = 7u32
+const WARMUP = 8u32
+const SAMPLES = 9u32
+const PILOTS = 10u32
+const PILOT_OPS = 11u32
+const ELAPSED = 12u32
+
+const AUTO = -1
+const CAP = 1048576
+const TARGET = 1000000i64
 
 fn indexed(count: i32, work: fn(i32) -> i32) -> i64 {
     var sum = 0i64
@@ -19,25 +34,129 @@ fn indexed(count: i32, work: fn(i32) -> i32) -> i64 {
     sum
 }
 
-// A dry run exercises the native callback and the reporting channel before
-// we introduce a clock. Each batch receives the same initial value.
-pub fn measure_batch[S](initial: S, batch: fn(i32, S) -> i64,
-                        validate: fn() -> bool) -> void with (runner: BenchmarkContext) {
+fn median(a: i64, b: i64, c: i64) -> i64 {
+    let low = if a < b { a } else { b }
+    let high = if a > b { a } else { b }
+    if c < low { low } else if c > high { high } else { c }
+}
+
+// Only called below the target and the cap. Widen before multiplying.
+// A zero median gives us no rate estimate, so take the largest bounded step.
+fn next_count(n: i32, elapsed: i64) -> i32 {
+    var next = 8 * n
+    if elapsed > 0 {
+        let product = (n as i64) * TARGET
+        let estimate = (product + elapsed - 1) / elapsed
+        if estimate < (next as i64) { next = estimate as i32 }
+    }
+    if next < 2 * n { next = 2 * n }
+    if next > CAP { CAP } else { next }
+}
+
+// Call the body once per batch with the same initial value. The callback owns
+// the loop and returns an observation that stays live across the stop reading.
+pub fn measure_batch[S](initial: S, work: fn(i32, S) -> i64,
+                        validate: fn() -> bool, batch: i32 = AUTO,
+                        warmup: i32 = 3, samples: i32 = 9) -> void
+    with (runner: BenchmarkContext) {
     event(runner, BEGIN, 0)
+    let requested = setting(BATCH, batch)
+    let warmups = setting(WARMUP, warmup)
+    let size = setting(SAMPLES, samples)
+    let invalid_count = requested != AUTO and (requested < 1 or requested > CAP)
+    let invalid_size = size < 1 or size > 31 or size % 2 == 0
+    if invalid_count or invalid_size or warmups < 0 or warmups > 1000 {
+        event(runner, BAD_CONFIG, 0)
+        return ()
+    }
     if not validate() {
         event(runner, INVALID, 0)
         return ()
     }
+
+    var count = requested
+    var previous = 0i64
+    var pilots = 0
+    var operations = 0i64
+    if requested == AUTO {
+        count = 1
+        var choosing = true
+        while choosing {
+            var a = 0i64
+            var b = 0i64
+            var c = 0i64
+            var i = 0
+            while i < 3 {
+                let begin = now()
+                if begin < previous {
+                    event(runner, CLOCK_ERROR, 0)
+                    return ()
+                }
+                let observed = work(count, initial)
+                let end = now()
+                if end < begin {
+                    event(runner, CLOCK_ERROR, 0)
+                    return ()
+                }
+                event(runner, OBSERVE, observed)
+                if i == 0 { a = end - begin }
+                if i == 1 { b = end - begin }
+                if i == 2 { c = end - begin }
+                previous = end
+                i += 1
+            }
+            pilots += 3
+            operations += 3 * (count as i64)
+            let elapsed = median(a, b, c)
+            if elapsed >= TARGET {
+                choosing = false
+            } else if count == CAP {
+                event(runner, TOO_SHORT, 0)
+                return ()
+            } else {
+                count = next_count(count, elapsed)
+            }
+        }
+    }
+
+    // Freeze the settings before the first explicit warmup.
+    event(runner, BATCH, count as i64)
+    event(runner, WARMUP, warmups as i64)
+    event(runner, SAMPLES, size as i64)
+    event(runner, PILOTS, pilots as i64)
+    event(runner, PILOT_OPS, operations)
     var j = 0
-    while j < 2 {
-        let observation = batch(2, initial)
-        event(runner, OBSERVE, observation)
+    while j < warmups {
+        event(runner, OBSERVE, work(count, initial))
         j += 1
+    }
+    var k = 0
+    while k < size {
+        let begin = now()
+        if begin < previous {
+            event(runner, CLOCK_ERROR, 0)
+            return ()
+        }
+        let observed = work(count, initial)
+        let end = now()
+        if end < begin {
+            event(runner, CLOCK_ERROR, 0)
+            return ()
+        }
+        if end == begin {
+            event(runner, TOO_SHORT, 0)
+            return ()
+        }
+        event(runner, OBSERVE, observed)
+        event(runner, ELAPSED, end - begin)
+        previous = end
+        k += 1
     }
     event(runner, FINISH, 0)
 }
 
-pub fn measure(work: fn(i32) -> i32, validate: fn() -> bool) -> void
+pub fn measure(work: fn(i32) -> i32, validate: fn() -> bool,
+               batch: i32 = AUTO, warmup: i32 = 3, samples: i32 = 9) -> void
     with (runner: BenchmarkContext) {
-    measure_batch(work, indexed, validate)
+    measure_batch(work, indexed, validate, batch, warmup, samples)
 }
