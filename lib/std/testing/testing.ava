@@ -1,5 +1,5 @@
 import "./context.ava" { TestContext }
-import "core" { Equal }
+import "core" { Equal, Option }
 
 builtin "testing.fail" fn fail[T](context: TestContext, actual: T, expected: T) -> void
 
@@ -9,4 +9,63 @@ pub fn assert(condition: bool) -> void with (runner: TestContext) {
 
 pub fn assert_eq[T: Equal](actual: T, expected: T) -> void with (runner: TestContext) {
     if actual != expected { fail(runner, actual, expected) }
+}
+
+// Each false result should describe one specific violation. A test with
+// several independent failure modes can give each its own predicate.
+enum PropertyReport[T] {
+    Passed,
+    InvalidCount(i32),
+    InvalidLimit(i32),
+    InvalidInput { seed: u32, index: i32, input: T },
+    Counterexample { seed: u32, index: i32, original: T, reduced: T },
+}
+
+fn no_candidate[T](input: T) -> Option[T] { Option.None }
+fn any_input[T](input: T) -> bool { true }
+
+fn reduce_failure[T](start: T, smaller: fn(T) -> Option[T],
+                     permitted: fn(T) -> bool, property: fn(T) -> bool,
+                     limit: i32) -> T {
+    var best = start
+    var attempts = 0
+    while attempts < limit {
+        let candidate = smaller(best) ?? { return best }
+        if not permitted(candidate) or property(candidate) { return best }
+        best = candidate
+        attempts += 1
+    }
+    best
+}
+
+pub fn check_property[T](
+    generate: fn(u32) -> (u32, T),
+    property: fn(T) -> bool,
+    smaller: fn(T) -> Option[T] = no_candidate[T],
+    permitted: fn(T) -> bool = any_input[T],
+    cases: i32 = 100,
+    seed: u32 = 31u32,
+    limit: i32 = 32,
+) -> void with (runner: TestContext) {
+    let pass: PropertyReport[T] = PropertyReport.Passed
+    if cases <= 0 { fail(runner, PropertyReport[T].InvalidCount(cases), pass) }
+    if limit < 0 { fail(runner, PropertyReport[T].InvalidLimit(limit), pass) }
+
+    var state = seed
+    var index = 0
+    while index < cases {
+        let (next, input) = generate(state)
+        state = next
+        index += 1
+        if not permitted(input) {
+            fail(runner, PropertyReport[T].InvalidInput { seed, index, input }, pass)
+        }
+        if not property(input) {
+            let reduced = reduce_failure(input, smaller, permitted, property, limit)
+            let report = PropertyReport[T].Counterexample {
+                seed, index, original = input, reduced,
+            }
+            fail(runner, report, pass)
+        }
+    }
 }

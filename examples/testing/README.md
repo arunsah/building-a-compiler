@@ -135,3 +135,7 @@ All four files contain intentional mismatches. [Simple assertions](evidence/simp
 | [mixed](outcomes/mixed.ava) | 2 | 3 | The last case passes after a returned error, an assertion failure and a runtime fault. |
 
 In the mixed suite change only `check_pair(2, 4)` to `check_pair(12, 7)`. The error reaches `catch`, which returns unit. Three tests pass and two fail. With `--fail-fast` both versions stop at the earlier returned error.
+
+## Which inputs expose the mistake?
+
+[Generated checks and regression tests](properties/README.md) compare an exhaustive search with a seeded one. Run `./ava test examples/testing/properties` for all 15 passing tests. The [deliberate division fault](properties/experiments/off-by-one.ava) is in a subdirectory so you can run it separately.

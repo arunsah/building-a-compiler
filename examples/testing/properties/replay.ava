@@ -1,0 +1,13 @@
+// Replay both inputs even if the generator or reduction strategy changes.
+import "./digits.ava" { BadDigit, Place, decode }
+import "std/testing" { assert_eq, TestContext }
+
+fn expect_tens(a: i32, b: i32) -> void with (runner: TestContext) {
+    let wanted: Result[i32, BadDigit] = Result.Err(
+        BadDigit { place = Place.Tens, found = a }
+    )
+    assert_eq(decode(a, b), wanted)
+}
+
+test "original" { expect_tens(32, 34) }
+test "reduced" { expect_tens(10, 10) }

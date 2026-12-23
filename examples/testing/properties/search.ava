@@ -1,0 +1,54 @@
+import "./digits.ava" { BadDigit, Place, decode }
+
+// Callers check that cases is positive before starting the search.
+fn find_failure[T](seed: u32, cases: i32,
+                   generate: fn(u32) -> (u32, T),
+                   property: fn(T) -> bool) -> Option[(i32, T)] {
+    var state = seed
+    var index = 0
+    while index < cases {
+        let (next, input) = generate(state)
+        state = next
+        index += 1
+        if not property(input) { return Option.Some((index, input)) }
+    }
+    Option.None
+}
+
+// Version 1. One wrapping u32 step produces both numeric inputs.
+fn invalid_pair(state: u32) -> (u32, (i32, i32)) {
+    let next = state * 1664525u32 + 1013904223u32
+    let a = 10 + ((next >> 16) % 246u32) as i32
+    let b = 10 + (next % 246u32) as i32
+    (next, (a, b))
+}
+
+fn in_domain(input: (i32, i32)) -> bool {
+    let (a, b) = input
+    a >= 10 and a <= 255 and b >= 10 and b <= 255
+}
+
+fn first_error(input: (i32, i32)) -> bool {
+    if not in_domain(input) { return false }
+    let (a, b) = input
+    let expected = BadDigit { place = Place.Tens, found = a }
+    decode(a, b) == Result.Err(expected)
+}
+
+enum SearchError {
+    InvalidCount(i32),
+    InvalidInput(i32, (i32, i32)),
+    Counterexample { seed: u32, index: i32, input: (i32, i32) },
+}
+
+test "decimal first error" -> Result[void, SearchError] {
+    let seed = 31u32
+    let cases = 100
+    if cases <= 0 { return Result.Err(SearchError.InvalidCount(cases)) }
+    let found = find_failure(seed, cases, invalid_pair, first_error)
+    let (index, input) = found ?? { return Result.Ok(()) }
+    if not in_domain(input) {
+        return Result.Err(SearchError.InvalidInput(index, input))
+    }
+    Result.Err(SearchError.Counterexample { seed, index, input })
+}

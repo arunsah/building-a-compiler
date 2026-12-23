@@ -1,0 +1,77 @@
+import "std/testing" { assert_eq, check_property }
+
+// For this test we generate n in 0..255 and d in 1..32.
+fn div_rem(n: i32, d: i32) -> (i32, i32) {
+    var r = n
+    var q = 0
+    while r >= d {
+        r -= d
+        q += 1
+    }
+    (q, r)
+}
+
+fn reconstructs(n: i32, d: i32, output: (i32, i32)) -> bool {
+    let (q, r) = output
+    (q as i64) * (d as i64) + (r as i64) == (n as i64)
+}
+
+pub fn valid_output(n: i32, d: i32, output: (i32, i32)) -> bool {
+    let r = output.1
+    reconstructs(n, d, output) and r >= 0 and r < d
+}
+
+fn failures(check: fn(i32, i32, (i32, i32)) -> bool) -> i32 {
+    var count = 0
+    var n = 0
+    while n < 256 {
+        var d = 1
+        while d <= 32 {
+            if not check(n, d, div_rem(n, d)) { count += 1 }
+            d += 1
+        }
+        n += 1
+    }
+    count
+}
+
+test "reconstruction" { assert_eq(failures(reconstructs), 0) }
+test "complete result" { assert_eq(failures(valid_output), 0) }
+
+fn step(state: u32) -> u32 { state * 1664525u32 + 1013904223u32 }
+
+fn pair(state: u32) -> (u32, (i32, i32)) {
+    let a = step(state)
+    let b = step(a)
+    let n = ((a >> 16) % 256u32) as i32
+    let d = ((b >> 16) % 32u32) as i32
+    (b, (n, d + 1))
+}
+
+fn permitted(input: (i32, i32)) -> bool {
+    let (n, d) = input
+    n >= 0 and n < 256 and d >= 1 and d <= 32
+}
+
+// Isolate one fault. A bad reconstruction is a different counterexample.
+fn no_excess(input: (i32, i32)) -> bool {
+    let (n, d) = input
+    let output = div_rem(n, d)
+    not (reconstructs(n, d, output) and output.1 >= d)
+}
+
+fn smaller_pair(input: (i32, i32)) -> Option[(i32, i32)] {
+    let (n, d) = input
+    if n > d { return Option.Some((d, d)) }
+    if n == d and d > 1 { return Option.Some((d / 2, d / 2)) }
+    Option.None
+}
+
+test "generated remainder" {
+    check_property(pair, no_excess, permitted = permitted,
+                   smaller = smaller_pair, seed = 31u32, cases = 100)
+}
+
+test "one divided by one" {
+    assert_eq(div_rem(1, 1), (1, 0))
+}

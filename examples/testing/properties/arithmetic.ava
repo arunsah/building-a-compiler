@@ -1,0 +1,14 @@
+import "./division.ava" { valid_output }
+import "std/testing" { assert }
+
+fn narrow(n: i32, d: i32, output: (i32, i32)) -> bool {
+    let (q, r) = output
+    q * d + r == n and r >= 0 and r < d
+}
+
+test "widen before multiplying" {
+    let wrong = (65536, 0)
+    assert(narrow(0, 65536, wrong))
+    assert(not valid_output(0, 65536, wrong))
+    assert(valid_output(0, 65536, (0, 0)))
+}

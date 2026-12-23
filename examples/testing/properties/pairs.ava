@@ -1,0 +1,49 @@
+import "./digits.ava" { BadDigit, Place, decode }
+import "std/testing" { assert_eq }
+
+fn first_mismatch() -> Option[(i32, i32)] {
+    var n = 0
+    while n < 100 {
+        let actual = decode(n / 10, n % 10) catch _ { -1 }
+        if actual != n { return Option.Some((n, actual)) }
+        n += 1
+    }
+    Option.None
+}
+
+test "decimal round trip" {
+    assert_eq(first_mismatch(), Option[(i32, i32)].None)
+}
+
+// Decide the expected result without using digit or checked from the decoder.
+fn expected(a: i32, b: i32) -> Result[i32, BadDigit] {
+    if a < 0 or a > 9 {
+        return Result.Err(BadDigit { place = Place.Tens, found = a })
+    }
+    if b < 0 or b > 9 {
+        return Result.Err(BadDigit { place = Place.Ones, found = b })
+    }
+    Result.Ok(10 * a + b)
+}
+
+test "all numeric byte pairs" {
+    var failures = 0
+    var a = 0
+    while a < 256 {
+        var b = 0
+        while b < 256 {
+            if decode(a, b) != expected(a, b) { failures += 1 }
+            b += 1
+        }
+        a += 1
+    }
+    assert_eq(failures, 0)
+}
+
+test "outside the byte domain" {
+    let low = -2147483647 - 1
+    assert_eq(decode(-1, 0), expected(-1, 0))
+    assert_eq(decode(0, -1), expected(0, -1))
+    assert_eq(decode(low, 9), expected(low, 9))
+    assert_eq(decode(9, i32.MAX), expected(9, i32.MAX))
+}
