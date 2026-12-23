@@ -895,3 +895,7 @@ Start with [one decoder](benchmarks/digits.ava). Run it as an application, selec
 [Check every pair of bytes](testing/properties/pairs.ava), [replay a counterexample](testing/properties/replay.ava) and [reduce a failing division to one divided by one](testing/properties/README.md). The faulty implementation passes 8,192 reconstruction checks. Which part of the specification did we leave out?
 
 [Run native benchmarks](benchmarks/README.md), compare [compile-time](benchmarks/inspection/folded.ava) and [runtime](benchmarks/inspection/runtime.ava) calls, then [reset the input for every batch](benchmarks/sequence.ava). Compare automatic calibration with [a fixed batch](benchmarks/settings/fixed.ava) and [a single sample without warmup](benchmarks/settings/reset.ava). Use `--raw` to inspect the measured batches in execution order.
+
+## Fixed-size arrays · Lesson 32
+
+[Read a row](arrays/shapes.ava) using either bracket spelling, [count initialiser evaluations](arrays/initialisers.ava) and [save a row across a swap](arrays/swap.ava). The [array guide](arrays/README.md) follows a constant callback into runtime IR and shows why a second loop iteration can expose a faulty copy.

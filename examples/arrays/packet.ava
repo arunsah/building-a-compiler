@@ -1,0 +1,19 @@
+struct Cell { tag: u8, value: i32 }
+struct Row { version: u8, cells: [3]Cell }
+enum Packet { Empty, Data(Row) }
+
+fn make(n: i32) -> Packet {
+    let cells: [3]Cell = Cell { tag = 7, value = n }
+    Packet.Data(Row { version = 3, cells })
+}
+
+const P: Packet = make(42)
+
+fn read(p: Packet) -> i32 {
+    match p {
+        Packet.Empty -> 0,
+        Packet.Data(row) -> row.cells[2].value,
+    }
+}
+
+fn main() -> i32 { read(P) + read(make(8)) }

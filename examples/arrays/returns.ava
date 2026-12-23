@@ -1,0 +1,12 @@
+fn row(x: i32) -> [3]i32 {
+    let r: [3]i32 = x
+    r
+}
+
+const BASE: [3]i32 = row(42)
+
+fn main() -> i32 {
+    let a = row(7)
+    let b = row(8)
+    a[0] + b[1] + BASE[2]
+}

@@ -1,0 +1,9 @@
+// Force the interpreter to grow its frame table while the caller owns the input.
+fn relay(n: i32, a: [3]i32) -> [3]i32 {
+    if n == 0 { a } else { relay(n - 1, a) }
+}
+
+fn main() -> i32 {
+    let a: [3]i32 = 42
+    relay(80, a)[1]
+}

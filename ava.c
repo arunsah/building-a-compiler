@@ -176,10 +176,10 @@ static const char *const type_names[] = {
 typedef struct {
     TypeId type;
     uint64_t bits; // Scalar bits or a function index, according to type.
-    size_t first;  // First cell of this aggregate in the owner's component array.
+    size_t first;  // Cell index or byte offset, as determined by the type.
 } Value;
 
-// A completed calculation owns a copy of just its result's scalar leaves.
+// A completed calculation owns its cells or its compact byte representation.
 typedef struct {
     Value value; // A saved aggregate starts at component zero.
     Value *components;
@@ -871,6 +871,7 @@ typedef enum {
     TYPE_SYNTAX_APPLY,
     TYPE_SYNTAX_UNIT,
     TYPE_SYNTAX_GROUP,
+    TYPE_SYNTAX_ARRAY,
     TYPE_SYNTAX_TUPLE,
     TYPE_SYNTAX_FUNCTION
 } TypeSyntaxKind;
@@ -962,6 +963,8 @@ typedef enum {
     EXPR_LEAF,
     EXPR_ANONYMOUS_FUNCTION,
     EXPR_UNIT,
+    EXPR_ARRAY,
+    EXPR_BRACKETS,
     EXPR_TUPLE,
     EXPR_STRUCT,
     EXPR_PROJECT,
@@ -1038,12 +1041,13 @@ typedef struct {
     TupleSyntax tuple;
     size_t position;       // Tuple position or checked structure field index.
     size_t base_index;     // Left of a dot or the path introducing a literal.
-    TypeArgument *type_arguments; // On a name or member, even without a call.
+    TypeArgument *type_arguments; // Includes unresolved bracket paths on a name or member.
     TypeDependency *dependencies; // Owned by the abstract check, in declaration order.
     size_t type_argument_count;
     size_t callee_index;   // Expression to the left of the argument list.
     bool is_function_ref;  // A name that resolves to a function declaration.
     bool is_indirect;      // A call through a value in callee_index.
+    TypeId fill_type; // A declaration may copy this seed into a complete array.
     TypeId layout_type; // A query about a type, with no runtime arguments.
     bool compares_with_calls; // A tuple comparison may also invoke methods.
     bool calls_equality; // A structure comparison has a concrete call target.
@@ -1681,6 +1685,7 @@ typedef struct {
     size_t count;
     ComponentRange *ranges; // Relative to the start of this aggregate.
     size_t component_count;
+    bool contains_array; // Stored inline, including nested aggregates.
     bool needs_test; // False for tuples made entirely from unit.
     bool calls_equality; // A tuple containing a structure may call user code.
 } AggregateType;
@@ -1688,6 +1693,7 @@ typedef struct {
 typedef enum {
     KIND_FUNCTION,
     KIND_TUPLE,
+    KIND_ARRAY,
     KIND_STRUCTURE,
     KIND_PARAMETER
 } TypeKind;
@@ -1698,8 +1704,16 @@ typedef struct {
     uint64_t *offsets;   // Owned by the type entry, one per immediate child.
 } ObjectLayout;
 
+// One immediate element type per axis, regardless of the number of positions.
+typedef struct {
+    TypeId element;
+    uint64_t length;
+    uint64_t element_count; // Product of consecutive array extents, including this one.
+} ArrayType;
+
 typedef struct {
     TypeKind kind;
+    ArrayType array; // KIND_ARRAY only.
     uint32_t index; // Position in the description array for this kind.
     const TypeParameter *parameter; // Borrowed from the declaration for KIND_PARAMETER.
     size_t equal_slot; // One plus the selected concrete function index, zero until requested.
@@ -1825,6 +1839,11 @@ static const Signature *signature_for(const TypeTable *table, TypeId id) {
     return &table->signatures[entry->index];
 }
 
+static const ArrayType *array_for(const TypeTable *table, TypeId id) {
+    const TypeEntry *entry = type_entry(table, id);
+    return entry && entry->kind == KIND_ARRAY ? &entry->array : NULL;
+}
+
 static const AggregateType *tuple_for(const TypeTable *table, TypeId id) {
     const TypeEntry *entry = type_entry(table, id);
     if (!entry || entry->kind != KIND_TUPLE || entry->index >= table->tuple_count)
@@ -1879,6 +1898,7 @@ typedef struct {
     size_t core_id;
     Primitive primitives[FIRST_DYNAMIC];
     Program program;
+    bool has_array_values; // Keep value operations out of the native backend until Part C.
     TypeTable types;
     InterfaceFormat interface_format;
     bool needs_core;
@@ -1958,7 +1978,8 @@ static void free_function(Function *function) {
         if (!function->syntax) free(node->type_arguments);
         if (node->kind == EXPR_BLOCK) {
             free(node->block.statements);
-        } else if (node->kind == EXPR_TUPLE) {
+        } else if (node->kind == EXPR_TUPLE || node->kind == EXPR_ARRAY ||
+                   node->kind == EXPR_BRACKETS) {
             if (!function->syntax) free(node->tuple.elements);
         } else if (node->kind == EXPR_CALL || node->kind == EXPR_STRUCT) {
             free(node->arguments);
@@ -2072,6 +2093,15 @@ static void free_instances(Program *p) {
     p->instance_count = p->instance_capacity = 0;
 }
 
+static void truncate_types(TypeNodes *types, size_t mark) {
+    while (types->count > mark) {
+        TypeSyntax *node = &types->nodes[--types->count];
+        free(node->arguments);
+        free(node->inputs);
+        free(node->tuple.elements);
+    }
+}
+
 static void free_program(Program *program) {
     free(program->cases);
     free_instances(program);
@@ -2082,11 +2112,7 @@ static void free_program(Program *program) {
     for (size_t i = 0; i < program->constant_count; i++) {
         free_function(&program->constants[i].scope);
     }
-    for (size_t i = 0; i < program->types.count; i++) {
-        free(program->types.nodes[i].arguments);
-        free(program->types.nodes[i].inputs);
-        free(program->types.nodes[i].tuple.elements);
-    }
+    truncate_types(&program->types, 0);
     for (size_t i = 0; i < program->structure_count; i++) {
         for (size_t j = 0; j < program->structures[i].type_parameter_count; j++)
             free(program->structures[i].type_parameters[j].bounds);
@@ -2188,6 +2214,8 @@ typedef struct {
     Token current;
     bool line_break_before;
     bool ignore_line_breaks;
+    bool scan_failed; // Lexer errors already carry a diagnostic.
+    bool probing_types; // A postfix list may instead contain expressions.
     bool in_condition; // Conditional imports only.
     bool before_body;  // Outermost level of an ordinary if or while condition.
     Expressions *expressions;
@@ -2202,6 +2230,7 @@ static bool advance_token(Parser *parser) {
     size_t previous_end_line = parser->lexer.line;
 
     if (!next_token(&parser->lexer, &parser->current)) {
+        parser->scan_failed = true;
         return false;
     }
 
@@ -2215,6 +2244,7 @@ static bool at_expression_boundary(const Parser *parser) {
 
 static bool expect_token(Parser *parser, TokenKind kind, const char *message) {
     if (parser->current.kind != kind) {
+        if (parser->probing_types) return false;
         if (kind == TOKEN_IDENTIFIER && parser->current.kind == TOKEN_UNSAFE) {
             message = "'unsafe' is a reserved keyword, choose another name";
         }
@@ -2334,13 +2364,32 @@ static bool parse_type_argument_list(Parser *parser, TypeArgument **args, size_t
 static bool parse_type(Parser *parser, TypePosition position,
                        const char *message, TypeSyntaxIndex *index);
 
+// For now each axis is an integer token. Keep its own source position.
+// Build [2,3]T and [2][3]T from the innermost axis out.
+static bool parse_array_axis(Parser *p, TypePosition position, TypeSyntaxIndex *index) {
+    Token extent;
+    if (!take_token(p, TOKEN_INTEGER, "expected an array length", &extent)) return false;
+    TypeSyntax axis = {.kind = TYPE_SYNTAX_ARRAY, .first = extent};
+    if (p->current.kind == TOKEN_COMMA) {
+        if (!advance_token(p)) return false;
+    } else if (p->current.kind != TOKEN_RIGHT_BRACKET) {
+        return expect_token(p, TOKEN_RIGHT_BRACKET, "expected ',' or ']' after array length");
+    }
+    if (p->current.kind == TOKEN_RIGHT_BRACKET) {
+        if (!advance_token(p) ||
+            !parse_type(p, position, "expected an array element type", &axis.child)) return false;
+    } else if (!parse_array_axis(p, position, &axis.child)) return false;
+    axis.last = type_node(&p->program->types, axis.child)->last;
+    return append_type(&p->program->types, axis, index);
+}
+
 static bool parse_type_inputs(Parser *parser, TypeSyntax *node,
                               size_t *capacity, bool contextual) {
     if (!expect_token(parser, TOKEN_LEFT_PAREN, "expected '(' in function type"))
         return false;
 
     if (contextual && parser->current.kind == TOKEN_RIGHT_PAREN)
-        return declaration_error(parser->lexer.source, parser->current,
+        return !parser->probing_types && declaration_error(parser->lexer.source, parser->current,
                                  "expected at least one contextual input");
 
     while (parser->current.kind != TOKEN_RIGHT_PAREN) {
@@ -2372,7 +2421,7 @@ static bool parse_function_type(Parser *parser, TypePosition position, TypeSynta
             !take_token(parser, TOKEN_STRING, "expected a quoted ABI name", &abi))
             return false;
         if (!spelling_equals(source, &abi, "\"c\""))
-            return declaration_error(source, abi, "expected \"c\" in a function type");
+            return !parser->probing_types && declaration_error(source, abi, "expected \"c\" in a function type");
         node->abi = ABI_C;
     }
 
@@ -2389,6 +2438,7 @@ static bool parse_function_type(Parser *parser, TypePosition position, TypeSynta
     if (!at_with(parser)) return true;
     // Both the returned function and the enclosing function could own this list.
     if (position == TYPE_AFTER_ARROW) {
+        if (parser->probing_types) return false;
         return declaration_error(source, parser->current,
             "ambiguous 'with': put parentheses around the returned function type, "
             "including 'with' if it belongs to that type");
@@ -2428,6 +2478,8 @@ static bool parse_parenthesised_type(Parser *parser, TypeSyntax *node) {
 static bool parse_type(Parser *parser, TypePosition position,
                        const char *message, TypeSyntaxIndex *index) {
     Token first = parser->current;
+    if (first.kind == TOKEN_LEFT_BRACKET)
+        return advance_token(parser) && parse_array_axis(parser, position, index);
     TypeSyntax node = {.first = first, .last = first};
     bool ok;
     if (first.kind == TOKEN_LEFT_PAREN) {
@@ -2641,8 +2693,12 @@ static bool parse_argument_label(Parser *parser, Token *label) {
     if (parser->current.kind != TOKEN_IDENTIFIER) return true;
     Lexer lookahead = parser->lexer;
     Token next;
-    if (!next_token(&lookahead, &next)) return false;
+    if (!next_token(&lookahead, &next)) {
+        parser->scan_failed = true;
+        return false;
+    }
     if (next.kind == TOKEN_COLON) {
+        if (parser->probing_types) return false;
         fprintf(stderr, "%s:%zu:%zu: use '=' instead of ':' after an argument name\n",
                 parser->lexer.source->path, next.line, next.column);
         return false;
@@ -2809,14 +2865,51 @@ static bool parse_type_argument_list(Parser *parser, TypeArgument **args, size_t
     return expect_token(parser, TOKEN_RIGHT_BRACKET, "expected ',' or ']' after type argument");
 }
 
-static bool parse_type_arguments(Parser *parser, Expression *name) {
-    if (parser->in_condition)
-        return declaration_error(parser->lexer.source, parser->current,
-                                 "type arguments are unavailable in import conditions");
-    if (!is_name_expression(name) || name->type_argument_count)
-        return declaration_error(parser->lexer.source, parser->current,
-                                 "expected a name without type arguments before '['");
-    return parse_type_argument_list(parser, &name->type_arguments, &name->type_argument_count);
+// A name path such as i can occur in either grammar. Retain the tokens
+// on the base until resolution. No expression nodes are made by this probe.
+static bool try_bracket_arguments(Parser *p, size_t base) {
+    const Expression *name = &p->expressions->nodes[base];
+    if (!is_name_expression(name) || name->type_argument_count) return false;
+    Parser probe = *p;
+    probe.probing_types = true;
+    TypeNodes *types = &p->program->types;
+    size_t mark = types->count, count = 0;
+    TypeArgument *args = NULL;
+    if (parse_type_argument_list(&probe, &args, &count)) {
+        probe.probing_types = p->probing_types;
+        *p = probe;
+        p->expressions->nodes[base].type_arguments = args;
+        p->expressions->nodes[base].type_argument_count = count;
+        return true;
+    }
+    free(args);
+    truncate_types(types, mark);
+    p->scan_failed = probe.scan_failed;
+    return false;
+}
+
+// Lists own expression indices. A suffix additionally records its base.
+static bool parse_bracket_list(Parser *p, size_t base, size_t *index) {
+    bool literal = base == SIZE_MAX;
+    Expression node = {.kind = literal ? EXPR_ARRAY : EXPR_BRACKETS,
+                       .token = p->current, .base_index = base};
+    if (!advance_token(p)) return false;
+    if (!literal && p->current.kind == TOKEN_RIGHT_BRACKET)
+        return declaration_error(p->lexer.source, p->current, "expected an index or argument");
+    size_t capacity = 0;
+    while (p->current.kind != TOKEN_RIGHT_BRACKET) {
+        size_t item;
+        if (!parse_expression(p, PREC_LOWEST, &item,
+                              literal ? "expected an array element" : "expected an index") ||
+            !append_tuple_element(&node.tuple, &capacity, item)) goto fail;
+        if (p->current.kind != TOKEN_COMMA) break;
+        if (!advance_token(p)) goto fail;
+    }
+    if (expect_token(p, TOKEN_RIGHT_BRACKET, "expected ',' or ']' after expression") &&
+        append_expression(p->expressions, node, index)) return true;
+fail:
+    free(node.tuple.elements);
+    return false;
 }
 
 static bool parse_call(Parser *parser, size_t callee, size_t *index) {
@@ -3002,6 +3095,13 @@ fail:
 static bool parse_primary(Parser *parser, size_t *index, const char *expected) {
     const Source *source = parser->lexer.source;
     Token token = parser->current;
+    if (token.kind == TOKEN_LEFT_BRACKET && !parser->in_condition) {
+        bool saved = parser->ignore_line_breaks;
+        parser->ignore_line_breaks = true;
+        bool ok = parse_bracket_list(parser, SIZE_MAX, index);
+        parser->ignore_line_breaks = saved;
+        return ok;
+    }
     if (token.kind == TOKEN_CONST) {
         Expression node = {.kind = EXPR_CONST, .token = token};
         if (!advance_token(parser)) return false;
@@ -3206,10 +3306,16 @@ static bool parse_postfix_chain(Parser *parser, size_t *index, const char *expec
             if (parser->expressions->nodes[*index].kind != EXPR_MEMBER) path = false;
             break;
         case TOKEN_LEFT_BRACKET: {
-            // Parsing types can grow TypeNodes but never the expression array.
+            if (parser->in_condition)
+                return declaration_error(parser->lexer.source, parser->current,
+                                         "type arguments are unavailable in import conditions");
             bool saved = parser->ignore_line_breaks;
             parser->ignore_line_breaks = true;
-            bool ok = parse_type_arguments(parser, &parser->expressions->nodes[left]);
+            bool ok = try_bracket_arguments(parser, left);
+            if (!ok && !parser->scan_failed) {
+                path = false;
+                ok = parse_bracket_list(parser, left, index);
+            }
             parser->ignore_line_breaks = saved;
             if (!ok) return false;
             break;
@@ -3552,7 +3658,8 @@ static bool parse_expression_entry(Parser *parser, Statement *statement) {
         statement->has_pattern = true;
     } else {
         // A field assignment still needs a binding at the root.
-        while (target->kind == EXPR_PROJECT || target->kind == EXPR_MEMBER)
+        while (target->kind == EXPR_PROJECT || target->kind == EXPR_MEMBER ||
+               target->kind == EXPR_BRACKETS)
             target = &parser->expressions->nodes[target->base_index];
         if (!is_name_expression(target)) {
             fprintf(stderr,
@@ -6013,6 +6120,12 @@ static ValueFlow expression_flow(const Function *function, size_t index) {
     const Expression *node = &function->expressions.nodes[index];
 
     switch (node->kind) {
+    case EXPR_BRACKETS: {
+        ValueFlow flow = expression_flow(function, node->base_index);
+        if (flow != FLOW_VALUE) return flow;
+    }
+        // fall through
+    case EXPR_ARRAY:
     case EXPR_TUPLE:
         for (size_t i = 0; i < node->tuple.count; i++) {
             ValueFlow flow = expression_flow(function, node->tuple.elements[i]);
@@ -6412,6 +6525,36 @@ static bool intern_signature(Compilation *c, Signature candidate, TypeId *id) {
     return true;
 }
 
+// Type identity depends on the immediate element and the numerical extent.
+// A saved source token is only used to report layout errors.
+static bool intern_array(Compilation *c, TypeId element, uint64_t length,
+                         Token at, TypeId *id) {
+    TypeTable *table = &c->types;
+    for (size_t i = 0; i < table->count; i++) {
+        TypeId candidate = FIRST_DYNAMIC + (TypeId)i;
+        const ArrayType *a = array_for(table, candidate);
+        if (a && a->element == element && a->length == length) {
+            *id = candidate;
+            return true;
+        }
+    }
+    uint64_t limit = UINT64_MAX >> (64 - c->target->pointer_width);
+    const ArrayType *inner = array_for(table, element);
+    uint64_t per_element = inner ? inner->element_count : 1;
+    const Source *source = &c->sources.items[at.source_id];
+    if (length > limit)
+        return declaration_error(source, at, "array length exceeds target usize");
+    if (length && per_element > limit / length)
+        return declaration_error(source, at, "array element count exceeds target usize");
+    if (!reserve_type(table, KIND_ARRAY)) return false;
+    *id = FIRST_DYNAMIC + (TypeId)table->count;
+    table->entries[table->count++] = (TypeEntry){
+        .kind = KIND_ARRAY, .application_site = at,
+        .array = {.element = element, .length = length, .element_count = length * per_element}
+    };
+    return true;
+}
+
 // Interning a tuple can precede resolution of a structure it contains.
 // Finish those plans after checking containment and recording all fields.
 static bool plan_components(TypeTable *table, AggregateType *shape) {
@@ -6419,6 +6562,11 @@ static bool plan_components(TypeTable *table, AggregateType *shape) {
     if (shape->ranges || !shape->count) return true;
     for (size_t i = 0; i < shape->count; i++) {
         const TypeEntry *entry = type_entry(table, shape->elements[i]);
+        // An array has no per-element component table. Defer generic shapes.
+        while (entry && entry->kind == KIND_ARRAY) {
+            shape->contains_array = true;
+            entry = type_entry(table, entry->array.element);
+        }
         if (!entry || entry->kind == KIND_FUNCTION) continue;
         if (entry->kind == KIND_PARAMETER) return true; // Shape awaits substitution.
         if (entry->kind == KIND_STRUCTURE && !table->structure_shapes) return true;
@@ -6427,6 +6575,7 @@ static bool plan_components(TypeTable *table, AggregateType *shape) {
         if (!child || (entry->argument_count && entry->planning != STRUCT_COMPLETE))
             return true;
         if (!plan_components(table, child)) return false;
+        if (child->contains_array) shape->contains_array = true;
         // An unresolved structure can be nested several tuples deep.
         if (child->count && !child->ranges) return true;
     }
@@ -6534,6 +6683,19 @@ static void write_resolved_type(FILE *out, const Compilation *c, TypeId id, cons
         return;
     }
     const TypeEntry *entry = type_entry(&c->types, id);
+    if (entry && entry->kind == KIND_ARRAY) {
+        fputc('[', out);
+        for (;;) {
+            fprintf(out, "%" PRIu64, entry->array.length);
+            id = entry->array.element;
+            entry = type_entry(&c->types, id);
+            if (!entry || entry->kind != KIND_ARRAY) break;
+            fputs(", ", out);
+        }
+        fputc(']', out);
+        write_resolved_type(out, c, id, alias);
+        return;
+    }
     if (entry && entry->kind == KIND_PARAMETER) {
         if (entry->parameter->is_self) {
             fputs("Self", out);
@@ -7393,6 +7555,10 @@ static void note_type_owner(const Compilation *c, const Structure *decl, const c
 // Follow the written type arguments, never the fields of a recursive type.
 static bool explain_type_owners(const Compilation *c, TypeId expected, TypeId actual) {
     if (expected == actual) return false;
+    const ArrayType *left = array_for(&c->types, expected);
+    const ArrayType *right = array_for(&c->types, actual);
+    if (left && right && left->length == right->length)
+        return explain_type_owners(c, left->element, right->element);
     const Structure *a = structure_for(c, expected);
     const Structure *b = structure_for(c, actual);
     if (a && b) {
@@ -7440,6 +7606,74 @@ static bool check_expected_type(const Compilation *c, Token at, TypeId expected,
 
 static bool check_anonymous_function(const Function *parent, const ActiveBindings *active,
                                      Expression *node, const Signature *expected);
+
+static TypeId array_leaf(const TypeTable *types, TypeId type) {
+    const ArrayType *array;
+    while ((array = array_for(types, type))) type = array->element;
+    return type;
+}
+
+// Look for evidence without evaluating anything. A row of flexible literals
+// can take its element width from a later row.
+static bool needs_array_hint(Function *fn, size_t index) {
+    const Expression *node = &fn->expressions.nodes[index];
+    if (node->kind == EXPR_ARRAY) {
+        for (size_t i = 0; i < node->tuple.count; i++)
+            if (!needs_array_hint(fn, node->tuple.elements[i])) return false;
+        return true;
+    }
+    return needs_integer_type(fn, index) || node->kind == EXPR_ANONYMOUS_FUNCTION ||
+           node->inferred_variant;
+}
+
+static bool check_array(const Source *source, Function *fn, ActiveBindings *active,
+                        Expression *node, TypeId expected) {
+    Compilation *c = active->compilation;
+    c->has_array_values = true;
+    const ArrayType *array = array_for(&c->types, expected);
+    size_t count = node->tuple.count;
+    if (array && array->length != count) {
+        Token at = node->token;
+        fprintf(stderr, "%s:%zu:%zu: error: expected %" PRIu64
+                        " array element%s, found %zu\n",
+                source->path, at.line, at.column, array->length,
+                array->length == 1 ? "" : "s", count);
+        return false;
+    }
+    if (!array && !count)
+        return declaration_error(source, node->token, "cannot infer the element type of []");
+
+    // Checking an element may grow the type table. Keep only the ID.
+    TypeId element = array ? array->element : TYPE_UNKNOWN;
+    size_t anchor = count;
+    if (!element) {
+        for (size_t i = 0; i < count; i++) {
+            size_t item = node->tuple.elements[i];
+            if (expression_flow(fn, item) != FLOW_EXITS && !needs_array_hint(fn, item)) {
+                anchor = i;
+                if (!visit_expected_expression(source, fn, active, item, TYPE_UNKNOWN,
+                                               "an array element")) return false;
+                element = fn->expressions.nodes[item].type;
+                break;
+            }
+        }
+    }
+    bool exits = false;
+    for (size_t i = 0; i < count; i++) {
+        if (i == anchor) continue;
+        size_t item = node->tuple.elements[i];
+        if (!visit_expected_expression(source, fn, active, item, element,
+                                       "an array element")) return false;
+        if (expression_flow(fn, item) == FLOW_EXITS) exits = true;
+        else if (!element) element = fn->expressions.nodes[item].type;
+    }
+    if (exits) return true;
+    if (expected && array_for(&c->types, expected)) {
+        node->type = expected;
+        return true;
+    }
+    return intern_array(c, element, count, node->token, &node->type);
+}
 
 static bool check_tuple(const Source *source, Function *function, ActiveBindings *active,
                         Expression *node, TypeId expected) {
@@ -8045,6 +8279,8 @@ static bool check_projection(const Source *source, Function *function,
 static bool check_assignment_target(const Source *source, Function *function,
                                     const ActiveBindings *active, size_t target_index) {
     Expression *target = &function->expressions.nodes[target_index];
+    if (target->kind == EXPR_BRACKETS)
+        return declaration_error(source, target->token, "array assignment is not yet checked");
     if (target->type_argument_count) return reject_type_arguments(source, target);
     if (target->kind != EXPR_PROJECT && !selects_from_value(function, active, target))
         return check_assignment_name(source, function, active, target);
@@ -8469,6 +8705,27 @@ static bool visit_expression(const Source *source, Function *function,
     case EXPR_ANONYMOUS_FUNCTION:
         return check_anonymous_function(function, active, node,
                                         signature_for(&active->compilation->types, expected));
+    case EXPR_ARRAY:
+        return check_array(source, function, active, node, expected);
+    case EXPR_BRACKETS: {
+        if (!visit_expected_expression(source, function, active, node->base_index,
+                                       TYPE_UNKNOWN, "an indexed value")) return false;
+        TypeId type = function->expressions.nodes[node->base_index].type;
+        for (size_t i = 0; i < node->tuple.count; i++) {
+            Expression *index = &function->expressions.nodes[node->tuple.elements[i]];
+            const ArrayType *array = array_for(&active->compilation->types, type);
+            if (!array) return declaration_error(source, node->token, "expected an array");
+            if (index->kind != EXPR_LEAF || index->token.kind != TOKEN_INTEGER)
+                return declaration_error(source, index->token, "expected a fixed index");
+            if (!check_integer_literal(source, index, false)) return false;
+            if (index->magnitude >= array->length)
+                return declaration_error(source, index->token, "array index out of bounds");
+            type = array->element;
+        }
+        active->compilation->has_array_values = true;
+        node->type = type;
+        return true;
+    }
     case EXPR_TUPLE:
         return check_tuple(source, function, active, node, expected);
     case EXPR_PROJECT:
@@ -8806,6 +9063,55 @@ static void note_constant(const Source *source, Token name) {
 static bool resolve_type(Compilation *c, size_t module_id, TypeScope scope,
                          TypeSyntaxIndex index, TypeId *id);
 
+// A list denotes a complete array. Propagate that expectation through
+// a block or branch that produces a list, without expanding its children.
+static bool supplies_list(const Function *fn, size_t index) {
+    const Expression *x = &fn->expressions.nodes[index];
+    if (x->kind == EXPR_BLOCK) {
+        const Statement *tail = block_result(&x->block);
+        return tail && supplies_list(fn, tail->value_index);
+    }
+    if (x->kind == EXPR_IF)
+        return supplies_list(fn, x->then_index) ||
+               (x->has_else && supplies_list(fn, x->else_index));
+    if (x->kind == EXPR_MATCH) {
+        for (size_t i = 0; i < x->arm_count; i++)
+            if (supplies_list(fn, x->arms[i].body)) return true;
+    }
+    if (x->kind == EXPR_CONST) return supplies_list(fn, x->operand);
+    return x->kind == EXPR_ARRAY;
+}
+
+// Only typed declarations and field defaults can request a fill. Resolve
+// the expression once, keeping its own type for the seed instruction.
+static bool check_initial_value(const Source *source, Function *fn, ActiveBindings *active,
+                                size_t index, TypeId expected, const char *role) {
+    Compilation *c = active->compilation;
+    if (!array_for(&c->types, expected) || supplies_list(fn, index))
+        return visit_expected_expression(source, fn, active, index, expected, role);
+    c->has_array_values = true;
+    TypeId leaf = array_leaf(&c->types, expected);
+    Expression *value = &fn->expressions.nodes[index];
+
+    // A conditional may select two existing arrays. Let the branches establish
+    // the result when neither supplies a list or needs a literal width.
+    TypeId hint = leaf;
+    if ((value->kind == EXPR_IF || value->kind == EXPR_MATCH ||
+         value->kind == EXPR_BLOCK || value->kind == EXPR_CONST) &&
+        !needs_integer_type(fn, index))
+        hint = TYPE_UNKNOWN;
+    if (needs_integer_type(fn, index))
+        supply_integer_type(fn, index, is_integer(leaf) ? leaf : TYPE_I32);
+    if (!visit_expression(source, fn, active, index, hint)) return false;
+    if (expression_flow(fn, index) == FLOW_EXITS || value->type == expected) return true;
+    if (value->type != leaf) {
+        TypeId wanted = array_for(&c->types, value->type) ? expected : leaf;
+        return check_expected_type(c, value->token, wanted, value->type, role);
+    }
+    value->fill_type = expected;
+    return true;
+}
+
 // On entry, type holds the annotation or TYPE_UNKNOWN. On success it
 // holds the declaration's type, inferred from the initialiser if necessary.
 static bool check_initialiser(const Source *source, Function *function, ActiveBindings *active,
@@ -8817,8 +9123,11 @@ static bool check_initialiser(const Source *source, Function *function, ActiveBi
         active->constant = statement;
         active->loop_depth = 0;
     }
-    bool ok = visit_expected_expression(source, function, active, statement->value_index,
-                                        *type, "the initialiser");
+    bool ok = statement->has_type
+        ? check_initial_value(source, function, active, statement->value_index,
+                              *type, "the initialiser")
+        : visit_expected_expression(source, function, active, statement->value_index,
+                                    *type, "the initialiser");
     active->constant = outer;
     active->loop_depth = depth;
 
@@ -9690,6 +9999,15 @@ static bool resolve_type(Compilation *c, size_t module_id, TypeScope scope,
     const TypeNodes *types = &c->program.types;
     const TypeSyntax *node = ungroup_type(types, index);
     const Source *source = &c->sources.items[node->first.source_id];
+    if (node->kind == TYPE_SYNTAX_ARRAY) {
+        Expression extent = {.token = node->first, .type = TYPE_USIZE};
+        if (extent.token.suffix_type && extent.token.suffix_type != TYPE_USIZE)
+            return declaration_error(source, extent.token, "expected an array length of type usize");
+        if (!check_integer_literal(source, &extent, false)) return false;
+        TypeId element;
+        if (!resolve_type(c, module_id, scope, node->child, &element)) return false;
+        return intern_array(c, element, extent.magnitude, extent.token, id);
+    }
     if (node->kind == TYPE_SYNTAX_NAME && node->self_impl) {
         const ImplBlock *block = &c->program.impls[node->self_impl - 1];
         return resolve_type(c, block->module_id, scope, block->target, id);
@@ -9800,6 +10118,8 @@ static bool follow_field(Compilation *c, size_t owner, size_t start, TypeId id,
                          InlineWalk *walk) {
     const TypeEntry *entry = type_entry(&c->types, id);
     if (!entry || entry->kind == KIND_FUNCTION) return true;
+    if (entry->kind == KIND_ARRAY)
+        return follow_field(c, owner, start, entry->array.element, walk);
     Structure *decl = &c->program.structures[owner];
     if (entry->kind == KIND_PARAMETER) {
         size_t slot = id - decl->scope.first;
@@ -9870,6 +10190,8 @@ static bool summarise(Compilation *c, size_t owner, InlineWalk *walk) {
 // Follow exposed type mentions, including the signature of a callback.
 // Type arguments are visible to callers, even when the fields are private.
 static bool public_value_type(const Compilation *c, TypeId id, Token at, const char *message) {
+    const ArrayType *array = array_for(&c->types, id);
+    if (array) return public_value_type(c, array->element, at, message);
     const Structure *decl = structure_for(c, id);
     if (decl && !decl->is_public && !decl->external_module.length) {
         call_error(&c->sources, at, message, decl->name);
@@ -9906,6 +10228,8 @@ static bool prepare_shape(Compilation *c, TypeId id, size_t depth) {
     if (!entry || entry->kind == KIND_FUNCTION || entry->kind == KIND_PARAMETER) return true;
     if (entry->planning == STRUCT_COMPLETE) return true;
     if (depth >= MAX_INLINE_DEPTH) return inline_limit();
+    if (entry->kind == KIND_ARRAY)
+        return prepare_shape(c, entry->array.element, depth + 1);
     if (entry->planning == STRUCT_VISITING) {
         fputs("recursive concrete layout\n", stderr);
         return false;
@@ -10185,6 +10509,23 @@ static bool layout_of(Compilation *c, TypeId id, ObjectLayout *out) {
         return true;
     }
 
+    const ArrayType *array = array_for(&c->types, id);
+    if (array) {
+        TypeEntry *entry = &c->types.entries[id - FIRST_DYNAMIC];
+        if (!entry->layout.alignment) {
+            ObjectLayout child;
+            if (!layout_of(c, array->element, &child)) return false;
+            uint64_t limit = UINT64_MAX >> (64 - c->target->pointer_width);
+            if (array->length && child.size > limit / array->length)
+                return layout_overflow(c, id, entry->application_site);
+            entry->layout = (ObjectLayout){
+                .size = array->length * child.size, .alignment = child.alignment
+            };
+        }
+        *out = entry->layout;
+        return true;
+    }
+
     const Structure *decl = structure_for(c, id);
     const AggregateType *shape = aggregate_for(&c->types, id);
     if (!shape) return false;
@@ -10242,6 +10583,10 @@ static bool layout_of(Compilation *c, TypeId id, ObjectLayout *out) {
 }
 
 static bool needs_layout(const TypeTable *types, const TypeEntry *entry) {
+    if (entry->kind == KIND_ARRAY) {
+        const TypeEntry *child = type_entry(types, entry->array.element);
+        return !child || child->kind == KIND_FUNCTION || needs_layout(types, child);
+    }
     if (entry->kind == KIND_STRUCTURE) {
         if (!entry->argument_count) return true;
         const AggregateType *shape = entry->application;
@@ -10508,6 +10853,9 @@ static bool inspect_argument(const TypeTable *types, TypeId id, TypeScope caller
     if (depth > MAX_ARGUMENT_DEPTH || !*remaining) return false;
     (*remaining)--;
     const TypeEntry *entry = type_entry(types, id);
+    if (entry && entry->kind == KIND_ARRAY)
+        return inspect_argument(types, entry->array.element, caller,
+                                depth + 1, remaining, dependency);
     if (!entry) return true;
     if (entry->kind == KIND_STRUCTURE) {
         for (size_t i = 0; i < entry->argument_count; i++)
@@ -11027,6 +11375,7 @@ static bool type_ready(const CallInference *m, TypeId type) {
     if (inference_slot(m->scope, type))
         return m->scope.arguments && m->scope.arguments[type - m->scope.first] != 0;
     const TypeEntry *entry = type_entry(&m->c->types, type);
+    if (entry && entry->kind == KIND_ARRAY) return type_ready(m, entry->array.element);
     if (entry && entry->kind == KIND_STRUCTURE) {
         for (size_t i = 0; i < entry->argument_count; i++)
             if (!type_ready(m, entry->arguments[i])) return false;
@@ -12216,6 +12565,12 @@ static void write_type(FILE *out, const Source *source, const TypeNodes *types,
         write_type(out, source, types, node->child);
         fputc(')', out);
         return;
+    case TYPE_SYNTAX_ARRAY:
+        fputc('[', out);
+        fwrite(source->bytes + node->first.start, 1, node->first.length, out);
+        fputc(']', out);
+        write_type(out, source, types, node->child);
+        return;
     case TYPE_SYNTAX_TUPLE:
         fputc('(', out);
         for (size_t i = 0; i < node->tuple.count; i++) {
@@ -13257,8 +13612,8 @@ static bool check_default_view(Compilation *c, const Structure *decl, Function *
         ActiveBindings local = {
             .indices = storage.indices, .compilation = c, .default_owner = scope,
         };
-        bool ok = visit_expected_expression(source, scope, &local, field->default_index,
-                                            elements ? elements[j] : field->type_kind, "the field default") &&
+        bool ok = check_initial_value(source, scope, &local, field->default_index,
+                                      elements ? elements[j] : field->type_kind, "the field default") &&
                   external_field_default(c, decl, scope, field);
         free_inference(&local.results);
         if (!ok) {
@@ -13283,6 +13638,9 @@ static bool same_query_type(const Compilation *c, TypeScope a, TypeId x, TypeSco
     if (x == y) return true;
     const TypeEntry *p = type_entry(&c->types, x), *q = type_entry(&c->types, y);
     if (!p || !q || p->kind != q->kind) return false;
+    if (p->kind == KIND_ARRAY)
+        return p->array.length == q->array.length &&
+               same_query_type(c, a, p->array.element, b, q->array.element);
     if (p->kind == KIND_PARAMETER) return x - a.first == y - b.first;
     if (p->kind == KIND_FUNCTION) {
         const Signature *s = signature_for(&c->types, x), *t = signature_for(&c->types, y);
@@ -13701,7 +14059,7 @@ static void print_parameters(const Compilation *c, const Function *function,
 }
 
 // Print each aggregate once. Following a nested path adds relative offsets.
-static void print_layouts(const Compilation *c) {
+static void print_layouts(Compilation *c) {
     printf("target %s (bytes)\n", c->target->name);
     for (size_t i = 0; i < c->types.count; i++) {
         const TypeEntry *entry = &c->types.entries[i];
@@ -13710,6 +14068,16 @@ static void print_layouts(const Compilation *c) {
         const Structure *decl = structure_for(c, id);
         const AggregateType *shape = aggregate_for(&c->types, id);
         const ObjectLayout *layout = &entry->layout;
+        if (entry->kind == KIND_ARRAY) {
+            ObjectLayout child;
+            if (!layout_of(c, entry->array.element, &child)) return;
+            fputs("array ", stdout);
+            write_checked_type(stdout, c, id);
+            printf("  size %" PRIu64 "  align %" PRIu64 "  stride %" PRIu64
+                   "  elements %" PRIu64 "\n", layout->size, layout->alignment,
+                   child.size, entry->array.element_count);
+            continue;
+        }
         if (decl) {
             if (c->modules.count > 1) printf("module %zu ", decl->module_id);
             fputs(decl->enumeration ? "enum " : "struct ", stdout);
@@ -13866,6 +14234,35 @@ static void print_ir_name(const Compilation *c, size_t index, Token name) {
     print_type_arguments(c, &c->program.functions[index]);
 }
 
+static bool stores_array(const TypeTable *types, TypeId id) {
+    if (array_for(types, id)) return true;
+    const AggregateType *shape = aggregate_for(types, id);
+    return shape && shape->contains_array;
+}
+
+// Compact values follow the target's layout. No host pointer is stored in a value.
+static size_t byte_size(const TypeTable *types, TypeId id) {
+    if (id == TYPE_UNIT) return 0;
+    if (id == TYPE_BOOL) return 1;
+    if (signature_for(types, id)) return value_width(TYPE_USIZE) / 8;
+    if (id < FIRST_DYNAMIC) return value_width(id) / 8;
+    const TypeEntry *entry = type_entry(types, id);
+    assert(entry && entry->layout.alignment);
+    return entry->layout.size;
+}
+
+static uint64_t read_bits(const unsigned char *src, size_t width) {
+    uint64_t bits = 0;
+    assert(width <= sizeof bits);
+    for (size_t i = 0; i < width; i++) bits |= (uint64_t)src[i] << (8 * i);
+    return bits;
+}
+
+static void write_bits(unsigned char *dst, size_t width, uint64_t bits) {
+    assert(width <= sizeof bits);
+    for (size_t i = 0; i < width; i++) dst[i] = (unsigned char)(bits >> (8 * i));
+}
+
 // A projected aggregate borrows the components of the whole saved value.
 static Value saved_part(const TypeTable *types, const Value *components,
                         TypeId type, size_t first) {
@@ -13882,6 +14279,8 @@ static Value saved_element(const TypeTable *types, const Value *components,
 
 static Value saved_binding(const TypeTable *types, const SavedValue *saved,
                            const Binding *binding) {
+    if (stores_array(types, saved->value.type) && binding->type == saved->value.type)
+        return saved->value;
     if (!aggregate_for(types, saved->value.type)) return saved->value;
     return saved_part(types, saved->components, binding->type, binding->first);
 }
@@ -13948,6 +14347,10 @@ static void write_checked_value(ValuePrinter *p, Value value, const Value *compo
     if (!visit_value_part(p, depth)) return;
     const Compilation *c = p->c;
     FILE *out = p->out;
+    if (stores_array(&c->types, value.type)) {
+        fprintf(out, "<%zu bytes>", byte_size(&c->types, value.type));
+        return;
+    }
     const AggregateType *shape = aggregate_for(&c->types, value.type);
     if (!shape) {
         if (signature_for(&c->types, value.type)) {
@@ -14053,6 +14456,11 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
     case EXPR_ANONYMOUS_FUNCTION:
         print_function(printer, node->function_index, depth);
         return;
+    case EXPR_ARRAY:
+    case EXPR_BRACKETS:
+        label = node->kind == EXPR_ARRAY ? "array" : "brackets";
+        spelling = NULL;
+        break;
     case EXPR_TUPLE:
         label = "tuple";
         spelling = NULL;
@@ -14174,7 +14582,7 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
     for (size_t i = 0; i < node->type_argument_count; i++) {
         const TypeArgument *arg = &node->type_arguments[i];
         print_indent(depth + 1);
-        fputs("type argument ", stdout);
+        fputs(printer->checked ? "type argument " : "bracket argument ", stdout);
         if (arg->label.length) {
             print_spelling(printer->source, arg->label);
             fputs(" = ", stdout);
@@ -14184,6 +14592,10 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
     }
 
     switch (node->kind) {
+    case EXPR_BRACKETS:
+        print_expression(printer, node->base_index, depth + 1);
+        // fall through
+    case EXPR_ARRAY:
     case EXPR_TUPLE:
         for (size_t i = 0; i < node->tuple.count; i++)
             print_expression(printer, node->tuple.elements[i], depth + 1);
@@ -14329,6 +14741,11 @@ static void print_binding(const TreePrinter *printer, Token name, size_t index) 
     } else {
         fputs(" = ", stdout);
         const SavedValue *saved = &printer->constants[binding->calculation - 1];
+        if (stores_array(&printer->checked->types, saved->value.type) &&
+            binding->type != saved->value.type) {
+            fputs("<constant projection>", stdout);
+            return;
+        }
         Value value = saved_binding(&printer->checked->types, saved, binding);
         print_checked_value(printer->checked, value, saved->components);
     }
@@ -14439,6 +14856,8 @@ typedef enum {
     IR_PAYLOAD,
     IR_INVALID_VARIANT, // No remaining variant of a well-formed value.
     IR_AGGREGATE,
+    IR_ARRAY,
+    IR_FILL,
     IR_PROJECT,
     IR_CONST,
     IR_LOAD,
@@ -14501,6 +14920,7 @@ typedef struct {
     union {
         size_t function_index;  // Reference, direct call or parameter default.
         size_t structure_index; // IR_FIELD_DEFAULT, paired with position.
+        const unsigned char *bytes; // IR_CONST borrows a completed compact result.
     };
     IrArgument *arguments; // Owned by a call, system call or aggregate constructor.
     size_t argument_count;
@@ -14885,6 +15305,7 @@ static void free_ir_function(IrFunction *function) {
         if (instruction->opcode == IR_CALL || instruction->opcode == IR_CALL_INDIRECT ||
             instruction->opcode == IR_TEST_FAIL || instruction->opcode == IR_BENCH_SERVICE ||
             instruction->opcode == IR_LINUX_SYSCALL ||
+            instruction->opcode == IR_ARRAY || instruction->opcode == IR_FILL ||
             instruction->opcode == IR_AGGREGATE ||
             instruction->opcode == IR_VARIANT)
             free(instruction->arguments);
@@ -15163,6 +15584,13 @@ static void print_ir(const Compilation *c, size_t index, const IrFunction *progr
             else putchar('\n');
             break;
         }
+        case IR_ARRAY:
+        case IR_FILL:
+            printf("    %%%zu = %s ", instruction.result,
+                   instruction.opcode == IR_ARRAY ? "array" : "fill");
+            write_checked_type(stdout, c, instruction.type);
+            print_ir_arguments(&instruction);
+            break;
         case IR_AGGREGATE:
             print_ir_aggregate(c, &instruction);
             break;
@@ -15232,6 +15660,12 @@ static void print_ir(const Compilation *c, size_t index, const IrFunction *progr
             printf(" %zu\n", instruction.parameter_index);
             break;
         case IR_CONST:
+            if (stores_array(&c->types, instruction.type)) {
+                printf("    %%%zu = const.", instruction.result);
+                write_checked_type(stdout, c, instruction.type);
+                printf(" <%" PRIu64 " bytes>\n", instruction.literal);
+                break;
+            }
             printf("    %%%zu = const.%s ", instruction.result, type);
             print_value(make_value(instruction.type, instruction.literal));
             putchar('\n');
@@ -15421,8 +15855,12 @@ static bool build_flow(const IrFunction *program, ControlFlow *flow) {
                 fprintf(stderr, "IR error at instruction %zu: invalid function operation\n", pc);
                 return false;
             }
-        } else if (ir_aggregate(program->owner, instruction.type)) {
-            if (op != IR_AGGREGATE && op != IR_PROJECT && op != IR_VARIANT && op != IR_PAYLOAD &&
+        } else if (ir_aggregate(program->owner, instruction.type) ||
+                   (program->owner && array_for(program->owner->types, instruction.type))) {
+            bool compact_constant = op == IR_CONST && program->owner &&
+                                    stores_array(program->owner->types, instruction.type);
+            if (!compact_constant && op != IR_ARRAY && op != IR_FILL && op != IR_AGGREGATE &&
+                op != IR_PROJECT && op != IR_VARIANT && op != IR_PAYLOAD &&
                 op != IR_LOAD && op != IR_STORE &&
                 op != IR_PARAM && op != IR_CALL && op != IR_CALL_INDIRECT && op != IR_DEFAULT &&
                 op != IR_BLOCK && op != IR_JUMP && op != IR_RETURN &&
@@ -15616,7 +16054,7 @@ static bool verify_operands(const IrInstruction *op, const TypeId *types,
     bool constructor = op->opcode == IR_AGGREGATE || op->opcode == IR_VARIANT;
     const char *item = constructor ? "field" : "argument";
     for (size_t i = 0; i < op->argument_count; i++) {
-        TypeId expected = types[i];
+        TypeId expected = (op->opcode == IR_ARRAY || op->opcode == IR_FILL) ? types[0] : types[i];
         IrArgument argument = op->arguments[i];
         if (argument.kind == IR_ARGUMENT_MISSING) {
             fprintf(stderr, "IR error at instruction %zu: missing %s %zu\n",
@@ -15709,6 +16147,12 @@ static bool verify_aggregate_operation(const IrFunction *program, const ControlF
     if (!value_available(flow, pc, op->operand)) return false;
     TypeId base = flow->definitions[op->operand].type;
     const AggregateType *shape = ir_aggregate(program->owner, base);
+    const ArrayType *array = array_for(program->owner->types, base);
+    if (array) {
+        if (op->position < array->length && op->type == array->element) return true;
+        fprintf(stderr, "IR error at instruction %zu: invalid array projection\n", pc);
+        return false;
+    }
     if (!shape || shape->alternatives || op->position >= shape->count) {
         fprintf(stderr, "IR error at instruction %zu: invalid aggregate selection .%zu\n",
                 pc, op->position);
@@ -15831,6 +16275,18 @@ static bool verify_instructions(const IrFunction *program, const ControlFlow *fl
             if (!verify_variant(program, flow, pc)) return false;
             continue;
         }
+        if (op == IR_ARRAY || op == IR_FILL) {
+            const TypeTable *types = program->owner ? program->owner->types : NULL;
+            const ArrayType *array = array_for(types, type);
+            if (!array || instruction.argument_count != (op == IR_FILL ? 1 : array->length) ||
+                (instruction.argument_count && !instruction.arguments)) {
+                fprintf(stderr, "IR error at instruction %zu: invalid array construction\n", pc);
+                return false;
+            }
+            TypeId element = op == IR_FILL ? array_leaf(types, type) : array->element;
+            if (!verify_operands(&instruction, &element, flow, pc)) return false;
+            continue;
+        }
         if (op == IR_AGGREGATE || op == IR_PROJECT) {
             if (!verify_aggregate_operation(program, flow, pc)) return false;
             continue;
@@ -15923,6 +16379,14 @@ static bool verify_instructions(const IrFunction *program, const ControlFlow *fl
             }
             break;
         case IR_CONST:
+            if (program->owner && stores_array(program->owner->types, type)) {
+                if (instruction.literal != byte_size(program->owner->types, type) ||
+                    (instruction.literal && !instruction.bytes)) {
+                    fputs("IR error: invalid compact constant\n", stderr);
+                    return false;
+                }
+                break;
+            }
             if (instruction.literal > value_mask(type)) {
                 fprintf(stderr, "IR error at instruction %zu: literal exceeds its width\n", pc);
                 return false;
@@ -16140,6 +16604,8 @@ typedef struct {
     const IrFunction *function;
     Value *values;
     Value *locals;
+    unsigned char *bytes;
+    size_t byte_count;
     Value *components; // Scalar leaves of this frame's aggregate results and locals.
     size_t pc;
     size_t return_destination;
@@ -16162,6 +16628,7 @@ typedef struct {
     size_t capacity;
     ExecutionMode mode;
     size_t remaining;
+    size_t live_bytes; // Compact storage in all active frames.
 } Interpreter;
 
 static Frame *current_frame(Interpreter *vm) {
@@ -16170,6 +16637,8 @@ static Frame *current_frame(Interpreter *vm) {
 
 static void pop_frame(Interpreter *vm) {
     Frame *frame = current_frame(vm);
+    vm->live_bytes -= frame->byte_count;
+    free(frame->bytes);
     free(frame->components);
     free(frame->locals);
     free(frame->values);
@@ -16186,23 +16655,39 @@ static bool place_aggregate(Value *slot, TypeId type, const AggregateType *shape
     return true;
 }
 
+// This is an interpreter resource limit, independent of target stack policy.
+enum { VM_BYTE_LIMIT = 64 * 1024 * 1024 };
+
+static bool place_value(Frame *frame, Value *slot, TypeId type, size_t *used) {
+    const TypeTable *types = frame->function->owner->types;
+    if (!stores_array(types, type)) {
+        const AggregateType *shape = aggregate_for(types, type);
+        return !shape || place_aggregate(slot, type, shape, used);
+    }
+    size_t size = byte_size(types, type);
+    if (size > VM_BYTE_LIMIT - frame->byte_count) {
+        fputs("interpreter array storage limit exceeded\n", stderr);
+        return false;
+    }
+    *slot = (Value){.type = type, .first = frame->byte_count};
+    frame->byte_count += size;
+    return true;
+}
+
 // Each definition has a fixed destination, even if a loop visits it repeatedly.
 static bool prepare_components(Frame *frame) {
     const IrFunction *fn = frame->function;
     const TypeTable *types = fn->owner->types;
-    if (!types || (!types->tuple_count && !types->structure_count)) return true;
+    if (!types) return true;
     size_t used = 0;
     for (size_t pc = 0; pc < fn->count; pc++) {
         const IrInstruction *op = &fn->instructions[pc];
         TypeId type = ir_result_type(op);
-        const AggregateType *shape = ir_aggregate(fn->owner, type);
-        if (shape && !place_aggregate(&frame->values[op->result], type, shape, &used))
-            return false;
+        if (type && !place_value(frame, &frame->values[op->result], type, &used)) return false;
     }
     for (size_t i = 0; i < fn->local_count; i++) {
         TypeId type = fn->local_types[i];
-        const AggregateType *shape = ir_aggregate(fn->owner, type);
-        if (shape && !place_aggregate(&frame->locals[i], type, shape, &used)) return false;
+        if (!place_value(frame, &frame->locals[i], type, &used)) return false;
     }
     if (used == 0) return true;
     frame->components = calloc(used, sizeof *frame->components);
@@ -16217,6 +16702,12 @@ static bool prepare_components(Frame *frame) {
 // A move within one frame may have overlapping source and destination ranges.
 static void copy_value(Frame *to_frame, Value *to,
                        const Frame *from_frame, const Value *from) {
+    const TypeTable *types = from_frame->function->owner->types;
+    if (types && stores_array(types, from->type)) {
+        size_t n = byte_size(types, from->type);
+        if (n) memmove(to_frame->bytes + to->first, from_frame->bytes + from->first, n);
+        return;
+    }
     const AggregateType *shape = ir_aggregate(from_frame->function->owner, from->type);
     if (!shape) {
         *to = *from;
@@ -16264,6 +16755,20 @@ static bool push_frame(Interpreter *vm, const IrFunction *function,
         free(frame.values);
         return false;
     }
+    if (frame.byte_count) {
+        if (frame.byte_count <= VM_BYTE_LIMIT - vm->live_bytes)
+            frame.bytes = calloc(frame.byte_count, 1);
+        if (!frame.bytes) {
+            if (frame.byte_count > VM_BYTE_LIMIT - vm->live_bytes)
+                fputs("interpreter array storage limit exceeded\n", stderr);
+            else perror("calloc");
+            free(frame.components);
+            free(frame.locals);
+            free(frame.values);
+            return false;
+        }
+    }
+
 
     if (call) {
         // Obtain the caller after realloc, while it is still the top frame.
@@ -16281,6 +16786,7 @@ static bool push_frame(Interpreter *vm, const IrFunction *function,
         frame.return_destination = call->result;
         frame.call_site = call->token;
     }
+    vm->live_bytes += frame.byte_count;
     vm->frames[vm->count++] = frame;
     return true;
 }
@@ -16345,7 +16851,18 @@ static IrCalculation *requested_calculation(const IrProgram *owner,
 static bool save_result(const Frame *frame, Value value, SavedValue *saved) {
     const AggregateType *shape = ir_aggregate(frame->function->owner, value.type);
     Value *components = NULL;
-    if (shape && shape->component_count) {
+    const TypeTable *types = frame->function->owner->types;
+    if (types && stores_array(types, value.type)) {
+        size_t n = byte_size(types, value.type);
+        if (n) {
+            components = malloc(n);
+            if (!components) {
+                perror("malloc");
+                return false;
+            }
+            memcpy(components, frame->bytes + value.first, n);
+        }
+    } else if (shape && shape->component_count) {
         size_t bytes = shape->component_count * sizeof *components;
         components = malloc(bytes);
         if (!components) {
@@ -16363,6 +16880,12 @@ static bool save_result(const Frame *frame, Value value, SavedValue *saved) {
 static void restore_result(Frame *frame, size_t destination, const SavedValue *saved) {
     if (destination == IR_NO_VALUE) return;
     Value *to = &frame->values[destination];
+    const TypeTable *types = frame->function->owner->types;
+    if (types && stores_array(types, saved->value.type)) {
+        size_t n = byte_size(types, saved->value.type);
+        if (n) memcpy(frame->bytes + to->first, saved->components, n);
+        return;
+    }
     const AggregateType *shape = ir_aggregate(frame->function->owner, saved->value.type);
     if (!shape) {
         *to = saved->value;
@@ -16464,6 +16987,77 @@ static void copy_in_frame(Frame *frame, Value *to, const Value *from) {
     copy_value(frame, to, frame, from);
 }
 
+// Convert only when crossing between an ordinary cell and compact storage.
+// A record or tuple without arrays can itself be the element of an array.
+static void transfer_field(Frame *f, unsigned char *p, Value *v, TypeId id, bool load) {
+    const TypeTable *types = f->function->owner->types;
+    size_t n = byte_size(types, id);
+    if (!n) return;
+    if (stores_array(types, id)) {
+        unsigned char *bytes = f->bytes + v->first;
+        memmove(load ? bytes : p, load ? p : bytes, n);
+        return;
+    }
+    const AggregateType *shape = aggregate_for(types, id);
+    if (!shape) {
+        if (load) *v = (Value){.type = id, .bits = read_bits(p, n)};
+        else write_bits(p, n, v->bits);
+        return;
+    }
+    const ObjectLayout *layout = &type_entry(types, id)->layout;
+    size_t end = shape->count;
+    const Enumeration *e = shape->alternatives;
+    if (e && load) memset(f->components + v->first, 0, shape->component_count * sizeof(Value));
+    for (size_t i = 0; i < end;) {
+        TypeId child = shape->elements[i];
+        if (byte_size(types, child)) {
+            size_t at = v->first + shape->ranges[i].first;
+            Value part = {.type = child, .first = at};
+            Value *field = aggregate_for(types, child) ? &part : &f->components[at];
+            transfer_field(f, p + layout->offsets[i], field, child, load);
+        }
+        if (e && i == 0) {
+            size_t k = f->components[v->first].bits;
+            assert(k < e->length);
+            i = e->variants[k].first;
+            end = i + e->variants[k].count;
+        } else i++;
+    }
+}
+
+static void construct_bytes(Frame *f, const IrInstruction *op) {
+    const TypeTable *types = f->function->owner->types;
+    size_t size = byte_size(types, op->type);
+    if (!size) return;
+    unsigned char *p = f->bytes + f->values[op->result].first;
+    const ArrayType *a = array_for(types, op->type);
+    if (op->opcode == IR_FILL) {
+        TypeId leaf = array_leaf(types, op->type);
+        transfer_field(f, p, &f->values[op->arguments[0].index], leaf, false);
+        size_t written = byte_size(types, leaf);
+        while (written < size) {
+            size_t n = size - written < written ? size - written : written;
+            memcpy(p + written, p, n);
+            written += n;
+        }
+        return;
+    }
+    const AggregateType *shape = aggregate_for(types, op->type);
+    const ObjectLayout *layout = &type_entry(types, op->type)->layout;
+    size_t first = 0;
+    if (op->opcode == IR_VARIANT) {
+        memset(p, 0, size);
+        write_bits(p, byte_size(types, shape->elements[0]), op->variant);
+        first = shape->alternatives->variants[op->variant].first;
+    }
+    for (size_t i = 0; i < op->argument_count; i++) {
+        TypeId child = a ? a->element : shape->elements[first + i];
+        if (!byte_size(types, child)) continue;
+        size_t offset = a ? i * byte_size(types, child) : layout->offsets[first + i];
+        transfer_field(f, p + offset, &f->values[op->arguments[i].index], child, false);
+    }
+}
+
 static void construct_aggregate(Frame *frame, const IrInstruction *op) {
     const AggregateType *shape = ir_aggregate(frame->function->owner, op->type);
     Value *result = &frame->values[op->result];
@@ -16488,6 +17082,18 @@ static void construct_aggregate(Frame *frame, const IrInstruction *op) {
 static void project_element(Frame *frame, const IrInstruction *op) {
     Value *base = &frame->values[op->operand];
     const AggregateType *shape = ir_aggregate(frame->function->owner, base->type);
+    const TypeTable *types = frame->function->owner->types;
+    if (stores_array(types, base->type)) {
+        if (!byte_size(types, op->type)) return;
+        size_t index = op->position;
+        if (op->opcode == IR_PAYLOAD)
+            index += shape->alternatives->variants[op->variant].first;
+        size_t offset = array_for(types, base->type) ? index * byte_size(types, op->type)
+            : type_entry(types, base->type)->layout.offsets[index];
+        transfer_field(frame, frame->bytes + base->first + offset,
+                       &frame->values[op->result], op->type, true);
+        return;
+    }
     size_t field = op->position;
     if (op->opcode == IR_PAYLOAD) {
         assert(frame->components[base->first].bits == op->variant);
@@ -16537,6 +17143,18 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
             vm->remaining--;
         }
         IrInstruction instruction = program->instructions[frame->pc++];
+        const TypeTable *types = program->owner ? program->owner->types : NULL;
+        if ((vm->test_handle || vm->mode != EXEC_RUNTIME) &&
+            stores_array(types, instruction.type)) {
+            size_t work = (byte_size(types, instruction.type) + 63) / 64;
+            if (work > vm->remaining) {
+                vm->stop = TEST_LIMIT;
+                if (phase && !vm->test_handle)
+                    fputs("compile-time error: array work limit exceeded\n", stderr);
+                return false;
+            }
+            vm->remaining -= work;
+        }
         const Source *source = &sources->items[instruction.token.source_id];
         TypeId type = instruction.type;
         uint64_t bits;
@@ -16544,8 +17162,12 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
         case IR_BLOCK:
             continue;
         case IR_IS_VARIANT: {
-            Value tag = frame->components[values[instruction.operand].first];
-            values[instruction.result] = make_value(TYPE_BOOL, tag.bits == instruction.variant);
+            Value base = values[instruction.operand];
+            uint64_t tag = stores_array(types, base.type)
+                ? read_bits(frame->bytes + base.first,
+                            byte_size(types, aggregate_for(types, base.type)->elements[0]))
+                : frame->components[base.first].bits;
+            values[instruction.result] = make_value(TYPE_BOOL, tag == instruction.variant);
             continue;
         }
         case IR_INVALID_VARIANT:
@@ -16571,9 +17193,12 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
                 copy_in_frame(frame, &values[parameter], &values[instruction.operand]);
             }
             continue;
+        case IR_ARRAY:
+        case IR_FILL:
         case IR_VARIANT:
         case IR_AGGREGATE:
-            construct_aggregate(frame, &instruction);
+            if (stores_array(types, type)) construct_bytes(frame, &instruction);
+            else construct_aggregate(frame, &instruction);
             continue;
         case IR_PAYLOAD:
         case IR_PROJECT:
@@ -16588,6 +17213,17 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
             if (!loc.depth) {
                 if (load) copy_in_frame(frame, value, local);
                 else copy_in_frame(frame, local, value);
+            } else if (stores_array(types, local->type)) {
+                if (byte_size(types, type)) {
+                    size_t offset = local->first;
+                    TypeId parent = local->type;
+                    for (size_t i = 0; i < loc.depth; i++) {
+                        size_t k = loc.fields[i];
+                        offset += type_entry(types, parent)->layout.offsets[k];
+                        parent = aggregate_for(types, parent)->elements[k];
+                    }
+                    transfer_field(frame, frame->bytes + offset, value, type, load);
+                }
             } else if (loc.selection.count) {
                 // Empty aggregates have no backing cells to address.
                 Value *field = component_data(frame, local) + loc.selection.first;
@@ -16598,6 +17234,12 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
             continue;
         }
         case IR_CONST:
+            if (stores_array(types, type)) {
+                if (instruction.literal)
+                    memcpy(frame->bytes + values[instruction.result].first,
+                           instruction.bytes, instruction.literal);
+                continue;
+            }
             bits = instruction.literal;
             break;
         case IR_CAST:
@@ -16841,7 +17483,10 @@ static TestOutcome execute_test(const Compilation *c, const IrFunction *entry,
             outcome = TEST_PASS;
         } else if (result->components) {
             // The checker admits only core Result[void, E] here.
-            uint64_t tag = result->components[0].bits;
+            uint64_t tag = stores_array(&c->types, result->value.type)
+                ? read_bits((const unsigned char *)result->components,
+                            byte_size(&c->types, aggregate_for(&c->types, result->value.type)->elements[0]))
+                : result->components[0].bits;
             if (tag == c->types.result.success) outcome = TEST_PASS;
             if (tag == c->types.result.failure) outcome = TEST_ERROR;
         }
@@ -17395,6 +18040,12 @@ static bool emit_saved(IrFunction *body, Token at, Value value, const Value *com
     }
 
     IrInstruction op = {.type = value.type, .token = at};
+    if (stores_array(body->owner->types, value.type)) {
+        op.opcode = IR_CONST;
+        op.literal = byte_size(body->owner->types, value.type);
+        op.bytes = op.literal ? (const unsigned char *)components + value.first : NULL;
+        return emit_result(body, op, result);
+    }
     const AggregateType *shape = ir_aggregate(body->owner, value.type);
     if (shape) {
         size_t first = 0;
@@ -17501,6 +18152,26 @@ static bool lower_binding_read(Lowering *lowering, size_t index, Token at, size_
     if (location == SIZE_MAX && lowering->constants && binding->calculation) {
         const SavedValue *saved = &lowering->constants[binding->calculation - 1];
         if (saved->value.type != TYPE_UNKNOWN) {
+            const TypeTable *types = lowering->program->owner->types;
+            if (stores_array(types, saved->value.type) && binding->type != saved->value.type) {
+                if (binding->type == TYPE_UNIT) { *result = LOWERED_UNIT; return true; }
+                if (!emit_saved(lowering->program, at, saved->value, saved->components, result))
+                    return false;
+                TypeId type = saved->value.type;
+                size_t first = binding->first;
+                while (type != binding->type) {
+                    const AggregateType *tuple = tuple_for(types, type);
+                    if (!tuple) return false;
+                    size_t k = 0;
+                    while (k < tuple->count && first >= tuple->ranges[k].first + tuple->ranges[k].count) k++;
+                    if (k == tuple->count) return false;
+                    first -= tuple->ranges[k].first;
+                    type = tuple->elements[k];
+                    if (!emit_projection(lowering->program, *result, k, type, at, result))
+                        return false;
+                }
+                return true;
+            }
             Value value = saved_binding(lowering->program->owner->types, saved, binding);
             return emit_saved(lowering->program, at, value, saved->components, result);
         }
@@ -17696,7 +18367,8 @@ static bool lower_aggregate(Lowering *lowering, const Expression *node, size_t *
         }
     }
     IrInstruction op = {
-        .opcode = node->alternative ? IR_VARIANT : IR_AGGREGATE,
+        .opcode = node->alternative ? IR_VARIANT :
+                  node->kind == EXPR_ARRAY ? IR_ARRAY : IR_AGGREGATE,
         .variant = node->alternative ? node->alternative - 1 : 0,
         .type = node->type, .token = node->token,
         .argument_count = count
@@ -17994,7 +18666,23 @@ done:
     return ok;
 }
 
+static bool lower_value(Lowering *lowering, size_t index, size_t *result);
+
 static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
+    const Expression *node = &lowering->function->expressions.nodes[index];
+    if (!lower_value(lowering, index, result)) return false;
+    if (lowering->terminated || !node->fill_type) return true;
+    IrInstruction op = {.opcode = IR_FILL, .type = node->fill_type,
+                        .token = node->token, .argument_count = 1};
+    op.arguments = malloc(sizeof *op.arguments);
+    if (!op.arguments) { perror("malloc"); return false; }
+    op.arguments[0] = lowered_argument(*result);
+    if (emit_result(lowering->program, op, result)) return true;
+    free(op.arguments);
+    return false;
+}
+
+static bool lower_value(Lowering *lowering, size_t index, size_t *result) {
     const Source *source = lowering->source;
     const Expressions *expressions = &lowering->function->expressions;
     const Expression *node = &expressions->nodes[index];
@@ -18003,8 +18691,23 @@ static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
     if (node->alternative) return lower_aggregate(lowering, node, result);
     if (node->property_owner) return lower_property(lowering, node, result);
 
-    if (node->kind == EXPR_TUPLE || node->kind == EXPR_STRUCT)
+    if (node->kind == EXPR_ARRAY || node->kind == EXPR_TUPLE || node->kind == EXPR_STRUCT)
         return lower_aggregate(lowering, node, result);
+
+    if (node->kind == EXPR_BRACKETS) {
+        size_t base;
+        if (!lower_expression(lowering, node->base_index, &base)) return false;
+        if (lowering->terminated) return true;
+        TypeId type = expressions->nodes[node->base_index].type;
+        for (size_t i = 0; i < node->tuple.count; i++) {
+            const Expression *index = &expressions->nodes[node->tuple.elements[i]];
+            type = array_for(lowering->program->owner->types, type)->element;
+            if (!emit_projection(lowering->program, base, index->magnitude, type,
+                                 index->token, &base)) return false;
+        }
+        *result = base;
+        return true;
+    }
 
     if (node->kind == EXPR_PROJECT) {
         IrLocation loc = {0};
@@ -19768,6 +20471,10 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
                 return false;
             break;
 
+        case IR_ARRAY:
+        case IR_FILL:
+            fputs("native array storage is not yet available\n", stderr);
+            return false;
         case IR_VARIANT:
         case IR_AGGREGATE: {
             ComponentRange result = function->values[instruction.result];
@@ -24886,6 +25593,9 @@ static bool prepare_link_type(Compilation *c, TypeId id, size_t depth) {
     TypeTable *table = &c->types;
     const TypeEntry *entry = type_entry(table, id);
     if (!entry || entry->link_seen) return true;
+    if (entry->kind == KIND_ARRAY)
+        return declaration_error(&c->sources.items[entry->application_site.source_id],
+                                 entry->application_site, "array link names are not yet supported");
     if (depth > MAX_LINK_NESTING) {
         fputs("ava: type nested too deeply in link name\n", stderr);
         return false;
@@ -26483,6 +27193,59 @@ static bool is_runtime_root(const IrProgram *ir, size_t index) {
     return index == ir->main_index || fn->case_root || fn->is_c_export || fn->is_ava_export;
 }
 
+static bool carries_callback(const TypeTable *types, TypeId id) {
+    if (signature_for(types, id)) return true;
+    const ArrayType *array = array_for(types, id);
+    if (array) return array->length && carries_callback(types, array->element);
+    const AggregateType *shape = aggregate_for(types, id);
+    if (shape) for (size_t i = 0; i < shape->count; i++)
+        if (carries_callback(types, shape->elements[i])) return true;
+    return false;
+}
+
+// A compact constant may keep a function alive without an explicit function_ref.
+static bool retain_callbacks(const IrProgram *ir, TypeId id, const unsigned char *p,
+                             Token at, RuntimeRequest *queue, bool *queued, size_t *count) {
+    const TypeTable *types = ir->types;
+    if (signature_for(types, id)) {
+        size_t index = read_bits(p, byte_size(types, id));
+        if (index >= ir->function_count || ir->functions[index].signature_id != id) {
+            fputs("IR error: invalid saved callback\n", stderr);
+            return false;
+        }
+        if (!queued[index] && body_plan(&ir->functions[index]) == BODY_LOCAL) {
+            queued[index] = true;
+            queue[(*count)++] = (RuntimeRequest){.index = index, .site = at, .from_reference = true};
+        }
+        return true;
+    }
+    const ArrayType *a = array_for(types, id);
+    if (a) {
+        size_t stride = byte_size(types, a->element);
+        for (size_t i = 0; i < a->length; i++)
+            if (!retain_callbacks(ir, a->element, p + i * stride, at, queue, queued, count))
+                return false;
+        return true;
+    }
+    const AggregateType *shape = aggregate_for(types, id);
+    const ObjectLayout *layout = &type_entry(types, id)->layout;
+    size_t first = 0, end = shape->count;
+    if (shape->alternatives) {
+        size_t k = read_bits(p, byte_size(types, shape->elements[0]));
+        if (k >= shape->alternatives->length) return false;
+        const Variant *v = &shape->alternatives->variants[k];
+        first = v->first;
+        end = first + v->count;
+    }
+    for (size_t i = first; i < end; i++) {
+        TypeId child = shape->elements[i];
+        if (carries_callback(types, child) &&
+            !retain_callbacks(ir, child, p + layout->offsets[i], at, queue, queued, count))
+            return false;
+    }
+    return true;
+}
+
 // Only these two instructions name a specific function in runtime IR.
 static bool names_function(IrOpcode op) {
     return op == IR_CALL || op == IR_FUNCTION_REF;
@@ -26580,6 +27343,12 @@ static bool prepare_runtime(const Compilation *compilation,
         // Calls already executed in a const are absent from the runtime instructions.
         for (size_t pc = 0; pc < body->count; pc++) {
             const IrInstruction *op = &body->instructions[pc];
+            if (op->opcode == IR_CONST && stores_array(ir->types, op->type) &&
+                carries_callback(ir->types, op->type) &&
+                !retain_callbacks(ir, op->type, op->bytes, op->token, queue, queued, &count)) {
+                ok = false;
+                break;
+            }
             if (!names_function(op->opcode) || queued[op->function_index]) continue;
             if (body_plan(&ir->functions[op->function_index]) != BODY_LOCAL) continue;
             queued[op->function_index] = true;
@@ -26667,6 +27436,8 @@ static bool process_ir(const Compilation *compilation, const IrProgram *ir,
 // the same external symbol when two independently generated files meet.
 static bool same_saved_value(const Compilation *c, const SavedValue *a, const SavedValue *b) {
     if (a->value.type != b->value.type) return false;
+    // Interfaces cannot publish array values yet. Never read compact bytes as cells.
+    if (stores_array(&c->types, a->value.type)) return false;
     const AggregateType *shape = aggregate_for(&c->types, a->value.type);
     size_t count = shape ? shape->component_count : 1;
     for (size_t i = 0; i < count; i++) {
@@ -26783,8 +27554,23 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
                            const char *output_path) {
     const Sources *sources = &compilation->sources;
     Program *program = &compilation->program;
+    // Keep compact values out of the old native component planner.
+    for (size_t i = 0; i < program->count; i++) {
+        const Function *fn = &program->functions[i];
+        if (is_template(fn)) continue;
+        bool array = stores_array(&compilation->types, fn->result_kind);
+        for (size_t j = 0; j < fn->parameter_count && !array; j++)
+            array = stores_array(&compilation->types, fn->parameters[j].type_kind);
+        if (array) compilation->has_array_values = true;
+    }
     IrProgram evaluation = {.sources = sources, .types = &compilation->types};
     IrProgram runtime = {.sources = sources, .types = &compilation->types};
+    if (compilation->has_array_values &&
+        (needs_machine(action) || action == SHOW_INTERFACE ||
+         action == SHOW_LINK_NAMES || action == SHOW_TARGET_IR)) {
+        fputs("native arrays are not yet implemented, use run or show ir\n", stderr);
+        return false;
+    }
     bool ok = prepare_evaluation(sources, program, &evaluation);
     if (ok && action == SHOW_EVAL_IR) {
         ok = process_ir(compilation, &evaluation, NULL, action, output_path);

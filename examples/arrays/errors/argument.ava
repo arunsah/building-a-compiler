@@ -1,0 +1,2 @@
+fn first(a: [3]i32) -> i32 { a[0] }
+fn main() -> i32 { first(0) }

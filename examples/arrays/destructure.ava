@@ -1,0 +1,4 @@
+fn main() -> i32 {
+    const (x, row, y) = (7, [40, 30], 5)
+    row[0] + x - y
+}

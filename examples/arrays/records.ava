@@ -1,0 +1,11 @@
+struct Cell { tag: u8, value: i32 }
+struct Row { version: u8, cells: [3]Cell }
+
+fn main() -> i32 {
+    let cells: [3]Cell = Cell { tag = 7, value = 42 }
+    var row = Row { version = 1, cells }
+    let saved = row.cells
+    let updated: [3]Cell = Cell { tag = 8, value = 5 }
+    row.cells = updated
+    saved[1].value + row.cells[2].value
+}

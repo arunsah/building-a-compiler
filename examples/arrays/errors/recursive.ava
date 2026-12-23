@@ -1,0 +1,2 @@
+struct Node { children: [2]Node }
+fn main() -> i32 { 0 }

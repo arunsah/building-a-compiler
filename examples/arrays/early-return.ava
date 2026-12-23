@@ -1,0 +1,5 @@
+fn main() -> i32 {
+    // The third element and the constructor are unreachable.
+    let a = [10, { return 7 }, 30]
+    42
+}

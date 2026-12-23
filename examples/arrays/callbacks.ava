@@ -1,0 +1,6 @@
+// Retain twice even though its only reference is inside a saved constant.
+fn twice(n: i32) -> i32 { n * 2 }
+
+const OPS: [2]fn(i32) -> i32 = twice
+
+fn main() -> i32 { OPS[1](21) }

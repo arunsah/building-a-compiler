@@ -1,0 +1,15 @@
+// The sorted prefix contains five readings. The buffer has 31 positions.
+struct Report {
+    samples: [31]i32 = 0,
+    used: usize = 5,
+}
+
+fn main() -> i32 {
+    let raw = [120, 100, 800, 140, 160]
+    let sorted = [100, 120, 140, 160, 800]
+    let report = Report {}
+    if raw[2] != 800 { return -1 }
+    if report.used != 5 { return -1 }
+    if report.samples[30] != 0 { return -1 }
+    sorted[2]
+}

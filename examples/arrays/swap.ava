@@ -1,0 +1,11 @@
+fn row(x: i32) -> [3]i32 {
+    let r: [3]i32 = x
+    r
+}
+
+fn main() -> i32 {
+    var m = [row(2), row(7)]
+    let saved = m[1]
+    m = [m[1], m[0]]
+    saved[0] * 10 + m[1, 2]
+}

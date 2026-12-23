@@ -1,0 +1,12 @@
+struct Cell {
+    id: u32,
+    channels: [3]u8,
+}
+
+struct Image {
+    version: u8,
+    pixels: [2, 3]Cell,
+    active: bool,
+}
+
+fn main() -> i32 { size_of[Image]() as i32 }
