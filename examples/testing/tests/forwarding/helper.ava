@@ -1,0 +1,6 @@
+import "std/testing" { assert_eq as equal, TestContext }
+
+// The assertion asks for runner. Our helper receives it under a different name.
+pub fn check(n: i32) -> void with (context: TestContext) {
+    equal(n, 42) with (runner = context)
+}

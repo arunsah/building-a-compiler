@@ -59,6 +59,33 @@ Each command-line flag overrides just the corresponding named argument.
 | `warmup` | `--warmup` | 0 to 1,000 |
 | `samples` | `--samples` | Odd counts from 1 to 31 |
 
+## What does a library client see?
+
+Run the [client](library/client.ava) with the source decoder. Then put the same client beside a generated interface, keeping the relative import path intact.
+
+```sh
+src=examples/benchmarks
+./ava run "$src/library/client.ava"
+out=$(mktemp -d)
+mkdir "$out/library"
+cp "$src/library/client.ava" "$out/library/"
+./ava emit obj "$src/digits.ava" "$out/digits.o" --as-library --module acme.digits
+cat "$out/digits.ava"
+./ava check "$out/library/client.ava"
+./ava build "$out/library/client.ava" "$out/digits.o" "$out/client"
+```
+
+The interpreter prints 73 for the source version. The generated interface exposes `Place`, `BadDigit` and `decode`. The four tests, benchmark and application entry point stay private to the source file. The checker can use the interface alone. Linking also needs the implementation in `digits.o`.
+
+On Linux x86-64, check that the linked client returns the same answer.
+
+```sh
+chmod +x "$out/client"
+result=0
+"$out/client" || result=$?
+echo "$result"
+```
+
 ## Deliberate failures
 
 Each of these commands should exit with status 1.

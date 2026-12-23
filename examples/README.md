@@ -886,6 +886,8 @@ Why does [a client that uses only the defaults](structures/libraries/contracts/c
 
 ## Testing and benchmarking · Lesson 31
 
+Start with [one decoder](benchmarks/digits.ava). Run it as an application, select its four tests, measure the round trip or [link a separate client](benchmarks/README.md#what-does-a-library-client-see). See [how a test passes its runner across modules](testing/README.md#how-does-a-helper-get-the-runner) when a helper uses another parameter name.
+
 [Reverse two decimal digits](testing/decimal.ava) and see why checking the sum can miss 90 wrong answers. [Keep functions called test and bench](testing/names.ava) and inspect their IR. The [discovery guide](testing/README.md) compares selecting a file, a directory and an exact label across two modules.
 
 [Run a suite without entering main](testing/entries/suite.ava), [continue after a zero divisor](testing/recovery/recovery.ava) and [check the evaluation order of named arguments](testing/evidence/once.ava). The [runner guide](testing/README.md#running-tests) identifies the deliberately failing examples. [Test error propagation](testing/outcomes/client.ava), [follow an assertion through an anonymous function](testing/outcomes/callback.ava) and [detect a read that should never occur](testing/outcomes/reads.ava).

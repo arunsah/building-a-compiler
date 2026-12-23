@@ -1,0 +1,7 @@
+// In the source tree this imports the implementation. In the library
+// experiment the same path leads to the generated public interface.
+import "../digits.ava" { decode }
+
+fn main() -> i32 {
+    decode(7, 3) catch _ { -1 }
+}

@@ -68,6 +68,16 @@ The first command finds the helper's own test. The substring filter finds four t
 
 The [separate client](tests/client.ava) lists only "public answer" and its ordinary entry point returns 42. It uses a public function, while a test beside a private helper can use that helper directly.
 
+## How does a helper get the runner?
+
+```sh
+./ava test examples/testing/tests/forwarding/client.ava
+```
+
+The [test](tests/forwarding/client.ava) receives `runner` and passes it to the [helper](tests/forwarding/helper.ava) as `context`. The helper passes the same handle to the assertion as `runner`. The test passes.
+
+Remove `with (runner = context)` from the assertion call in a scratch copy. The checker reports a missing contextual argument for `runner`. To make both calls forward automatically, rename the helper's parameter to `runner` and remove both call-site `with` clauses. Keep the helper's `with (runner: TestContext)` declaration.
+
 ## Running tests
 
 ```sh

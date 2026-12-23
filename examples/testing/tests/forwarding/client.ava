@@ -1,0 +1,6 @@
+import "./helper.ava" { check }
+
+// The test already has a runner. Supply it under the helper's role name.
+test "answer" {
+    check(42) with (context = runner)
+}
