@@ -1,0 +1,15 @@
+fn count(limit: i32) -> i32 {
+    var i = 0
+    while i < limit { i += 1 }
+    i
+}
+
+test "long loop" {
+    let n = count(100000)
+}
+
+test "short loop" {
+    let n = count(1)
+}
+
+fn main() -> i32 { count(100000) }

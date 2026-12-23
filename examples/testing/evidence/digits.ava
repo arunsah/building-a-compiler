@@ -1,0 +1,10 @@
+import "../outcomes/digits.ava" { BadDigit, Place, decode }
+import "std/testing" { assert_eq }
+
+// Both positions contain 12. Change Ones to Tens to repair this expectation.
+test "which digit" {
+    let expected: Result[i32, BadDigit] = Result.Err(
+        BadDigit { place = Place.Ones, found = 12 }
+    )
+    assert_eq(decode(12, 12), expected)
+}

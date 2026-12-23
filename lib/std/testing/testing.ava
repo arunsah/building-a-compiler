@@ -1,0 +1,12 @@
+import "./context.ava" { TestContext }
+import "core" { Equal }
+
+builtin "testing.fail" fn fail[T](context: TestContext, actual: T, expected: T) -> void
+
+pub fn assert(condition: bool) -> void with (runner: TestContext) {
+    if not condition { fail(runner, condition, true) }
+}
+
+pub fn assert_eq[T: Equal](actual: T, expected: T) -> void with (runner: TestContext) {
+    if actual != expected { fail(runner, actual, expected) }
+}

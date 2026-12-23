@@ -1,0 +1,29 @@
+import "./digits.ava" { BadDigit, Place, decode }
+import "std/testing" { assert, assert_eq, TestContext }
+
+fn check_pair(a: i32, b: i32) -> Result[void, BadDigit]
+    with (runner: TestContext)
+{
+    let check = fn(x: i32, y: i32) -> Result[void, BadDigit]
+        with (runner: TestContext)
+    {
+        let n = decode(x, y)?
+        assert_eq(n, 42)
+        Result.Ok(())
+    }
+    check(a, b)
+}
+
+test "catch the bad digit" {
+    var caught = false
+    check_pair(12, 7) catch e {
+        assert_eq(e, BadDigit { place = Place.Tens, found = 12 })
+        caught = true
+    }
+    assert(caught)
+}
+
+test "can catch recover an assertion" {
+    check_pair(2, 4) catch _ { return () }
+    let unreachable = 1 / 0
+}

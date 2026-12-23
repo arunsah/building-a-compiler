@@ -1,0 +1,2 @@
+// Benchmark configuration belongs to the runner for this invocation.
+pub struct BenchmarkContext { runner: u32 }

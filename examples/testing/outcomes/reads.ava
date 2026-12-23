@@ -1,0 +1,72 @@
+import "std/testing" { assert_eq }
+
+@derive(Equal)
+enum ReadError { Denied, Incomplete, Invalid(i32) }
+
+fn checked(n: i32) -> Result[i32, ReadError] {
+    if n >= 0 and n <= 9 { Result.Ok(n) } else { Result.Err(ReadError.Invalid(n)) }
+}
+
+// The reader accepts an index. Ask for index 1 only after validating index 0.
+fn record(read: fn(i32) -> Result[Option[i32], ReadError]) -> Result[Option[i32], ReadError] {
+    let head = read(0)?
+    let a = head ?? { return Result.Ok(Option.None) }
+    let tens = checked(a)?
+
+    let tail = read(1)?
+    let b = tail ?? { return Result.Err(ReadError.Incomplete) }
+    let ones = checked(b)?
+    Result.Ok(Option.Some(tens * 10 + ones))
+}
+
+// A deliberate change in the order of the operations.
+fn early(read: fn(i32) -> Result[Option[i32], ReadError]) -> Result[Option[i32], ReadError] {
+    let head = read(0)?
+    let a = head ?? { return Result.Ok(Option.None) }
+    let tail = read(1)?
+    let tens = checked(a)?
+    let b = tail ?? { return Result.Err(ReadError.Incomplete) }
+    let ones = checked(b)?
+    Result.Ok(Option.Some(tens * 10 + ones))
+}
+
+fn invalid(i: i32) -> Result[Option[i32], ReadError] {
+    if i == 0 { return Result.Ok(Option.Some(12)) }
+    Result.Err(ReadError.Denied)
+}
+
+fn end(i: i32) -> Result[Option[i32], ReadError] {
+    if i == 0 { return Result.Ok(Option.None) }
+    Result.Err(ReadError.Denied)
+}
+
+fn zero(i: i32) -> Result[Option[i32], ReadError] {
+    if i == 0 { return Result.Ok(Option.Some(0)) }
+    Result.Err(ReadError.Denied)
+}
+
+fn observe(result: Result[Option[i32], ReadError]) -> i32 {
+    let value = result catch e {
+        return match e {
+            ReadError.Invalid(n) -> 100 + n,
+            ReadError.Denied -> 7,
+            ReadError.Incomplete -> 8,
+        }
+    }
+    value ?? 0
+}
+
+test "invalid tens" { assert_eq(observe(record(invalid)), 112) }
+test "denied before validation" { assert_eq(observe(early(invalid)), 7) }
+test "end before second read" { assert_eq(observe(early(end)), 0) }
+test "zero is present" { assert_eq(observe(early(zero)), 7) }
+
+// Any attempt to read index 1 will divide by zero.
+fn guarded(i: i32) -> Result[Option[i32], ReadError] {
+    if i == 0 { return Result.Ok(Option.Some(12)) }
+    Result.Ok(Option.Some(42 / (i - 1)))
+}
+
+test "no second read after a bad digit" {
+    assert_eq(record(guarded), Result.Err(ReadError.Invalid(12)))
+}

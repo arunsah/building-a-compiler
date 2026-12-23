@@ -1,0 +1,15 @@
+fn quotient(n: i32) -> i32 {
+    42 / n
+}
+
+test "divide by one" {
+    let answer = quotient(1)
+}
+
+test "divide by zero" {
+    let answer = quotient(0)
+}
+
+test "divide by two" {
+    let answer = quotient(2)
+}

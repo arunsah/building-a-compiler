@@ -1,0 +1,5 @@
+import "std/testing" { assert, assert_eq }
+
+test "boolean" { assert(false) }
+test "different" { assert_eq(42, 43) }
+test "same" { assert_eq(42, 42) }

@@ -1,5 +1,6 @@
 // A complete pass through the valid digits can hide a mistake.
 // Swap the arguments to decode. The sum stays 4950 but the first mismatch is 1.
+import "std/testing" { assert_eq }
 import "../outcomes/libraries/digits.ava" { decode, BadDigit }
 
 fn example(n: i32) -> i32 {
@@ -25,15 +26,15 @@ fn first_mismatch() -> i32 {
     -1
 }
 
-// These labels can be listed before we have a runner.
 // A colocated case can use the private helper above.
 test "decimal round trip" {
-    let first = first_mismatch()
+    assert_eq(first_mismatch(), -1)
 }
 
-// An explicit result allows a later test runner to observe a returned error.
+// Propagate a decoder error or check the returned number.
 test "decimal valid digits" -> Result[void, BadDigit] {
     let answer = decode(4, 2)?
+    assert_eq(answer, 42)
     Result.Ok(())
 }
 

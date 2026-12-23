@@ -1,3 +1,5 @@
+import "std/testing" { assert_eq }
+
 // The same spelling can name an ordinary function or introduce a case.
 fn test() -> i32 { 40 }
 fn bench() -> i32 { 2 }
@@ -5,7 +7,7 @@ fn bench() -> i32 { 2 }
 // Only the runner can enter a case. Its nested function stays out of main's IR.
 test "ordinary identifiers" {
     let sum = fn() -> i32 { test() + bench() }
-    let answer = sum()
+    assert_eq(sum(), 42)
 }
 
 bench "ordinary identifiers" {}

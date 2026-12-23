@@ -1,0 +1,2 @@
+// The runner supplies this handle. A copy still refers to the same invocation.
+pub struct TestContext { runner: u32 }

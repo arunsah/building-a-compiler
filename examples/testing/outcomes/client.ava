@@ -1,0 +1,27 @@
+import "./digits.ava" { BadDigit, Place, decode }
+import "std/testing" { assert_eq }
+
+test "reject an invalid tens digit" {
+    let expected: Result[i32, BadDigit] = Result.Err(
+        BadDigit { place = Place.Tens, found = 12 }
+    )
+    assert_eq(decode(12, 7), expected)
+}
+
+test "need a number" -> Result[void, BadDigit] {
+    let answer = decode(12, 7)?
+    assert_eq(answer, 42)
+    Result.Ok(())
+}
+
+test "wrong answer" -> Result[void, BadDigit] {
+    let answer = decode(2, 4)?
+    assert_eq(answer, 42)
+    Result.Ok(())
+}
+
+test "decimal answer" -> Result[void, BadDigit] {
+    let answer = decode(4, 2)?
+    assert_eq(answer, 42)
+    Result.Ok(())
+}

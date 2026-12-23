@@ -1,0 +1,9 @@
+fn count(limit: i32) -> i32 {
+    var i = 0
+    while i < limit { i += 1 }
+    i
+}
+
+test "count long" { let n = count(100000) }
+test "count short" { let n = count(1) }
+test "other" {}

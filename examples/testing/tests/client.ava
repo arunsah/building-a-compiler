@@ -1,6 +1,7 @@
 // A separate file sees the public API. Select this file to list only its case.
+import "std/testing" { assert_eq }
 import "../math/arithmetic.ava" as arithmetic
 
-test "public answer" { let value = arithmetic.answer() }
+test "public answer" { assert_eq(arithmetic.answer(), 42) }
 
 fn main() -> i32 { arithmetic.answer() }

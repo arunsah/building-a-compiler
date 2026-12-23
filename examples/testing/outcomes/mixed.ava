@@ -1,0 +1,41 @@
+import "./digits.ava" { BadDigit, Place, decode }
+import "std/testing" { assert, assert_eq, TestContext }
+
+fn check_pair(a: i32, b: i32) -> Result[void, BadDigit]
+    with (runner: TestContext)
+{
+    let check = fn(x: i32, y: i32) -> Result[void, BadDigit]
+        with (runner: TestContext)
+    {
+        let n = decode(x, y)?
+        assert_eq(n, 42)
+        Result.Ok(())
+    }
+    check(a, b)
+}
+
+test "reject an invalid tens digit" {
+    let expected: Result[i32, BadDigit] = Result.Err(
+        BadDigit { place = Place.Tens, found = 12 }
+    )
+    assert_eq(decode(12, 7), expected)
+}
+
+test "need a number" -> Result[void, BadDigit] {
+    let answer = decode(12, 7)?
+    assert_eq(answer, 42)
+    Result.Ok(())
+}
+
+test "can catch recover an assertion" {
+    check_pair(2, 4) catch _ { return () } // Try (12, 7) instead.
+    let unreachable = 1 / 0
+}
+
+test "runtime fault" { let answer = 1 / 0 }
+
+test "decimal answer" -> Result[void, BadDigit] {
+    let answer = decode(4, 2)?
+    assert_eq(answer, 42)
+    Result.Ok(())
+}

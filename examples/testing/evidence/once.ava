@@ -1,0 +1,28 @@
+import "std/testing" { assert_eq as compare }
+
+struct Key { id: i32, mark: i32 }
+
+impl Equal for Key {
+    fn equal(self, other: Self) -> bool {
+        self.id == other.id
+    }
+}
+
+fn key(id: i32, mark: i32) -> Key { Key { id, mark } }
+
+test "evaluation order" {
+    var n = 0
+    compare(
+        expected = key(7, { n += 1; n }),
+        actual = key(8, { n += 1; n }),
+    )
+    let unreachable = 1 / 0 // Reached only if the keys compare equal.
+}
+
+test "custom equality" {
+    compare(key(7, 1), key(7, 2))
+}
+
+fn assert_eq(a: i32, b: i32) -> i32 { a + b }
+
+test "local name" { compare(assert_eq(19, 23), 42) }

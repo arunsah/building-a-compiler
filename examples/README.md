@@ -884,6 +884,8 @@ Why does [a client that uses only the defaults](structures/libraries/contracts/c
 
 [Pass a result between independent libraries](outcomes/README.md#which-library-owns-option) and inspect the method compiled into the client. Then [read a two-digit record](outcomes/records/reader.ava) and [check every valid pair](outcomes/records/property.ava). The [record examples](outcomes/README.md#when-should-we-read-the-second-digit) distinguish clean end, incomplete input and failure.
 
-## Test and benchmark discovery · Lesson 31
+## Testing and benchmark discovery · Lesson 31
 
 [Reverse two decimal digits](testing/decimal.ava) and see why checking the sum can miss 90 wrong answers. [Keep functions called test and bench](testing/names.ava) and inspect their IR. The [discovery guide](testing/README.md) compares selecting a file, a directory and an exact label across two modules.
+
+[Run a suite without entering main](testing/entries/suite.ava), [continue after a zero divisor](testing/recovery/recovery.ava) and [check the evaluation order of named arguments](testing/evidence/once.ava). The [runner guide](testing/README.md#running-tests) identifies the deliberately failing examples. [Test error propagation](testing/outcomes/client.ava), [follow an assertion through an anonymous function](testing/outcomes/callback.ava) and [detect a read that should never occur](testing/outcomes/reads.ava).

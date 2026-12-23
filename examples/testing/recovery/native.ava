@@ -1,0 +1,7 @@
+import "std/process"
+
+test "process id" {
+    let pid = process.id()
+}
+
+test "ordinary" {}

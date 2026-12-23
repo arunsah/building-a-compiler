@@ -1,0 +1,17 @@
+enum Failure { Unexpected(i32) }
+
+fn validate(n: i32) -> Result[void, Failure] {
+    if n < 0 { return Result.Err(Failure.Unexpected(n)) }
+    Result.Ok(())
+}
+
+test "positive" -> Result[void, Failure] { validate(42) }
+
+test "negative" -> Result[void, Failure] {
+    validate(-1)?
+    Result.Ok(())
+}
+
+test "empty" {}
+
+fn main() -> i32 { 100 }

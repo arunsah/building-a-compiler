@@ -1087,6 +1087,7 @@ typedef struct {
 
 typedef enum {
     INTRINSIC_NONE,
+    INTRINSIC_TEST_FAIL,
     INTRINSIC_POP_COUNT,
     INTRINSIC_LINUX_SYSCALL,
     INTRINSIC_SIZE, INTRINSIC_ALIGN, INTRINSIC_OFFSET,
@@ -1119,7 +1120,8 @@ static BodyPlan implementation_plan(ImplementationKind implementation, Intrinsic
         break;
     case IMPL_INTRINSIC:
         if (intrinsic == INTRINSIC_POP_COUNT || intrinsic == INTRINSIC_EQUAL) return BODY_LOCAL;
-        if (intrinsic == INTRINSIC_LINUX_SYSCALL) return BODY_AT_CALL;
+        if (intrinsic == INTRINSIC_LINUX_SYSCALL || intrinsic == INTRINSIC_TEST_FAIL)
+            return BODY_AT_CALL;
         break;
     case IMPL_EXTERNAL:
         if (intrinsic == INTRINSIC_NONE) return BODY_EXTERNAL;
@@ -1155,11 +1157,13 @@ typedef struct Function {
     size_t module_id;
     bool is_public;
     bool is_anonymous;
+    bool is_case; // Runner entries have bodies but no module binding.
     bool is_method; // The first ordinary parameter of an impl function is self.
     bool is_unsafe;
     ImplementationKind implementation;
     FunctionAbi abi;
     bool requests_c_export; // The declaration says export "c".
+    bool case_root; // Selected for execution after filtering.
     bool is_c_export; // Selected by the root module for this compilation.
     bool is_ava_export; // Several public names can share this body.
     Token abi_name;
@@ -1333,6 +1337,7 @@ typedef struct {
     CaseKind kind;
     size_t module_id;
     Token keyword, label;
+    size_t function_index; // SIZE_MAX when only the label was retained.
 } SuiteCase;
 
 typedef struct {
@@ -1571,6 +1576,7 @@ typedef struct {
     size_t next_dependency;
     FolderMembers members;
 
+    bool selected; // Explicit file or immediate directory member.
     size_t first_case, case_count; // Consecutive entries in Program.cases.
 
     // All constants parsed in this file, including private impl members.
@@ -1840,7 +1846,13 @@ typedef struct {
     Modules modules;
     CompilationKind kind;
     const char *library_module; // Borrowed from argv for a native Ava library.
-    bool case_list, case_exact;
+    bool case_list, case_exact, case_check, case_run, fail_fast;
+    size_t test_steps;
+    size_t *schedule; // Indices in Program.cases, in command-line selection order.
+    size_t schedule_count, filtered;
+    int suite_status;
+    CaseKind case_kind;
+    size_t service_module;
     const char *case_filter;
     bool no_prelude;
     bool has_core;
@@ -2697,6 +2709,7 @@ static bool parse_bounds(Parser *parser, TypeParameter *parameter) {
     }
 }
 
+static bool same_spelling(const Sources *sources, Token a, Token b);
 static bool same_name(const Source *source, Token a, Token b);
 
 static bool parse_where(Parser *parser, Function *fn) {
@@ -4309,6 +4322,7 @@ static bool configure_libraries(Compilation *compilation) {
 }
 
 static void free_compilation(Compilation *compilation) {
+    free(compilation->schedule);
     free(compilation->build.names);
     free_libraries(&compilation->libraries);
     for (TypeId i = 1; i < FIRST_DYNAMIC; i++)
@@ -4692,6 +4706,7 @@ static bool select_roots(Compilation *c, FolderMembers *files, ModuleIds *roots)
             files->items[i].path = NULL;
             if (!discover_canonical(c, path, path)) return false;
         }
+        modules->items[id].selected = true;
         if (!push_module_id(roots, id)) return false;
     }
     return true;
@@ -5334,7 +5349,7 @@ static bool parse_case_body(Parser *parser, CaseKind kind, Function *body) {
 
 // Inactive cases still have to parse. Their nested functions and type syntax
 // belong to the temporary program, while their labels survive for discovery.
-static bool parse_suite_case(Parser *parser, CaseKind kind) {
+static bool parse_suite_case(Parser *parser, CaseKind kind, bool active) {
     const Source *source = parser->lexer.source;
     SuiteCase item = {.kind = kind, .module_id = parser->module_id,
                       .keyword = parser->current};
@@ -5348,12 +5363,19 @@ static bool parse_suite_case(Parser *parser, CaseKind kind) {
     Program inactive = {0};
     Function body = {.module_id = item.module_id, .name = item.label,
                      .return_type = NO_TYPE_SYNTAX};
-    parser->program = &inactive;
+    item.function_index = SIZE_MAX;
+    if (!active) parser->program = &inactive;
     bool ok = parse_case_body(parser, kind, &body);
     parser->program = program;
     parser->expressions = NULL;
+    if (active && ok) {
+        // Nested anonymous functions may have been appended by parse_block.
+        item.function_index = program->count;
+        body.is_case = true;
+        ok = append_function(program, &body);
+    }
     free_function(&body);
-    free_program(&inactive);
+    if (!active) free_program(&inactive);
     return ok && append_case(program, source, item);
 }
 
@@ -5416,7 +5438,10 @@ static bool parse_declarations(Compilation *compilation, size_t module_id) {
                 if (is_public)
                     return declaration_error(parser.lexer.source, first,
                                              "tests and benchmarks cannot be public");
-                if (!parse_suite_case(&parser, test ? CASE_TEST : CASE_BENCH)) return false;
+                CaseKind kind = test ? CASE_TEST : CASE_BENCH;
+                bool active = (compilation->case_check || compilation->case_run) && module->selected &&
+                              kind == compilation->case_kind;
+                if (!parse_suite_case(&parser, kind, active)) return false;
                 continue;
             }
         }
@@ -5592,7 +5617,9 @@ static bool find_binding(const Source *source, const Bindings *bindings,
     while (remaining > 0) {
         remaining--;
         size_t index = active->indices[remaining];
-        if (same_name(source, name, bindings->items[index].name)) {
+        Token declared = bindings->items[index].name;
+        if (declared.source_id == name.source_id ? same_name(source, name, declared)
+            : same_spelling(&active->compilation->sources, name, declared)) {
             *binding_index = index;
             return true;
         }
@@ -5695,13 +5722,14 @@ static bool check_declaration_name(const Source *source, const Bindings *binding
     for (size_t i = scope_start; i < active->count; i++) {
         size_t index = active->indices[i];
         Token previous = bindings->items[index].name;
-        if (same_name(source, name, previous)) {
+        if (same_spelling(&active->compilation->sources, name, previous)) {
             fprintf(stderr, "%s:%zu:%zu: error: '",
                     source->path, name.line, name.column);
             fwrite(&source->bytes[name.start], 1, name.length, stderr);
             fputs("' is already declared in this block\n", stderr);
             fprintf(stderr, "%s:%zu:%zu: note: previous declaration is here\n",
-                    source->path, previous.line, previous.column);
+                    active->compilation->sources.items[previous.source_id].path,
+                    previous.line, previous.column);
             return false;
         }
     }
@@ -5733,6 +5761,11 @@ static bool check_assignment_name(const Source *source, Function *function,
                 source->path, name.line, name.column);
         fwrite(&source->bytes[name.start], 1, name.length, stderr);
         fputs("'\n", stderr);
+        if (function->is_case) {
+            name_location(&active->compilation->sources, function->name,
+                          "note: the runner supplies this parameter\n");
+            return false;
+        }
         fprintf(stderr, "%s:%zu:%zu: note: parameter declared here\n",
                 source->path, binding->name.line, binding->name.column);
         fputs("help: add 'var' before the parameter name or use a local variable\n", stderr);
@@ -6184,7 +6217,6 @@ static bool check_comparison_operands(const Source *source, Function *function,
 }
 
 // Module tables are complete before checking any function body.
-static bool same_spelling(const Sources *sources, Token a, Token b);
 
 // All child types already have IDs. Role tokens may come from different files.
 static bool same_signature(const Sources *sources, const Signature *a, const Signature *b) {
@@ -7006,8 +7038,9 @@ static bool check_context_arguments(const Source *source, Function *caller,
         const Binding *binding = &caller->bindings.items[arg.binding_index];
         if (binding->type != sig.parameters[slot]) {
             call_error(sources, call->token, "incompatible context for", role);
+            Token site = caller->is_case && binding->is_parameter ? caller->name : binding->name;
             fprintf(stderr, "%s:%zu:%zu: note: provider has type '",
-                    source->path, binding->name.line, binding->name.column);
+                    source->path, site.line, site.column);
             write_checked_type(stderr, c, binding->type);
             fputs("'\n", stderr);
             note_context_requirement(c, caller, call, slot, sig.parameters[slot]);
@@ -9352,6 +9385,7 @@ static bool duplicate_name(const Source *source, const char *kind,
 
 static void identify_intrinsic(const Source *source, Function *function) {
     static const char *const names[] = {
+        [INTRINSIC_TEST_FAIL] = "testing.fail",
         [INTRINSIC_POP_COUNT] = "bits.pop_count",
         [INTRINSIC_LINUX_SYSCALL] = "linux.syscall",
         [INTRINSIC_SIZE] = "layout.size",
@@ -9372,6 +9406,46 @@ static void identify_intrinsic(const Source *source, Function *function) {
 
 }
 
+// Restrict the runner operation to the selected standard library, including
+// when the same file is imported under a different name in an application.
+static bool testing_file(const Compilation *c, size_t module, const char *file) {
+    const char *std = find_library(&c->libraries, "std", 3);
+    if (!std) return false;
+    char *path = join_path(std, file);
+    if (!path) return false;
+    char *canonical = realpath(path, NULL);
+    free(path);
+    bool ok = canonical && string_equals(canonical, c->modules.items[module].canonical_path);
+    free(canonical);
+    return ok;
+}
+
+// The injected parameter borrows the field's spelling, and the interpreter
+// writes its handle into the only component. Check both assumptions together.
+static bool valid_runner_context(const Source *source, const Structure *decl) {
+    const Field *field = decl->fields;
+    return decl->is_public && !decl->type_parameter_count && !decl->enumeration &&
+           decl->field_count == 1 && !field->is_public && !field->has_default &&
+           field->type_kind == TYPE_U32 && spelling_equals(source, &field->name, "runner");
+}
+
+static bool check_test_failure(const Compilation *c, const Function *fn) {
+    if (!testing_file(c, fn->module_id, "testing/testing.ava") ||
+        fn->is_public || fn->is_unsafe || fn->takes_path || fn->result_kind != TYPE_UNIT ||
+        fn->type_parameter_count != 1 || fn->type_parameters[0].bound_count ||
+        fn->type_parameters[0].default_type != NO_TYPE_SYNTAX || fn->parameter_count != 3)
+        return false;
+    const Parameter *p = fn->parameters;
+    for (size_t i = 0; i < 3; i++)
+        if (p[i].has_default || p[i].is_mutable) return false;
+    const Structure *context = structure_for(c, p[0].type_kind);
+    if (!context || !testing_file(c, context->module_id, "testing/context.ava")) return false;
+    const Source *source = &c->sources.items[context->name.source_id];
+    return spelling_equals(source, &context->name, "TestContext") &&
+           valid_runner_context(source, context) &&
+           p[1].type_kind == fn->type_scope.first && p[2].type_kind == fn->type_scope.first;
+}
+
 static bool check_intrinsic(const Source *source, const TypeNodes *types,
                             Function *function, const Compilation *c) {
     const Target *target = c->target;
@@ -9384,6 +9458,9 @@ static bool check_intrinsic(const Source *source, const TypeNodes *types,
         return declaration_error(source, function->name, "main cannot be an intrinsic");
     if (function->ordinary_parameter_count != function->parameter_count)
         return declaration_error(source, name, "an intrinsic cannot have contextual parameters");
+    if (function->intrinsic_kind == INTRINSIC_TEST_FAIL)
+        return check_test_failure(c, function) || declaration_error(source, name,
+            "expected private std/testing operation [T](TestContext, T, T) -> void");
     if (is_layout_query(function->intrinsic_kind)) {
         if (!function->is_public || !is_core_source(c, function->module_id))
             return declaration_error(source, name, "layout queries belong in the selected public core");
@@ -10339,7 +10416,8 @@ static bool resolve_bounds(Compilation *c, Function *fn, TypeParameter *paramete
 // A fresh slot makes the type rigid even if another declaration also says T.
 static bool declare_type_parameters(Compilation *c, Function *fn) {
     const Source *source = &c->sources.items[fn->name.source_id];
-    if ((fn->implementation != IMPL_SOURCE && !is_layout_query(fn->intrinsic_kind)) ||
+    if ((fn->implementation != IMPL_SOURCE && !is_layout_query(fn->intrinsic_kind) &&
+         fn->intrinsic_kind != INTRINSIC_TEST_FAIL) ||
         fn->abi != ABI_AVA ||
         fn->requests_c_export)
         return declaration_error(source, fn->name, "expected an ordinary generic Ava function");
@@ -11850,12 +11928,58 @@ static bool check_implementations(Compilation *c) {
     return true;
 }
 
+// Resolve the service in its own module. User imports and aliases do not
+// decide which declaration the runner supplies.
+static const Structure *suite_service(const Compilation *c) {
+    const char *name = c->case_kind == CASE_TEST ? "TestContext" : "BenchmarkContext";
+    for (size_t i = 0; i < c->program.structure_count; i++) {
+        const Structure *decl = &c->program.structures[i];
+        if (decl->module_id != c->service_module) continue;
+        const Source *source = &c->sources.items[decl->name.source_id];
+        if (!spelling_equals(source, &decl->name, name)) continue;
+        if (valid_runner_context(source, decl)) return decl;
+        declaration_error(source, decl->name, "expected a private runner: u32 field");
+        return NULL;
+    }
+    fprintf(stderr, "missing %s in %s\n", name, module_path(c, c->service_module));
+    return NULL;
+}
+
+// The case body has a fixed result contract. Only the error type varies.
+static bool case_signature(Compilation *c, Function *fn, const Structure *service) {
+    fn->result_kind = TYPE_UNIT;
+    if (fn->return_type != NO_TYPE_SYNTAX) {
+        if (!resolve_type(c, fn->module_id, fn->type_scope, fn->return_type,
+                          &fn->result_kind)) return false;
+        const TypeEntry *result = type_entry(&c->types, fn->result_kind);
+        if (fn->result_kind != TYPE_UNIT &&
+            (!has_role(result, c->types.result, 2) || result->arguments[0] != TYPE_UNIT)) {
+            Token at = type_node(&c->program.types, fn->return_type)->first;
+            return declaration_error(&c->sources.items[at.source_id], at,
+                                     "expected void or Result[void, E] as the test result");
+        }
+    }
+    // Borrow the role spelling from the checked service declaration.
+    Parameter runner = {.name = service->fields[0].name, .type = NO_TYPE_SYNTAX,
+                        .type_kind = service->id};
+    return append_parameter(fn, runner) && record_signature(c, fn);
+}
+
 static bool collect_signatures(Compilation *compilation) {
+    const Structure *service = NULL;
+    if (compilation->case_check || compilation->case_run) {
+        service = suite_service(compilation);
+        if (!service) return false;
+    }
     const Sources *sources = &compilation->sources;
     Program *program = &compilation->program;
     for (size_t i = 0; i < program->count; i++) {
         Function *function = &program->functions[i];
         if (function->is_anonymous) continue;
+        if (function->is_case) {
+            if (!case_signature(compilation, function, service)) return false;
+            continue;
+        }
         Token name = function->name;
         const Source *source = &sources->items[name.source_id];
 
@@ -11927,7 +12051,8 @@ static bool check_external_members(Compilation *c) {
 static bool select_entry(Compilation *compilation) {
     Program *program = &compilation->program;
     program->main_index = NO_MAIN;
-    if (compilation->kind == COMPILE_LIBRARY) return true;
+    if (compilation->case_check || compilation->case_run || compilation->kind == COMPILE_LIBRARY)
+        return true;
 
     // Only the file supplied on the command line can provide the entry.
     const Module *root = &compilation->modules.items[0];
@@ -12270,12 +12395,12 @@ static bool bind_module_names(Compilation *compilation) {
     // on imported types, so assemble the namespaces before resolving them.
     for (size_t i = 0; i < program->count; i++) {
         const Function *function = &program->functions[i];
-        if (function->is_anonymous || function->impl_id) continue;
+        if (function->is_case || function->is_anonymous || function->impl_id) continue;
         Token name = function->name;
         const Source *source = &sources->items[name.source_id];
         for (size_t j = 0; j < i; j++) {
             const Function *earlier = &program->functions[j];
-            if (earlier->is_anonymous || earlier->impl_id ||
+            if (earlier->is_case || earlier->is_anonymous || earlier->impl_id ||
                 earlier->module_id != function->module_id) continue;
 
             Token previous = earlier->name;
@@ -13714,60 +13839,136 @@ static Value saved_binding(const TypeTable *types, const SavedValue *saved,
     return saved_part(types, saved->components, binding->type, binding->first);
 }
 
-static void print_checked_value(const Compilation *c, Value value, const Value *components) {
+// Listings keep their full spelling. Runner diagnostics share the traversal
+// but limit the work per operand, including the spelling of nested types.
+typedef struct {
+    FILE *out;
+    const Compilation *c;
+    size_t remaining;
+    bool report;
+} ValuePrinter;
+
+static bool visit_value_part(ValuePrinter *p, size_t depth) {
+    if (!p->report) return true;
+    if (!p->remaining || depth >= 12) {
+        fputs("...", p->out);
+        p->remaining = 0;
+        return false;
+    }
+    p->remaining--;
+    return true;
+}
+
+static void value_name(ValuePrinter *p, Token name) {
+    size_t count = p->report && name.length > 64 ? 64 : name.length;
+    fwrite(p->c->sources.items[name.source_id].bytes + name.start, 1, count, p->out);
+    if (count < name.length) fputs("...", p->out);
+}
+
+static void value_type(ValuePrinter *p, TypeId id, size_t depth) {
+    if (!p->report) {
+        write_checked_type(p->out, p->c, id);
+        return;
+    }
+    if (!visit_value_part(p, depth)) return;
+    if (id < FIRST_DYNAMIC) {
+        fputs(type_names[id], p->out);
+        return;
+    }
+    const TypeEntry *entry = type_entry(&p->c->types, id);
+    const Structure *decl = structure_for(p->c, id);
+    const AggregateType *tuple = tuple_for(&p->c->types, id);
+    if (!decl && !tuple) {
+        fputs("<function>", p->out);
+        return;
+    }
+    if (decl) {
+        value_name(p, decl->interface_name.length ? decl->interface_name : decl->name);
+        if (!entry->argument_count) return;
+    }
+    fputc(decl ? '[' : '(', p->out);
+    size_t count = decl ? entry->argument_count : tuple->count;
+    for (size_t i = 0; i < count; i++) {
+        if (i) fputs(", ", p->out);
+        value_type(p, decl ? entry->arguments[i] : tuple->elements[i], depth + 1);
+        if (!p->remaining) break;
+    }
+    if (tuple && count == 1) fputc(',', p->out);
+    fputc(decl ? ']' : ')', p->out);
+}
+
+static void write_checked_value(ValuePrinter *p, Value value, const Value *components, size_t depth) {
+    if (!visit_value_part(p, depth)) return;
+    const Compilation *c = p->c;
+    FILE *out = p->out;
     const AggregateType *shape = aggregate_for(&c->types, value.type);
-    if (shape) {
-        const Structure *decl = structure_for(c, value.type);
-        if (shape->alternatives) {
-            size_t which = components[value.first].bits;
-            assert(which < shape->alternatives->length);
-            const Variant *v = &shape->alternatives->variants[which];
-            write_checked_type(stdout, c, value.type);
-            putchar('.');
-            print_spelling(&c->sources.items[v->name.source_id], v->name);
-            if (v->form == EMPTY_CASE) return;
-            bool named = v->form == NAMED_CASE;
-            fputs(named ? " { " : "(", stdout);
-            for (size_t i = 0; i < v->count; i++) {
-                if (i) fputs(", ", stdout);
-                if (named) {
-                    Token name = decl->fields[v->first + i].name;
-                    print_spelling(&c->sources.items[name.source_id], name);
-                    fputs(" = ", stdout);
-                }
-                Value item = saved_element(&c->types, components, value, shape, v->first + i);
-                print_checked_value(c, item, components);
+    if (!shape) {
+        if (signature_for(&c->types, value.type)) {
+            if (p->report) fprintf(out, "@f%" PRIu64, value.bits);
+            else {
+                putchar('@');
+                print_ir_name(c, value.bits, c->program.functions[value.bits].name);
             }
-            fputs(named ? " }" : ")", stdout);
+        } else if (value.type < FIRST_DYNAMIC) write_value(out, value);
+        else fputs("<unsupported value>", out);
+        return;
+    }
+
+    const Structure *decl = structure_for(c, value.type);
+    bool named = decl != NULL;
+    size_t first = 0, count = shape->count;
+    if (decl) value_type(p, value.type, depth);
+    if (shape->alternatives) {
+        // Payload enums use a variant index in interpreter storage.
+        size_t which = components[value.first].bits;
+        assert(which < shape->alternatives->length);
+        const Variant *v = &shape->alternatives->variants[which];
+        fputc('.', out);
+        value_name(p, v->name);
+        if (v->form == EMPTY_CASE) return;
+        named = v->form == NAMED_CASE;
+        first = v->first;
+        count = v->count;
+    } else if (p->report && decl && decl->enumeration) {
+        // A fieldless enum can have explicitly assigned, sparse tags.
+        Value tag = components[value.first];
+        const Enumeration *e = decl->enumeration;
+        for (size_t i = 0; i < e->length; i++) {
+            if (e->variants[i].link_tag != (tag.bits & value_mask(tag.type))) continue;
+            fputc('.', out);
+            value_name(p, e->variants[i].name);
             return;
         }
-        if (decl) {
-            write_checked_type(stdout, c, value.type);
-            fputs(shape->count ? " { " : " {", stdout);
-        } else {
-            putchar('(');
-        }
-        for (size_t i = 0; i < shape->count; i++) {
-            if (i) fputs(", ", stdout);
-            if (decl) {
-                Token name = decl->fields[i].name;
-                if (decl->enumeration) fputs("<tag>", stdout);
-                else print_spelling(&c->sources.items[name.source_id], name);
-                fputs(" = ", stdout);
-            }
-            Value item = saved_element(&c->types, components, value, shape, i);
-            print_checked_value(c, item, components);
-        }
-        if (decl) fputs(shape->count ? " }" : "}", stdout);
-        else fputs(shape->count == 1 ? ",)" : ")", stdout);
-    } else if (signature_for(&c->types, value.type)) {
-        putchar('@');
-        print_ir_name(c, value.bits, c->program.functions[value.bits].name);
-    } else if (value.type < FIRST_DYNAMIC) {
-        print_value(value);
-    } else {
-        fputs("<unsupported value>", stdout);
+        fputs(".<unknown tag>", out);
+        return;
     }
+    fputs(named ? (count ? " { " : " {") : "(", out);
+    for (size_t i = 0; i < count; i++) {
+        if (i) fputs(", ", out);
+        if (named) {
+            if (decl->enumeration && !shape->alternatives) fputs("<tag>", out);
+            else value_name(p, decl->fields[first + i].name);
+            fputs(" = ", out);
+        }
+        Value item = saved_element(&c->types, components, value, shape, first + i);
+        write_checked_value(p, item, components, depth + 1);
+        if (p->report && !p->remaining) {
+            if (i + 1 < count) fputs(", ...", out);
+            break;
+        }
+    }
+    if (named) fputs(count ? " }" : "}", out);
+    else fputs(!decl && count == 1 ? ",)" : ")", out);
+}
+
+static void print_checked_value(const Compilation *c, Value value, const Value *components) {
+    ValuePrinter printer = {.out = stdout, .c = c};
+    write_checked_value(&printer, value, components, 0);
+}
+
+static void report_value(FILE *out, const Compilation *c, Value value, const Value *components) {
+    ValuePrinter printer = {.out = out, .c = c, .report = true, .remaining = 64};
+    write_checked_value(&printer, value, components, 0);
 }
 
 typedef struct {
@@ -14180,6 +14381,7 @@ typedef enum {
     IR_FUNCTION_REF,
     IR_CALL,
     IR_CALL_INDIRECT,
+    IR_TEST_FAIL,
     IR_LINUX_SYSCALL,
     IR_DEFAULT,
     IR_FIELD_DEFAULT,
@@ -14290,6 +14492,7 @@ typedef struct {
     const Function *external_ava; // Borrowed declaration for provider diagnostics.
     ImplementationKind implementation;
     FunctionAbi abi;
+    bool case_root; // Selected for execution after filtering.
     bool is_c_export; // Selected by the root module for this compilation.
     bool is_ava_export; // Several public names can share this body.
     IntrinsicKind intrinsic_kind;
@@ -14632,7 +14835,8 @@ static void free_ir_function(IrFunction *function) {
         if (instruction->opcode == IR_LOAD || instruction->opcode == IR_STORE)
             free(instruction->location.fields);
         if (instruction->opcode == IR_CALL || instruction->opcode == IR_CALL_INDIRECT ||
-            instruction->opcode == IR_LINUX_SYSCALL || instruction->opcode == IR_AGGREGATE ||
+            instruction->opcode == IR_TEST_FAIL || instruction->opcode == IR_LINUX_SYSCALL ||
+            instruction->opcode == IR_AGGREGATE ||
             instruction->opcode == IR_VARIANT)
             free(instruction->arguments);
     }
@@ -14920,6 +15124,10 @@ static void print_ir(const Compilation *c, size_t index, const IrFunction *progr
             write_checked_type(stdout, c, instruction.type);
             printf(" %%%zu, %zu\n", instruction.operand, instruction.position);
             break;
+        case IR_TEST_FAIL:
+            fputs("    test_fail", stdout);
+            print_ir_arguments(&instruction);
+            break;
         case IR_LINUX_SYSCALL:
             printf("    %%%zu = linux_syscall.%s %%%zu", instruction.result,
                    type, instruction.operand);
@@ -15068,6 +15276,7 @@ static bool add_edge(const IrFunction *program, ControlFlow *flow, size_t pc,
 static bool verify_unit_form(const IrInstruction *instruction, size_t pc) {
     switch (instruction->opcode) {
     case IR_PARAM:
+    case IR_TEST_FAIL:
     case IR_CALL:
     case IR_CALL_INDIRECT:
     case IR_PAYLOAD:
@@ -15488,8 +15697,16 @@ static bool verify_call_site(const IrFunction *caller, const ControlFlow *flow,
         return true;
     }
 
+    if (op->opcode == IR_TEST_FAIL) {
+        if (callee->intrinsic_kind != INTRINSIC_TEST_FAIL || op->argument_count != 3 ||
+            op->type != TYPE_UNIT) {
+            fprintf(stderr, "IR error at instruction %zu: invalid test failure operation\n", pc);
+            return false;
+        }
+        return verify_arguments(op, ir_signature(owner, callee->signature_id), flow, pc);
+    }
     if (body_plan(callee) == BODY_AT_CALL) {
-        fprintf(stderr, "IR error at instruction %zu: cannot call linux.syscall as a function\n", pc);
+        fprintf(stderr, "IR error at instruction %zu: cannot call a call-site builtin as a function\n", pc);
         return false;
     }
     return verify_arguments(op, ir_signature(owner, callee->signature_id), flow, pc);
@@ -15595,7 +15812,7 @@ static bool verify_instructions(const IrFunction *program, const ControlFlow *fl
             if (!verify_function_ref(program, pc)) return false;
             continue;
         }
-        if (op == IR_CALL || op == IR_CALL_INDIRECT || op == IR_DEFAULT) {
+        if (op == IR_CALL || op == IR_CALL_INDIRECT || op == IR_DEFAULT || op == IR_TEST_FAIL) {
             if (!verify_call_site(program, flow, pc, stage)) return false;
             continue;
         }
@@ -15845,6 +16062,7 @@ typedef enum {
 } ExecutionMode;
 
 enum {
+    TEST_STEP_LIMIT = 10000000,
     INITIAL_FRAME_CAPACITY = 8,
     FRAME_LIMIT = 1024,
     TRACE_LIMIT = 8,
@@ -15863,7 +16081,16 @@ typedef struct {
     IrCalculation *pending;
 } Frame;
 
+// A failed interpreter operation is a runner error unless the operation
+// explicitly identifies a recoverable fault or unsupported execution.
+typedef enum {
+    TEST_BROKEN, TEST_PASS, TEST_ERROR, TEST_ASSERTION, TEST_FAULT, TEST_LIMIT, TEST_UNSUPPORTED
+} TestOutcome;
+
 typedef struct {
+    const Compilation *test_compilation; // Borrowed while running this test.
+    uint32_t test_handle; // Zero for applications and all compile-time evaluation.
+    TestOutcome stop;
     Frame *frames;
     size_t count;
     size_t capacity;
@@ -16130,7 +16357,8 @@ static bool request_calculation(const Sources *sources, Interpreter *vm,
 }
 
 static void print_call_trace(const Sources *sources, const Interpreter *vm) {
-    size_t i = vm->count;
+    // The incoming call of the assertion is already the primary diagnostic.
+    size_t i = vm->count - (vm->stop == TEST_ASSERTION ? 1 : 0);
     size_t shown = 0;
     while (i > 1 && shown < TRACE_LIMIT) {
         const Frame *frame = &vm->frames[--i];
@@ -16216,7 +16444,18 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
         const IrFunction *program = frame->function;
         Value *values = frame->values;
         Value *locals = frame->locals;
-        if (vm->mode != EXEC_RUNTIME) {
+        if (vm->test_handle) {
+            if (vm->remaining == 0) {
+                Token at = program->name;
+                fprintf(stderr, "%s:%zu:%zu: runtime error: step limit exceeded in ",
+                        sources->items[at.source_id].path, at.line, at.column);
+                write_body_name(sources, program);
+                fputc('\n', stderr);
+                vm->stop = TEST_LIMIT;
+                return false;
+            }
+            vm->remaining--;
+        } else if (vm->mode != EXEC_RUNTIME) {
             if (vm->remaining == 0) {
                 if (!phase) return false;
                 const IrFunction *root = vm->frames[0].function;
@@ -16317,6 +16556,7 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
         case IR_SHR:
             if (!shift_value(source, instruction, phase, values[instruction.left],
                              values[instruction.right].bits, &bits)) {
+                vm->stop = TEST_FAULT;
                 return false;
             }
             break;
@@ -16346,10 +16586,35 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
         case IR_REM:
             if (!divide_values(source, instruction, phase, values[instruction.left],
                                values[instruction.right], &values[instruction.result])) {
+                vm->stop = TEST_FAULT;
                 return false;
             }
             continue;
+        case IR_TEST_FAIL: {
+            if (!vm->test_handle || vm->mode != EXEC_RUNTIME || vm->count < 2) {
+                if (phase) name_location(sources, instruction.token,
+                                         "error: assertion failure requires an active test\n");
+                return false;
+            }
+            const IrArgument *args = instruction.arguments;
+            Value context = values[args[0].index];
+            if (frame->components[context.first].bits != vm->test_handle) {
+                name_location(sources, instruction.token, "error: invalid test context\n");
+                return false;
+            }
+            vm->stop = TEST_ASSERTION;
+            name_location(sources, frame->call_site, "assertion failed\n");
+            for (size_t i = 1; i <= 2; i++) {
+                Value value = args[i].kind == IR_ARGUMENT_UNIT ? (Value){.type = TYPE_UNIT}
+                                                              : values[args[i].index];
+                fputs(i == 1 ? "  actual   = " : "  expected = ", stderr);
+                report_value(stderr, vm->test_compilation, value, frame->components);
+                fputc('\n', stderr);
+            }
+            return false;
+        }
         case IR_LINUX_SYSCALL: {
+            vm->stop = TEST_UNSUPPORTED;
             if (!phase) return false;
             Token at = instruction.token;
             fprintf(stderr, "%s:%zu:%zu: %s error: Linux system calls require native execution\n",
@@ -16395,6 +16660,7 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
 
             const IrFunction *callee = &owner->functions[index];
             if (callee->implementation == IMPL_EXTERNAL) {
+                vm->stop = TEST_UNSUPPORTED;
                 if (!phase) return false;
                 Token at = instruction.token;
                 fprintf(stderr, "%s:%zu:%zu: %s error: external call requires native execution\n",
@@ -16407,6 +16673,7 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
                 return false;
             }
             if (vm->count >= FRAME_LIMIT) {
+                vm->stop = TEST_FAULT;
                 if (!phase) return false;
                 Token at = instruction.token;
                 fprintf(stderr, "%s:%zu:%zu: %s error: call depth limit exceeded (%d frames)\n",
@@ -16470,6 +16737,98 @@ static bool execute_program(const Sources *sources, const IrFunction *program,
     while (vm.count > 0) pop_frame(&vm);
     free(vm.frames);
     return ok;
+}
+
+// The parameter is an aggregate with one u32 component. No Ava caller exists
+// to initialise it. Start after the parameter, as push_frame does for calls.
+static bool start_test(Interpreter *vm, const IrFunction *entry, uint32_t handle) {
+    if (!entry->case_root || entry->parameter_count != 1 || entry->count < 2 ||
+        entry->instructions[0].opcode != IR_PARAM) return false;
+    const IrInstruction *parameter = &entry->instructions[0];
+    const AggregateType *shape = ir_aggregate(entry->owner, parameter->type);
+    if (!shape || shape->component_count != 1) return false;
+    if (!push_frame(vm, entry, NULL, NULL)) return false;
+    Frame *frame = current_frame(vm);
+    Value context = frame->values[parameter->result];
+    frame->components[context.first] = make_value(TYPE_U32, handle);
+    frame->pc = 1;
+    return true;
+}
+
+// Each invocation borrows the checked program. Only the saved return value
+// can outlive its frames. The reporter owns that copy.
+static TestOutcome execute_test(const Compilation *c, const IrFunction *entry,
+                                uint32_t handle, SavedValue *result) {
+    Interpreter vm = {.mode = EXEC_RUNTIME, .test_compilation = c,
+                      .test_handle = handle, .remaining = c->test_steps};
+    TestOutcome outcome = TEST_BROKEN;
+    if (start_test(&vm, entry, handle)) {
+        if (!interpret_ir(&c->sources, &vm, result)) {
+            outcome = vm.stop;
+            print_call_trace(&c->sources, &vm);
+        } else if (result->value.type == TYPE_UNIT) {
+            outcome = TEST_PASS;
+        } else if (result->components) {
+            // The checker admits only core Result[void, E] here.
+            uint64_t tag = result->components[0].bits;
+            if (tag == c->types.result.success) outcome = TEST_PASS;
+            if (tag == c->types.result.failure) outcome = TEST_ERROR;
+        }
+    }
+    while (vm.count) pop_frame(&vm);
+    free(vm.frames);
+    return outcome;
+}
+
+static void report_test(const Compilation *c, const SuiteCase *item,
+                        TestOutcome outcome, const SavedValue *result) {
+    const Source *source = &c->sources.items[item->label.source_id];
+    const char *status = outcome == TEST_PASS ? "PASS" :
+                         outcome == TEST_UNSUPPORTED ? "UNSUPPORTED" :
+                         outcome == TEST_BROKEN ? "RUNNER ERROR" : "FAIL";
+    printf("%s %s:%zu: ", status, source->path, item->keyword.line);
+    print_spelling(source, item->label);
+    if (outcome == TEST_ERROR) {
+        fputs(" returned ", stdout);
+        report_value(stdout, c, result->value, result->components);
+    } else if (outcome == TEST_ASSERTION) {
+        fputs(" (assertion failed)", stdout);
+    } else if (outcome == TEST_LIMIT) {
+        printf(" (step limit %zu)", c->test_steps);
+    } else if (outcome == TEST_FAULT) {
+        fputs(" (runtime fault)", stdout);
+    }
+    putchar('\n');
+    fflush(stdout);
+}
+
+// Case records follow discovery order. The schedule follows the selected
+// paths and then source order, even when one root imported the next.
+static int run_tests(const Compilation *c, const IrProgram *ir) {
+    size_t passed = 0, failed = 0, unsupported = 0, broken = 0, unrun = 0;
+    bool stop = false;
+    for (size_t i = 0; i < c->schedule_count; i++) {
+        const SuiteCase *item = &c->program.cases[c->schedule[i]];
+        if (stop) {
+            unrun++;
+            continue;
+        }
+        SavedValue result = {0};
+        const IrFunction *entry = &ir->functions[item->function_index];
+        TestOutcome outcome = execute_test(c, entry, (uint32_t)(i + 1), &result);
+        report_test(c, item, outcome, &result);
+        free(result.components);
+        if (outcome == TEST_PASS) passed++;
+        else if (outcome == TEST_UNSUPPORTED) unsupported++;
+        else if (outcome == TEST_BROKEN) broken++;
+        else failed++;
+        stop = broken || (c->fail_fast && outcome != TEST_PASS);
+    }
+    printf("%zu passed, %zu failed, %zu unsupported, %zu runner errors, "
+           "%zu not run, %zu filtered out\n",
+           passed, failed, unsupported, broken, unrun, c->filtered);
+    if (broken || unsupported) return 2;
+    return failed ? 1 : 0;
 }
 
 // Lowering the checked tree to IR ============================================
@@ -17164,7 +17523,7 @@ static bool lower_call(Lowering *lowering, const Expression *node, size_t *resul
         const IrFunction *callee = &caller->owner->functions[node->function_index];
         if (callee->intrinsic_kind == INTRINSIC_LINUX_SYSCALL)
             return lower_linux_syscall(lowering, node, result);
-        call.opcode = IR_CALL;
+        call.opcode = callee->intrinsic_kind == INTRINSIC_TEST_FAIL ? IR_TEST_FAIL : IR_CALL;
         call.function_index = node->function_index;
         call.argument_count = callee->parameter_count;
     }
@@ -19389,6 +19748,9 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
             if (!emit_popcnt(machine, instruction)) return false;
             break;
 
+        case IR_TEST_FAIL:
+            fputs("test failures require the interpreter test runner\n", stderr);
+            return false;
         case IR_LINUX_SYSCALL:
             if (!emit_linux_syscall(machine, &instruction)) return false;
             break;
@@ -19923,6 +20285,7 @@ static const char *site_name(IrOpcode op) {
     case IR_FUNCTION_REF:  return "function address";
     case IR_CALL:          return "call";
     case IR_CALL_INDIRECT: return "indirect call";
+    case IR_TEST_FAIL:     return "test failure";
     case IR_LINUX_SYSCALL: return "syscall";
     case IR_RETURN:        return "return";
     case IR_INVALID_VARIANT: return "invalid variant trap";
@@ -25316,6 +25679,7 @@ static bool prepare_signatures(const Program *program, IrProgram *ir) {
         if (is_external_ava(function)) target->external_ava = function;
         target->implementation = function->implementation;
         target->abi = function->abi;
+        target->case_root = function->case_root;
         target->is_c_export = function->is_c_export;
         target->is_ava_export = function->is_ava_export;
         target->intrinsic_kind = function->intrinsic_kind;
@@ -25682,7 +26046,7 @@ static bool specialise_calls(const Compilation *compilation, IrFunction *body) {
 
 static bool is_runtime_root(const IrProgram *ir, size_t index) {
     const IrFunction *fn = &ir->functions[index];
-    return index == ir->main_index || fn->is_c_export || fn->is_ava_export;
+    return index == ir->main_index || fn->case_root || fn->is_c_export || fn->is_ava_export;
 }
 
 // Only these two instructions name a specific function in runtime IR.
@@ -26007,7 +26371,8 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
         if (ok && action == SHOW_LINK_NAMES) {
             print_link_names(compilation);
         } else if (ok && action == CHECK_PROGRAM) {
-            puts("check ok");
+            if (compilation->case_run) compilation->suite_status = run_tests(compilation, &runtime);
+            else puts("check ok");
         } else if (ok && action == SHOW_INTERFACE) {
             ok = write_interface(stdout, compilation, &evaluation);
         } else if (ok && action == SHOW_TYPED) {
@@ -26051,7 +26416,6 @@ static int process_program(Compilation *compilation, ParsedAction action,
                            const char *output_path) {
     const Sources *sources = &compilation->sources;
     Program *program = &compilation->program;
-    if (!parse_modules(compilation)) return 1;
 
     bool ok = true;
     if (action == SHOW_SYNTAX) {
@@ -26107,7 +26471,8 @@ static int process_program(Compilation *compilation, ParsedAction action,
             print_module_names(compilation);
             return 0;
         }
-        if (!select_c_exports(compilation)) return 1;
+        if (!compilation->case_check && !compilation->case_run && !select_c_exports(compilation))
+            return 1;
         if (!select_ava_exports(compilation)) return 1;
         if (!check_module_constants(compilation)) return 1;
         if (!check_public_types(compilation)) return 1;
@@ -26198,7 +26563,8 @@ static int show_source(const Source *file) {
 static int usage(void) {
     fputs("Usage: ava check SOURCE_FILE\n"
           "       ava run SOURCE_FILE\n"
-          "       ava {test|bench} PATH --list [--filter TEXT | --exact LABEL]\n"
+          "       ava test PATH [--fail-fast] [--steps N] [--filter TEXT | --exact LABEL]\n"
+          "       ava {test|bench} PATH {--list|--check} [--filter TEXT | --exact LABEL]\n"
           "       ava emit {bin|obj} SOURCE_FILE OUTPUT_FILE\n"
           "       ava build SOURCE_FILE [OBJECT_FILE ...] OUTPUT_FILE\n"
           "       ava link OBJECT_FILE [OBJECT_FILE ...] OUTPUT_FILE\n"
@@ -26235,6 +26601,7 @@ static int process_source_file(Compilation *compilation, const char *path,
             print_modules(compilation);
             status = 0;
         } else {
+            if (!parse_modules(compilation)) return 1;
             status = process_program(compilation, action, output_path);
         }
     }
@@ -26545,17 +26912,39 @@ static bool matches_label(const Source *source, Token label, const char *filter,
     return false;
 }
 
-static bool list_cases(const Compilation *c, const ModuleIds *roots, CaseKind kind) {
+static bool select_cases(Compilation *c, const ModuleIds *roots, CaseKind kind) {
     size_t count = 0;
     const char *name = kind == CASE_TEST ? "test" : "bench";
+    if (c->case_run && c->program.case_count) {
+        c->schedule = calloc(c->program.case_count, sizeof *c->schedule);
+        if (!c->schedule) {
+            perror("calloc");
+            return false;
+        }
+    }
     for (size_t i = 0; i < roots->count; i++) {
         size_t id = roots->items[i];
         const Module *module = &c->modules.items[id];
         const Source *source = &c->sources.items[module->source_id];
         for (size_t j = 0; j < module->case_count; j++) {
             const SuiteCase *item = &c->program.cases[module->first_case + j];
-            if (item->kind != kind ||
-                !matches_label(source, item->label, c->case_filter, c->case_exact)) continue;
+            if (item->kind != kind) continue;
+            if (!matches_label(source, item->label, c->case_filter, c->case_exact)) {
+                c->filtered++;
+                continue;
+            }
+            if (c->case_run) {
+                if (c->schedule_count == UINT32_MAX) {
+                    fputs("too many test invocations\n", stderr);
+                    return false;
+                }
+                c->schedule[c->schedule_count++] = module->first_case + j;
+            }
+            if (c->case_check || c->case_run) {
+                c->program.functions[item->function_index].case_root = true;
+                count++;
+                continue;
+            }
             printf("%s:%zu: %s ", source->path, item->keyword.line, name);
             print_spelling(source, item->label);
             putchar('\n');
@@ -26568,20 +26957,52 @@ static bool list_cases(const Compilation *c, const ModuleIds *roots, CaseKind ki
     return count != 0;
 }
 
+// Load one private dependency without opening a namespace in any user file.
+static bool discover_service(Compilation *c) {
+    const char *std = find_library(&c->libraries, "std", 3);
+    if (!std) {
+        fputs("expected the std library for the suite context\n", stderr);
+        return false;
+    }
+    char *file = join_path(std, c->case_kind == CASE_TEST
+                          ? "testing/context.ava" : "benchmark/context.ava");
+    if (!file) return false;
+    char *path = realpath(file, NULL);
+    if (!path) perror(file);
+    free(file);
+    if (!path) return false;
+    for (size_t i = 0; i < c->modules.count; i++) {
+        if (string_equals(path, c->modules.items[i].canonical_path)) {
+            free(path);
+            c->service_module = i;
+            return true;
+        }
+    }
+    c->service_module = c->modules.count;
+    return discover_canonical(c, path, path);
+}
+
 static int process_suite(Compilation *c, const char *path, CaseKind kind) {
-    if (!c->case_list || c->kind == COMPILE_LIBRARY) {
-        fputs("expected test|bench PATH --list [--filter TEXT | --exact LABEL]\n", stderr);
+    c->case_kind = kind;
+    c->case_run = kind == CASE_TEST && !c->case_list && !c->case_check;
+    if ((!c->case_run && (c->case_list == c->case_check || c->fail_fast || c->test_steps)) ||
+        c->kind == COMPILE_LIBRARY) {
+        fputs("expected test|bench PATH with --list or --check, or test PATH "
+              "with optional --steps N and --fail-fast\n", stderr);
         return 2;
     }
+    if (c->case_run && !c->test_steps) c->test_steps = TEST_STEP_LIMIT;
     FolderMembers files = {0};
     ModuleIds roots = {0};
     bool ok = configure_libraries(c) && suite_paths(path, &files)
            && select_roots(c, &files, &roots)
            && (c->no_prelude || discover_core(c))
-           && parse_modules(c) && list_cases(c, &roots, kind);
+           && (c->case_list || discover_service(c))
+           && parse_modules(c) && select_cases(c, &roots, kind);
+    if (ok && !c->case_list) ok = process_program(c, CHECK_PROGRAM, NULL) == 0;
     free_members(&files);
     free(roots.items);
-    return ok ? 0 : 2;
+    return ok ? c->suite_status : 2;
 }
 
 static int dispatch(Compilation *compilation, int argc, char *argv[]) {
@@ -26668,6 +27089,29 @@ static bool read_options(Compilation *compilation, int *argc, char **argv) {
     for (int i = 2; i < *argc; i++) {
         if (options && string_equals(argv[i], "--")) {
             options = false;
+        } else if (options && suite && string_equals(argv[i], "--fail-fast")) {
+            if (compilation->fail_fast) {
+                fputs("duplicate --fail-fast option\n", stderr);
+                return false;
+            }
+            compilation->fail_fast = true;
+        } else if (options && suite && string_equals(argv[i], "--steps")) {
+            const char *text = NULL;
+            if (!take_option(*argc, argv, &i, &text)) return false;
+            errno = 0;
+            uintmax_t n = strtoumax(text, NULL, 10);
+            if (compilation->test_steps || !n || errno || n > SIZE_MAX ||
+                text[strspn(text, "0123456789")]) {
+                fputs("expected one positive integer for --steps\n", stderr);
+                return false;
+            }
+            compilation->test_steps = (size_t)n;
+        } else if (options && suite && string_equals(argv[i], "--check")) {
+            if (compilation->case_check) {
+                fputs("duplicate --check option\n", stderr);
+                return false;
+            }
+            compilation->case_check = true;
         } else if (options && suite && string_equals(argv[i], "--list")) {
             if (compilation->case_list) {
                 fputs("duplicate --list option\n", stderr);
