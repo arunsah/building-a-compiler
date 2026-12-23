@@ -10,6 +10,9 @@
 // the source, process_ir chooses interpretation or code generation, and
 // output_bytes selects a listing, raw bytes, an object or an executable.
 
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
 #define _XOPEN_SOURCE 700
 #include <dirent.h>
 #include <errno.h>
@@ -23,6 +26,11 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <time.h>
 
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
@@ -1088,6 +1096,7 @@ typedef struct {
 typedef enum {
     INTRINSIC_NONE,
     INTRINSIC_TEST_FAIL,
+    INTRINSIC_BENCH_EVENT,
     INTRINSIC_POP_COUNT,
     INTRINSIC_LINUX_SYSCALL,
     INTRINSIC_SIZE, INTRINSIC_ALIGN, INTRINSIC_OFFSET,
@@ -1120,7 +1129,8 @@ static BodyPlan implementation_plan(ImplementationKind implementation, Intrinsic
         break;
     case IMPL_INTRINSIC:
         if (intrinsic == INTRINSIC_POP_COUNT || intrinsic == INTRINSIC_EQUAL) return BODY_LOCAL;
-        if (intrinsic == INTRINSIC_LINUX_SYSCALL || intrinsic == INTRINSIC_TEST_FAIL)
+        if (intrinsic == INTRINSIC_LINUX_SYSCALL || intrinsic == INTRINSIC_TEST_FAIL ||
+            intrinsic == INTRINSIC_BENCH_EVENT)
             return BODY_AT_CALL;
         break;
     case IMPL_EXTERNAL:
@@ -1848,6 +1858,7 @@ typedef struct {
     const char *library_module; // Borrowed from argv for a native Ava library.
     bool case_list, case_exact, case_check, case_run, fail_fast;
     size_t test_steps;
+    int timeout_ms;
     size_t *schedule; // Indices in Program.cases, in command-line selection order.
     size_t schedule_count, filtered;
     int suite_status;
@@ -9386,6 +9397,7 @@ static bool duplicate_name(const Source *source, const char *kind,
 static void identify_intrinsic(const Source *source, Function *function) {
     static const char *const names[] = {
         [INTRINSIC_TEST_FAIL] = "testing.fail",
+        [INTRINSIC_BENCH_EVENT] = "benchmark.event",
         [INTRINSIC_POP_COUNT] = "bits.pop_count",
         [INTRINSIC_LINUX_SYSCALL] = "linux.syscall",
         [INTRINSIC_SIZE] = "layout.size",
@@ -9446,6 +9458,22 @@ static bool check_test_failure(const Compilation *c, const Function *fn) {
            p[1].type_kind == fn->type_scope.first && p[2].type_kind == fn->type_scope.first;
 }
 
+static bool check_benchmark_event(const Compilation *c, const Function *fn) {
+    if (!testing_file(c, fn->module_id, "benchmark/benchmark.ava") ||
+        fn->is_public || fn->is_unsafe || fn->takes_path || fn->result_kind != TYPE_UNIT ||
+        fn->type_parameter_count || fn->abi != ABI_AVA || fn->parameter_count != 3)
+        return false;
+    const Parameter *p = fn->parameters;
+    for (size_t i = 0; i < 3; i++)
+        if (p[i].has_default || p[i].is_mutable) return false;
+    const Structure *context = structure_for(c, p[0].type_kind);
+    if (!context || !testing_file(c, context->module_id, "benchmark/context.ava")) return false;
+    const Source *source = &c->sources.items[context->name.source_id];
+    return spelling_equals(source, &context->name, "BenchmarkContext") &&
+           valid_runner_context(source, context) &&
+           p[1].type_kind == TYPE_U32 && p[2].type_kind == TYPE_I64;
+}
+
 static bool check_intrinsic(const Source *source, const TypeNodes *types,
                             Function *function, const Compilation *c) {
     const Target *target = c->target;
@@ -9458,6 +9486,9 @@ static bool check_intrinsic(const Source *source, const TypeNodes *types,
         return declaration_error(source, function->name, "main cannot be an intrinsic");
     if (function->ordinary_parameter_count != function->parameter_count)
         return declaration_error(source, name, "an intrinsic cannot have contextual parameters");
+    if (function->intrinsic_kind == INTRINSIC_BENCH_EVENT)
+        return check_benchmark_event(c, function) || declaration_error(source, name,
+            "expected private std/benchmark operation (BenchmarkContext, u32, i64) -> void");
     if (function->intrinsic_kind == INTRINSIC_TEST_FAIL)
         return check_test_failure(c, function) || declaration_error(source, name,
             "expected private std/testing operation [T](TestContext, T, T) -> void");
@@ -14382,6 +14413,7 @@ typedef enum {
     IR_CALL,
     IR_CALL_INDIRECT,
     IR_TEST_FAIL,
+    IR_BENCH_EVENT,
     IR_LINUX_SYSCALL,
     IR_DEFAULT,
     IR_FIELD_DEFAULT,
@@ -14835,7 +14867,8 @@ static void free_ir_function(IrFunction *function) {
         if (instruction->opcode == IR_LOAD || instruction->opcode == IR_STORE)
             free(instruction->location.fields);
         if (instruction->opcode == IR_CALL || instruction->opcode == IR_CALL_INDIRECT ||
-            instruction->opcode == IR_TEST_FAIL || instruction->opcode == IR_LINUX_SYSCALL ||
+            instruction->opcode == IR_TEST_FAIL || instruction->opcode == IR_BENCH_EVENT ||
+            instruction->opcode == IR_LINUX_SYSCALL ||
             instruction->opcode == IR_AGGREGATE ||
             instruction->opcode == IR_VARIANT)
             free(instruction->arguments);
@@ -15124,8 +15157,9 @@ static void print_ir(const Compilation *c, size_t index, const IrFunction *progr
             write_checked_type(stdout, c, instruction.type);
             printf(" %%%zu, %zu\n", instruction.operand, instruction.position);
             break;
+        case IR_BENCH_EVENT:
         case IR_TEST_FAIL:
-            fputs("    test_fail", stdout);
+            fputs(instruction.opcode == IR_TEST_FAIL ? "    test_fail" : "    benchmark_event", stdout);
             print_ir_arguments(&instruction);
             break;
         case IR_LINUX_SYSCALL:
@@ -15277,6 +15311,7 @@ static bool verify_unit_form(const IrInstruction *instruction, size_t pc) {
     switch (instruction->opcode) {
     case IR_PARAM:
     case IR_TEST_FAIL:
+    case IR_BENCH_EVENT:
     case IR_CALL:
     case IR_CALL_INDIRECT:
     case IR_PAYLOAD:
@@ -15697,6 +15732,14 @@ static bool verify_call_site(const IrFunction *caller, const ControlFlow *flow,
         return true;
     }
 
+    if (op->opcode == IR_BENCH_EVENT) {
+        if (callee->intrinsic_kind != INTRINSIC_BENCH_EVENT || op->argument_count != 3 ||
+            op->type != TYPE_UNIT) {
+            fprintf(stderr, "IR error at instruction %zu: invalid benchmark event\n", pc);
+            return false;
+        }
+        return verify_arguments(op, ir_signature(owner, callee->signature_id), flow, pc);
+    }
     if (op->opcode == IR_TEST_FAIL) {
         if (callee->intrinsic_kind != INTRINSIC_TEST_FAIL || op->argument_count != 3 ||
             op->type != TYPE_UNIT) {
@@ -15812,7 +15855,8 @@ static bool verify_instructions(const IrFunction *program, const ControlFlow *fl
             if (!verify_function_ref(program, pc)) return false;
             continue;
         }
-        if (op == IR_CALL || op == IR_CALL_INDIRECT || op == IR_DEFAULT || op == IR_TEST_FAIL) {
+        if (op == IR_CALL || op == IR_CALL_INDIRECT || op == IR_DEFAULT ||
+            op == IR_TEST_FAIL || op == IR_BENCH_EVENT) {
             if (!verify_call_site(program, flow, pc, stage)) return false;
             continue;
         }
@@ -16590,6 +16634,11 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
                 return false;
             }
             continue;
+        case IR_BENCH_EVENT:
+            if (phase) name_location(sources, instruction.token,
+                                     "error: benchmark events require the native benchmark runner\n");
+            vm->stop = TEST_UNSUPPORTED;
+            return false;
         case IR_TEST_FAIL: {
             if (!vm->test_handle || vm->mode != EXEC_RUNTIME || vm->count < 2) {
                 if (phase) name_location(sources, instruction.token,
@@ -17523,7 +17572,8 @@ static bool lower_call(Lowering *lowering, const Expression *node, size_t *resul
         const IrFunction *callee = &caller->owner->functions[node->function_index];
         if (callee->intrinsic_kind == INTRINSIC_LINUX_SYSCALL)
             return lower_linux_syscall(lowering, node, result);
-        call.opcode = callee->intrinsic_kind == INTRINSIC_TEST_FAIL ? IR_TEST_FAIL : IR_CALL;
+        call.opcode = callee->intrinsic_kind == INTRINSIC_TEST_FAIL ? IR_TEST_FAIL :
+                      callee->intrinsic_kind == INTRINSIC_BENCH_EVENT ? IR_BENCH_EVENT : IR_CALL;
         call.function_index = node->function_index;
         call.argument_count = callee->parameter_count;
     }
@@ -18871,6 +18921,7 @@ typedef struct {
     size_t current_function;
     size_t trace_count; // Zero when no fault handler can use the table.
     size_t startup_end; // First body instruction. Zero for a library.
+    bool benchmark; // Only native suites have a dispatcher and an event service.
     MachineInstruction *instructions;
     size_t count;
     size_t capacity;
@@ -19574,7 +19625,7 @@ static bool emit_call(MachineProgram *machine, const IrInstruction *call) {
     const MachineFunction *callee = &machine->functions[call->function_index];
     return emit_machine(machine, (MachineInstruction){
         .opcode = X64_CALL,
-        .first = label(callee->symbol),
+        .first = label(call->opcode == IR_BENCH_EVENT ? ".Lbench_event" : callee->symbol),
         .token = call->token,
         .function_index = call->function_index
     });
@@ -19748,6 +19799,13 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
             if (!emit_popcnt(machine, instruction)) return false;
             break;
 
+        case IR_BENCH_EVENT:
+            if (!machine->benchmark) {
+                fputs("benchmark events require the native benchmark runner\n", stderr);
+                return false;
+            }
+            if (!emit_call(machine, &instruction)) return false;
+            continue;
         case IR_TEST_FAIL:
             fputs("test failures require the interpreter test runner\n", stderr);
             return false;
@@ -19934,6 +19992,12 @@ static char *function_symbol(const IrProgram *ir, size_t index) {
         return symbol;
     }
 
+    // Quoted case labels can contain spaces and need not be unique across files.
+    if (fn->case_root) {
+        char symbol[64];
+        snprintf(symbol, sizeof symbol, ".Lbench_%zu", index);
+        return strdup(symbol);
+    }
     Token name = fn->name;
     const Source *source = &ir->sources->items[name.source_id];
     char prefix[LABEL_CAPACITY] = {0};
@@ -19978,11 +20042,174 @@ static bool has_trace_site(const MachineProgram *program, size_t i) {
     const MachineInstruction *call = &program->instructions[i];
     if (call->opcode == X64_CALL_INDIRECT) return true;
     return call->opcode == X64_CALL &&
+           !(program->benchmark && string_equals(call->first.label, ".Lbench_event")) &&
            call->function_index < program->function_count &&
            !program->functions[call->function_index].external;
 }
 
-static bool select_machine(const IrProgram *ir, MachineProgram *machine) {
+// Native benchmark startup. A private stream on descriptor 3 carries one
+// little-endian u32 selector to the child and one record back to the parent.
+// Keep the state in the startup frame. Ava leaves rbx untouched except in
+// fatal diagnostics, where execution never returns to the dispatcher.
+enum {
+    BENCH_FD = 3, BENCH_RECORD_SIZE = 20, BENCH_MAGIC = 0x31425641, // AVB1
+    BENCH_OK = 0, BENCH_INVALID = 1, BENCH_EMPTY = 2, BENCH_DUPLICATE = 3
+};
+
+// State machine shared by all specialisations of measure_batch in this child.
+// rdi holds the context, rsi the action and rdx the observed value.
+static bool emit_benchmark_events(MachineProgram *m) {
+    MachineOperand rbp = reg(X64_RBP, WIDTH_64), base = reg(X64_RBX, WIDTH_64);
+    MachineOperand rax = reg(X64_RAX, WIDTH_64), rdi = reg(X64_RDI, WIDTH_64);
+    MachineOperand rsi = reg(X64_RSI, WIDTH_64), rdx = reg(X64_RDX, WIDTH_64);
+    MachineOperand state = stack_slot(0), observation = stack_slot(1), id = stack_slot(2);
+    return emit1(m, MACHINE_LABEL, label(".Lbench_event"))
+        && emit1(m, X64_PUSH, rbp)
+        && emit2(m, X64_MOV, rbp, base)
+        && emit2(m, X64_MOV, rax, id)
+        && emit2(m, X64_CMP, rdi, rax)
+        && emit1(m, X64_JNE, label(".Lbench_error"))
+        && emit2(m, X64_MOV, rax, state)
+        && emit2(m, X64_CMP, rsi, imm(0))
+        && emit1(m, X64_JNE, label(".Lbench_active"))
+        && emit2(m, X64_CMP, rax, imm(0))
+        && emit1(m, X64_JNE, label(".Lbench_duplicate"))
+        && emit2(m, X64_MOV, rax, imm(1))
+        && emit2(m, X64_MOV, state, rax)
+        && emit1(m, X64_JMP, label(".Lbench_resume"))
+
+        && emit1(m, MACHINE_LABEL, label(".Lbench_active"))
+        && emit2(m, X64_CMP, rax, imm(1))
+        && emit1(m, X64_JNE, label(".Lbench_error"))
+        && emit2(m, X64_CMP, rsi, imm(1))
+        && emit1(m, X64_JE, label(".Lbench_invalid"))
+        && emit2(m, X64_CMP, rsi, imm(2))
+        && emit1(m, X64_JNE, label(".Lbench_finish"))
+        && emit2(m, X64_MOV, observation, rdx)
+        && emit1(m, X64_JMP, label(".Lbench_resume"))
+
+        && emit1(m, MACHINE_LABEL, label(".Lbench_finish"))
+        && emit2(m, X64_CMP, rsi, imm(3))
+        && emit1(m, X64_JNE, label(".Lbench_error"))
+        && emit2(m, X64_MOV, rax, imm(2))
+        && emit2(m, X64_MOV, state, rax)
+        && emit1(m, MACHINE_LABEL, label(".Lbench_resume"))
+        && emit1(m, X64_POP, rbp)
+        && emit0(m, X64_RET);
+}
+
+// Keep ordinary frame slots aligned. The wire record begins four bytes
+// into the lowest slot, followed by id + outcome, then the i64 observation.
+// No record can be mistaken for success until the whole body has returned.
+static bool emit_benchmark_report(MachineProgram *m) {
+    MachineOperand rax = reg(X64_RAX, WIDTH_64), rcx = reg(X64_RCX, WIDTH_64);
+    MachineOperand rdi = reg(X64_RDI, WIDTH_64), rsi = reg(X64_RSI, WIDTH_64);
+    MachineOperand rdx = reg(X64_RDX, WIDTH_64), rbp = reg(X64_RBP, WIDTH_64);
+    // Restore the frame base before reusing rbx for the process exit status.
+    MachineOperand status = reg(X64_RBX, WIDTH_64);
+    return emit2(m, X64_MOV, rbp, status)
+        && emit2(m, X64_MOV, rax, stack_slot(0))
+        && emit2(m, X64_CMP, rax, imm(2))
+        && emit1(m, X64_JE, label(".Lbench_ok"))
+        && emit2(m, X64_MOV, rax, imm((uint64_t)BENCH_EMPTY << 32))
+        && emit1(m, X64_JMP, label(".Lbench_failed"))
+        && emit1(m, MACHINE_LABEL, label(".Lbench_invalid"))
+        && emit2(m, X64_MOV, rax, imm((uint64_t)BENCH_INVALID << 32))
+        && emit1(m, X64_JMP, label(".Lbench_failed"))
+        && emit1(m, MACHINE_LABEL, label(".Lbench_duplicate"))
+        && emit2(m, X64_MOV, rax, imm((uint64_t)BENCH_DUPLICATE << 32))
+        && emit1(m, MACHINE_LABEL, label(".Lbench_failed"))
+        && emit2(m, X64_MOV, rcx, stack_slot(2))
+        && emit2(m, X64_OR, rax, rcx)
+        && emit2(m, X64_MOV, stack_slot(2), rax)
+        && emit2(m, X64_XOR, rax, rax)
+        && emit2(m, X64_MOV, stack_slot(1), rax)
+        && emit2(m, X64_MOV, status, imm(1))
+        && emit1(m, X64_JMP, label(".Lbench_report"))
+        && emit1(m, MACHINE_LABEL, label(".Lbench_ok"))
+        && emit2(m, X64_XOR, status, status)
+        && emit1(m, MACHINE_LABEL, label(".Lbench_report"))
+        && emit2(m, X64_MOV, rax, imm((uint64_t)BENCH_MAGIC << 32))
+        && emit2(m, X64_MOV, stack_slot(3), rax)
+        && emit2(m, X64_MOV, rsi, rbp)
+        && emit2(m, X64_MOV, rcx, imm(28))
+        && emit2(m, X64_SUB, rsi, rcx)
+        && emit2(m, X64_MOV, rdx, imm(BENCH_RECORD_SIZE))
+        && emit2(m, X64_MOV, rdi, imm(BENCH_FD))
+        && emit1(m, MACHINE_LABEL, label(".Lbench_write"))
+        && emit2(m, X64_MOV, rax, imm(LINUX_X64_WRITE))
+        && emit0(m, X64_SYSCALL)
+        && emit2(m, X64_MOV, rcx, imm((uint64_t)-4)) // Linux EINTR
+        && emit2(m, X64_CMP, rax, rcx)
+        && emit1(m, X64_JE, label(".Lbench_write"))
+        && emit2(m, X64_CMP, rax, imm(0))
+        && emit1(m, X64_JE, label(".Lbench_error"))
+        && emit2(m, X64_MOV, rcx, imm((uint64_t)-4095))
+        && emit2(m, X64_CMP, rax, rcx)
+        && emit1(m, X64_JAE, label(".Lbench_error"))
+        && emit2(m, X64_ADD, rsi, rax)
+        && emit2(m, X64_SUB, rdx, rax)
+        && emit1(m, X64_JNE, label(".Lbench_write"))
+        && emit2(m, X64_MOV, rdi, status)
+        && emit1(m, X64_JMP, label(".Lbench_exit"))
+        && emit1(m, MACHINE_LABEL, label(".Lbench_error"))
+        && emit2(m, X64_MOV, rdi, imm(2))
+        && emit1(m, MACHINE_LABEL, label(".Lbench_exit"))
+        && emit2(m, X64_MOV, rax, imm(LINUX_X64_EXIT_GROUP))
+        && emit0(m, X64_SYSCALL)
+        && emit0(m, X64_UD2);
+}
+
+static bool emit_benchmark_start(MachineProgram *m, const Compilation *c) {
+    MachineOperand rbp = reg(X64_RBP, WIDTH_64), rsp = reg(X64_RSP, WIDTH_64);
+    MachineOperand rax = reg(X64_RAX, WIDTH_64), rcx = reg(X64_RCX, WIDTH_64);
+    MachineOperand rdi = reg(X64_RDI, WIDTH_64), rsi = reg(X64_RSI, WIDTH_64);
+    MachineOperand rdx = reg(X64_RDX, WIDTH_64);
+    if (!(emit1(m, MACHINE_LABEL, label("_start"))
+        && emit2(m, X64_MOV, rbp, rsp)
+        && emit2(m, X64_MOV, reg(X64_RBX, WIDTH_64), rbp)
+        && emit2(m, X64_SUB, rsp, imm(32))
+        && emit2(m, X64_XOR, rax, rax)
+        && emit2(m, X64_MOV, stack_slot(0), rax)
+        && emit2(m, X64_MOV, stack_slot(1), rax)
+        && emit2(m, X64_MOV, stack_slot(2), rax)
+        && emit2(m, X64_MOV, rdi, imm(BENCH_FD))
+        && emit2(m, X64_MOV, rsi, rbp)
+        && emit2(m, X64_MOV, rcx, imm(24))
+        && emit2(m, X64_SUB, rsi, rcx)
+        && emit2(m, X64_MOV, rdx, imm(4))
+        && emit1(m, MACHINE_LABEL, label(".Lbench_read"))
+        && emit2(m, X64_XOR, rax, rax) // Linux read
+        && emit0(m, X64_SYSCALL)
+        && emit2(m, X64_MOV, rcx, imm((uint64_t)-4))
+        && emit2(m, X64_CMP, rax, rcx)
+        && emit1(m, X64_JE, label(".Lbench_read"))
+        && emit2(m, X64_CMP, rax, imm(0))
+        && emit1(m, X64_JE, label(".Lbench_error"))
+        && emit2(m, X64_CMP, rax, imm(5))
+        && emit1(m, X64_JAE, label(".Lbench_error"))
+        && emit2(m, X64_ADD, rsi, rax)
+        && emit2(m, X64_SUB, rdx, rax)
+        && emit1(m, X64_JNE, label(".Lbench_read"))
+        && emit2(m, X64_MOV, rdi, stack_slot(2))
+        && emit2(m, X64_XOR, rbp, rbp) // End native traces at the case entry.
+        && emit1(m, X64_CALL, label(".Lbench_dispatch"))
+        && emit_benchmark_report(m)
+        && emit_benchmark_events(m)
+        && emit1(m, MACHINE_LABEL, label(".Lbench_dispatch")))) return false;
+
+    // A tail jump keeps the return address of the startup call.
+    for (size_t i = 0; i < c->schedule_count; i++) {
+        size_t index = c->program.cases[c->schedule[i]].function_index;
+        if (!emit2(m, X64_MOV, rax, imm(i + 1)) ||
+            !emit2(m, X64_CMP, rdi, rax) ||
+            !emit1(m, X64_JE, label(m->functions[index].symbol))) return false;
+    }
+    return emit1(m, X64_JMP, label(".Lbench_error"));
+}
+
+static bool select_machine(const Compilation *c, const IrProgram *ir, MachineProgram *machine) {
+    machine->benchmark = c->case_run && c->case_kind == CASE_BENCH;
     machine->functions = calloc(ir->function_count, sizeof *machine->functions);
     if (!machine->functions) {
         perror("calloc");
@@ -20002,7 +20229,9 @@ static bool select_machine(const IrProgram *ir, MachineProgram *machine) {
         if (!fn->symbol) return false;
     }
 
-    if (ir->main_index != NO_MAIN) {
+    if (machine->benchmark) {
+        if (!emit_benchmark_start(machine, c)) return false;
+    } else if (ir->main_index != NO_MAIN) {
         if (!emit_start(machine, machine->functions[ir->main_index].symbol)) return false;
     }
     machine->startup_end = machine->count;
@@ -20286,6 +20515,7 @@ static const char *site_name(IrOpcode op) {
     case IR_CALL:          return "call";
     case IR_CALL_INDIRECT: return "indirect call";
     case IR_TEST_FAIL:     return "test failure";
+    case IR_BENCH_EVENT:   return "benchmark event";
     case IR_LINUX_SYSCALL: return "syscall";
     case IR_RETURN:        return "return";
     case IR_INVALID_VARIANT: return "invalid variant trap";
@@ -20831,7 +21061,10 @@ static bool verify_body(const MachineProgram *program, size_t index,
         switch (item.opcode) {
         case X64_GOT_LOAD:
         case X64_FUNCTION_ADDRESS: expected = IR_FUNCTION_REF; break;
-        case X64_CALL:             expected = IR_CALL; break;
+        case X64_CALL:
+            expected = program->benchmark && string_equals(item.first.label, ".Lbench_event")
+                     ? IR_BENCH_EVENT : IR_CALL;
+            break;
         case X64_CALL_INDIRECT:    expected = IR_CALL_INDIRECT; break;
         case X64_SYSCALL:          expected = IR_LINUX_SYSCALL; break;
         case X64_UD2:              expected = IR_INVALID_VARIANT; break;
@@ -20885,7 +21118,8 @@ static bool verify_body(const MachineProgram *program, size_t index,
             }
         } else {
             size_t target = op->function_index;
-            const char *symbol = program->functions[target].symbol;
+            const char *symbol = expected == IR_BENCH_EVENT ? ".Lbench_event" :
+                                 program->functions[target].symbol;
             if (item.function_index != target || !symbol ||
                 !string_equals(item.first.label, symbol)) {
                 fprintf(stderr, "backend: wrong call target in %s at instruction %zu\n",
@@ -20964,6 +21198,44 @@ static bool verify_ava_exports(const MachineProgram *program, const IrProgram *i
     return true;
 }
 
+// Reconcile the jump table with the selected roots. The schedule ordinal
+// travels in rdi, while a scoped label identifies the actual function.
+static bool verify_benchmark_start(const Compilation *c, const MachineProgram *m,
+                                   const IrProgram *ir) {
+    size_t n = c->schedule_count;
+    if (!n || m->startup_end < 2 || n > (m->startup_end - 2) / 3 ||
+        ir->main_index != NO_MAIN) return false;
+    const MachineInstruction *code = m->instructions;
+    size_t dispatch = m->startup_end - 3 * n - 2;
+    if (code[0].opcode != MACHINE_LABEL || code[0].first.kind != OPERAND_LABEL ||
+        !string_equals(code[0].first.label, "_start") ||
+        code[dispatch].opcode != MACHINE_LABEL || code[dispatch].first.kind != OPERAND_LABEL ||
+        !string_equals(code[dispatch].first.label, ".Lbench_dispatch")) return false;
+    const MachineInstruction *fallback = &code[m->startup_end - 1];
+    if (fallback->opcode != X64_JMP || fallback->first.kind != OPERAND_LABEL ||
+        !string_equals(fallback->first.label, ".Lbench_error")) return false;
+    size_t calls = 0;
+    for (size_t i = 0; i < dispatch; i++) {
+        if (code[i].opcode != X64_CALL) continue;
+        if (!string_equals(code[i].first.label, ".Lbench_dispatch")) return false;
+        calls++;
+    }
+    if (calls != 1) return false;
+    for (size_t i = 0; i < n; i++) {
+        size_t target = c->program.cases[c->schedule[i]].function_index;
+        const MachineInstruction *step = &code[dispatch + 1 + i * 3];
+        if (target >= m->function_count || !ir->functions[target].case_root ||
+            !m->functions[target].symbol ||
+            step[0].opcode != X64_MOV || !is_register64(step[0].first, X64_RAX) ||
+            step[0].second.kind != OPERAND_IMMEDIATE || step[0].second.immediate != i + 1 ||
+            step[1].opcode != X64_CMP || !is_register64(step[1].first, X64_RDI) ||
+            !is_register64(step[1].second, X64_RAX) ||
+            step[2].opcode != X64_JE || step[2].first.kind != OPERAND_LABEL ||
+            !string_equals(step[2].first.label, m->functions[target].symbol)) return false;
+    }
+    return true;
+}
+
 static bool verify_machine(const Compilation *compilation,
                            const MachineProgram *program, const IrProgram *ir) {
     for (size_t i = 0; i < program->count; i++) {
@@ -20984,7 +21256,9 @@ static bool verify_machine(const Compilation *compilation,
     bool library = compilation->kind == COMPILE_LIBRARY;
     if (next > program->count || program->function_count != ir->function_count ||
         (library && (next != 0 || ir->main_index != NO_MAIN)) ||
-        (!library && (next < 3 || ir->main_index >= program->function_count))) {
+        (program->benchmark && !verify_benchmark_start(compilation, program, ir)) ||
+        (!library && !program->benchmark &&
+         (next < 3 || ir->main_index >= program->function_count))) {
         fputs("backend: invalid machine program layout\n", stderr);
         return false;
     }
@@ -21050,8 +21324,8 @@ static bool verify_machine(const Compilation *compilation,
         return false;
     }
 
-    // Only the startup stub calls main outside the generated bodies.
-    if (!library) {
+    // Ordinary programs call main, suites call the verified dispatcher.
+    if (!library && !program->benchmark) {
         MachineInstruction entry = program->instructions[0];
         if (entry.opcode != MACHINE_LABEL || entry.first.kind != OPERAND_LABEL ||
             !string_equals(entry.first.label, "_start")) {
@@ -21081,7 +21355,7 @@ static bool verify_machine(const Compilation *compilation,
             return false;
         }
         if (op == X64_CALL_INDIRECT || op == X64_FUNCTION_ADDRESS || op == X64_GOT_LOAD ||
-            ((library || i != 2) && op == X64_CALL)) {
+            (op == X64_CALL && (program->benchmark ? i >= program->startup_end : library || i != 2))) {
             fputs("backend: unexpected call outside a function\n", stderr);
             return false;
         }
@@ -26216,7 +26490,7 @@ static bool process_ir(const Compilation *compilation, const IrProgram *ir,
         const Module *root = &compilation->modules.items[0];
         MachineProgram machine = {.sources = sources, .types = ir->types, .root = root,
                                   .declarations = &compilation->program};
-        bool ok = select_machine(ir, &machine) && verify_machine(compilation, &machine, ir);
+        bool ok = select_machine(compilation, ir, &machine) && verify_machine(compilation, &machine, ir);
         if (ok && needs_bytes(action)) {
             ok = output_bytes(compilation, evaluation, &machine, action, output_path);
         } else if (ok) {
@@ -26371,8 +26645,9 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
         if (ok && action == SHOW_LINK_NAMES) {
             print_link_names(compilation);
         } else if (ok && action == CHECK_PROGRAM) {
-            if (compilation->case_run) compilation->suite_status = run_tests(compilation, &runtime);
-            else puts("check ok");
+            if (!compilation->case_run) puts("check ok");
+            else if (compilation->case_kind == CASE_TEST)
+                compilation->suite_status = run_tests(compilation, &runtime);
         } else if (ok && action == SHOW_INTERFACE) {
             ok = write_interface(stdout, compilation, &evaluation);
         } else if (ok && action == SHOW_TYPED) {
@@ -26564,6 +26839,7 @@ static int usage(void) {
     fputs("Usage: ava check SOURCE_FILE\n"
           "       ava run SOURCE_FILE\n"
           "       ava test PATH [--fail-fast] [--steps N] [--filter TEXT | --exact LABEL]\n"
+          "       ava bench PATH [--fail-fast] [--timeout-ms N] [--filter TEXT | --exact LABEL]\n"
           "       ava {test|bench} PATH {--list|--check} [--filter TEXT | --exact LABEL]\n"
           "       ava emit {bin|obj} SOURCE_FILE OUTPUT_FILE\n"
           "       ava build SOURCE_FILE [OBJECT_FILE ...] OUTPUT_FILE\n"
@@ -26935,7 +27211,7 @@ static bool select_cases(Compilation *c, const ModuleIds *roots, CaseKind kind) 
             }
             if (c->case_run) {
                 if (c->schedule_count == UINT32_MAX) {
-                    fputs("too many test invocations\n", stderr);
+                    fputs("too many suite invocations\n", stderr);
                     return false;
                 }
                 c->schedule[c->schedule_count++] = module->first_case + j;
@@ -26982,16 +27258,227 @@ static bool discover_service(Compilation *c) {
     return discover_canonical(c, path, path);
 }
 
+// Native benchmarks ==========================================================
+//
+// The child inherits stdout and stderr. A fresh local stream carries the
+// selector in one direction and the fixed-size completion record in the other.
+// Only the parent uses a clock here, to bound the lifetime of the child.
+
+typedef enum { BENCH_COMPLETE, BENCH_FAILED, BENCH_BROKEN } BenchmarkOutcome;
+
+static BenchmarkOutcome classify_benchmark(const unsigned char *data, size_t length,
+                                            uint32_t id, int status) {
+    if (WIFSIGNALED(status)) {
+        printf("signal %d", WTERMSIG(status));
+        return BENCH_FAILED;
+    }
+    if (!WIFEXITED(status)) {
+        fputs("unknown process status", stdout);
+        return BENCH_BROKEN;
+    }
+    int code = WEXITSTATUS(status);
+    if (length == 0) {
+        printf("exit %d without a completion report", code);
+        return code == 2 ? BENCH_BROKEN : BENCH_FAILED;
+    }
+    if (length != BENCH_RECORD_SIZE) {
+        fputs(length > BENCH_RECORD_SIZE ? "excess report data" : "incomplete report", stdout);
+        return BENCH_BROKEN;
+    }
+    if (read_u32_le(data) != BENCH_MAGIC || read_u32_le(data + 4) != id) {
+        fputs("wrong report format or benchmark identifier", stdout);
+        return BENCH_BROKEN;
+    }
+    uint32_t outcome = read_u32_le(data + 8);
+    uint64_t value = read_u64_le(data + 12);
+    if (outcome > BENCH_DUPLICATE || code != (outcome != BENCH_OK) ||
+        (outcome != BENCH_OK && value != 0)) {
+        fputs("inconsistent completion report", stdout);
+        return BENCH_BROKEN;
+    }
+    if (outcome == BENCH_OK) {
+        printf("completed (last observation = %" PRId64 ")", signed_value(make_value(TYPE_I64, value)));
+        return BENCH_COMPLETE;
+    }
+    static const char *const failures[] = {
+        [BENCH_INVALID] = "preflight failed",
+        [BENCH_EMPTY] = "missing completed measurement",
+        [BENCH_DUPLICATE] = "duplicate measurement request"
+    };
+    fputs(failures[outcome], stdout);
+    return BENCH_FAILED;
+}
+
+static int64_t supervisor_ms(void) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return -1;
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+static bool stop_benchmark(pid_t child) {
+    // A descendant may still own the writing end. Signal the private group
+    // and the leader, even if the child has not yet finished setpgid.
+    kill(-child, SIGKILL);
+    kill(child, SIGKILL);
+    int status;
+    while (waitpid(child, &status, 0) < 0)
+        if (errno != EINTR) return false;
+    return true;
+}
+
+static BenchmarkOutcome supervise_benchmark(int fd, pid_t child, uint32_t id, int64_t deadline) {
+    unsigned char data[BENCH_RECORD_SIZE + 1];
+    size_t length = 0;
+    bool eof = false;
+    const char *problem = NULL;
+    for (;;) {
+        int64_t now = supervisor_ms();
+        if (now < 0) { problem = "could not check deadline"; break; }
+        if (now >= deadline) {
+            if (!stop_benchmark(child)) {
+                fputs("could not reap benchmark", stdout);
+                return BENCH_BROKEN;
+            }
+            fputs("timeout", stdout);
+            return BENCH_FAILED;
+        }
+        int remaining = (int)(deadline - now);
+        if (eof) {
+            // Even a complete record and EOF do not guarantee process exit.
+            int status;
+            pid_t result = waitpid(child, &status, WNOHANG);
+            if (result == child) return classify_benchmark(data, length, id, status);
+            if (result < 0) {
+                if (errno == EINTR) continue;
+                if (errno == ECHILD) {
+                    fputs("benchmark process status unavailable", stdout);
+                    return BENCH_BROKEN;
+                }
+                problem = "could not collect benchmark status";
+                break;
+            }
+            if (poll(NULL, 0, remaining < 2 ? remaining : 2) < 0 && errno != EINTR) {
+                problem = "could not wait for benchmark";
+                break;
+            }
+            continue;
+        }
+
+        struct pollfd channel = {.fd = fd, .events = POLLIN};
+        int ready = poll(&channel, 1, remaining);
+        if (!ready || (ready < 0 && errno == EINTR)) continue;
+        if (ready < 0) { problem = "could not poll report channel"; break; }
+        ssize_t n = recv(fd, data + length, sizeof data - length, MSG_DONTWAIT);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+        if (n < 0) { problem = "could not read benchmark report"; break; }
+        if (!n) eof = true;
+        length += (size_t)n;
+        if (length == sizeof data) { problem = "excess report data"; break; }
+    }
+    if (!stop_benchmark(child)) problem = "could not reap benchmark";
+    fputs(problem, stdout);
+    return BENCH_BROKEN;
+}
+
+static BenchmarkOutcome launch_benchmark(const char *path, uint32_t id, int timeout_ms) {
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) < 0) {
+        perror("socketpair");
+        return BENCH_BROKEN;
+    }
+    BenchmarkOutcome outcome = BENCH_BROKEN;
+    // Queue the four bytes before fork. The child can read them immediately.
+    unsigned char selector[4];
+    for (size_t i = 0; i < sizeof selector; i++) selector[i] = (unsigned char)(id >> (8 * i));
+    for (size_t sent = 0; sent < sizeof selector;) {
+        ssize_t n = write(pair[0], selector + sent, sizeof selector - sent);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { perror("benchmark selector"); goto done; }
+        sent += (size_t)n;
+    }
+    int64_t start = supervisor_ms();
+    if (start < 0) { perror("clock_gettime"); goto done; }
+    pid_t child = fork();
+    if (child < 0) { perror("fork"); goto done; }
+    if (!child) {
+        close(pair[0]);
+        if (setpgid(0, 0) < 0 || dup2(pair[1], BENCH_FD) < 0) _exit(2);
+        if (pair[1] != BENCH_FD) close(pair[1]);
+        execl(path, path, (char *)NULL);
+        _exit(2);
+    }
+    close(pair[1]);
+    pair[1] = -1;
+    outcome = supervise_benchmark(pair[0], child, id, start + timeout_ms);
+done:
+    if (pair[1] >= 0) close(pair[1]);
+    close(pair[0]);
+    return outcome;
+}
+
+static int run_benchmarks(const Compilation *c, const char *path) {
+    size_t completed = 0, failed = 0, broken = 0;
+    for (size_t i = 0; i < c->schedule_count; i++) {
+        const SuiteCase *item = &c->program.cases[c->schedule[i]];
+        const Source *source = &c->sources.items[item->label.source_id];
+        printf("BENCH %s:%zu: ", source->path, item->keyword.line);
+        print_spelling(source, item->label);
+        putchar('\n');
+        fflush(stdout);
+        BenchmarkOutcome outcome = launch_benchmark(path, (uint32_t)(i + 1), c->timeout_ms);
+        putchar('\n');
+        if (outcome == BENCH_COMPLETE) completed++;
+        else if (outcome == BENCH_FAILED) failed++;
+        else broken++;
+        if (c->fail_fast && outcome != BENCH_COMPLETE) break;
+    }
+    printf("%zu completed, %zu failed, %zu runner errors, %zu not run, %zu filtered out\n",
+           completed, failed, broken, c->schedule_count - completed - failed - broken, c->filtered);
+    if (broken) return 2;
+    return failed ? 1 : 0;
+}
+
+static bool benchmark_host(void) {
+#if defined(__linux__) && defined(__x86_64__) && !defined(__ILP32__)
+    return true;
+#else
+    return false;
+#endif
+}
+
+static bool build_benchmarks(Compilation *c) {
+    if (!benchmark_host()) {
+        // Still diagnose source errors before reporting the execution limitation.
+        if (process_program(c, CHECK_PROGRAM, NULL) == 0)
+            fputs("native benchmarks require a Linux x86-64 host; use --list or --check\n", stderr);
+        return false;
+    }
+
+    char directory[] = "/tmp/ava-bench.XXXXXX";
+    if (!mkdtemp(directory)) { perror("mkdtemp"); return false; }
+    char path[sizeof directory + sizeof "/suite"];
+    snprintf(path, sizeof path, "%s/suite", directory);
+    bool ok = process_program(c, BUILD_PROGRAM, path) == 0;
+    if (ok && chmod(path, 0700) < 0) { perror(path); ok = false; }
+    if (ok) c->suite_status = run_benchmarks(c, path);
+    if (unlink(path) < 0 && errno != ENOENT) { perror(path); ok = false; }
+    if (rmdir(directory) < 0) { perror(directory); ok = false; }
+    return ok;
+}
+
 static int process_suite(Compilation *c, const char *path, CaseKind kind) {
     c->case_kind = kind;
-    c->case_run = kind == CASE_TEST && !c->case_list && !c->case_check;
-    if ((!c->case_run && (c->case_list == c->case_check || c->fail_fast || c->test_steps)) ||
+    c->case_run = !c->case_list && !c->case_check;
+    if ((!c->case_run && (c->case_list == c->case_check || c->fail_fast ||
+                          c->test_steps || c->timeout_ms)) ||
+        (kind == CASE_BENCH && c->test_steps) || (kind == CASE_TEST && c->timeout_ms) ||
         c->kind == COMPILE_LIBRARY) {
-        fputs("expected test|bench PATH with --list or --check, or test PATH "
-              "with optional --steps N and --fail-fast\n", stderr);
+        fputs("expected test|bench PATH with --list or --check, or run with optional "
+              "--fail-fast, --steps N (test) or --timeout-ms N (bench)\n", stderr);
         return 2;
     }
-    if (c->case_run && !c->test_steps) c->test_steps = TEST_STEP_LIMIT;
+    if (c->case_run && kind == CASE_TEST && !c->test_steps) c->test_steps = TEST_STEP_LIMIT;
+    if (c->case_run && kind == CASE_BENCH && !c->timeout_ms) c->timeout_ms = 10000;
     FolderMembers files = {0};
     ModuleIds roots = {0};
     bool ok = configure_libraries(c) && suite_paths(path, &files)
@@ -26999,7 +27486,9 @@ static int process_suite(Compilation *c, const char *path, CaseKind kind) {
            && (c->no_prelude || discover_core(c))
            && (c->case_list || discover_service(c))
            && parse_modules(c) && select_cases(c, &roots, kind);
-    if (ok && !c->case_list) ok = process_program(c, CHECK_PROGRAM, NULL) == 0;
+    if (ok && c->case_run && kind == CASE_BENCH)
+        ok = build_benchmarks(c);
+    else if (ok && !c->case_list) ok = process_program(c, CHECK_PROGRAM, NULL) == 0;
     free_members(&files);
     free(roots.items);
     return ok ? c->suite_status : 2;
@@ -27095,6 +27584,17 @@ static bool read_options(Compilation *compilation, int *argc, char **argv) {
                 return false;
             }
             compilation->fail_fast = true;
+        } else if (options && suite && string_equals(argv[i], "--timeout-ms")) {
+            const char *text = NULL;
+            if (!take_option(*argc, argv, &i, &text)) return false;
+            errno = 0;
+            uintmax_t n = strtoumax(text, NULL, 10);
+            if (compilation->timeout_ms || !n || errno || n > INT_MAX ||
+                text[strspn(text, "0123456789")]) {
+                fputs("expected one positive integer for --timeout-ms\n", stderr);
+                return false;
+            }
+            compilation->timeout_ms = (int)n;
         } else if (options && suite && string_equals(argv[i], "--steps")) {
             const char *text = NULL;
             if (!take_option(*argc, argv, &i, &text)) return false;

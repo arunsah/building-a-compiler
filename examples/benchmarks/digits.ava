@@ -1,0 +1,97 @@
+import "std/benchmark" { measure }
+import "std/testing" { assert, assert_eq, check_property, TestContext }
+
+@derive(Equal)
+pub enum Place { Tens, Ones }
+
+@derive(Equal)
+pub struct BadDigit { pub place: Place, pub found: i32 }
+
+fn digit(n: i32) -> Option[i32] {
+    if n >= 0 and n <= 9 { Option.Some(n) } else { Option.None }
+}
+
+fn checked(n: i32, place: Place) -> Result[i32, BadDigit] {
+    digit(n).ok_or(BadDigit { place, found = n })
+}
+
+pub fn decode(a: i32, b: i32) -> Result[i32, BadDigit] {
+    let tens = checked(a, Place.Tens)?
+    let ones = checked(b, Place.Ones)?
+    Result.Ok(tens * 10 + ones)
+}
+
+fn main() -> i32 {
+    decode(4, 2) catch _ { -1 }
+}
+
+// A helper that asserts forwards the test's context. digit stays private.
+fn check_boundary(valid: i32, invalid: i32) -> void with (runner: TestContext) {
+    assert_eq(digit(valid), Option.Some(valid))
+    assert(digit(invalid).is_none())
+}
+
+test "decimal boundaries" {
+    check_boundary(0, -1)
+    check_boundary(9, 10)
+}
+
+test "decimal answer" -> Result[void, BadDigit] {
+    let answer = decode(4, 2)?
+    assert_eq(answer, 42)
+    Result.Ok(())
+}
+
+// Both digits are invalid, so the order of validation is observable.
+fn invalid_pair(seed: u32) -> (u32, (i32, i32)) {
+    let next = seed * 1664525u32 + 1013904223u32
+    let a = 10 + ((next >> 16) % 246u32) as i32
+    let b = 10 + (next % 246u32) as i32
+    (next, (a, b))
+}
+
+fn invalid_bytes(input: (i32, i32)) -> bool {
+    let (a, b) = input
+    a >= 10 and a <= 255 and b >= 10 and b <= 255
+}
+
+fn first_error(input: (i32, i32)) -> bool {
+    let (a, b) = input
+    let expected = BadDigit { place = Place.Tens, found = a }
+    decode(a, b) == Result.Err(expected)
+}
+
+fn smaller_pair(input: (i32, i32)) -> Option[(i32, i32)] {
+    if input == (10, 10) { return Option.None }
+    Option.Some((10, 10))
+}
+
+test "decimal first error" {
+    check_property(invalid_pair, first_error, smaller = smaller_pair,
+                   permitted = invalid_bytes, cases = 100, seed = 31u32)
+}
+
+// One operation includes producing the numeric digits and handling the result.
+fn workload(i: i32) -> i32 {
+    let n = i % 100
+    decode(n / 10, n % 10) catch _ { -1 }
+}
+
+fn first_mismatch() -> Option[(i32, i32)] {
+    var n = 0
+    while n <= 100 {
+        let actual = workload(n)
+        let expected = if n == 100 { 0 } else { n }
+        if actual != expected { return Option.Some((n, actual)) }
+        n += 1
+    }
+    Option.None
+}
+
+test "decimal round trip" {
+    assert_eq(first_mismatch(), Option[(i32, i32)].None)
+}
+
+bench "decimal round trip" {
+    measure(workload, validate = fn() { first_mismatch().is_none() })
+}

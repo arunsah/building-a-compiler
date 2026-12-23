@@ -1,0 +1,7 @@
+import "../digits.ava" { decode }
+
+fn main() -> i32 {
+    // Look for the call to decode in the runtime IR and assembly.
+    let answer = decode(4, 2) catch _ { -1 }
+    answer
+}

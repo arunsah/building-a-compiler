@@ -1,0 +1,32 @@
+import "std/benchmark" { measure }
+
+fn quotient(n: i32) -> i32 { 42 / n }
+fn work(i: i32) -> i32 { 10 + i }
+fn ready() -> bool { true }
+
+// A failed preflight must prevent the first call to quotient(0).
+bench "invalid" {
+    measure(quotient, validate = fn() { false })
+}
+
+bench "empty" {}
+
+bench "twice" {
+    measure(work, validate = ready)
+    measure(quotient, validate = ready)
+}
+
+bench "failed workload" {
+    measure(quotient, validate = ready)
+}
+
+// A provisional observation is lost if the body fails after measure returns.
+bench "late failure" {
+    measure(work, validate = ready)
+    let ignored = quotient(0)
+}
+
+// This runs in a fresh process even after the preceding faults.
+bench "later" {
+    measure(work, validate = ready)
+}

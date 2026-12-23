@@ -9,7 +9,7 @@ cc -std=c17 -Wall -Wextra -Werror -pedantic ava.c -o ava
 ./ava bench examples/testing/math --check
 ```
 
-The first suite runs three passing tests in the immediate files. Subdirectories contain separate experiments, including deliberate failures. Use `--list` for discovery, `--check` for type checking without execution and plain `ava test` to run the selected tests. Benchmark timing comes later.
+The first suite runs three passing tests in the immediate files. Subdirectories contain separate experiments, including deliberate failures. Use `--list` for discovery, `--check` for type checking without execution and plain `ava test` to run the selected tests. The empty benchmark bodies here illustrate discovery. Executing one reports a missing measurement. See [the benchmark guide](../benchmarks/README.md) for complete examples.
 
 ## Can the sum hide a mistake?
 

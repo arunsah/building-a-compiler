@@ -1,0 +1,18 @@
+import "std/benchmark" { measure }
+
+fn work(i: i32) -> i32 { i }
+
+// The deadline includes validation. Run with --timeout-ms 250.
+fn stuck() -> bool {
+    var i = 0
+    while i == 0 { i += 0 }
+    true
+}
+
+bench "stuck during validation" {
+    measure(work, validate = stuck)
+}
+
+bench "after timeout" {
+    measure(work, validate = fn() { true })
+}

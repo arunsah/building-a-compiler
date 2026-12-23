@@ -1,0 +1,43 @@
+// The handle belongs to the current invocation. Only the native runner
+// can begin a measurement, retain an observation or complete a request.
+import "./context.ava" { BenchmarkContext }
+
+builtin "benchmark.event" fn event(context: BenchmarkContext, action: u32, value: i64) -> void
+
+const BEGIN = 0u32
+const INVALID = 1u32
+const OBSERVE = 2u32
+const FINISH = 3u32
+
+fn indexed(count: i32, work: fn(i32) -> i32) -> i64 {
+    var sum = 0i64
+    var i = 0
+    while i < count {
+        sum += work(i) as i64
+        i += 1
+    }
+    sum
+}
+
+// A dry run exercises the native callback and the reporting channel before
+// we introduce a clock. Each batch receives the same initial value.
+pub fn measure_batch[S](initial: S, batch: fn(i32, S) -> i64,
+                        validate: fn() -> bool) -> void with (runner: BenchmarkContext) {
+    event(runner, BEGIN, 0)
+    if not validate() {
+        event(runner, INVALID, 0)
+        return ()
+    }
+    var j = 0
+    while j < 2 {
+        let observation = batch(2, initial)
+        event(runner, OBSERVE, observation)
+        j += 1
+    }
+    event(runner, FINISH, 0)
+}
+
+pub fn measure(work: fn(i32) -> i32, validate: fn() -> bool) -> void
+    with (runner: BenchmarkContext) {
+    measure_batch(work, indexed, validate)
+}

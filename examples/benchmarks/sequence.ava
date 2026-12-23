@@ -1,0 +1,24 @@
+import "std/benchmark" { measure_batch }
+import "./digits.ava" { decode }
+
+// Reset n from start on every call. Only this batch advances its own copy.
+fn run_batch(count: i32, start: i32) -> i64 {
+    var i = 0
+    var n = start
+    var sum = 0i64
+    while i < count {
+        let value = decode(n / 10, n % 10) catch _ { -1 }
+        sum += value as i64
+        n += 1
+        if n == 100 { n = 0 }
+        i += 1
+    }
+    sum
+}
+
+bench "decimal sequence" {
+    measure_batch(8, run_batch, validate = fn() {
+        // Check an ordinary run and a batch that wraps from 99 to 0.
+        run_batch(4, 8) == 38i64 and run_batch(4, 98) == 198i64
+    })
+}

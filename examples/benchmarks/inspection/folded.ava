@@ -1,0 +1,7 @@
+import "../digits.ava" { decode }
+
+fn main() -> i32 {
+    // The evaluator performs this call while compiling the program.
+    const answer = decode(4, 2) catch _ { -1 }
+    answer
+}
