@@ -1,0 +1,21 @@
+import "./image.ava" { brighten }
+fn render(frame: &mut [3, 6]i32, height: usize) -> Result[i32, PreconditionError] {
+    let input = &frame[.., 0..4].step_by(2, axis = 1).reversed(axis = 0)
+    let output = &mut frame[..height, 4..]
+    brighten.checked(input, output)
+}
+
+fn probe(height: usize) -> i32 {
+    var frame: [3, 6]i32 = 7
+    let before = frame
+    let answer = render(&mut frame, height)
+    let detail = ShapeError { parameter = 1, axis = 0, expected = 3, actual = height }
+    if answer != Result.Err(PreconditionError.Shape(detail)) or frame != before { return -1 }
+    42
+}
+
+fn main() -> i32 {
+    const known = probe(2)
+    if known != 42 { return -2 }
+    probe(2)
+}

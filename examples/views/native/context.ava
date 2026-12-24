@@ -1,0 +1,6 @@
+fn leaf() -> i32 with (xs: &[?]i32) { xs[0] }
+fn next() -> i32 with (xs: &[?]i32) { leaf() }
+fn main() -> i32 {
+    let owner = [10, 42, 55, 90]
+    next() with (xs = owner[1..])
+}

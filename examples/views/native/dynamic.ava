@@ -1,0 +1,12 @@
+fn corner(a: &[?, ?]i32, axis: usize) -> i32 {
+    let selected = &a[.., ..].step_by(2, axis = axis).reversed(axis = axis)
+    selected[0, 0]
+}
+
+fn main() -> i32 {
+    let grid = [[1, 2, 12], [4, 5, 6], [30, 8, 9]]
+    let bottom = corner(grid, 0)
+    let right = corner(grid, 1)
+    if bottom != 30 or right != 12 { return -1 }
+    bottom + right
+}

@@ -1,0 +1,8 @@
+import "./image.ava" { brighten }
+fn main() -> i32 {
+    let a = [[1, 2], [3, 4]]
+    var b: [2, 2]i32 = 0
+    let total = brighten(a, &mut b)
+    if total != 14 { return -1 }
+    b[0, 1]
+}

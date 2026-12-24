@@ -1,0 +1,14 @@
+fn replace[T](a: &mut [n?]T, row: T) -> T {
+    let previous = a[0]
+    a[0] = row
+    previous
+}
+
+fn main() -> i32 {
+    var a = [[1, 2, 3, 4], [5, 6, 7, 8]]
+    let columns = &mut a[.., ..].step_by(2, axis = 1).reversed(axis = 1)
+    let previous = replace(&mut columns, [20, 22])
+    if previous != [3, 1] { return -1 }
+    if a != [[22, 2, 20, 4], [5, 6, 7, 8]] { return -2 }
+    a[0, 0] + a[0, 2]
+}

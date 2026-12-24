@@ -1,0 +1,16 @@
+pub fn brighten(input: &[h?, w?]i32,
+                output: &mut [h?, w?]i32) -> i32 {
+    var total = 0
+    var i: usize = 0
+    while i < h {
+        var j: usize = 0
+        while j < w {
+            let value = input[i, j] + 1
+            output[i, j] = value
+            total += value
+            j += 1
+        }
+        i += 1
+    }
+    total
+}

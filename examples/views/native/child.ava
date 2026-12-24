@@ -1,0 +1,14 @@
+fn first(input: &[?]i32) -> i32 { input[0] }
+
+fn relay(input: &[?]i32, op: fn(&[?]i32) -> i32) -> i32 {
+    let child = &input[1..]
+    let a = op(child)
+    let b = op(input)
+    a * 10 + b
+}
+
+fn main() -> i32 {
+    let values = [2, 3, 4, 5, 6]
+    let even = &values[..].step_by(2)
+    relay(even, first)
+}

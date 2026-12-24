@@ -1,0 +1,18 @@
+fn snapshot(data: &[?]i32) -> [3]i64 {
+    [data[0] as i64, data[1] as i64, data[2] as i64]
+}
+
+fn adjust(a: i32, b: i32, c: i32, d: i32, e: i32,
+          input: &[?]i32, output: &mut [?]i32) -> [3]i64 {
+    let saved = snapshot(input)
+    output[0] = input[0] + a + b + c + d + e
+    saved
+}
+
+fn main() -> i32 {
+    let source = [7, 20, 30]
+    var result = [0, 0, 0]
+    let before = adjust(1, 2, 3, 4, 5, source, &mut result)
+    if before != [7, 20, 30] or result != [22, 0, 0] { return -1 }
+    result[0] + before[1] as i32
+}

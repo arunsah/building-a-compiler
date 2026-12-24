@@ -2012,7 +2012,7 @@ typedef enum {
     INTERFACE_DATA,
     INTERFACE_FORMULAS,
     INTERFACE_ARRAYS,
-    INTERFACE_REFERENCES
+    INTERFACE_REFERENCES, INTERFACE_VIEWS
 } InterfaceFormat;
 
 typedef struct {
@@ -4932,7 +4932,8 @@ static const char *const interface_prefixes[] = {
     [INTERFACE_DATA] = INTERFACE_PREFIX("5"),
     [INTERFACE_FORMULAS] = INTERFACE_PREFIX("6"),
     [INTERFACE_ARRAYS] = INTERFACE_PREFIX("7"),
-    [INTERFACE_REFERENCES] = INTERFACE_PREFIX("8")
+    [INTERFACE_REFERENCES] = INTERFACE_PREFIX("8"),
+    [INTERFACE_VIEWS] = INTERFACE_PREFIX("9")
 };
 
 static bool check_interface_header(const Source *file, const Target *target) {
@@ -16815,8 +16816,10 @@ static bool external_field_default(const Compilation *c, const Structure *decl,
     const char *formula = interface_prefixes[INTERFACE_FORMULAS];
     const char *arrays = interface_prefixes[INTERFACE_ARRAYS];
     const char *refs = interface_prefixes[INTERFACE_REFERENCES];
+    const char *views = interface_prefixes[INTERFACE_VIEWS];
     if (decl->type_parameter_count && field->type_kind == TYPE_USIZE &&
         ((source->length >= strlen(formula) && !memcmp(source->bytes, formula, strlen(formula))) ||
+         (source->length >= strlen(views) && !memcmp(source->bytes, views, strlen(views))) ||
          (source->length >= strlen(refs) && !memcmp(source->bytes, refs, strlen(refs))) ||
          (source->length >= strlen(arrays) && !memcmp(source->bytes, arrays, strlen(arrays))))) {
         if (layout_formula(c, scope, field->default_index, NULL, NULL, NULL)) return true;
@@ -24374,7 +24377,7 @@ typedef enum {
     X64_PUSH, X64_POP, X64_ADD, X64_SUB, X64_IMUL, X64_MOVSXD,
     X64_MOVSX, X64_MOVZX,
     X64_NEG, X64_NOT, X64_POPCNT, X64_AND, X64_OR, X64_XOR,
-    X64_SHL, X64_SHR, X64_SAR, X64_CMP, X64_JAE,
+    X64_SHL, X64_SHR, X64_SAR, X64_CMP, X64_JAE, X64_JB, X64_JO,
     X64_JE, X64_JNE, X64_JMP, X64_LEA, X64_CDQ, X64_CQO, X64_DIV, X64_IDIV,
     X64_SETE, X64_SETNE, X64_SETL, X64_SETLE, X64_SETG, X64_SETGE,
     X64_SETB, X64_SETBE, X64_SETA, X64_SETAE
@@ -24395,11 +24398,13 @@ typedef enum {
     QUOTIENT_OVERFLOW,
     NULL_CALLBACK_ARGUMENT,
     NULL_CALLBACK_RESULT,
-    INDEX_OUT_OF_BOUNDS,
+    INDEX_OUT_OF_BOUNDS, INVALID_RANGE, INVALID_STEP,
     FAULT_COUNT
 } RuntimeFault;
 
 static const char *const fault_text[FAULT_COUNT] = {
+    [INVALID_RANGE] = "invalid range",
+    [INVALID_STEP] = "invalid step or stride",
     [INDEX_OUT_OF_BOUNDS] = "index out of bounds",
     [BAD_SHIFT] = "shift count out of range",
     [ZERO_DIVISOR] = "zero divisor",
@@ -24434,6 +24439,7 @@ typedef struct {
     bool *byte_locals; // Arrays and direct loan roots use the target's byte layout.
     size_t *regions; // Compact bases, values followed by locals.
     size_t *starts;  // First machine instruction for each IR operation.
+    ComponentRange view_scratch; // Reusable temporaries for one view operation.
     ComponentRange result_address; // One saved address for a wide return, otherwise empty.
     size_t slot_count;      // Values and locals only, before padding and outgoing arguments.
     size_t frame_size;      // Complete reservation in bytes.
@@ -24736,6 +24742,28 @@ static bool *mark_byte_locals(const IrFunction *body) {
     return homes;
 }
 
+// Parameter and shape-only conversions retain one pointer. Each new view
+// owns the base word followed by (length, signed byte stride) for every axis.
+static bool creates_descriptor(IrOpcode op) {
+    return op >= IR_VIEW_SHARED && op <= IR_VIEW_REVERSE;
+}
+
+static bool native_view_op(const IrInstruction *op) {
+    return (op->opcode >= IR_VIEW_SHARED && op->opcode <= IR_VIEW_QUERY) ||
+           (op->opcode == IR_CHECK_INDEX && op->dynamic_bound);
+}
+
+static size_t view_temporaries(const IrFunction *ir) {
+    size_t words = 0;
+    for (size_t i = 0; i < ir->count; i++) {
+        const IrInstruction *op = &ir->instructions[i];
+        if (op->opcode == IR_VIEW_QUERY &&
+            (op->method == VIEW_DISJOINT || op->method == VIEW_VALIDATE)) return 6;
+        if (native_view_op(op)) words = 3;
+    }
+    return words;
+}
+
 static bool compact_regions(const IrFunction *ir, const MachineFunction *fn,
                             size_t *used, bool verify) {
     const TypeTable *types = ir->owner->types;
@@ -24745,6 +24773,14 @@ static bool compact_regions(const IrFunction *ir, const MachineFunction *fn,
     for (size_t pc = 0; ok && pc < ir->count; pc++) {
         const IrInstruction *op = &ir->instructions[pc];
         TypeId type = ir_result_type(op);
+        if (creates_descriptor(op->opcode)) {
+            size_t rank = view_rank(types, ir_ref(ir->owner, type)->referent);
+            if (*used > NATIVE_FRAME_LIMIT || rank > NATIVE_FRAME_LIMIT / 16) { ok = false; break; }
+            *used = (*used + 7) / 8 * 8 + (1 + 2 * rank) * SLOT_BYTES;
+            if (verify) ok = fn->regions[op->result] == *used;
+            else fn->regions[op->result] = *used;
+            continue;
+        }
         if (!stores_array(types, type)) continue;
         size_t id = op->result;
         if (op->opcode == IR_PARAM && call_layout(types, type).indirect) {
@@ -24808,9 +24844,10 @@ static bool plan_frame(const IrFunction *ir, MachineFunction *fn) {
     // Append the address after the values and locals, leaving their offsets intact.
     bool wide = call_layout(ir->owner->types, ir->result_kind).indirect;
     if (!place_slots(fn, &fn->result_address, wide ? 1 : 0)) return false;
+    if (!place_slots(fn, &fn->view_scratch, view_temporaries(ir))) return false;
     size_t used = fn->slot_count * SLOT_BYTES;
     const TypeTable *types = ir->owner->types;
-    bool compact = false;
+    bool compact = fn->view_scratch.count != 0;
     for (size_t i = 0; i < ir->value_count; i++) compact |= stores_array(types, fn->value_types[i]);
     for (size_t i = 0; i < ir->local_count; i++) compact |= fn->byte_locals[i];
     size_t outgoing = outgoing_slots(ir);
@@ -25668,6 +25705,591 @@ static bool materialise_bytes(MachineProgram *m, TypeId type, const unsigned cha
 
 // Construct the address only after every effectful index has been checked.
 // Both halves of a compound assignment use the same immutable indices.
+// Native views ---------------------------------------------------------------
+// A view value occupies one pointer slot. Derived descriptors have separate
+// aligned homes, with a base followed by (usize length, isize stride) pairs.
+// Only the data addressed by a mutable descriptor may be written by a callee.
+static bool view_access(const TypeTable *types, const IrInstruction *op) {
+    return (op->opcode == IR_LOAD || op->opcode == IR_STORE || op->opcode == IR_BORROW) &&
+           op->location.through_reference && view_element(types, op->location.root_type);
+}
+
+static size_t extent_offset(size_t axis) { return (1 + 2 * axis) * SLOT_BYTES; }
+static size_t stride_offset(size_t axis) { return (2 + 2 * axis) * SLOT_BYTES; }
+
+static MachineOperand view_label(MachineProgram *m) {
+    return block_label(m, m->next_label++);
+}
+
+static MachineOperand view_word(size_t home, size_t offset) {
+    return (MachineOperand){.kind = OPERAND_FRAGMENT, .offset = home - offset, .width = WIDTH_64};
+}
+
+typedef struct { MachineOperand base, length, stride; } NativeAxis;
+
+static NativeAxis axis_slots(const MachineFunction *fn, size_t walk) {
+    size_t i = fn->view_scratch.first + 3 * walk;
+    return (NativeAxis){stack_slot(i), stack_slot(i + 1), stack_slot(i + 2)};
+}
+
+// Emit in program order. Keep an allocation failure from leaving a partial
+// machine sequence, including inside the per-axis loops below.
+#define VIEW_EMIT(expr) do { if (!(expr)) return false; } while (0)
+#define VMOV(dst, src) VIEW_EMIT(emit2(m, X64_MOV, (dst), (src)))
+#define VBR(op, target) VIEW_EMIT(emit1(m, (op), (target)))
+#define VCMP(a, b) VIEW_EMIT(emit2(m, X64_CMP, (a), (b)))
+static const MachineOperand acc64 = {.kind = OPERAND_REGISTER, .reg = X64_RAX, .width = WIDTH_64};
+static const MachineOperand count64 = {.kind = OPERAND_REGISTER, .reg = X64_RCX, .width = WIDTH_64};
+static const MachineOperand data64 = {.kind = OPERAND_REGISTER, .reg = X64_RDX, .width = WIDTH_64};
+static const MachineOperand src64 = {.kind = OPERAND_REGISTER, .reg = X64_RSI, .width = WIDTH_64};
+static const MachineOperand dst64 = {.kind = OPERAND_REGISTER, .reg = X64_RDI, .width = WIDTH_64};
+
+// A physical base of zero denotes an empty selection. Logical walks for
+// disjointness start at index zero, which is a usable coordinate.
+static bool move_axis_base(MachineProgram *m, NativeAxis a, bool logical, MachineOperand fail) {
+    MachineOperand done = view_label(m);
+    VMOV(count64, a.base);
+    if (!logical) {
+        VCMP(count64, imm(0));
+        VBR(X64_JE, done);
+    }
+    VMOV(data64, a.stride);
+    VIEW_EMIT(emit2(m, X64_IMUL, acc64, data64));
+    VBR(X64_JO, fail);
+    VIEW_EMIT(emit2(m, X64_ADD, acc64, count64));
+    VBR(X64_JO, fail);
+    VMOV(a.base, acc64);
+    VBR(MACHINE_LABEL, done);
+    return true;
+}
+
+static bool reverse_axis(MachineProgram *m, NativeAxis a, bool logical, MachineOperand fail) {
+    MachineOperand done = view_label(m);
+    VMOV(acc64, a.length);
+    VCMP(acc64, imm(2));
+    VBR(X64_JB, done);
+    VMOV(count64, imm(1));
+    VIEW_EMIT(emit2(m, X64_SUB, acc64, count64));
+    VIEW_EMIT(move_axis_base(m, a, logical, fail));
+    VMOV(acc64, a.stride);
+    VIEW_EMIT(emit1(m, X64_NEG, acc64));
+    VBR(X64_JO, fail);
+    VMOV(a.stride, acc64);
+    VBR(MACHINE_LABEL, done);
+    return true;
+}
+
+static bool step_axis(MachineProgram *m, NativeAxis a, MachineOperand step, MachineOperand fail) {
+    MachineOperand done = view_label(m), zero = view_label(m);
+    VMOV(count64, step);
+    VCMP(count64, imm(0));
+    VBR(X64_JE, fail);
+    VMOV(acc64, a.length);
+    VCMP(acc64, imm(2));
+    VBR(X64_JB, zero);
+    // ceil(length / step) without an overflowing addition.
+    VMOV(src64, imm(1));
+    VIEW_EMIT(emit2(m, X64_SUB, acc64, src64));
+    VMOV(data64, imm(0));
+    VBR(X64_DIV, count64);
+    VIEW_EMIT(emit2(m, X64_ADD, acc64, src64));
+    VMOV(a.length, acc64);
+    VCMP(acc64, imm(2));
+    VBR(X64_JB, zero);
+    VMOV(acc64, a.stride);
+    VIEW_EMIT(emit2(m, X64_IMUL, acc64, count64));
+    VBR(X64_JO, fail);
+    VBR(X64_JMP, done);
+    VBR(MACHINE_LABEL, zero);
+    VMOV(acc64, imm(0));
+    VBR(MACHINE_LABEL, done);
+    VMOV(a.stride, acc64);
+    return true;
+}
+
+// Read the active Range payload using its actual component layout. Each
+// Traversal wraps the preceding selector, so apply its transform on return.
+static bool emit_selector(MachineProgram *m, NativeAxis a, TypeId type, size_t slot,
+                          bool logical, MachineOperand fail) {
+    const AggregateType *shape = aggregate_for(m->types, type);
+    if (!range_type(m->types, type)) {
+        MachineOperand step = block_label(m, m->next_label++), done = view_label(m);
+        VIEW_EMIT(emit_selector(m, a, shape->elements[0], slot + shape->ranges[0].first, logical, fail));
+        VMOV(acc64, stack_slot(slot + shape->ranges[2].first));
+        VCMP(acc64, imm(0));
+        VBR(X64_JE, step);
+        VIEW_EMIT(reverse_axis(m, a, logical, fail));
+        VBR(X64_JMP, done);
+        VBR(MACHINE_LABEL, step);
+        VIEW_EMIT(step_axis(m, a, stack_slot(slot + shape->ranges[1].first), fail));
+        VBR(MACHINE_LABEL, done);
+        return true;
+    }
+    MachineOperand ready = view_label(m), nonempty = view_label(m), single = view_label(m), done = view_label(m);
+    VMOV(acc64, stack_slot(slot));
+    for (size_t tag = 0; tag < 6; tag++) {
+        MachineOperand skip = view_label(m);
+        VCMP(acc64, imm(tag));
+        VBR(X64_JNE, skip);
+        unsigned form = m->types->range_forms[tag];
+        size_t field = shape->alternatives->variants[tag].first;
+        bool low = form == RANGE_FROM || form == RANGE_UNTIL || form == RANGE_THROUGH;
+        bool high = form != RANGE_ALL && form != RANGE_FROM;
+        VMOV(src64, low ? stack_slot(slot + shape->ranges[field].first) : imm(0));
+        VMOV(count64, high ? stack_slot(slot + shape->ranges[field + low].first) : a.length);
+        if (form == RANGE_INCLUSIVE || form == RANGE_THROUGH) {
+            VCMP(count64, src64);
+            VBR(X64_JB, fail);
+            VMOV(data64, a.length);
+            VCMP(count64, data64);
+            VBR(X64_JAE, fail);
+            VMOV(data64, imm(1));
+            VIEW_EMIT(emit2(m, X64_ADD, count64, data64));
+        }
+        VBR(X64_JMP, ready);
+        VBR(MACHINE_LABEL, skip);
+    }
+    VBR(X64_JMP, fail);
+    VBR(MACHINE_LABEL, ready);
+    VMOV(data64, a.length);
+    VCMP(data64, count64);
+    VBR(X64_JB, fail);
+    VCMP(count64, src64);
+    VBR(X64_JB, fail);
+    VIEW_EMIT(emit2(m, X64_SUB, count64, src64));
+    VMOV(a.length, count64);
+    VCMP(count64, imm(0));
+    VBR(X64_JNE, nonempty);
+    if (!logical) { VMOV(a.base, count64); }
+    VBR(X64_JMP, single);
+    VBR(MACHINE_LABEL, nonempty);
+    VMOV(acc64, src64);
+    VIEW_EMIT(move_axis_base(m, a, logical, fail));
+    VMOV(count64, a.length);
+    VCMP(count64, imm(2));
+    VBR(X64_JAE, done);
+    VBR(MACHINE_LABEL, single);
+    VMOV(acc64, imm(0));
+    VMOV(a.stride, acc64);
+    VBR(MACHINE_LABEL, done);
+    return true;
+}
+
+// Construct the result in a separate home. A permission or shape conversion
+// preserves the descriptor pointer. A fixed loan takes the data word instead.
+static bool emit_view_descriptor(MachineProgram *m, const IrInstruction *op) {
+    const MachineFunction *fn = &m->functions[m->current_function];
+    const TypeTable *t = m->types;
+    TypeId from = type_entry(t, fn->value_types[op->operand])->referent;
+    TypeId to = type_entry(t, op->type)->referent;
+    size_t rank = view_rank(t, from);
+    MachineOperand input = value_slot(fn, op->operand), output = value_slot(fn, op->result);
+    if (op->opcode == IR_VIEW_AS) {
+        VMOV(acc64, input);
+        VMOV(output, acc64);
+        return true;
+    }
+    if (op->opcode == IR_VIEW_FIXED) {
+        if (byte_size(t, to)) {
+            VMOV(dst64, input);
+            VIEW_EMIT(element_word(m, 0, 8, true));
+        } else {
+            VMOV(acc64, imm(type_entry(t, to)->layout.alignment));
+        }
+        VMOV(output, acc64);
+        return true;
+    }
+    size_t home = fn->regions[op->result];
+    if (op->opcode == IR_VIEW_SHARED) {
+        VMOV(acc64, byte_size(t, from) ? input : imm(0));
+        VMOV(view_word(home, 0), acc64);
+        for (size_t j = 0; j < rank; j++) {
+            const ArrayType *a = array_for(t, from);
+            if (!a) return false;
+            VMOV(acc64, imm(a->length));
+            VMOV(view_word(home, extent_offset(j)), acc64);
+            VMOV(acc64, imm(a->length > 1 ? byte_size(t, a->element) : 0));
+            VMOV(view_word(home, stride_offset(j)), acc64);
+            from = a->element;
+        }
+    } else {
+        NativeAxis axis = axis_slots(fn, 0);
+        VMOV(dst64, input);
+        VIEW_EMIT(element_word(m, 0, 8, true));
+        VMOV(axis.base, acc64);
+        bool select = op->opcode == IR_VIEW_SELECT;
+        if (select || !op->dynamic_axis) {
+            for (size_t j = 0; j < rank; j++) {
+                if (j == op->position) continue;
+                size_t dest = j - (select && j > op->position);
+                VIEW_EMIT(element_word(m, extent_offset(j), 8, true));
+                VMOV(view_word(home, extent_offset(dest)), acc64);
+                VIEW_EMIT(element_word(m, stride_offset(j), 8, true));
+                VMOV(view_word(home, stride_offset(dest)), acc64);
+            }
+        } else {
+            VMOV(acc64, value_slot(fn, op->left));
+            VCMP(acc64, imm(rank));
+            VIEW_EMIT(emit_fault_branch(m, X64_JAE, INDEX_OUT_OF_BOUNDS, op->token));
+            VMOV(src64, input);
+            VIEW_EMIT(region_address(m, X64_RDI, home));
+            VIEW_EMIT(repeat_bytes(m, X64_REP_MOVSB, 8 + 16 * rank));
+            VMOV(dst64, input);
+            VMOV(count64, imm(16));
+            VIEW_EMIT(emit2(m, X64_IMUL, acc64, count64));
+            VIEW_EMIT(emit2(m, X64_ADD, dst64, acc64));
+        }
+        size_t pos = op->dynamic_axis ? 0 : op->position;
+        VIEW_EMIT(element_word(m, extent_offset(pos), 8, true));
+        VMOV(axis.length, acc64);
+        VIEW_EMIT(element_word(m, stride_offset(pos), 8, true));
+        VMOV(axis.stride, acc64);
+        MachineOperand fail = view_label(m), done = view_label(m);
+        RuntimeFault fault = INVALID_STEP;
+        if (select) {
+            fault = INDEX_OUT_OF_BOUNDS;
+            VMOV(acc64, value_slot(fn, op->right));
+            VMOV(count64, axis.length);
+            VCMP(acc64, count64);
+            VBR(X64_JAE, fail);
+            VIEW_EMIT(move_axis_base(m, axis, false, fail));
+        } else if (op->opcode == IR_VIEW_SLICE) {
+            fault = INVALID_RANGE;
+            VIEW_EMIT(emit_selector(m, axis, fn->value_types[op->right],
+                                    fn->values[op->right].first, false, fail));
+        } else if (op->opcode == IR_VIEW_STEP) {
+            VIEW_EMIT(step_axis(m, axis, value_slot(fn, op->right), fail));
+        } else {
+            VIEW_EMIT(reverse_axis(m, axis, false, fail));
+        }
+        VBR(X64_JMP, done);
+        VBR(MACHINE_LABEL, fail);
+        VIEW_EMIT(emit_fault_branch(m, X64_JMP, fault, op->token));
+        VBR(MACHINE_LABEL, done);
+        VMOV(acc64, axis.base);
+        VMOV(view_word(home, 0), acc64);
+        if (!select) {
+            VIEW_EMIT(region_address(m, X64_RDI, home));
+            if (op->dynamic_axis) {
+                VMOV(acc64, value_slot(fn, op->left));
+                VMOV(count64, imm(16));
+                VIEW_EMIT(emit2(m, X64_IMUL, acc64, count64));
+                VIEW_EMIT(emit2(m, X64_ADD, dst64, acc64));
+            }
+            VMOV(acc64, axis.length);
+            VIEW_EMIT(element_word(m, extent_offset(pos), 8, false));
+            VMOV(acc64, axis.stride);
+            VIEW_EMIT(element_word(m, stride_offset(pos), 8, false));
+        }
+    }
+    return region_address(m, X64_RAX, home) && emit2(m, X64_MOV, output, acc64);
+}
+
+// Compare walks in logical index space. A negative stride is first turned
+// around so advancing the lower cursor always makes progress.
+static bool emit_disjoint(MachineProgram *m, const IrInstruction *op, size_t rank) {
+    const MachineFunction *fn = &m->functions[m->current_function];
+    MachineOperand bounds = view_label(m), overlap = view_label(m), success = view_label(m);
+    MachineOperand loop = view_label(m), right = view_label(m), finish = view_label(m);
+    VMOV(dst64, value_slot(fn, op->operand));
+    if (op->argument_count == 3) {
+        VMOV(acc64, value_slot(fn, op->arguments[2].index));
+        VCMP(acc64, imm(rank));
+        VBR(X64_JAE, bounds);
+        VMOV(count64, imm(16));
+        VIEW_EMIT(emit2(m, X64_IMUL, acc64, count64));
+        VIEW_EMIT(emit2(m, X64_ADD, dst64, acc64));
+    }
+    VIEW_EMIT(element_word(m, extent_offset(0), 8, true));
+    for (size_t k = 0; k < 2; k++) {
+        NativeAxis a = axis_slots(fn, k);
+        VMOV(a.length, acc64);
+    }
+    for (size_t k = 0; k < 2; k++) {
+        NativeAxis a = axis_slots(fn, k);
+        VMOV(acc64, imm(0));
+        VMOV(a.base, acc64);
+        VMOV(acc64, imm(1));
+        VMOV(a.stride, acc64);
+        size_t arg = op->arguments[k].index;
+        VIEW_EMIT(emit_selector(m, a, fn->value_types[arg], fn->values[arg].first, true, bounds));
+        MachineOperand forward = view_label(m);
+        VMOV(acc64, a.stride);
+        VMOV(count64, imm(UINT64_C(1) << 63));
+        VCMP(acc64, count64);
+        VBR(X64_JB, forward);
+        VIEW_EMIT(reverse_axis(m, a, true, bounds));
+        VBR(MACHINE_LABEL, forward);
+    }
+    NativeAxis a = axis_slots(fn, 0), b = axis_slots(fn, 1);
+    VBR(MACHINE_LABEL, loop);
+    VMOV(acc64, a.length);
+    VCMP(acc64, imm(0));
+    VBR(X64_JE, success);
+    VMOV(acc64, b.length);
+    VCMP(acc64, imm(0));
+    VBR(X64_JE, success);
+    VMOV(acc64, a.base);
+    VMOV(count64, b.base);
+    VCMP(acc64, count64);
+    VBR(X64_JE, overlap);
+    VBR(X64_JAE, right);
+    for (size_t k = 0; k < 2; k++) {
+        NativeAxis walk = axis_slots(fn, k);
+        if (k) { VBR(MACHINE_LABEL, right); }
+        VMOV(acc64, walk.length);
+        VMOV(count64, imm(1));
+        VIEW_EMIT(emit2(m, X64_SUB, acc64, count64));
+        VMOV(walk.length, acc64);
+        VBR(X64_JE, success);
+        VMOV(acc64, walk.base);
+        VMOV(count64, walk.stride);
+        VIEW_EMIT(emit2(m, X64_ADD, acc64, count64));
+        VMOV(walk.base, acc64);
+        VBR(X64_JMP, loop);
+    }
+    size_t slot = fn->values[op->result].first;
+    const AggregateType *result = aggregate_for(m->types, op->type);
+    for (size_t k = 0; k < 3; k++) {
+        VBR(MACHINE_LABEL, k == 0 ? bounds : k == 1 ? overlap : success);
+        if (op->method == VIEW_DISJOINT) {
+            VMOV(acc64, imm(k == 2));
+        } else {
+            size_t error = m->types->result.failure;
+            size_t field = result->alternatives->variants[error].first;
+            VMOV(acc64, imm(k == 1));
+            VMOV(stack_slot(slot + result->ranges[field].first), acc64);
+            VMOV(acc64, imm(k == 2 ? m->types->result.success : error));
+        }
+        VMOV(stack_slot(slot), acc64);
+        if (k != 2) { VBR(X64_JMP, finish); }
+    }
+    VBR(MACHINE_LABEL, finish);
+    return true;
+}
+
+// rdi still names the descriptor. Accumulate displacements in rsi, using
+// the exact SSA values checked by IR_CHECK_INDEX, then add the base once.
+static bool emit_view_address(MachineProgram *m, const IrInstruction *op, size_t n) {
+    const MachineFunction *fn = &m->functions[m->current_function];
+    bool get = op->opcode == IR_VIEW_QUERY;
+    VMOV(dst64, value_slot(fn, get ? op->operand : op->location.slot));
+    VMOV(src64, imm(0));
+    for (size_t j = 0; j < n; j++) {
+        size_t index = get ? op->arguments[j].index : op->location.steps[j].index;
+        VIEW_EMIT(element_word(m, stride_offset(j), 8, true));
+        VMOV(count64, value_slot(fn, index));
+        VIEW_EMIT(emit2(m, X64_IMUL, acc64, count64));
+        VIEW_EMIT(emit_fault_branch(m, X64_JO, INVALID_STEP, op->token));
+        VIEW_EMIT(emit2(m, X64_ADD, src64, acc64));
+        VIEW_EMIT(emit_fault_branch(m, X64_JO, INVALID_STEP, op->token));
+    }
+    VIEW_EMIT(element_word(m, 0, 8, true));
+    return emit2(m, X64_ADD, src64, acc64);
+}
+
+// Gather/scatter a fixed suffix, including arrays nested in a generic T.
+// The generated loop grows with rank, independently of the element count.
+// rsi points at the first selected cell, rdi at the dense snapshot on load.
+static bool emit_walk_copy(MachineProgram *m, const IrInstruction *op, size_t descriptor,
+                           size_t axis, TypeId type, bool load) {
+    const MachineFunction *fn = &m->functions[m->current_function];
+    const TypeTable *t = m->types;
+    size_t bytes = byte_size(t, type);
+    if (!bytes) return true;
+    size_t size = byte_size(t, axis_leaf(t, type));
+    size_t rank = view_rank(t, type);
+    size_t scratch = fn->view_scratch.first;
+    MachineOperand origin = stack_slot(scratch);
+    MachineOperand cursor = stack_slot(scratch + 1);
+    MachineOperand index = stack_slot(scratch + 2);
+    MachineOperand loop = view_label(m);
+    VMOV(origin, src64);
+    VMOV(cursor, dst64);
+    VMOV(acc64, imm(0));
+    VMOV(index, acc64);
+    VBR(MACHINE_LABEL, loop);
+    VMOV(dst64, value_slot(fn, descriptor));
+    VMOV(src64, origin);
+    VMOV(acc64, index);
+    for (size_t j = rank; j-- > 0;) {
+        VMOV(count64, acc64);
+        VIEW_EMIT(element_word(m, extent_offset(axis + j), 8, true));
+        VMOV(data64, acc64);
+        VMOV(acc64, count64);
+        VMOV(count64, data64);
+        VMOV(data64, imm(0));
+        VBR(X64_DIV, count64);
+        VMOV(count64, acc64);
+        VIEW_EMIT(element_word(m, stride_offset(axis + j), 8, true));
+        VIEW_EMIT(emit2(m, X64_IMUL, acc64, data64));
+        VIEW_EMIT(emit_fault_branch(m, X64_JO, INVALID_STEP, op->token));
+        VIEW_EMIT(emit2(m, X64_ADD, src64, acc64));
+        VIEW_EMIT(emit_fault_branch(m, X64_JO, INVALID_STEP, op->token));
+        VMOV(acc64, count64);
+    }
+    if (load) {
+        VMOV(dst64, cursor);
+    } else {
+        VMOV(dst64, src64);
+        VMOV(src64, cursor);
+    }
+    VIEW_EMIT(repeat_bytes(m, X64_REP_MOVSB, size));
+    VMOV(cursor, load ? dst64 : src64);
+    VMOV(acc64, index);
+    VMOV(count64, imm(1));
+    VIEW_EMIT(emit2(m, X64_ADD, acc64, count64));
+    VMOV(index, acc64);
+    VCMP(acc64, imm(bytes / size));
+    VBR(X64_JB, loop);
+    return true;
+}
+
+static bool emit_view_access(MachineProgram *m, const IrInstruction *op) {
+    const MachineFunction *fn = &m->functions[m->current_function];
+    IrLocation loc = op->location;
+    TypeId parent = loc.root_type;
+    bool taking = op->opcode == IR_BORROW, load = op->opcode != IR_STORE;
+    TypeId selected = taking ? type_entry(m->types, op->type)->referent : op->type;
+    size_t bytes = byte_size(m->types, selected);
+    size_t value = load ? op->result : op->operand;
+    if (!bytes) {
+        if (!taking) return true;
+        VMOV(acc64, imm(selected == TYPE_UNIT ? 1 : type_entry(m->types, selected)->layout.alignment));
+        VMOV(value_slot(fn, value), acc64);
+        return true;
+    }
+    size_t rank = view_rank(m->types, parent);
+    size_t n = loc.depth < rank ? loc.depth : rank;
+    VIEW_EMIT(emit_view_address(m, op, n));
+    if (!taking && loc.depth < rank) {
+        VIEW_EMIT(value_address(m, X64_RDI, value));
+        return emit_walk_copy(m, op, loc.slot, n, selected, load);
+    }
+    // Any remaining path belongs to the element itself, e.g. pixels[i].blue.
+    for (size_t j = 0; j < n; j++) parent = axis_tail(m->types, parent);
+    for (size_t j = n; j < loc.depth; j++) {
+        IrStep step = loc.steps[j];
+        if (step.kind == PATH_FIELD) {
+            VMOV(acc64, imm(type_entry(m->types, parent)->layout.offsets[step.index]));
+            parent = aggregate_for(m->types, parent)->elements[step.index];
+        } else {
+            parent = array_for(m->types, parent)->element;
+            VMOV(acc64, imm(byte_size(m->types, parent)));
+            VMOV(count64, step.kind == PATH_FIXED ? imm(step.index) : value_slot(fn, step.index));
+            VIEW_EMIT(emit2(m, X64_IMUL, acc64, count64));
+        }
+        VIEW_EMIT(emit2(m, X64_ADD, src64, acc64));
+    }
+    if (taking) return emit2(m, X64_MOV, value_slot(fn, value), src64);
+    if (stores_array(m->types, selected)) {
+        if (!load) { VMOV(dst64, src64); }
+        return value_address(m, load ? X64_RDI : X64_RSI, value) && repeat_bytes(m, X64_REP_MOVSB, bytes);
+    }
+    VMOV(dst64, src64);
+    return transfer_slots(m, selected, fn->values[value].first, 0, load);
+}
+
+static bool emit_view_get(MachineProgram *m, const IrInstruction *op) {
+    const MachineFunction *fn = &m->functions[m->current_function];
+    const TypeEntry *type = type_entry(m->types, op->type);
+    const AggregateType *option = aggregate_for(m->types, op->type);
+    TypeId payload = type->arguments[0];
+    size_t field = option->alternatives->variants[m->types->option.success].first;
+    size_t n = op->argument_count, slot = fn->values[op->result].first;
+    bool compact = stores_array(m->types, op->type);
+    size_t home = compact ? fn->regions[op->result] : 0;
+    MachineOperand missing = view_label(m), tag = view_label(m);
+    if (compact) {
+        VIEW_EMIT(clear_region(m, home, byte_size(m->types, op->type)));
+    } else {
+        VMOV(acc64, imm(0));
+        for (size_t i = 1; i < option->component_count; i++) { VMOV(stack_slot(slot + i), acc64); }
+    }
+    VMOV(dst64, value_slot(fn, op->operand));
+    for (size_t i = 0; i < n; i++) {
+        VIEW_EMIT(element_word(m, extent_offset(i), 8, true));
+        VMOV(count64, value_slot(fn, op->arguments[i].index));
+        VCMP(count64, acc64);
+        VBR(X64_JAE, missing);
+    }
+    if (byte_size(m->types, payload)) {
+        VIEW_EMIT(emit_view_address(m, op, n));
+        if (compact) {
+            VIEW_EMIT(region_address(m, X64_RDI, home - type->layout.offsets[field]));
+            VIEW_EMIT(emit_walk_copy(m, op, op->operand, n, payload, true));
+        } else {
+            VMOV(dst64, src64);
+            VIEW_EMIT(transfer_slots(m, payload, slot + option->ranges[field].first, 0, true));
+        }
+    }
+    VMOV(acc64, imm(m->types->option.success));
+    VBR(X64_JMP, tag);
+    VBR(MACHINE_LABEL, missing);
+    VMOV(acc64, imm(m->types->option.failure));
+    VBR(MACHINE_LABEL, tag);
+    if (compact) return region_address(m, X64_RDI, home) &&
+        element_word(m, 0, byte_size(m->types, option->elements[0]), false);
+    return emit2(m, X64_MOV, stack_slot(slot), acc64);
+}
+
+static bool emit_native_view(MachineProgram *m, const IrInstruction *op) {
+    const MachineFunction *fn = &m->functions[m->current_function];
+    if (op->opcode == IR_CHECK_INDEX) {
+        VMOV(dst64, value_slot(fn, op->right));
+        VIEW_EMIT(element_word(m, extent_offset(op->position), 8, true));
+        VMOV(count64, value_slot(fn, op->operand));
+        VCMP(count64, acc64);
+        VIEW_EMIT(emit_fault_branch(m, X64_JAE, INDEX_OUT_OF_BOUNDS, op->token));
+        VMOV(value_slot(fn, op->result), count64);
+        return true;
+    }
+    if (view_access(m->types, op)) return emit_view_access(m, op);
+    if (op->opcode != IR_VIEW_QUERY) return emit_view_descriptor(m, op);
+    TypeId parent = type_entry(m->types, fn->value_types[op->operand])->referent;
+    size_t rank = view_rank(m->types, parent);
+    if (op->method == VIEW_DISJOINT || op->method == VIEW_VALIDATE) return emit_disjoint(m, op, rank);
+    if (op->method == ARRAY_GET) return emit_view_get(m, op);
+    VMOV(dst64, value_slot(fn, op->operand));
+    switch (op->method) {
+    case VIEW_COPY:
+        if (!byte_size(m->types, op->type)) return true;
+        VIEW_EMIT(element_word(m, 0, 8, true));
+        VMOV(src64, acc64);
+        VIEW_EMIT(value_address(m, X64_RDI, op->result));
+        return emit_walk_copy(m, op, op->operand, 0, op->type, true);
+    case ARRAY_SHAPE: case VIEW_STRIDES:
+        for (size_t j = 0; j < rank; j++) {
+            size_t off = op->method == ARRAY_SHAPE ? extent_offset(j) : stride_offset(j);
+            VIEW_EMIT(element_word(m, off, 8, true));
+            VMOV(view_word(fn->regions[op->result], j * 8), acc64);
+        }
+        return true;
+    case ARRAY_COUNT:
+        VMOV(count64, imm(1));
+        for (size_t j = 0; j < rank; j++) {
+            VIEW_EMIT(element_word(m, extent_offset(j), 8, true));
+            VIEW_EMIT(emit2(m, X64_IMUL, count64, acc64));
+        }
+        VMOV(acc64, count64);
+        break;
+    case ARRAY_RANK: VMOV(acc64, imm(rank)); break;
+    case ARRAY_LEN: VIEW_EMIT(element_word(m, extent_offset(op->position), 8, true)); break;
+    case VIEW_EMPTY:
+        VIEW_EMIT(element_word(m, extent_offset(0), 8, true));
+        VCMP(acc64, imm(0));
+        VIEW_EMIT(emit_boolean(m, X64_SETE));
+        break;
+    default: return false;
+    }
+    VMOV(value_slot(fn, op->result), acc64);
+    return true;
+}
+#undef VIEW_EMIT
+#undef VMOV
+#undef VBR
+#undef VCMP
+
 static bool emit_access(MachineProgram *m, const IrInstruction *op,
                         TypeId parent, size_t base, bool load, size_t value) {
     bool taking = op->opcode == IR_BORROW;
@@ -25757,6 +26379,10 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
         function->starts[i] = machine->count;
         IrInstruction instruction = ir->instructions[i];
         TypeId result_type = instruction.type;
+        if (native_view_op(&instruction) || view_access(types, &instruction)) {
+            if (!emit_native_view(machine, &instruction)) return false;
+            continue;
+        }
         switch (instruction.opcode) {
         case IR_INVALID_VARIANT:
             // An exhaustive dispatch cannot reach this block with a valid tag.
@@ -26448,15 +27074,6 @@ static bool emit_benchmark_start(MachineProgram *m, const Compilation *c) {
 }
 
 static bool select_machine(const Compilation *c, const IrProgram *ir, MachineProgram *machine) {
-    for (size_t i = 0; i < ir->function_count; i++) {
-        const IrFunction *fn = &ir->functions[i];
-        for (size_t j = 0; j < fn->count; j++) {
-            const IrInstruction *op = &fn->instructions[j];
-            if (view_reference(ir->types, op->type))
-                return declaration_error(&c->sources.items[op->token.source_id], op->token,
-                                         "native view calls are not supported yet");
-        }
-    }
     machine->benchmark = c->case_run && c->case_kind == CASE_BENCH;
     machine->functions = calloc(ir->function_count, sizeof *machine->functions);
     if (!machine->functions) {
@@ -26612,8 +27229,9 @@ static bool valid_instruction(MachineInstruction instruction) {
     case X64_DIV:
     case X64_IDIV:
         return register_name(first) && first.width >= WIDTH_32 && second.kind == OPERAND_NONE;
-    case X64_JE:
-    case X64_JAE:
+    case X64_JE: case X64_JAE: case X64_JB: case X64_JO:
+        if (first.kind == OPERAND_BLOCK_LABEL) return second.kind == OPERAND_NONE;
+        return first.kind == OPERAND_LABEL && first.label && first.label[0] && second.kind == OPERAND_NONE;
     case X64_CALL:
         return first.kind == OPERAND_LABEL && first.label != NULL
             && first.label[0] != '\0' && second.kind == OPERAND_NONE;
@@ -26759,6 +27377,10 @@ static bool verify_frame(const MachineFunction *fn, const IrFunction *body, size
     size_t saved = call_layout(body->owner->types, body->result_kind).indirect ? 1 : 0;
     if (fn->result_address.first != next || fn->result_address.count != saved) return false;
     next += saved;
+    size_t scratch = view_temporaries(body);
+    if (fn->view_scratch.first != next || fn->view_scratch.count != scratch ||
+        (scratch && !fn->regions)) return false;
+    next += scratch;
     // Check the size independently of the planner's rounding calculation.
     if (next != fn->slot_count || outgoing > MAX_FRAME_SLOTS - next ||
         fn->frame_size % STACK_ALIGNMENT != 0) return false;
@@ -27605,15 +28227,83 @@ static bool verify_access(const MachineProgram *p, const MachineFunction *fn,
     return verify_components(p, &i, end, op->type, fn->values[value].first, 0, load) && i == end;
 }
 
+// A valid mov from the wrong descriptor or axis can stay inside the frame.
+// Reconstruct the complete lowering from the verified IR and frame plan.
+// Fault labels use instruction numbers, so compare their cause and site.
+static bool view_operand_matches(MachineOperand a, MachineOperand b) {
+    if (a.kind != b.kind) return false;
+    if (a.kind == OPERAND_BLOCK_LABEL) return same_label(a, b);
+    return a.reg == b.reg && a.width == b.width && a.offset == b.offset &&
+           a.immediate == b.immediate;
+}
+
+static bool verify_native_view(const MachineProgram *p, const MachineFunction *fn,
+                               const IrInstruction *op, size_t begin, size_t end,
+                               size_t next_label) {
+    const MachineInstruction *code = p->instructions + begin;
+    // Independently check the source descriptor and logical axis of a proof.
+    if (op->opcode == IR_CHECK_INDEX &&
+        (end - begin != 6 || !moves_slot(fn, code[0], X64_RDI, op->right, true) ||
+         code[1].second.kind != OPERAND_ELEMENT || code[1].second.offset != 8 + 16 * op->position ||
+         !moves_slot(fn, code[2], X64_RCX, op->operand, true) ||
+         !moves_slot(fn, code[5], X64_RCX, op->result, false))) return false;
+    if (op->opcode == IR_VIEW_QUERY && op->method == ARRAY_LEN &&
+        (end - begin != 3 || !moves_slot(fn, code[0], X64_RDI, op->operand, true) ||
+         code[1].second.kind != OPERAND_ELEMENT || code[1].second.offset != 8 + 16 * op->position ||
+         !moves_slot(fn, code[2], X64_RAX, op->result, false))) return false;
+    // Each indexed axis must use its own stride and the checked index.
+    if (view_access(p->types, op)) {
+        TypeId t = op->opcode == IR_BORROW ? type_entry(p->types, op->type)->referent : op->type;
+        if (byte_size(p->types, t)) {
+            size_t n = view_rank(p->types, op->location.root_type);
+            if (n > op->location.depth) n = op->location.depth;
+            if (end - begin < 4 + 6 * n ||
+                !moves_slot(fn, code[0], X64_RDI, op->location.slot, true)) return false;
+            for (size_t j = 0; j < n; j++) {
+                const MachineInstruction *axis = code + 2 + 6 * j;
+                if (axis[0].second.kind != OPERAND_ELEMENT || axis[0].second.offset != 16 + 16 * j ||
+                    !moves_slot(fn, axis[1], X64_RCX, op->location.steps[j].index, true)) return false;
+            }
+        }
+    }
+    // Replay the remainder, including branches and their diagnostic destinations.
+    MachineProgram expected = {.functions = p->functions, .current_function = (size_t)(fn - p->functions),
+        .sources = p->sources, .types = p->types, .next_label = next_label};
+    bool ok = emit_native_view(&expected, op) && expected.count == end - begin;
+    for (size_t i = 0; ok && i < expected.count; i++) {
+        MachineInstruction ins = expected.instructions[i];
+        ok = ins.opcode == code[i].opcode && view_operand_matches(ins.first, code[i].first) &&
+             view_operand_matches(ins.second, code[i].second);
+        if (ok && ins.first.kind == OPERAND_LABEL) {
+            const Diagnostic *a = expected.diagnostics, *b = p->diagnostics;
+            while (a && a->branch != i) a = a->next;
+            while (b && b->branch != begin + i) b = b->next;
+            ok = a && b && a->fault == b->fault && same_location(code[i].token, op->token) &&
+                 string_equals(b->handler, code[i].first.label);
+        }
+    }
+    expected.functions = NULL;
+    free_machine(&expected);
+    return ok;
+}
+
 static bool verify_memory_accesses(const MachineProgram *p, const MachineFunction *fn,
                             const IrFunction *body) {
     if (!fn->starts || fn->starts[body->count] != fn->end) return false;
+    size_t next_label = body->count;
     for (size_t pc = 0; pc < body->count; pc++) {
         const IrInstruction *op = &body->instructions[pc];
         size_t i = fn->starts[pc], end = fn->starts[pc + 1];
         if (i < fn->begin || end < i || end > fn->end) return false;
-        if (op->opcode == IR_CHECK_INDEX && !verify_index(p, fn, op, i, end)) return false;
-        if ((op->opcode == IR_LOAD || op->opcode == IR_STORE || op->opcode == IR_BORROW ||
+        if (native_view_op(op) || view_access(p->types, op)) {
+            if (!verify_native_view(p, fn, op, i, end, next_label)) return false;
+        } else if (op->opcode == IR_CHECK_INDEX && !verify_index(p, fn, op, i, end)) return false;
+        for (size_t j = i; j < end; j++) {
+            MachineInstruction ins = p->instructions[j];
+            if (ins.opcode == MACHINE_LABEL && ins.first.kind == OPERAND_BLOCK_LABEL &&
+                ins.first.id >= next_label) next_label = ins.first.id + 1;
+        }
+        if (!view_access(p->types, op) && (op->opcode == IR_LOAD || op->opcode == IR_STORE || op->opcode == IR_BORROW ||
              (op->opcode == IR_PROJECT && op->location.depth)) &&
             !verify_access(p, fn, body, op, i, end)) return false;
     }
@@ -28405,7 +29095,7 @@ static bool encode_division(ByteBuffer *buffer, MachineInstruction item) {
 
 static bool has_code_target(MachineOpcode op) {
     return op == X64_CALL || op == X64_JMP || op == X64_JE
-        || op == X64_JNE || op == X64_JAE;
+        || op == X64_JNE || op == X64_JAE || op == X64_JB || op == X64_JO;
 }
 
 static bool encode_transfer(ByteBuffer *buffer, MachineOpcode op) {
@@ -28418,6 +29108,8 @@ static bool encode_transfer(ByteBuffer *buffer, MachineOpcode op) {
     switch (op) {
     case X64_JE:  opcode = 0x84; break;
     case X64_JNE: opcode = 0x85; break;
+    case X64_JB:  opcode = 0x82; break;
+    case X64_JO:  opcode = 0x80; break;
     case X64_JAE: opcode = 0x83; break;
     default: abort();
     }
@@ -28896,6 +29588,8 @@ static const char *machine_name(MachineOpcode opcode) {
     case X64_SHR: return "shr";
     case X64_SAR: return "sar";
     case X64_CMP: return "cmp";
+    case X64_JB: return "jb";
+    case X64_JO: return "jo";
     case X64_JAE: return "jae";
     case X64_JE: return "je";
     case X64_JNE: return "jne";
@@ -30308,6 +31002,24 @@ static bool read_link_value(const char **p, bool print) {
 // Consume exactly one type. Only print after validating the entire symbol.
 static bool read_link_type(const char **p, size_t depth, bool print, LinkScan *scan) {
     LinkField tag = next_link_field(p);
+
+    if (field_equals(tag, "view1")) {
+        size_t rank;
+        if (depth >= MAX_LINK_NESTING || !link_count(p, 'r', &rank) || !rank) return false;
+        if (print) fputc('[', stderr);
+        for (size_t j = 0; j < rank; j++) {
+            LinkField axis = next_link_field(p);
+            size_t n;
+            if (print && j) fputs(", ", stderr);
+            if (field_count(axis, 'f', &n)) {
+                if (print) fprintf(stderr, "%zu", n);
+            } else if (field_count(axis, 'd', &n)) {
+                if (print) fprintf(stderr, "d%zu?", n);
+            } else return false;
+        }
+        if (print) fputc(']', stderr);
+        return read_link_type(p, depth + 1, print, scan);
+    }
     if (field_equals(tag, "ref") || field_equals(tag, "mutref")) {
         if (depth >= MAX_LINK_NESTING) return false;
         if (print) fputs(field_equals(tag, "ref") ? "&" : "&mut ", stderr);
@@ -31464,10 +32176,8 @@ static bool prepare_link_type(Compilation *c, TypeId id, size_t depth) {
         return false;
     }
     table->entries[id - FIRST_DYNAMIC].link_seen = true;
-    if (entry->kind == KIND_VIEW) {
-        fputs("ava: views in published interfaces are not supported yet\n", stderr);
-        return false;
-    }
+    if (entry->kind == KIND_VIEW)
+        return prepare_link_type(c, entry->referent, depth + 1);
     if (entry->kind == KIND_REFERENCE)
         return prepare_link_type(c, entry->referent, depth + 1);
 
@@ -31611,6 +32321,37 @@ static bool symbol_type(SymbolWriter *writer, TypeId type, size_t depth) {
            symbol_signature(writer, sig, depth + 1);
 }
 
+// Encode equal dimensions by the order of their first occurrence across
+// this signature. A nested callback starts its own numbering.
+static bool symbol_input(SymbolWriter *w, const Signature *s, size_t slot, size_t depth) {
+    const TypeTable *table = &w->compilation->types;
+    TypeId t = s->parameters[slot];
+    if (!view_reference(table, t)) return symbol_type(w, t, depth);
+    if (depth + 2 > MAX_LINK_NESTING) return false;
+    const TypeEntry *ref = type_entry(table, t);
+    t = ref->referent;
+    size_t rank = view_rank(table, t);
+    if (!symbol_text(w->out, ref->exclusive ? ".mutref.view1" : ".ref.view1") ||
+        !symbol_count_field(w->out, 'r', rank)) return false;
+    for (size_t j = 0; j < rank; j++, t = axis_tail(table, t)) {
+        uint64_t n;
+        if (fixed_extent(table, t, &n)) {
+            if (!symbol_count_field(w->out, 'f', n)) return false;
+            continue;
+        }
+        size_t k = 0;
+        while (k < s->dimension_count &&
+               (s->dimensions[k].parameter != slot || s->dimensions[k].axis != j)) k++;
+        if (k == s->dimension_count) return false;
+        size_t id = 0;
+        for (size_t z = 0; z < s->dimensions[k].first; z++) {
+            if (s->dimensions[z].first == z) id++;
+        }
+        if (!symbol_count_field(w->out, 'd', id)) return false;
+    }
+    return symbol_type(w, t, depth + 2);
+}
+
 // Named functions and nested function types share this part of the spelling.
 static bool symbol_signature(SymbolWriter *writer,
                              const Signature *sig, size_t depth) {
@@ -31620,13 +32361,13 @@ static bool symbol_signature(SymbolWriter *writer,
     if (!symbol_text(out, sig->is_unsafe ? ".unsafe" : ".safe") ||
         !symbol_count_field(out, 'p', split)) return false;
     for (size_t i = 0; i < split; i++) {
-        if (!symbol_type(writer, sig->parameters[i], depth)) return false;
+        if (!symbol_input(writer, sig, i, depth)) return false;
     }
 
     if (!symbol_count_field(out, 'c', sig->count - split)) return false;
     for (size_t i = split; i < sig->count; i++) {
         if (!emit_byte(out, '.') || !symbol_token(out, &c->sources, sig->roles[i - split]) ||
-            !symbol_type(writer, sig->parameters[i], depth)) return false;
+            !symbol_input(writer, sig, i, depth)) return false;
     }
     return symbol_text(out, ".r") && symbol_type(writer, sig->result, depth);
 }
@@ -32020,14 +32761,15 @@ static bool include_interface_function(Compilation *c, size_t index) {
 // A callback can lead back to its owning structure. Mark a type on discovery
 // and inspect its fields and members once, in the worklist below.
 static bool include_interface_type(Compilation *c, TypeId type) {
+    if (type == TYPE_ISIZE) c->interface_format = INTERFACE_VIEWS;
     const TypeEntry *entry = type_entry(&c->types, type);
     if (!entry || entry->kind == KIND_PARAMETER) return true;
     if (entry->kind == KIND_VIEW) {
-        fputs("ava: views in published interfaces are not supported yet\n", stderr);
-        return false;
+        c->interface_format = INTERFACE_VIEWS;
+        return include_interface_type(c, entry->referent);
     }
     if (entry->kind == KIND_REFERENCE) {
-        c->interface_format = INTERFACE_REFERENCES;
+        if (c->interface_format < INTERFACE_REFERENCES) c->interface_format = INTERFACE_REFERENCES;
         return include_interface_type(c, entry->referent);
     }
     if (entry->kind == KIND_VALUE) return true;
@@ -32368,7 +33110,7 @@ static bool write_interface_parameters(FILE *out, const Compilation *c,
         if (i != first) fputs(", ", out);
         write_interface_name(out, &c->sources, p->name);
         fputs(": ", out);
-        write_resolved_type(out, c, p->type_kind, c->core_alias);
+        write_input_type(out, c, p->type_kind, c->core_alias, NULL, i, p->type);
         if (!p->has_default) continue;
 
         fputs(" = ", out);

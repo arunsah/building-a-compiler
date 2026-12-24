@@ -1,0 +1,19 @@
+fn fixed(row: &[0]u64) -> usize { row.len() }
+
+fn main() -> i32 {
+    let rows: [3, 0]u64 = 0
+    let v = &rows[.., ..]
+    if v.get(1).is_none() or v.get(1, 0).is_some() { return -1 }
+    let omitted = &rows[3.., ..]
+    if omitted.element_count() != 0 or fixed(rows[1]) != 0 { return -2 }
+
+    let units: [2]void = [(), ()]
+    let pair = &units[..].reversed()
+    pair[1]
+    if pair.get(1).is_none() or pair.get(2).is_some() { return -3 }
+
+    let values = [42, 0, 0]
+    let single = &values[..].step_by(0usize - 1).reversed()
+    if single.byte_strides() != [0isize] { return -4 }
+    single[0]
+}

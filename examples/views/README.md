@@ -90,4 +90,29 @@ The second call supplies three rows and returns 42. Remove `.reversed(axis = 0)`
 
 Use `./ava check` on [unequal fixed lengths](errors/unequal.ava), [unproved equality](errors/unproved.ava), [an erased constraint](errors/erased.ava) and [an indirect checked invocation](errors/indirect.ava). A known mismatch fails even with `.checked()`. Run `./ava run examples/views/errors/height.ava` to see why selecting four rows from a three-row frame fails before the shape check.
 
-At this checkpoint, view operations execute in the interpreter and during compile-time evaluation. Native emission and published interfaces for views come later. Fixed arrays and ordinary ranges still support native code.
+## Part C · Follow the address across a call
+
+Run these commands from the checkout. The compiler emits Linux x86-64 code on both hosts.
+
+```sh
+./ava show asm examples/views/native/wide.ava
+./ava run examples/views/image.ava
+out=$(mktemp -d)
+./ava build examples/views/image.ava "$out/image"
+```
+
+On Linux x86-64, run `chmod +x "$out/image"` followed by `"$out/image" ; echo "$?"`. Expect exit status 42. The input starts at byte 48 of the frame. Its row stride is −24 bytes and its column stride is 8 bytes. The output starts at byte 16 and advances by 24 and 4 bytes. Try reversing the wrong axis. The total alone can miss the error, so the program checks the output in order.
+
+Each program below returns 42. Try `./ava run` first, then inspect the assembly.
+
+| Program | What to look for |
+|---|---|
+| [child.ava](native/child.ava) | The child starts at 4. Its parent still starts at 2 after the indirect call. |
+| [context.ava](native/context.ava) | The contextual parameter forwards the same descriptor through two functions. |
+| [dynamic.ava](native/dynamic.ava) | One body selects the bottom left or top right corner according to a runtime axis. |
+| [empty.ava](native/empty.ava) | A row can exist with zero columns. A unit element can exist with zero bytes. |
+| [suffix.ava](native/suffix.ava) | A generic lookup gathers a strided row into an independent fixed array. |
+| [scatter.ava](native/scatter.ava) | Replace a reversed, stepped row through a generic mutable view. Check both skipped columns and the old row. |
+| [wide.ava](native/wide.ava) | The sixth argument uses `r9`, the seventh uses the stack and `r10` points to independent result storage. |
+
+[Compile the image client separately](libraries/README.md) to see which changes require a new client.

@@ -1,0 +1,10 @@
+fn first[T](data: &[rows?]T) -> Option[T] { data.get(0) }
+
+fn main() -> i32 {
+    var a = [[1, 2, 42, 4], [3, 4, 5, 6]]
+    let columns = &a[.., ..].step_by(2, axis = 1)
+    let row = first(columns) ?? [0, 0]
+    a[0, 2] = 0
+    if row != [1, 42] { return -1 }
+    row[1]
+}
