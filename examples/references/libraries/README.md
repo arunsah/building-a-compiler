@@ -75,3 +75,42 @@ for name in read original recompiled visit scanner; do
     echo "$name returned $status"
 done
 ```
+
+## Can we rename a contextual parameter?
+
+Keep the scanner client object. In a temporary copy of the provider, change the public role from `out` to `dst`. The private `scan` still expects `out`, so forward the loan explicitly. Use the same `d` and `out` directories as above.
+
+```sh
+sed '/^pub fn scan5/,$d' "$d/provider/scanner.ava" > "$out/renamed.ava"
+cat >> "$out/renamed.ava" <<'AVA'
+pub fn scan5(input: &[5]u8) -> Result[void, ScanError] with (dst: &mut Scanner) {
+    scan(input) with (out = dst)
+}
+AVA
+./ava emit obj "$out/renamed.ava" "$out/new.o" --as-library --module acme.scan
+./ava link "$out/app.o" "$out/new.o" "$out/stale-scanner"
+```
+
+The link fails. The client expects `out` and the provider offers `dst`, although the address still travels in `rsi`. Now point the original source at the new interface. The checker should report an unknown contextual parameter named `out`.
+
+```sh
+sed 's/api\.ava/new.ava/' "$out/app.ava" > "$out/stale.ava"
+./ava check "$out/stale.ava"
+```
+
+Change the argument name and rebuild the client.
+
+```sh
+sed 's/out =/dst =/' "$out/stale.ava" > "$out/fixed.ava"
+./ava emit obj "$out/fixed.ava" "$out/fixed.o"
+./ava link "$out/fixed.o" "$out/new.o" "$out/updated"
+```
+
+On Linux x86-64, the repaired client should return 6 again.
+
+```sh
+chmod +x "$out/updated"
+status=0
+"$out/updated" || status=$?
+echo "$status"
+```

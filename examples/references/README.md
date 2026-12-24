@@ -14,6 +14,16 @@ The compiler can interpret these examples or generate Linux x86-64 code. From th
 
 The first two commands print 45 and 55. Both calls return 5. Only the second changes the caller's cursor. In `advance(index)` or `advance(&mut index)` the local `index` keeps type `usize`, the borrow has type `&mut usize` and reading the parameter yields a `usize`. An ordinary `let saved = index` saves the integer. A borrowed parameter may lend its storage to another call.
 
+Test discovery visits the immediate files of each directory. Run all 49 tests in three groups.
+
+```sh
+for group in examples/references examples/references/native examples/references/verify; do
+    ./ava test "$group" || break
+done
+```
+
+Expect 46, 2 and 1 passing tests respectively. The [library examples](libraries/README.md) need a separate build and link step.
+
 ## Examples
 
 | File | Result | What to look for |
@@ -114,6 +124,15 @@ The list is a bounded storage experiment. Its offsets are meaningful only inside
 
 ### Try a conflict
 
+In [pending-call.ava](errors/pending-call.ava), the first argument to `add(r, n)` lends exclusive access until the call returns. The second argument tries to read the owner too early. Even `add(r, r)` would ask for that read too late. In a copy, replace the call with these two lines.
+
+```ava
+let saved = r
+add(r, saved)
+```
+
+The snapshot holds 21 before the call borrows the integer again. The owner ends up with 42.
+
 Compare [a loan reused across iterations](errors/next-iteration.ava) with [a fresh loan](fresh.ava). The diagnostic can point to a later use on an earlier line. Compare [a method that holds a shared argument during activation](errors/activation.ava) with [a short peek](receiver.ava). The latter returns an owned integer.
 
 Run `./ava check examples/references/errors/implicit.ava` to see which implicit argument conflicts with the explicit one. Try [an uncalled generic](errors/uncalled.ava), [two loans of one owner](errors/two-loans.ava) and [recovery that falls through](errors/recovery.ava).
@@ -122,11 +141,12 @@ Run `./ava check examples/references/errors/implicit.ava` to see which implicit 
 
 ```sh
 ./ava test examples/references/scanner.ava
+./ava test examples/references/retry.ava
 ./ava run examples/references/retry.ava
 ./ava show ir examples/references/contextual.ava
 ```
 
-The scanner tests check all four token slots, including unused slots. The retry reads `4x2`, stops at the invalid byte, then scans `+234` into the same buffer. The last digit finds a full buffer. The answer encodes the first sum, final count and final sum.
+The scanner tests check all four token slots, including unused slots. The retry reads `4x2`, stops at the invalid byte, then scans `+234` into the same buffer. The last digit finds a full buffer. The answer 449 encodes the first sum, final count and final sum. Swap the two errors returned by `append` in a copy of [retry.ava](retry.ava). The answer stays 449, but the test fails because it checks for `Invalid` after the first scan and `Full` after the second.
 
 ## Where does the address go?
 

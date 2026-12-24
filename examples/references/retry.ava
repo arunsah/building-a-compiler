@@ -65,6 +65,32 @@ fn main() -> i32 {
     100 * before + 10 * (scanner.used as i32) + scanner.sum()
 }
 
+fn status(result: Result[void, ScanError]) -> i32 {
+    match result {
+        Result.Ok(_) -> 0,
+        Result.Err(error) -> match error {
+            ScanError.Invalid -> -2,
+            ScanError.Full -> -1,
+        },
+    }
+}
+
 test "a failed scan preserves writes across calls" {
     assert_eq(main(), 449)
+
+    // The sum and count alone cannot distinguish the two errors.
+    let input: [3]u8 = [52, 120, 50]
+    let more: [4]u8 = [43, 50, 51, 52]
+    let tokens: [4]Token = Token.Empty
+    var scanner = Scanner { tokens, used = 0 }
+
+    let first = scan(input) with (out = &mut scanner)
+    assert_eq(status(first), -2)
+    assert_eq(scanner.used, 1usize)
+    assert_eq(scanner.sum(), 4)
+
+    let second = scan(more) with (out = &mut scanner)
+    assert_eq(status(second), -1)
+    assert_eq(scanner.used, 4usize)
+    assert_eq(scanner.sum(), 9)
 }
