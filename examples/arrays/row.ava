@@ -1,0 +1,9 @@
+fn main() -> i32 {
+    var m = [[10, 20], [30, 40]]
+    let row: usize = 1
+    var copy = m[row]
+    copy[0] = 7
+    let before = m[row, 0]
+    m[row] = copy
+    before + m[row][0]
+}

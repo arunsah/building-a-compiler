@@ -1,0 +1,9 @@
+fn read(m: [2, 3]i32, row: usize, col: usize) -> i32 {
+    m[row, col]
+}
+
+fn main() -> i32 {
+    let m = [[10, 20, 30], [40, 50, 60]]
+    const x = read(m, 0, 3)
+    x + 2
+}

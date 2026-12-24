@@ -1,0 +1,17 @@
+fn adjust(flag: bool) -> i32 {
+    var a = [10, 20, 30]
+    var i: usize = 0
+    a[{ i += 1; i }] += if flag {
+        i += 1
+        a[1] = 90
+        a[i]
+    } else {
+        return 7
+    }
+    a[1]
+}
+
+fn main() -> i32 {
+    const a = adjust(true)
+    a + adjust(false)
+}

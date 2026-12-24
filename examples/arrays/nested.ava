@@ -1,0 +1,12 @@
+struct Cell { value: i32 }
+struct Sheet { rows: [2, 3]Cell }
+
+fn main() -> i32 {
+    var sheet = Sheet { rows = [
+        [Cell { value = 1 }, Cell { value = 2 }, Cell { value = 3 }],
+        [Cell { value = 4 }, Cell { value = 5 }, Cell { value = 6 }],
+    ] }
+    let r: usize = 1
+    sheet.rows[r][1].value += 37
+    sheet.rows[r, 1].value
+}

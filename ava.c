@@ -1044,6 +1044,7 @@ typedef struct {
     TypeArgument *type_arguments; // Includes unresolved bracket paths on a name or member.
     TypeDependency *dependencies; // Owned by the abstract check, in declaration order.
     size_t type_argument_count;
+    size_t index_form; // One plus the alternate parse of a name with bracketed paths.
     size_t callee_index;   // Expression to the left of the argument list.
     bool is_function_ref;  // A name that resolves to a function declaration.
     bool is_indirect;      // A call through a value in callee_index.
@@ -2865,6 +2866,74 @@ static bool parse_type_argument_list(Parser *parser, TypeArgument **args, size_t
     return expect_token(parser, TOKEN_RIGHT_BRACKET, "expected ',' or ']' after type argument");
 }
 
+// Keep both readings of a[i] until we know a. Only names, paths and
+// nested applications can be both types and usize expressions here.
+static bool coordinate_syntax(const TypeNodes *types, TypeSyntaxIndex id) {
+    const TypeSyntax *n = type_node(types, id);
+    switch (n->kind) {
+    case TYPE_SYNTAX_NAME: return true;
+    case TYPE_SYNTAX_GROUP:
+    case TYPE_SYNTAX_QUALIFIED: return coordinate_syntax(types, n->child);
+    case TYPE_SYNTAX_APPLY:
+        for (size_t i = 0; i < n->argument_count; i++)
+            if (n->arguments[i].label.length ||
+                !coordinate_syntax(types, n->arguments[i].type)) return false;
+        return coordinate_syntax(types, n->child);
+    default: return false;
+    }
+}
+
+static bool coordinate_node(Parser *p, TypeSyntaxIndex id, size_t *out) {
+    const TypeSyntax *n = type_node(&p->program->types, id);
+    Expression x = {.kind = EXPR_LEAF, .token = n->first};
+    if (n->kind == TYPE_SYNTAX_GROUP) return coordinate_node(p, n->child, out);
+    if (n->kind != TYPE_SYNTAX_NAME && !coordinate_node(p, n->child, &x.base_index))
+        return false;
+    if (n->kind == TYPE_SYNTAX_QUALIFIED) {
+        x.kind = EXPR_MEMBER;
+        x.token = n->last;
+    } else if (n->kind == TYPE_SYNTAX_APPLY) {
+        x.kind = EXPR_BRACKETS;
+        x.tuple.count = n->argument_count;
+        x.tuple.elements = calloc(x.tuple.count, sizeof(size_t));
+        if (!x.tuple.elements) return false;
+        for (size_t i = 0; i < x.tuple.count; i++)
+            if (!coordinate_node(p, n->arguments[i].type, &x.tuple.elements[i])) {
+                free(x.tuple.elements);
+                return false;
+            }
+    }
+    if (append_expression(p->expressions, x, out)) return true;
+    free(x.tuple.elements);
+    return false;
+}
+
+static bool keep_index_form(Parser *p, size_t base, Token at) {
+    Expression root = p->expressions->nodes[base];
+    size_t count = root.type_argument_count;
+    TypeArgument *args = root.type_arguments;
+    for (size_t i = 0; i < count; i++)
+        if (args[i].label.length || !coordinate_syntax(&p->program->types, args[i].type))
+            return true;
+
+    Expression x = {.kind = EXPR_BRACKETS, .token = at};
+    root.type_arguments = NULL;
+    root.type_argument_count = 0;
+    if (!append_expression(p->expressions, root, &x.base_index)) return false;
+    x.tuple.elements = calloc(count, sizeof(size_t));
+    if (!x.tuple.elements) return false;
+    x.tuple.count = count;
+    for (size_t i = 0; i < count; i++)
+        if (!coordinate_node(p, args[i].type, &x.tuple.elements[i])) goto fail;
+    size_t index;
+    if (!append_expression(p->expressions, x, &index)) goto fail;
+    p->expressions->nodes[base].index_form = index + 1;
+    return true;
+fail:
+    free(x.tuple.elements);
+    return false;
+}
+
 // A name path such as i can occur in either grammar. Retain the tokens
 // on the base until resolution. No expression nodes are made by this probe.
 static bool try_bracket_arguments(Parser *p, size_t base) {
@@ -3311,8 +3380,10 @@ static bool parse_postfix_chain(Parser *parser, size_t *index, const char *expec
                                          "type arguments are unavailable in import conditions");
             bool saved = parser->ignore_line_breaks;
             parser->ignore_line_breaks = true;
+            Token at = parser->current;
             bool ok = try_bracket_arguments(parser, left);
-            if (!ok && !parser->scan_failed) {
+            if (ok) ok = keep_index_form(parser, left, at);
+            else if (!parser->scan_failed) {
                 path = false;
                 ok = parse_bracket_list(parser, left, index);
             }
@@ -3588,7 +3659,8 @@ static bool is_assignment_operator(TokenKind kind) {
 static bool assignment_pattern(const Parser *parser, size_t index) {
     const Expression *node = &parser->expressions->nodes[index];
     if (node->kind == EXPR_UNIT) return true;
-    if (node->kind == EXPR_LEAF && node->token.kind == TOKEN_IDENTIFIER) return true;
+    if (node->kind == EXPR_LEAF && node->token.kind == TOKEN_IDENTIFIER &&
+        !node->type_argument_count) return true;
     if (node->kind != EXPR_TUPLE) {
         const char *message = node->kind == EXPR_PROJECT || node->kind == EXPR_MEMBER
             ? "cannot assign to a field in a pattern. Assign the whole tuple instead"
@@ -6101,8 +6173,12 @@ static ValueFlow block_flow(const Function *function, const Block *block) {
             }
             break;
 
-        case STMT_DECLARATION:
         case STMT_ASSIGNMENT:
+            if (!statement->has_pattern &&
+                expression_flow(function, statement->target_index) == FLOW_EXITS)
+                return FLOW_EXITS;
+            // fall through
+        case STMT_DECLARATION:
         case STMT_DISCARD:
         case STMT_EXPRESSION:
             if (expression_flow(function, statement->value_index) == FLOW_EXITS) {
@@ -7479,9 +7555,61 @@ static bool check_projection(const Source *source, Function *function,
 static bool check_layout_query(Compilation *c, Function *caller, Expression *call,
                                const Function *fn);
 
+// Swap whole nodes so each list continues to have exactly one owner.
+// The original syntax of a generic function remains available to other instances.
+static void use_index_form(Function *fn, Expression *node) {
+    Expression *other = &fn->expressions.nodes[node->index_form - 1];
+    Expression name = *node;
+    *node = *other;
+    *other = name;
+    other->index_form = 0;
+}
+
+static void resolve_brackets(Function *fn, const ActiveBindings *active, Expression *node) {
+    if (!node->index_form) return;
+    const ModuleName *name = name_prefix(fn, active, node);
+    if ((name && name->kind == NAME_CONSTANT) ||
+        (!name && node->kind == EXPR_LEAF)) use_index_form(fn, node);
+}
+
+static bool index_error(const Source *source, Token at, const char *phase,
+                        uint64_t index, uint64_t length) {
+    fprintf(stderr, "%s:%zu:%zu: %serror: index %" PRIu64
+                    " out of bounds for length %" PRIu64 "\n",
+            source->path, at.line, at.column, phase, index, length);
+    return false;
+}
+
+static bool check_indices(const Source *source, Function *fn, ActiveBindings *active,
+                          Expression *node) {
+    TypeId type = fn->expressions.nodes[node->base_index].type;
+    active->compilation->has_array_values = true;
+    for (size_t i = 0; i < node->tuple.count; i++) {
+        size_t child = node->tuple.elements[i];
+        Expression *index = &fn->expressions.nodes[child];
+        const ArrayType *a = array_for(&active->compilation->types, type);
+        if (!a) return declaration_error(source, index->token, "expected an array to index");
+        uint64_t length = a->length;
+        type = a->element;
+        if (!visit_expected_expression(source, fn, active, child, TYPE_USIZE,
+                                       "an array index")) return false;
+        if (index->kind == EXPR_UNARY && index->token.kind == TOKEN_MINUS) {
+            const Expression *arg = &fn->expressions.nodes[index->operand];
+            if (arg->kind == EXPR_LEAF && arg->token.kind == TOKEN_INTEGER && arg->magnitude)
+                return declaration_error(source, index->token, "array index cannot be negative");
+        }
+        if (index->kind == EXPR_LEAF && index->token.kind == TOKEN_INTEGER &&
+            index->magnitude >= length)
+            return index_error(source, index->token, "", index->magnitude, length);
+    }
+    node->type = type;
+    return true;
+}
+
 static bool check_call(const Source *source, Function *caller,
                        ActiveBindings *active, Expression *call, TypeId expected) {
     Expression *callee = &caller->expressions.nodes[call->callee_index];
+    resolve_brackets(caller, active, callee);
     if (trait_prefix(caller, active, callee) || parameter_prefix(caller, active, callee, NULL))
         return select_trait_function(source, caller, active, callee, call, expected);
     if (selects_from_value(caller, active, callee)) {
@@ -8203,6 +8331,15 @@ static bool check_projection(const Source *source, Function *function,
     const Compilation *c = active->compilation;
     TypeId type = function->expressions.nodes[base].type;
     const ModuleName *entry = node->kind == EXPR_MEMBER ? type_member(c, type, node->token) : NULL;
+    if (node->index_form && !entry) {
+        const Structure *owner = structure_for(c, type);
+        if (owner && field_index(&c->sources, owner, node->token) != SIZE_MAX) {
+            use_index_form(function, node);
+            Expression *field = &function->expressions.nodes[node->base_index];
+            return set_projection_type(source, c, function->module_id, type, field) &&
+                   check_indices(source, function, active, node);
+        }
+    }
     if (node->type_argument_count && (!call || !entry || entry->kind != NAME_FUNCTION ||
         !c->program.functions[entry->target].type_parameter_count))
         return reject_type_arguments(source, node);
@@ -8277,10 +8414,16 @@ static bool check_projection(const Source *source, Function *function,
 }
 
 static bool check_assignment_target(const Source *source, Function *function,
-                                    const ActiveBindings *active, size_t target_index) {
+                                    ActiveBindings *active, size_t target_index) {
     Expression *target = &function->expressions.nodes[target_index];
-    if (target->kind == EXPR_BRACKETS)
-        return declaration_error(source, target->token, "array assignment is not yet checked");
+    resolve_brackets(function, active, target);
+    if (target->index_form && selects_from_value(function, active, target))
+        use_index_form(function, target);
+    if (target->kind == EXPR_BRACKETS) {
+        if (!check_assignment_target(source, function, active, target->base_index)) return false;
+        target->binding_index = function->expressions.nodes[target->base_index].binding_index;
+        return check_indices(source, function, active, target);
+    }
     if (target->type_argument_count) return reject_type_arguments(source, target);
     if (target->kind != EXPR_PROJECT && !selects_from_value(function, active, target))
         return check_assignment_name(source, function, active, target);
@@ -8696,6 +8839,7 @@ static bool visit_expression(const Source *source, Function *function,
                              ActiveBindings *active, size_t index, TypeId expected) {
     Expression *node = &function->expressions.nodes[index];
 
+    resolve_brackets(function, active, node);
     bool constructor;
     if (!check_constructor(source, function, active, node, expected, NULL, &constructor))
         return false;
@@ -8707,25 +8851,11 @@ static bool visit_expression(const Source *source, Function *function,
                                         signature_for(&active->compilation->types, expected));
     case EXPR_ARRAY:
         return check_array(source, function, active, node, expected);
-    case EXPR_BRACKETS: {
+    case EXPR_BRACKETS:
         if (!visit_expected_expression(source, function, active, node->base_index,
                                        TYPE_UNKNOWN, "an indexed value")) return false;
-        TypeId type = function->expressions.nodes[node->base_index].type;
-        for (size_t i = 0; i < node->tuple.count; i++) {
-            Expression *index = &function->expressions.nodes[node->tuple.elements[i]];
-            const ArrayType *array = array_for(&active->compilation->types, type);
-            if (!array) return declaration_error(source, node->token, "expected an array");
-            if (index->kind != EXPR_LEAF || index->token.kind != TOKEN_INTEGER)
-                return declaration_error(source, index->token, "expected a fixed index");
-            if (!check_integer_literal(source, index, false)) return false;
-            if (index->magnitude >= array->length)
-                return declaration_error(source, index->token, "array index out of bounds");
-            type = array->element;
-        }
-        active->compilation->has_array_values = true;
-        node->type = type;
-        return true;
-    }
+        if (expression_flow(function, node->base_index) == FLOW_EXITS) return true;
+        return check_indices(source, function, active, node);
     case EXPR_TUPLE:
         return check_tuple(source, function, active, node, expected);
     case EXPR_PROJECT:
@@ -9309,7 +9439,7 @@ static size_t tuple_positions(ActiveBindings *active, size_t index, Token at, si
 // Resolve all destinations in the old scope. Compare binding indices across
 // the whole pattern, including names in different nested tuples.
 static bool resolve_destinations(const Source *source, Function *function,
-                                 const ActiveBindings *active, size_t index,
+                                 ActiveBindings *active, size_t index,
                                  const Expression **seen, size_t *count) {
     Expression *node = &function->expressions.nodes[index];
     if (is_discard(source, node)) return true;
@@ -14858,6 +14988,7 @@ typedef enum {
     IR_AGGREGATE,
     IR_ARRAY,
     IR_FILL,
+    IR_CHECK_INDEX, // Successful continuation defines a usize below literal.
     IR_PROJECT,
     IR_CONST,
     IR_LOAD,
@@ -14905,10 +15036,17 @@ static IrArgument value_argument(size_t index) {
     return (IrArgument){.kind = IR_ARGUMENT_VALUE, .index = index};
 }
 
+typedef enum { PATH_FIELD, PATH_FIXED, PATH_CHECKED } PathKind;
+
+typedef struct {
+    PathKind kind;
+    size_t index; // Field position, literal position or checked IR value.
+} IrStep;
+
 typedef struct {
     size_t slot;
     size_t depth; // The empty path selects the whole local.
-    size_t *fields; // Owned by this instruction.
+    IrStep *steps; // Owned by this instruction.
     ComponentRange selection; // Relative to the local. Used only for a field.
 } IrLocation;
 
@@ -15024,14 +15162,22 @@ static const AggregateType *ir_tuple(const IrProgram *ir, TypeId id) {
 // Each child starts relative to its parent. A whole local needs no cache.
 static TypeId selected_type(const IrFunction *body, IrLocation loc, ComponentRange *range) {
     if (loc.slot >= body->local_count) return TYPE_UNKNOWN;
-    if (loc.depth == 0 && loc.fields) return TYPE_UNKNOWN;
-    if (loc.depth != 0 && !loc.fields) return TYPE_UNKNOWN;
+    if (loc.depth == 0 && loc.steps) return TYPE_UNKNOWN;
+    if (loc.depth != 0 && !loc.steps) return TYPE_UNKNOWN;
 
     TypeId type = body->local_types[loc.slot];
     *range = (ComponentRange){0};
     for (size_t i = 0; i < loc.depth; i++) {
         const AggregateType *shape = ir_aggregate(body->owner, type);
-        size_t field = loc.fields[i];
+        IrStep step = loc.steps[i];
+        if (step.kind != PATH_FIELD) {
+            const ArrayType *a = array_for(body->owner->types, type);
+            if (!a || (step.kind != PATH_FIXED && step.kind != PATH_CHECKED) ||
+                (step.kind == PATH_FIXED && step.index >= a->length)) return TYPE_UNKNOWN;
+            type = a->element;
+            continue;
+        }
+        size_t field = step.index;
         if (!shape || shape->alternatives || field >= shape->count) return TYPE_UNKNOWN;
         ComponentRange child = shape->ranges[field];
         range->first += child.first;
@@ -15300,8 +15446,8 @@ static void print_function_trees(const Compilation *c, bool checked,
 static void free_ir_function(IrFunction *function) {
     for (size_t i = 0; i < function->count; i++) {
         IrInstruction *instruction = &function->instructions[i];
-        if (instruction->opcode == IR_LOAD || instruction->opcode == IR_STORE)
-            free(instruction->location.fields);
+        if (instruction->opcode == IR_LOAD || instruction->opcode == IR_STORE ||
+            instruction->opcode == IR_PROJECT) free(instruction->location.steps);
         if (instruction->opcode == IR_CALL || instruction->opcode == IR_CALL_INDIRECT ||
             instruction->opcode == IR_TEST_FAIL || instruction->opcode == IR_BENCH_SERVICE ||
             instruction->opcode == IR_LINUX_SYSCALL ||
@@ -15431,7 +15577,13 @@ static void print_ir_location(const Compilation *c, const IrFunction *body, IrLo
     TypeId type = body->local_types[loc.slot];
     for (size_t i = 0; i < loc.depth; i++) {
         const Structure *decl = structure_for(c, type);
-        size_t field = loc.fields[i];
+        IrStep step = loc.steps[i];
+        if (step.kind != PATH_FIELD) {
+            printf(step.kind == PATH_FIXED ? "[%zu]" : "[%%%zu]", step.index);
+            type = array_for(body->owner->types, type)->element;
+            continue;
+        }
+        size_t field = step.index;
         putchar('.');
         if (decl) {
             Token name = decl->fields[field].name;
@@ -15594,12 +15746,23 @@ static void print_ir(const Compilation *c, size_t index, const IrFunction *progr
         case IR_AGGREGATE:
             print_ir_aggregate(c, &instruction);
             break;
+        case IR_CHECK_INDEX:
+            printf("    %%%zu = check_index.usize %%%zu, %" PRIu64 "\n",
+                   instruction.result, instruction.operand, instruction.literal);
+            break;
         case IR_PROJECT:
             fputs("    ", stdout);
             if (instruction.type != TYPE_UNIT) printf("%%%zu = ", instruction.result);
             fputs("project.", stdout);
             write_checked_type(stdout, c, instruction.type);
-            printf(" %%%zu, %zu\n", instruction.operand, instruction.position);
+            if (instruction.location.depth) {
+                printf(" %%%zu", instruction.operand);
+                for (size_t i = 0; i < instruction.location.depth; i++) {
+                    IrStep step = instruction.location.steps[i];
+                    printf(step.kind == PATH_FIXED ? "[%zu]" : "[%%%zu]", step.index);
+                }
+                putchar('\n');
+            } else printf(" %%%zu, %zu\n", instruction.operand, instruction.position);
             break;
         case IR_BENCH_SERVICE:
             fputs("    ", stdout);
@@ -16129,6 +16292,36 @@ static bool verify_variant(const IrFunction *fn, const ControlFlow *flow, size_t
     return false;
 }
 
+// A normal usize (even a reload of the original variable) does not carry
+// the guarantee. The very definition consumed here must dominate this use.
+static bool verify_path(const IrFunction *fn, const ControlFlow *flow, size_t pc,
+                        TypeId parent, IrLocation loc, TypeId expected, bool stored) {
+    if (loc.depth && !loc.steps) return false;
+    const TypeTable *types = fn->owner->types;
+    for (size_t i = 0; i < loc.depth; i++) {
+        IrStep step = loc.steps[i];
+        if (step.kind == PATH_FIELD && stored) {
+            const AggregateType *shape = aggregate_for(types, parent);
+            if (!shape || shape->alternatives || step.index >= shape->count) return false;
+            parent = shape->elements[step.index];
+            continue;
+        }
+        const ArrayType *array = array_for(types, parent);
+        if (!array) goto invalid;
+        if (step.kind == PATH_CHECKED) {
+            if (!verify_operand(flow, pc, step.index, TYPE_USIZE)) return false;
+            const IrInstruction *producer = &fn->instructions[flow->definitions[step.index].pc];
+            if (producer->opcode != IR_CHECK_INDEX || producer->literal != array->length)
+                goto invalid;
+        } else if (step.kind != PATH_FIXED || step.index >= array->length) goto invalid;
+        parent = array->element;
+    }
+    if (parent == expected) return true;
+invalid:
+    fprintf(stderr, "IR error at instruction %zu: invalid or unchecked array index\n", pc);
+    return false;
+}
+
 static bool verify_aggregate_operation(const IrFunction *program, const ControlFlow *flow,
                                        size_t pc) {
     const IrInstruction *op = &program->instructions[pc];
@@ -16146,6 +16339,8 @@ static bool verify_aggregate_operation(const IrFunction *program, const ControlF
     // For a projection, recover the parent type from the defining instruction.
     if (!value_available(flow, pc, op->operand)) return false;
     TypeId base = flow->definitions[op->operand].type;
+    if (op->location.depth)
+        return verify_path(program, flow, pc, base, op->location, op->type, false);
     const AggregateType *shape = ir_aggregate(program->owner, base);
     const ArrayType *array = array_for(program->owner->types, base);
     if (array) {
@@ -16275,6 +16470,13 @@ static bool verify_instructions(const IrFunction *program, const ControlFlow *fl
             if (!verify_variant(program, flow, pc)) return false;
             continue;
         }
+        if (op == IR_CHECK_INDEX) {
+            if (type != TYPE_USIZE || !verify_operand(flow, pc, instruction.operand, TYPE_USIZE)) {
+                fprintf(stderr, "IR error at instruction %zu: invalid index check\n", pc);
+                return false;
+            }
+            continue;
+        }
         if (op == IR_ARRAY || op == IR_FILL) {
             const TypeTable *types = program->owner ? program->owner->types : NULL;
             const ArrayType *array = array_for(types, type);
@@ -16356,6 +16558,9 @@ static bool verify_instructions(const IrFunction *program, const ControlFlow *fl
         }
         if (op == IR_LOAD || op == IR_STORE) {
             size_t slot = instruction.location.slot;
+            if (instruction.location.depth &&
+                !verify_path(program, flow, pc, program->local_types[slot],
+                             instruction.location, type, true)) return false;
             bool whole_store = stores_whole_local(&instruction);
             if (!whole_store && !initialised[slot]) {
                 fprintf(stderr, "IR error at instruction %zu: uninitialised local.%zu\n", pc, slot);
@@ -17079,12 +17284,37 @@ static void construct_aggregate(Frame *frame, const IrInstruction *op) {
     }
 }
 
+// Always derive the stride from the current parent. The path contains
+// immutable indices, never addresses into the frame's buffer.
+static size_t path_offset(const Frame *frame, Value base, IrLocation loc) {
+    const TypeTable *types = frame->function->owner->types;
+    size_t offset = base.first;
+    TypeId parent = base.type;
+    for (size_t i = 0; i < loc.depth; i++) {
+        IrStep step = loc.steps[i];
+        if (step.kind == PATH_FIELD) {
+            offset += type_entry(types, parent)->layout.offsets[step.index];
+            parent = aggregate_for(types, parent)->elements[step.index];
+        } else {
+            size_t k = step.kind == PATH_FIXED ? step.index : frame->values[step.index].bits;
+            parent = array_for(types, parent)->element;
+            offset += k * byte_size(types, parent);
+        }
+    }
+    return offset;
+}
+
 static void project_element(Frame *frame, const IrInstruction *op) {
     Value *base = &frame->values[op->operand];
     const AggregateType *shape = ir_aggregate(frame->function->owner, base->type);
     const TypeTable *types = frame->function->owner->types;
     if (stores_array(types, base->type)) {
         if (!byte_size(types, op->type)) return;
+        if (op->location.depth) {
+            size_t offset = path_offset(frame, *base, op->location);
+            transfer_field(frame, frame->bytes + offset, &frame->values[op->result], op->type, true);
+            return;
+        }
         size_t index = op->position;
         if (op->opcode == IR_PAYLOAD)
             index += shape->alternatives->variants[op->variant].first;
@@ -17200,6 +17430,16 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
             if (stores_array(types, type)) construct_bytes(frame, &instruction);
             else construct_aggregate(frame, &instruction);
             continue;
+        case IR_CHECK_INDEX:
+            bits = values[instruction.operand].bits;
+            if (bits >= instruction.literal) {
+                vm->stop = TEST_FAULT;
+                if (!phase) return false;
+                return index_error(source, instruction.token,
+                                   vm->mode == EXEC_RUNTIME ? "runtime " : "compile-time ",
+                                   bits, instruction.literal);
+            }
+            break;
         case IR_PAYLOAD:
         case IR_PROJECT:
             project_element(frame, &instruction);
@@ -17215,13 +17455,7 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
                 else copy_in_frame(frame, local, value);
             } else if (stores_array(types, local->type)) {
                 if (byte_size(types, type)) {
-                    size_t offset = local->first;
-                    TypeId parent = local->type;
-                    for (size_t i = 0; i < loc.depth; i++) {
-                        size_t k = loc.fields[i];
-                        offset += type_entry(types, parent)->layout.offsets[k];
-                        parent = aggregate_for(types, parent)->elements[k];
-                    }
+                    size_t offset = path_offset(frame, *local, loc);
                     transfer_field(frame, frame->bytes + offset, value, type, load);
                 }
             } else if (loc.selection.count) {
@@ -18564,51 +18798,21 @@ static bool lower_equal_call(Lowering *lowering, const Expression *node,
     return emit_result(body, invert, result);
 }
 
-// Only a chain of static selections rooted in an available var has a slot.
-// Computed bases and saved values still need ordinary expression lowering.
-static size_t local_field_slot(const Lowering *lowering, const Expression *field,
-                               size_t *depth) {
-    const Expression *root = field;
+// A path rooted in a mutable binding can be read or written in place.
+// Count every axis of a comma selector as one step.
+static size_t stored_root(const Lowering *l, const Expression *node, const Expression **root,
+                          size_t *depth) {
     *depth = 0;
-    while (root->kind == EXPR_PROJECT) {
-        if (root->property_owner) return SIZE_MAX;
-        (*depth)++;
-        root = &lowering->function->expressions.nodes[root->base_index];
+    while (node->kind == EXPR_PROJECT || node->kind == EXPR_BRACKETS) {
+        if (node->property_owner) return SIZE_MAX;
+        *depth += node->kind == EXPR_PROJECT ? 1 : node->tuple.count;
+        node = &l->function->expressions.nodes[node->base_index];
     }
-    if (root->kind != EXPR_LEAF || root->token.kind != TOKEN_IDENTIFIER ||
-        root->is_module_constant || root->is_function_ref) return SIZE_MAX;
-
-    const Binding *binding = &lowering->function->bindings.items[root->binding_index];
-    return binding->is_mutable ? lowering->locations[root->binding_index] : SIZE_MAX;
-}
-
-// The tree leads from the selected field to the local. Store the steps in
-// the opposite order so that the verifier can start with the local's type.
-static bool emit_field_access(Lowering *lowering, const Expression *field, IrOpcode opcode,
-                              IrLocation loc, size_t operand, size_t *result) {
-    IrFunction *body = lowering->program;
-    loc.fields = calloc(loc.depth, sizeof *loc.fields);
-    if (!loc.fields) {
-        perror("calloc");
-        return false;
-    }
-    const Expression *node = field;
-    for (size_t i = loc.depth; i > 0; i--) {
-        loc.fields[i - 1] = node->position;
-        node = &lowering->function->expressions.nodes[node->base_index];
-    }
-    if (selected_type(body, loc, &loc.selection) != field->type) {
-        fputs("IR error: invalid checked field path\n", stderr);
-        free(loc.fields);
-        return false;
-    }
-
-    // Each emitted instruction owns its path, even in a compound assignment.
-    IrInstruction op = {.opcode = opcode, .location = loc, .operand = operand,
-                        .type = field->type, .token = field->token};
-    bool ok = opcode == IR_STORE ? emit_ir(body, op) : emit_result(body, op, result);
-    if (!ok) free(loc.fields);
-    return ok;
+    *root = node;
+    if (node->kind != EXPR_LEAF || node->token.kind != TOKEN_IDENTIFIER ||
+        node->is_module_constant || node->is_function_ref) return SIZE_MAX;
+    const Binding *binding = &l->function->bindings.items[node->binding_index];
+    return binding->is_mutable ? l->locations[node->binding_index] : SIZE_MAX;
 }
 
 // Evaluate the receiver once. The final arm is exhaustive because only
@@ -18682,6 +18886,116 @@ static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
     return false;
 }
 
+// The caller owns the completed path. If an index exits the current
+// block, there is no load, right operand or store to prepare.
+static bool prepare_path(Lowering *l, const Expression *node, const Expression *base,
+                         IrLocation *out) {
+    const Expression *nodes = l->function->expressions.nodes;
+    IrLocation loc = *out;
+    loc.steps = calloc(loc.depth, sizeof *loc.steps);
+    if (!loc.steps) { perror("calloc"); return false; }
+    // Walk the syntax backwards to collect indices, then evaluate left to right.
+    size_t end = loc.depth;
+    for (const Expression *x = node; x != base; x = &nodes[x->base_index]) {
+        if (x->kind == EXPR_PROJECT) {
+            loc.steps[--end] = (IrStep){PATH_FIELD, x->position};
+            continue;
+        }
+        end -= x->tuple.count;
+        for (size_t i = 0; i < x->tuple.count; i++)
+            loc.steps[end + i] = (IrStep){PATH_CHECKED, x->tuple.elements[i]};
+    }
+    TypeId type = base->type;
+    IrFunction *body = l->program;
+    for (size_t i = 0; i < loc.depth; i++) {
+        if (loc.steps[i].kind == PATH_FIELD) {
+            type = ir_aggregate(body->owner, type)->elements[loc.steps[i].index];
+            continue;
+        }
+        const ArrayType *a = array_for(body->owner->types, type);
+        size_t child = loc.steps[i].index;
+        const Expression *x = &nodes[child];
+        type = a->element;
+        if (x->kind == EXPR_LEAF && x->token.kind == TOKEN_INTEGER) {
+            loc.steps[i] = (IrStep){PATH_FIXED, x->magnitude};
+            continue;
+        }
+        IrInstruction check = {.opcode = IR_CHECK_INDEX, .type = TYPE_USIZE,
+                               .literal = a->length, .token = x->token};
+        size_t start = body->count;
+        if (!lower_expression(l, child, &check.operand)) goto fail;
+        if (l->terminated) {
+            free(loc.steps);
+            return true;
+        }
+        // A resolved const may become a literal during runtime lowering.
+        if (body->count == start + 1 && body->instructions[start].opcode == IR_CONST &&
+            body->instructions[start].result == check.operand) {
+            uint64_t k = body->instructions[start].literal;
+            if (k >= a->length) {
+                free(loc.steps);
+                return index_error(l->source, x->token, "", k, a->length);
+            }
+            body->count--;
+            body->value_count--;
+            loc.steps[i] = (IrStep){PATH_FIXED, k};
+            continue;
+        }
+        loc.steps[i].kind = PATH_CHECKED;
+        if (!emit_result(body, check, &loc.steps[i].index)) goto fail;
+    }
+    if (loc.slot != SIZE_MAX && selected_type(body, loc, &loc.selection) != node->type)
+        goto fail;
+    *out = loc;
+    return true;
+fail:
+    free(loc.steps);
+    return false;
+}
+
+// A stored base is read after its indices. A computed base runs once first.
+static bool lower_selection(Lowering *l, size_t index, size_t *result) {
+    const Expression *nodes = l->function->expressions.nodes;
+    const Expression *node = &nodes[index], *base;
+    IrFunction *body = l->program;
+    IrLocation loc = {0};
+    loc.slot = stored_root(l, node, &base, &loc.depth);
+    bool stored = loc.slot != SIZE_MAX;
+    IrInstruction op = {.opcode = stored ? IR_LOAD : IR_PROJECT, .type = node->type,
+                        .token = node->token};
+    if (!stored) {
+        size_t root = index;
+        loc.depth = 0;
+        if (node->kind == EXPR_PROJECT) root = node->base_index;
+        else while (nodes[root].kind == EXPR_BRACKETS) {
+            loc.depth += nodes[root].tuple.count;
+            root = nodes[root].base_index;
+        }
+        base = &nodes[root];
+        if (!lower_expression(l, root, &op.operand)) return false;
+        if (l->terminated) return true;
+        if (node->kind == EXPR_PROJECT)
+            return emit_projection(body, op.operand, node->position, node->type, node->token, result);
+    }
+    if (!prepare_path(l, node, base, &loc)) return false;
+    if (l->terminated) return true;
+    // Even a unit projection has already run its checks.
+    if (node->type == TYPE_UNIT) {
+        free(loc.steps);
+        *result = LOWERED_UNIT;
+        return true;
+    }
+    if (!stored && loc.depth == 1 && loc.steps[0].kind == PATH_FIXED) {
+        size_t pos = loc.steps[0].index;
+        free(loc.steps);
+        return emit_projection(body, op.operand, pos, node->type, node->token, result);
+    }
+    op.location = loc;
+    if (emit_result(body, op, result)) return true;
+    free(loc.steps);
+    return false;
+}
+
 static bool lower_value(Lowering *lowering, size_t index, size_t *result) {
     const Source *source = lowering->source;
     const Expressions *expressions = &lowering->function->expressions;
@@ -18694,39 +19008,8 @@ static bool lower_value(Lowering *lowering, size_t index, size_t *result) {
     if (node->kind == EXPR_ARRAY || node->kind == EXPR_TUPLE || node->kind == EXPR_STRUCT)
         return lower_aggregate(lowering, node, result);
 
-    if (node->kind == EXPR_BRACKETS) {
-        size_t base;
-        if (!lower_expression(lowering, node->base_index, &base)) return false;
-        if (lowering->terminated) return true;
-        TypeId type = expressions->nodes[node->base_index].type;
-        for (size_t i = 0; i < node->tuple.count; i++) {
-            const Expression *index = &expressions->nodes[node->tuple.elements[i]];
-            type = array_for(lowering->program->owner->types, type)->element;
-            if (!emit_projection(lowering->program, base, index->magnitude, type,
-                                 index->token, &base)) return false;
-        }
-        *result = base;
-        return true;
-    }
-
-    if (node->kind == EXPR_PROJECT) {
-        IrLocation loc = {0};
-        loc.slot = local_field_slot(lowering, node, &loc.depth);
-        if (loc.slot != SIZE_MAX) {
-            // A static path has no effects. A computed base must still run below.
-            if (node->type == TYPE_UNIT) {
-                *result = LOWERED_UNIT;
-                return true;
-            }
-            return emit_field_access(lowering, node, IR_LOAD, loc, IR_NO_VALUE, result);
-        }
-
-        size_t base;
-        if (!lower_expression(lowering, node->base_index, &base)) return false;
-        if (lowering->terminated) return true;
-        return emit_projection(lowering->program, base, node->position, node->type,
-                               node->token, result);
-    }
+    if (node->kind == EXPR_BRACKETS || node->kind == EXPR_PROJECT)
+        return lower_selection(lowering, index, result);
 
     if (node->kind == EXPR_UNIT) {
         *result = LOWERED_UNIT;
@@ -18967,52 +19250,55 @@ static bool lower_assignment(Lowering *lowering, const Statement *statement) {
     Token op = statement->assignment_operator;
     size_t value;
 
-    // Plain assignment reads no old operand. Today's field paths are static,
-    // so finding the destination after evaluating the right side is harmless.
-    if (op.kind == TOKEN_ASSIGN) {
+    if (statement->has_pattern) {
         if (!lower_expression(lowering, statement->value_index, &value)) return false;
         if (lowering->terminated) return true;
-        if (statement->has_pattern) {
-            if (!pattern_available(lowering, statement->target_index))
-                return unavailable_assignment(lowering, op, target->type);
-            return lower_pattern(lowering, statement->target_index, value, true);
-        }
+        if (!pattern_available(lowering, statement->target_index))
+            return unavailable_assignment(lowering, op, target->type);
+        return lower_pattern(lowering, statement->target_index, value, true);
     }
 
+    const Expression *root;
     IrLocation loc = {0};
-    if (target->kind == EXPR_PROJECT)
-        loc.slot = local_field_slot(lowering, target, &loc.depth);
-    else
-        loc.slot = lowering->locations[target->binding_index];
+    loc.slot = stored_root(lowering, target, &root, &loc.depth);
     if (loc.slot == SIZE_MAX) return unavailable_assignment(lowering, op, target->type);
+    if (loc.depth && !prepare_path(lowering, target, root, &loc)) return false;
+    if (lowering->terminated) return true;
 
-    // A unit destination has no payload. Its right side has already run.
-    if (target->type == TYPE_UNIT) return true;
-
+    IrFunction *body = lowering->program;
+    IrInstruction operation = {.type = target->type, .token = op};
     if (op.kind != TOKEN_ASSIGN) {
-        // Read the old value before evaluating the right operand.
-        IrInstruction operation = {
-            .opcode = binary_opcode(op.kind),
-            .type = target->type,
-            .token = op
-        };
+        // Each instruction owns its path. Both paths refer to the same checked values.
+        operation.opcode = binary_opcode(op.kind);
+        IrInstruction load = {.opcode = IR_LOAD, .location = loc, .token = target->token,
+                              .type = target->type};
         if (loc.depth) {
-            if (!emit_field_access(lowering, target, IR_LOAD, loc, IR_NO_VALUE, &operation.left))
-                return false;
-        } else if (!lower_expression(lowering, statement->target_index, &operation.left)) {
-            return false;
+            size_t bytes = loc.depth * sizeof *loc.steps;
+            load.location.steps = malloc(bytes);
+            if (!load.location.steps) { perror("malloc"); goto fail; }
+            memcpy(load.location.steps, loc.steps, bytes);
         }
-        if (!lower_expression(lowering, statement->value_index, &operation.right)) {
-            return false;
-        }
-        if (lowering->terminated) return true;
-        if (!emit_result(lowering->program, operation, &value)) {
-            return false;
+        if (!emit_result(body, load, &operation.left)) {
+            free(load.location.steps);
+            goto fail;
         }
     }
-    if (loc.depth)
-        return emit_field_access(lowering, target, IR_STORE, loc, value, NULL);
-    return emit_store(lowering->program, loc.slot, value, op);
+    if (!lower_expression(lowering, statement->value_index, &value)) goto fail;
+    if (lowering->terminated || target->type == TYPE_UNIT) {
+        free(loc.steps);
+        return true;
+    }
+    if (op.kind != TOKEN_ASSIGN) {
+        operation.right = value;
+        if (!emit_result(body, operation, &value)) goto fail;
+    }
+    if (!loc.depth) return emit_store(body, loc.slot, value, op);
+    IrInstruction store = {.opcode = IR_STORE, .location = loc, .token = target->token,
+                           .type = target->type, .operand = value};
+    if (emit_ir(body, store)) return true;
+fail:
+    free(loc.steps);
+    return false;
 }
 
 static bool emit_return(Lowering *lowering, size_t value) {
@@ -20472,6 +20758,7 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
             break;
 
         case IR_ARRAY:
+        case IR_CHECK_INDEX:
         case IR_FILL:
             fputs("native array storage is not yet available\n", stderr);
             return false;

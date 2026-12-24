@@ -1,0 +1,7 @@
+fn visit(i: usize) -> i32 {
+    let markers: [2]void = ()
+    markers[i]
+    42
+}
+
+fn main() -> i32 { visit(2) }

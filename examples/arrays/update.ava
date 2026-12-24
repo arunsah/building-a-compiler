@@ -1,0 +1,15 @@
+fn main() -> i32 {
+    var m = [[10, 20], [30, 40]]
+    var col: usize = 1
+    let saved = m[0]
+
+    m[0, col] += {
+        col = 0
+        m[0, 0] = 7
+        m[0, 1] = 100
+        2
+    }
+
+    if saved[0] != 10 or saved[1] != 20 { return -1 }
+    m[0, 0] * 100 + m[0, 1]
+}

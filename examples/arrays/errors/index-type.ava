@@ -1,0 +1,5 @@
+fn main() -> i32 {
+    let a = [10, 20]
+    let i: i32 = 1
+    a[i]
+}

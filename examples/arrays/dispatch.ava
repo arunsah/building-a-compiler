@@ -1,0 +1,8 @@
+fn twice(x: i32) -> i32 { x * 2 }
+fn identity[T](x: T) -> T { x }
+
+fn main() -> i32 {
+    let operations = [identity[i32], twice]
+    let i: usize = 1
+    identity[i32](operations[i](21))
+}

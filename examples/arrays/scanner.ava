@@ -1,0 +1,37 @@
+enum Token { Empty, Digit(i32), Plus }
+
+fn main() -> i32 {
+    // ASCII bytes for "4 + 2".
+    let input: [5]u8 = [52, 32, 43, 32, 50]
+    var tokens: [4]Token = Token.Empty
+    var used: usize = 0
+    var i: usize = 0
+
+    while i < 5 {
+        let b = input[i]
+        i += 1
+        if b == 32 { continue }
+        if used == 4 { return -1 }
+
+        if b == 43 {
+            tokens[used] = Token.Plus
+        } else if b >= 48 and b <= 57 {
+            tokens[used] = Token.Digit((b - 48) as i32)
+        } else {
+            return -2
+        }
+        used += 1
+    }
+
+    var sum = 0
+    i = 0
+    while i < used {
+        sum += match tokens[i] {
+            Token.Digit(n) -> n,
+            Token.Plus -> 0,
+            Token.Empty -> { return -3 },
+        }
+        i += 1
+    }
+    sum
+}

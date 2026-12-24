@@ -1,0 +1,14 @@
+fn main() -> i32 {
+    var a = [10, 20, 30]
+    var i: usize = 0
+    let saved = a
+
+    a[{ i += 1; i }] += {
+        a[0] = 4
+        a[1] = 90
+        i += 1
+        a[i]
+    }
+
+    saved[1] + a[0] + a[1] + a[2]
+}

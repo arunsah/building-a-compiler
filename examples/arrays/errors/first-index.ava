@@ -1,0 +1,10 @@
+fn column() -> usize { 1 / 0 }
+fn value() -> i32 { 1 % 0 }
+
+fn write(row: usize) -> i32 {
+    var m: [2, 3]i32 = 0
+    m[row, column()] = value()
+    42
+}
+
+fn main() -> i32 { write(2) }
