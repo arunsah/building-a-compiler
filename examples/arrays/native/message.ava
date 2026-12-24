@@ -1,0 +1,9 @@
+enum Message { Empty, Data([3]i32) }
+fn main() -> i32 {
+    let a: [3]i32 = 14
+    let message = Message.Data(a)
+    match message {
+        Message.Data(b) -> b[0]+b[1]+b[2],
+        Message.Empty -> 0,
+    }
+}

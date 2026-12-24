@@ -1,0 +1,5 @@
+fn main() -> i32 {
+    let m: [3, 4]i32 = 10
+    let col: usize = 4
+    m.get(1, col) ?? 7
+}

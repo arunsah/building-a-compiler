@@ -1,0 +1,6 @@
+fn main() -> i32 {
+    let a: [4294967296]void = ()
+    let i: usize = 4294967295
+    a[i]
+    42
+}

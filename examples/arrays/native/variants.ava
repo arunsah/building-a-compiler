@@ -1,0 +1,13 @@
+enum Token { Stop, Number(i32), Pair(u8, u16) }
+
+fn main() -> i32 {
+    var a: [3]Token = Token.Pair(7, 35)
+    let i: usize = 1
+    let saved = a[i]
+    a[i] = Token.Number(19)
+    let x = match saved {
+        Token.Pair(left, right) -> (left as i32) + (right as i32),
+        _ -> 0,
+    }
+    match a[i] { Token.Number(n) -> n + x, _ -> 0, }
+}

@@ -1,0 +1,5 @@
+struct Cell { tag: u8, value: i32 }
+fn main() -> i32 {
+    let cells: [3]Cell = Cell { tag = 3, value = 39 }
+    cells[2].value + (cells[1].tag as i32)
+}

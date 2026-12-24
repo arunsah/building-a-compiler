@@ -1,0 +1,13 @@
+fn main() -> i32 {
+    var a: [5]u8 = 11
+    var b: [3]i16 = -7
+    var c: [3]i64 = 20
+    let i: usize = 1
+    a[i] = 23
+    b[i] = -1
+    c[i] = 42
+    if a[0] != 11 or a[2] != 11 or a[4] != 11 { return 1 }
+    if b[0] != -7 or b[2] != -7 or b[i] != -1 { return 2 }
+    if c[0] != 20 or c[2] != 20 or a[i] != 23 { return 3 }
+    c[i] as i32
+}

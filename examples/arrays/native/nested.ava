@@ -1,0 +1,11 @@
+struct Row { version: u8, values: [3]i16 }
+
+fn main() -> i32 {
+    let values: [3]i16 = 5
+    var rows: [2]Row = Row { version = 3, values }
+    let i: usize = 1
+    let j: usize = 2
+    let saved = rows[i].values
+    rows[i].values[j] += 32
+    (saved[j] as i32) + (rows[i].values[j] as i32)
+}

@@ -1,0 +1,5 @@
+fn main() -> i32 {
+    let a: [0]i32 = 42
+    let i: usize = 0
+    a.get(i) ?? 42
+}

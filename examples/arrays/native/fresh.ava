@@ -1,0 +1,5 @@
+fn main() -> i32 {
+    var data: [2, 3]i32 = 42
+    data[1, 2] = 7
+    data[1, 2]
+}

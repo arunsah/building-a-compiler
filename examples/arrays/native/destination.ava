@@ -1,0 +1,10 @@
+fn main() -> i32 {
+    var m: [3, 4]i32 = 10
+    let row: usize = 2
+    var col: usize = 1
+    m[row, col] += {
+        col = 3
+        25
+    }
+    m[2, 1] * 10 + m[2, 3]
+}

@@ -1,0 +1,6 @@
+fn main() -> i32 {
+    var data: [2, 3]i32 = 42
+    let saved = data
+    data[1, 2] = 7
+    saved[1, 2] + data[1, 2]
+}

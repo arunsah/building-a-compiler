@@ -1,6 +1,6 @@
 # Fixed-size arrays
 
-Run these commands from the repository root. The interpreter now supports checked reads and writes. Native array code comes in Part C.
+Run these commands from the repository root. See [Native array storage and indexing](native/README.md) to compare the interpreter and Linux x86-64 backend. Passing or returning arrays across native calls comes next.
 
 ```sh
 ./ava run examples/arrays/shapes.ava
