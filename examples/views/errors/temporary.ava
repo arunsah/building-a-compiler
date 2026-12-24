@@ -1,0 +1,5 @@
+fn length(data: &[?]i32) -> usize { data.len() }
+
+fn main() -> i32 {
+    length([10, 20, 30]) as i32
+}

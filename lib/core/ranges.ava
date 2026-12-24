@@ -1,0 +1,9 @@
+// Endpoints belong to the request. The consumer supplies the length.
+pub enum Range[T = usize] {
+    All,
+    From(T),
+    To(T),
+    ToInclusive(T),
+    Until(T, T),
+    Through(T, T),
+}

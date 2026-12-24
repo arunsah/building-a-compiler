@@ -911,3 +911,7 @@ Start with [one decoder](benchmarks/digits.ava). Run it as an application, selec
 [Follow a reference into a native frame](references/README.md#where-does-the-address-go), [borrow two empty rows](references/empty/rows.ava) and [check a nested enum transfer](references/verify/nested.ava). Then [relink a frozen client](references/libraries/README.md) after changing a library's borrowing permissions.
 
 [Rename a contextual parameter](references/libraries/README.md#can-we-rename-a-contextual-parameter) and compare the linker diagnostic for the old object with the checker diagnostic for the old source. Repair the call and run the scanner again.
+
+## Slices and views · Lesson 34
+
+[Limit a scanner to the occupied prefix](views/scanner.ava), [borrow overlapping intervals](views/selection.ava) and [follow the descriptors through calls](views/frames.ava). The [Part A guide](views/README.md) includes boundary errors and examples to run with the interpreter.

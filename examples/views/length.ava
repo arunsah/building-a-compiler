@@ -1,0 +1,15 @@
+fn length(xs: &[?]i32) -> usize {
+    xs.len()
+}
+
+fn main() -> i32 {
+    let a = [10, 20, 30]
+    let b = [40, 50, 60, 70]
+    let c = [80, 90, 100]
+
+    let x = length(a)
+    let y = length(b)
+    let z = length(c)
+
+    (100 * x + 10 * y + z) as i32
+}

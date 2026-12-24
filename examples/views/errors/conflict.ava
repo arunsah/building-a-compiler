@@ -1,0 +1,7 @@
+fn main() -> i32 {
+    var data = [10, 20, 30, 40]
+    let parent = &data[1..]
+    let child = &parent[..2]
+    data[1] = 7
+    child[0]
+}

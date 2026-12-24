@@ -1,0 +1,5 @@
+fn main() -> i32 {
+    let data = [10, 20, 30]
+    let selected = data[1..3]
+    selected[0]
+}

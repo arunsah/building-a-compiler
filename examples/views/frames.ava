@@ -1,0 +1,45 @@
+import "std/testing" { assert_eq }
+
+fn last(data: &[?]i32) -> i32 {
+    data[data.len() - 1]
+}
+
+fn calculate(data: &[6]i32) -> i32 {
+    let a = &data[1..4]
+    let b = &data[2..6]
+    last(a) + last(b)
+}
+
+fn main() -> i32 {
+    let values = [10, 20, 30, 40, 50, 60]
+    calculate(values)
+}
+
+fn relay(data: &[?]i32, depth: i32) -> i32 {
+    if depth == 0 { return last(data) }
+    relay(data, depth - 1)
+}
+
+test "the descriptor survives frame table growth" {
+    let values = [10, 20, 30, 40, 50, 60]
+    assert_eq(relay(values[1..4], 40), 40)
+}
+
+test "required evaluation and runtime read the same positions" {
+    const known = main()
+    assert_eq(known, 100)
+    assert_eq(main(), known)
+}
+
+test "loop iterations reuse the slice after relay returns" {
+    let values = [10, 20, 30, 40]
+    var total = 0
+    var i: usize = 0
+    while i < 1000 {
+        let lo = i % 2
+        let part = &values[lo..lo + 3]
+        total += relay(part, 40)
+        i += 1
+    }
+    assert_eq(total, 35000)
+}

@@ -1,0 +1,6 @@
+fn inspect(data: &[?]i32, i: usize) -> i32 { data[i] }
+
+fn main() -> i32 {
+    let data = [10, 20, 30, 40, 50, 60]
+    inspect(data[2..5], 3)
+}

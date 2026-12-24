@@ -1,0 +1,38 @@
+import "std/testing" { assert_eq }
+
+enum Token { Empty, Digit(i32), Plus }
+
+fn next(tokens: &[?]Token, cursor: &mut usize) -> Option[Token] {
+    if cursor >= tokens.len() { return Option.None }
+    let token = tokens[cursor]
+    cursor += 1
+    Option.Some(token)
+}
+
+fn scan(used: usize) -> i32 {
+    let tokens: [4]Token = [Token.Digit(4), Token.Plus, Token.Digit(2), Token.Digit(9)]
+    let occupied = &tokens[..used]
+    var cursor: usize = 0
+    var total = 0
+    while true {
+        match next(occupied, cursor) {
+            Option.Some(token) -> {
+                total += match token {
+                    Token.Digit(n) -> n,
+                    Token.Plus -> 0,
+                    Token.Empty -> { return -3 },
+                }
+            },
+            Option.None -> { break },
+        }
+    }
+    if cursor != used { return -1 }
+    if next(occupied, cursor).is_some() or cursor != used { return -2 }
+    total
+}
+
+fn main() -> i32 { scan(3) }
+
+test "empty prefix" { assert_eq(scan(0), 0) }
+test "the spare digit is outside the view" { assert_eq(scan(3), 6) }
+test "including the spare digit changes the result" { assert_eq(scan(4), 15) }

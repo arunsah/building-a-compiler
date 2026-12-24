@@ -1,0 +1,23 @@
+fn count(r: Range, n: usize) -> Option[usize] {
+    match r {
+        Range.All -> Option.Some(n),
+        Range.From(lo) -> if lo <= n { Option.Some(n - lo) } else { Option.None },
+        Range.To(hi) -> if hi <= n { Option.Some(hi) } else { Option.None },
+        Range.ToInclusive(hi) -> if hi < n { Option.Some(hi + 1) } else { Option.None },
+        Range.Until(lo, hi) -> if lo <= hi and hi <= n {
+            Option.Some(hi - lo)
+        } else { Option.None },
+        Range.Through(lo, hi) -> if lo <= hi and hi < n {
+            Option.Some(hi - lo + 1)
+        } else { Option.None },
+    }
+}
+
+fn main() -> i32 {
+    let a = [10, 20, 30, 40]
+    let b = [10, 20, 30, 40, 50, 60]
+    let tail = 1..
+    let x = count(tail, a.len()) ?? 0
+    let y = count(tail, b.len()) ?? 0
+    (10 * x + y) as i32
+}

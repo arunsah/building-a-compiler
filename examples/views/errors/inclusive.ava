@@ -1,0 +1,5 @@
+fn main() -> i32 {
+    let data = [10, 20, 30, 40]
+    let invalid = &data[4..=4]
+    invalid.len() as i32
+}

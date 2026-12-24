@@ -1,0 +1,54 @@
+struct SliceError {
+    axis: usize,
+    start: usize,
+    end: usize,
+    length: usize,
+}
+
+fn check_range(axis: usize, length: usize, start: usize, end: usize) -> Result[void, SliceError] {
+    if start > end or end > length {
+        return Result.Err(SliceError { axis, start, end, length })
+    }
+    Result.Ok(())
+}
+
+fn length_of(n: usize, lo: usize, hi: usize, inclusive: bool) -> Result[usize, SliceError] {
+    if inclusive {
+        if lo > hi or hi >= n {
+            return Result.Err(SliceError { axis = 0, start = lo, end = hi, length = n })
+        }
+        return Result.Ok(hi - lo + 1)
+    }
+    check_range(0, n, lo, hi)?;
+    Result.Ok(hi - lo)
+}
+
+fn main() -> i32 {
+    var valid = 0
+    var empty = 0
+    var closed = 0
+    var n: usize = 0
+    while n <= 6 {
+        var lo: usize = 0
+        while lo <= 7 {
+            var hi: usize = 0
+            while hi <= 7 {
+                match length_of(n, lo, hi, false) {
+                    Result.Ok(count) -> {
+                        valid += 1
+                        if count == 0 { empty += 1 }
+                    },
+                    Result.Err(_) -> {},
+                }
+                if length_of(n, lo, hi, true).is_ok() { closed += 1 }
+                hi += 1
+            }
+            lo += 1
+        }
+        n += 1
+    }
+    let largest = 0usize - 1
+    if length_of(largest, 0, largest, true).is_ok() { return -1 }
+    if (length_of(largest, 0, largest - 1, true) catch _ { 0 }) != largest { return -2 }
+    valid * 10000 + empty * 100 + closed
+}

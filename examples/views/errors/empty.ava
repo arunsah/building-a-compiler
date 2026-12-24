@@ -1,0 +1,6 @@
+fn last(data: &[?]i32) -> i32 { data[data.len() - 1] }
+
+fn main() -> i32 {
+    let data = [10, 20]
+    last(data[2..])
+}
