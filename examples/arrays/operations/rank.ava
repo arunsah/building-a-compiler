@@ -1,0 +1,10 @@
+fn describe[const N: usize, T](items: [N]T) -> usize {
+    let axes = items.shape()
+    axes.len() * 10 + axes[0]
+}
+
+fn main() -> i32 {
+    let row = [10, 20, 30]
+    let grid = [row, row]
+    (describe(row) + describe(grid)) as i32
+}

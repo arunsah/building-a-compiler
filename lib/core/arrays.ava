@@ -1,0 +1,13 @@
+// The rank of Self can depend on T after substitution.
+builtin "array.type_rank" fn rank_of[T]() -> usize
+
+impl[const N: usize, T] [N]T {
+    pub builtin "array.len" fn len(self) -> usize
+    pub builtin "array.rank" fn rank(self) -> usize
+    pub builtin "array.shape" fn shape(self) -> [rank_of[Self]()]usize
+    pub builtin "array.element_count" fn element_count(self) -> usize
+
+    // Each additional positional coordinate selects one more axis.
+    // Any missing position gives None. Only the final selection is wrapped.
+    pub builtin "array.get" fn get(self, index: usize) -> Option[T]
+}

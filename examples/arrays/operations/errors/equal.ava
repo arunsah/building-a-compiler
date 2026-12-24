@@ -1,0 +1,4 @@
+fn main() -> i32 {
+    let cells: [0]fn(i32) -> i32 = []
+    if cells == cells { 1 } else { 0 }
+}

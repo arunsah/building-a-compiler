@@ -1,0 +1,11 @@
+fn direct(row: usize) -> Option[i32] {
+    let grid = [[10, 20], [30, 40]]
+    grid.get(row, 1usize / 0)
+}
+
+fn staged(row: usize) -> Option[i32] {
+    let grid = [[10, 20], [30, 40]]
+    grid.get(row)?.get(1usize / 0)
+}
+
+fn main() -> i32 { staged(2) ?? 42 }

@@ -1,0 +1,187 @@
+import "std/testing" { assert_eq }
+
+test "a row is present even if it has no elements" {
+    let batch: [2, 0, 4]u8 = 0
+    let empty: [0, 4]u8 = 0
+    assert_eq(batch.get(1), Option.Some(empty))
+    assert_eq(batch.get(1, 0), Option[[4]u8].None)
+}
+
+test "unit is a present value" {
+    let units: [2]void = ()
+    assert_eq(units.get(0), Option.Some(()))
+    assert_eq(units.get(2), Option[void].None)
+}
+
+test "constant lookup and whole matrices" {
+    const m = [[10, 20, 30], [40, 50, 60]]
+    const row = m.get(1) ?? [0, 0, 0]
+    const x = m.get(2, 0) ?? 2
+    assert_eq(row, [40, 50, 60])
+    assert_eq(x, 2)
+    assert_eq(m, [[10, 20, 30], [40, 50, 60]])
+}
+
+test "stored receiver" {
+    var m = [[10, 20], [30, 40]]
+    let a = m.get(0) ?? [0, 0]
+    let b = m.get(0, { m[0, 1] = 22; 1 }) ?? 0
+    assert_eq(a, [10, 20])
+    assert_eq(b, 22)
+}
+
+test "effects on a known miss" {
+    let m = [[1, 2], [3, 4]]
+    var calls = 0
+    let v = m.get(2, { calls += 1; 0 }) ?? 42
+    assert_eq(v, 42)
+    assert_eq(calls, 1)
+}
+
+struct Row { data: [2]i32 }
+enum Message { Ready([2]i32), Empty }
+
+fn pair(items: [2]i32 = [19, 23]) -> ([2]i32, i32) {
+    (items, items[0] + items[1])
+}
+
+fn submit(f: fn([2]i32) -> ([2]i32, i32)) -> Message with (row: [2]i32) {
+    let (data, total) = f(row)
+    if total == 42 { Message.Ready(data) } else { Message.Empty }
+}
+
+test "a row crosses several boundaries" {
+    let (a, total) = pair()
+    let request = Row { data = a }
+    with (let row = request.data) {
+        let received = match submit(pair) {
+            Message.Ready(values) -> values,
+            Message.Empty -> [0, 0],
+        }
+        assert_eq(received, [19, 23])
+        assert_eq(total, 42)
+    }
+}
+
+fn describe[const N: usize, T](items: [N]T) -> usize {
+    let axes = items.shape()
+    axes.len() * 10 + axes[0]
+}
+
+fn forward[const N: usize, T](items: [N]T) -> usize {
+    describe(items)
+}
+
+test "substitution can add axes" {
+    let row = [10, 20, 30]
+    assert_eq(forward(row), 13usize)
+    assert_eq(forward([row, row]), 22usize)
+    assert_eq(forward([[row, row]]), 31usize)
+}
+
+fn width[const N: usize, T](items: [N]T) -> usize {
+    items.shape()[1]
+}
+
+test "the concrete tail supplies another axis" {
+    assert_eq(width([[3, 4]]), 2usize)
+}
+
+fn select[const N: usize, const M: usize, T](rows: [N, M]T) -> Option[T] {
+    rows.get(0, 1)
+}
+
+test "one option per operation" {
+    let m = [[7, 42], [10, 20]]
+    assert_eq(select(m), Option.Some(42))
+    assert_eq(m.get(index = 0), Option.Some([7, 42]))
+    assert_eq(m.get(1, 2), Option[i32].None)
+}
+
+test "receiver and coordinates run once in order" {
+    var n = 0
+    let value = { n += 1; [[n, n + 1]] }.get({ n += 1; 0 }, { n *= 3; 1 })
+    assert_eq(n, 6)
+    assert_eq(value, Option.Some(2))
+}
+
+fn stop() -> i32 {
+    var m: [2, 3]i32 = 0
+    let skipped = m.get(0, { return 42 })
+    0
+}
+
+test "an early return stops the lookup" {
+    assert_eq(stop(), 42)
+}
+
+struct Cell { tag: u8, value: i32 }
+
+impl Equal for Cell {
+    fn equal(self, other: Self) -> bool { self.value == other.value }
+}
+
+test "comparison uses the element method inside a tuple" {
+    let x = Cell { tag = 1, value = 42 }
+    let y = Cell { tag = 2, value = 42 }
+    assert_eq(([x], 5), ([y], 5))
+    assert_eq([x] == [y], true)
+}
+
+test "both operands run even when their first elements differ" {
+    var n = 0
+    let different = [1, { n += 1; n }] != [2, { n += 1; n }]
+    assert_eq(n, 2)
+    assert_eq(different, true)
+}
+
+test "select through a stored row after its index changes" {
+    var m = [[7, 8], [9, 10]]
+    var i: usize = 0
+    let answer = m[i].get({ i = 1; m[0, 1] = 42; 1 })
+    assert_eq(answer, Option.Some(42))
+    assert_eq(i, 1usize)
+}
+
+@derive(Equal)
+struct Wrapped { x: [2]i32 }
+
+@derive(Equal)
+enum Outcome { Some([2]i32), None }
+
+test "nested elements" {
+    let xs = [1, 2]
+    let ys = [1, 3]
+    let w = Wrapped { x = xs }
+    let v = Wrapped { x = ys }
+    assert_eq(w == v, false)
+    assert_eq([w] == [v], false)
+    assert_eq([w].get(0), Option.Some(w))
+    assert_eq([Outcome.Some(xs)], [Outcome.Some(xs)])
+    assert_eq([Outcome.Some(xs)] == [Outcome.Some(ys)], false)
+    assert_eq([Outcome.None] == [Outcome.Some(xs)], false)
+    assert_eq([(), ()] == [(), ()], true)
+    assert_eq([(1, 2)] == [(1, 2)], true)
+}
+
+fn count_axes[const N: usize](dims: [N]usize) -> usize { N }
+
+fn query[const N: usize, T](xs: [N]T) -> usize {
+    count_axes(xs.shape())
+}
+
+fn depth[const N: usize, T](xs: [4, N]T) -> usize {
+    xs.shape()[2]
+}
+
+test "forwards inferred rank" {
+    let xs: [4, 2, 3]i32 = 0
+    assert_eq(query(xs), 3usize)
+    assert_eq(depth(xs), 3usize)
+}
+
+test "the two spellings describe the same matrix type" {
+    let a: [2, 2]u8 = 42
+    let b: [2][2]u8 = 42
+    assert_eq(a, b)
+}

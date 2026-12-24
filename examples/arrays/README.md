@@ -13,6 +13,8 @@ Run these commands from the repository root. The interpreter now supports checke
 
 See [Compile-time values and dimensions](parameters/README.md) for generic lengths, inference and dependent defaults.
 
+See [Array queries, lookup and equality](operations/README.md) for recoverable indexing, comparing complete arrays and multiplying matrices at compile time or runtime.
+
 ## What does the shape tell us?
 
 | Example | Look for | Result |

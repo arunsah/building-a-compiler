@@ -1,0 +1,6 @@
+fn main() -> i32 {
+    let batch: [2, 0, 4]u8 = 0
+    let row: Option[[0, 4]u8] = batch.get(1)
+    let v: Option[u8] = batch.get(1, 0, 0)
+    if row.is_some() and v.is_none() { 42 } else { 0 }
+}

@@ -1,0 +1,5 @@
+fn main() -> i32 {
+    let a = [1, 2]
+    let bad = a.get(-1)
+    0
+}

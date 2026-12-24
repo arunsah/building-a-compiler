@@ -1,0 +1,5 @@
+fn main() -> i32 {
+    let m: [2, 3]i32 = [[10, 20, 30], [40, 50, 60]]
+    let dims = m.shape()
+    (m.len() + m.rank() + dims[0] + dims[1] + m.element_count() + size_of[[2, 3]i32]()) as i32
+}

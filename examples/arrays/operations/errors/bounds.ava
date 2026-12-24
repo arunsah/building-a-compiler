@@ -1,0 +1,5 @@
+fn main() -> i32 {
+    var grid: [2, 3]i32 = 0
+    let row: usize = 2
+    grid[row].len() as i32
+}

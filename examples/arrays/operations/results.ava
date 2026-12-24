@@ -1,0 +1,16 @@
+fn required(results: [2]Result[i32, u8], i: usize) -> Result[i32, u8] {
+    let value = results[i]?
+    Result.Ok(value + 1)
+}
+
+fn optional(results: [2]Result[i32, u8], i: usize) -> Option[Result[i32, u8]] {
+    let item = results.get(i)?
+    Option.Some(item)
+}
+
+fn main() -> i32 {
+    let results: [2]Result[i32, u8] = [Result.Ok(41), Result.Err(7)]
+    let x = required(results, 0) catch _ { 0 }
+    let y = optional(results, 1) ?? Result.Ok(0)
+    if y == Result.Err(7) { x } else { 0 }
+}

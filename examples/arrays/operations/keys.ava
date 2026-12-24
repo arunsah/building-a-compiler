@@ -1,0 +1,16 @@
+struct Key { id: i32, label: i32 }
+
+impl Equal for Key {
+    fn equal(self, other: Self) -> bool {
+        if self.id == 0 { return 1 / self.id == 0 }
+        self.id == other.id
+    }
+}
+
+fn key(id: i32, label: i32) -> Key { Key { id, label } }
+
+fn main() -> i32 {
+    let a = [key(7, 1), key(8, 2), key(0, 3)]
+    let b = [key(7, 9), key(9, 2), key(0, 3)]
+    if a != b { 42 } else { 0 }
+}

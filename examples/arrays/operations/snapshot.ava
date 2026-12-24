@@ -1,0 +1,13 @@
+fn pick(row: usize) -> Option[i32] {
+    var grid = [[10, 20], [30, 40]]
+    let saved = grid.get(row)?
+    let value = grid.get(row, { grid[0, 1] = 22; 1 })?
+    Option.Some(saved[1] + value)
+}
+
+fn main() -> i32 {
+    let a = pick(0) ?? 7
+    let b = pick(1) ?? 7
+    let c = pick(2) ?? 7
+    a + b + c
+}

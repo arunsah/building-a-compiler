@@ -1,0 +1,9 @@
+fn score[const N: usize, T](a: [N]T) -> usize {
+    let dims = a.shape()
+    dims.len() * 100 + a.len() * 10 + a.element_count()
+}
+
+fn main() -> i32 {
+    let batch: [2, 3, 4]u8 = 0
+    (score(batch) + score(batch[1])) as i32
+}

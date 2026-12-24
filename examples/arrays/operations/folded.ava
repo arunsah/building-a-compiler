@@ -1,0 +1,7 @@
+import "./matmul.ava" { product }
+
+fn main() -> i32 {
+    const answer = product([[1, 2, 3], [4, 5, 6]], [[7, 8], [9, 10], [11, 12]])
+    const last = answer.get(1, 1) ?? 0
+    last
+}

@@ -1013,6 +1013,26 @@ typedef struct {
     bool wrapped;
 } TypeDependency;
 
+typedef enum {
+    INTRINSIC_NONE,
+    INTRINSIC_TEST_FAIL,
+    INTRINSIC_BENCH_EVENT,
+    INTRINSIC_BENCH_NOW,
+    INTRINSIC_BENCH_SETTING,
+    INTRINSIC_POP_COUNT,
+    INTRINSIC_LINUX_SYSCALL,
+    INTRINSIC_SIZE,
+    INTRINSIC_ALIGN,
+    INTRINSIC_OFFSET,
+    ARRAY_TYPE_RANK,
+    ARRAY_LEN,
+    ARRAY_RANK,
+    ARRAY_SHAPE,
+    ARRAY_COUNT,
+    ARRAY_GET,
+    INTRINSIC_EQUAL // Internal callable form of an existing comparison.
+} IntrinsicKind;
+
 typedef struct {
     ExpressionKind kind;
     TypeId type;
@@ -1055,6 +1075,7 @@ typedef struct {
     bool is_indirect;      // A call through a value in callee_index.
     TypeId array_hint;
     TypeId fill_type; // A declaration may copy this seed into a complete array.
+    IntrinsicKind array_role; // Core member resolved through the array implementation.
     TypeId layout_type; // A query about a type, with no runtime arguments.
     bool compares_with_calls; // A tuple comparison may also invoke methods.
     bool calls_equality; // A structure comparison has a concrete call target.
@@ -1105,18 +1126,6 @@ typedef struct {
 } Parameter;
 
 typedef enum {
-    INTRINSIC_NONE,
-    INTRINSIC_TEST_FAIL,
-    INTRINSIC_BENCH_EVENT,
-    INTRINSIC_BENCH_NOW,
-    INTRINSIC_BENCH_SETTING,
-    INTRINSIC_POP_COUNT,
-    INTRINSIC_LINUX_SYSCALL,
-    INTRINSIC_SIZE, INTRINSIC_ALIGN, INTRINSIC_OFFSET,
-    INTRINSIC_EQUAL // Internal callable form of an existing comparison.
-} IntrinsicKind;
-
-typedef enum {
     IMPL_SOURCE,
     IMPL_INTRINSIC,
     IMPL_EXTERNAL
@@ -1130,6 +1139,10 @@ typedef enum {
     BODY_EXTERNAL,
     BODY_INVALID
 } BodyPlan;
+
+static bool array_query(IntrinsicKind k) {
+    return k >= ARRAY_LEN && k <= ARRAY_GET;
+}
 
 static bool is_layout_query(IntrinsicKind kind) {
     return kind == INTRINSIC_SIZE || kind == INTRINSIC_ALIGN || kind == INTRINSIC_OFFSET;
@@ -1566,7 +1579,9 @@ typedef enum {
     NAME_CONSTANT,
     NAME_STRUCTURE,
     NAME_TRAIT,
-    NAME_PRIMITIVE // Used as a type qualifier, never inserted into module scope.
+    // Members of these owners are never inserted into module scope.
+    NAME_PRIMITIVE,
+    NAME_ARRAY
 } ModuleNameKind;
 
 static const char *const module_name_kinds[] = {
@@ -1575,7 +1590,8 @@ static const char *const module_name_kinds[] = {
     [NAME_CONSTANT] = "constant",
     [NAME_STRUCTURE] = "structure",
     [NAME_TRAIT] = "trait",
-    [NAME_PRIMITIVE] = "primitive"
+    [NAME_PRIMITIVE] = "primitive",
+    [NAME_ARRAY] = "array"
 };
 
 typedef struct ModuleName {
@@ -1591,7 +1607,7 @@ typedef struct ModuleName {
 typedef struct {
     ModuleName qualifier;
     TypeMembers members;
-} Primitive;
+} BuiltinMembers;
 
 typedef struct {
     ModuleKind kind;
@@ -1928,7 +1944,8 @@ typedef struct {
     bool no_prelude;
     bool has_core;
     size_t core_id;
-    Primitive primitives[FIRST_DYNAMIC];
+    BuiltinMembers arrays;
+    BuiltinMembers primitives[FIRST_DYNAMIC];
     Program program;
     bool has_array_values; // Keep value operations out of the native backend until Part C.
     TypeTable types;
@@ -4686,6 +4703,7 @@ static void free_compilation(Compilation *compilation) {
     free_libraries(&compilation->libraries);
     for (TypeId i = 1; i < FIRST_DYNAMIC; i++)
         free(compilation->primitives[i].members.items);
+    free(compilation->arrays.members.items);
     free_program(&compilation->program);
     free_type_table(&compilation->types);
     Modules *modules = &compilation->modules;
@@ -5496,7 +5514,8 @@ static bool parse_definition(Parser *parser, bool is_public, const ImplBlock *de
         }
         return true;
     }
-    if (parser->impl_id && first.kind != TOKEN_FN && first.kind != TOKEN_UNSAFE)
+    if (parser->impl_id && first.kind != TOKEN_FN && first.kind != TOKEN_UNSAFE &&
+        !(first.kind == TOKEN_IDENTIFIER && spelling_equals(source, &first, "builtin")))
         return declaration_error(source, first, "expected 'const' or 'fn' in impl");
     if (first.kind == TOKEN_LET || first.kind == TOKEN_VAR)
         return declaration_error(source, first, "module bindings must use 'const'");
@@ -5504,6 +5523,15 @@ static bool parse_definition(Parser *parser, bool is_public, const ImplBlock *de
     Function function = {.module_id = parser->module_id, .is_public = is_public,
                          .impl_id = parser->impl_id};
     if (!parse_function_prefix(parser, &function)) return false;
+    if (parser->impl_id) {
+        const ImplBlock *block = &program->impls[parser->impl_id - 1];
+        bool array_builtin = function.implementation == IMPL_INTRINSIC &&
+                             type_node(&program->types, block->target)->kind == TYPE_SYNTAX_ARRAY;
+        if (function.abi != ABI_AVA || (function.implementation != IMPL_SOURCE && !array_builtin))
+            return declaration_error(source, first, "expected an Ava function body in impl");
+        if (array_builtin && parser->current.kind != TOKEN_FN)
+            return declaration_error(source, parser->current, "expected 'fn' after array builtin role");
+    }
     if (function.implementation == IMPL_INTRINSIC && parser->current.kind == TOKEN_IDENTIFIER &&
         spelling_equals(source, &parser->current, "enum")) {
         if (first.kind != TOKEN_IDENTIFIER || !spelling_equals(source, &first, "builtin"))
@@ -5521,8 +5549,6 @@ static bool parse_definition(Parser *parser, bool is_public, const ImplBlock *de
             return declaration_error(source, first, "expected 'builtin' before the trait role");
         return parse_trait(parser, is_public, function.intrinsic_name);
     }
-    if (parser->impl_id && (function.implementation != IMPL_SOURCE || function.abi != ABI_AVA))
-        return declaration_error(source, first, "expected an Ava function body in impl");
     if (is_external_ava(&function)) return parse_ava_group(parser, program, &function);
     if (!parse_function(parser, &function) || !append_function(program, &function)) {
         free_function(&function);
@@ -6050,6 +6076,8 @@ static bool resolve_name(const Source *source, Function *scope,
                                                &node->member_owner)) return false;
         }
         size_t index = entry->target;
+        if (program->functions[index].intrinsic_kind == ARRAY_TYPE_RANK)
+            return declaration_error(source, name, "array rank helper is only available in types");
         if (is_layout_query(program->functions[index].intrinsic_kind)) {
             if (use != USE_CALLEE)
                 return declaration_error(source, name,
@@ -6870,7 +6898,8 @@ static bool intern_tuple(TypeTable *table, AggregateType candidate, TypeId *id) 
         const AggregateType *nested = tuple_for(table, child);
         if (child != TYPE_UNIT && (!nested || nested->needs_test))
             candidate.needs_test = true;
-        if ((entry && entry->kind == KIND_STRUCTURE) || (nested && nested->calls_equality))
+        if ((entry && (entry->kind == KIND_STRUCTURE || entry->kind == KIND_ARRAY)) ||
+            (nested && nested->calls_equality))
             candidate.calls_equality = true;
     }
     for (size_t i = 0; i < table->count; i++) {
@@ -6928,7 +6957,10 @@ static void write_resolved_type(FILE *out, const Compilation *c, TypeId id, cons
     if (entry && entry->kind == KIND_FORMULA) {
         Token op = entry->application_site;
         if (entry->operation == TOKEN_LEFT_PAREN) {
-            fputs(entry->bits == INTRINSIC_SIZE ? "size_of[" : "align_of[", out);
+            fputs(entry->bits == ARRAY_TYPE_RANK  ? "rank_of["
+                  : entry->bits == INTRINSIC_SIZE ? "size_of["
+                                                  : "align_of[",
+                  out);
             write_resolved_type(out, c, entry->lhs, alias);
             fputs("]()", out);
         } else if (entry->operation == TOKEN_IF) {
@@ -7087,6 +7119,7 @@ static bool is_type_name(const ModuleName *entry) {
 }
 
 static TypeId owner_type(const Compilation *c, const ModuleName *owner) {
+    if (owner->kind == NAME_ARRAY) return TYPE_UNKNOWN; // Every receiver supplies its own shape.
     if (owner->kind == NAME_PRIMITIVE) return (TypeId)owner->target;
     return c->program.structures[owner->target].id;
 }
@@ -7101,6 +7134,7 @@ static const ModuleName *associated_name(const Sources *sources, const TypeMembe
 }
 
 static const ModuleName *type_member(const Compilation *c, TypeId type, Token name) {
+    if (array_for(&c->types, type)) return associated_name(&c->sources, &c->arrays.members, name);
     if (type < FIRST_DYNAMIC)
         return associated_name(&c->sources, &c->primitives[type].members, name);
     const Structure *decl = structure_for(c, type);
@@ -7755,7 +7789,8 @@ static bool check_indirect_call(const Source *source, Function *caller,
 static bool check_projection(const Source *source, Function *function,
                              ActiveBindings *active, Expression *node, Expression *call);
 
-// Resolve the expression before deciding which argument rules apply.
+static bool intern_value(Compilation *, TypeId, uint64_t, TypeId *);
+static bool resolve_type(Compilation *, size_t, TypeScope, TypeSyntaxIndex, TypeId *);
 static bool check_layout_query(Compilation *c, Function *caller, Expression *call,
                                const Function *fn);
 
@@ -7784,6 +7819,18 @@ static bool index_error(const Source *source, Token at, const char *phase,
     return false;
 }
 
+static bool check_coordinate(const Source *source, Function *fn, ActiveBindings *active, size_t child) {
+    if (!visit_expected_expression(source, fn, active, child, TYPE_USIZE, "an array index"))
+        return false;
+    const Expression *index = &fn->expressions.nodes[child];
+    if (index->kind == EXPR_UNARY && index->token.kind == TOKEN_MINUS) {
+        const Expression *arg = &fn->expressions.nodes[index->operand];
+        if (arg->kind == EXPR_LEAF && arg->token.kind == TOKEN_INTEGER && arg->magnitude)
+            return declaration_error(source, index->token, "array index cannot be negative");
+    }
+    return true;
+}
+
 static bool check_indices(const Source *source, Function *fn, ActiveBindings *active,
                           Expression *node) {
     TypeId type = fn->expressions.nodes[node->base_index].type;
@@ -7796,13 +7843,7 @@ static bool check_indices(const Source *source, Function *fn, ActiveBindings *ac
         uint64_t length = a->length;
         bool symbolic = a->symbolic != 0;
         type = a->element;
-        if (!visit_expected_expression(source, fn, active, child, TYPE_USIZE,
-                                       "an array index")) return false;
-        if (index->kind == EXPR_UNARY && index->token.kind == TOKEN_MINUS) {
-            const Expression *arg = &fn->expressions.nodes[index->operand];
-            if (arg->kind == EXPR_LEAF && arg->token.kind == TOKEN_INTEGER && arg->magnitude)
-                return declaration_error(source, index->token, "array index cannot be negative");
-        }
+        if (!check_coordinate(source, fn, active, child)) return false;
         if (!symbolic && index->kind == EXPR_LEAF && index->token.kind == TOKEN_INTEGER &&
             index->magnitude >= length)
             return index_error(source, index->token, "", index->magnitude, length);
@@ -7811,6 +7852,62 @@ static bool check_indices(const Source *source, Function *fn, ActiveBindings *ac
     return true;
 }
 
+static size_t array_rank(const TypeTable *types, TypeId *tail) {
+    const ArrayType *axis;
+    size_t rank = 0;
+    while ((axis = array_for(types, *tail))) {
+        rank++;
+        *tail = axis->element;
+    }
+    return rank;
+}
+
+// The declaration describes one axis. Extra positional coordinates peel
+// additional axes before we construct a single Option of the selected type.
+static bool check_array_call(const Source *source, Function *caller, ActiveBindings *active,
+                             Expression *call, const Function *fn) {
+    Compilation *c = active->compilation;
+    const Expression *callee = &caller->expressions.nodes[call->callee_index];
+    if (callee->type_argument_count) return reject_type_arguments(source, callee);
+    TypeId type = caller->expressions.nodes[call->base_index].type;
+    call->array_role = fn->intrinsic_kind;
+    c->has_array_values = true;
+    if (call->array_role == ARRAY_GET) {
+        if (!call->argument_count || call->ordinary_argument_count != call->argument_count)
+            return declaration_error(source, call->token, "get requires one or more coordinates");
+        for (size_t i = 0; i < call->argument_count; i++) {
+            const Argument *arg = &call->arguments[i];
+            const Expression *index = &caller->expressions.nodes[arg->value_index];
+            const ArrayType *axis = array_for(&c->types, type);
+            if (!axis) return declaration_error(source, index->token, "too many coordinates for array");
+            if (arg->named) {
+                if (call->argument_count != 1)
+                    return declaration_error(source, arg->label,
+                                             "use positional coordinates for multiple axes");
+                if (!same_spelling(&c->sources, arg->label, fn->parameters[1].name))
+                    return call_error(&c->sources, arg->label, "unknown parameter", arg->label);
+            }
+            type = axis->element;
+            if (!check_coordinate(source, caller, active, arg->value_index)) return false;
+        }
+        return intern_structure(&c->types, c->types.option.owner - 1, &type, 1, &call->type) &&
+               prepare_shape(c, call->type, 0);
+    }
+    if (call->argument_count)
+        return declaration_error(source, call->token, "array query takes no arguments");
+    if (call->array_role == ARRAY_SHAPE) {
+        const ArrayType *axis = array_for(&c->types, type);
+        TypeId args[2] = {axis->symbolic, axis->element};
+        if (!args[0] && !intern_value(c, TYPE_USIZE, axis->length, &args[0])) return false;
+        TypeScope scope = fn->type_scope;
+        scope.arguments = args;
+        return resolve_type(c, fn->module_id, scope, fn->return_type, &call->type);
+    }
+    call->type = TYPE_USIZE;
+    return true;
+}
+
+// Resolve the expression before deciding which argument rules apply.
 static bool check_call(const Source *source, Function *caller,
                        ActiveBindings *active, Expression *call, TypeId expected) {
     Expression *callee = &caller->expressions.nodes[call->callee_index];
@@ -7819,6 +7916,11 @@ static bool check_call(const Source *source, Function *caller,
         return select_trait_function(source, caller, active, callee, call, expected);
     if (selects_from_value(caller, active, callee)) {
         if (!check_projection(source, caller, active, callee, call)) return false;
+        if (call->has_receiver && !call->bound_trait) {
+            const Function *fn = checked_function(&active->compilation->program, call->function_index);
+            if (array_query(fn->intrinsic_kind))
+                return check_array_call(source, caller, active, call, fn);
+        }
         if (call->has_receiver) return check_direct_call(source, caller, active, call, expected, NULL);
     } else if (is_name_expression(callee)) {
         if (!check_named_expression(source, caller, active, callee, USE_CALLEE, TYPE_UNKNOWN)) return false;
@@ -8318,6 +8420,8 @@ static bool prove(const Compilation *c, TypeId type, const Trait *trait, bool de
     const AggregateType *fields = NULL;
     if (trait == c->types.equal_trait) {
         if (is_integer(type) || type == TYPE_BOOL || type == TYPE_UNIT) return true;
+        const ArrayType *a = array_for(&c->types, type);
+        if (a) return prove(c, a->element, trait, deriving, depth + 1, missing);
         fields = tuple_for(&c->types, type);
     }
     if (!fields) {
@@ -8679,8 +8783,6 @@ static bool check_comparison(const Source *source, Function *function,
 
     Compilation *c = active->compilation;
     const TypeEntry *entry = type_entry(types, type);
-    if (equality && entry && entry->kind == KIND_ARRAY)
-        return declaration_error(source, op, "array equality is not yet available");
     if (entry && entry->kind == KIND_PARAMETER) {
         if (equality && c->types.equal_trait && satisfies(c, type, c->types.equal_trait)) {
             node->bound_trait = c->types.equal_trait;
@@ -8700,7 +8802,7 @@ static bool check_comparison(const Source *source, Function *function,
             name_location(sources, c->types.equal_trait->name, "note: equality requires this trait bound\n");
         return false;
     }
-    if (structure_for(c, type)) {
+    if (structure_for(c, type) || array_for(types, type)) {
         // Operator selection never performs short method lookup.
         if (!equality || !c->types.equal_trait)
             return declaration_error(source, op, "structure values cannot be compared");
@@ -10129,7 +10231,13 @@ static void identify_intrinsic(const Source *source, Function *function) {
         [INTRINSIC_LINUX_SYSCALL] = "linux.syscall",
         [INTRINSIC_SIZE] = "layout.size",
         [INTRINSIC_ALIGN] = "layout.align",
-        [INTRINSIC_OFFSET] = "layout.offset"
+        [INTRINSIC_OFFSET] = "layout.offset",
+        [ARRAY_TYPE_RANK] = "array.type_rank",
+        [ARRAY_LEN] = "array.len",
+        [ARRAY_RANK] = "array.rank",
+        [ARRAY_SHAPE] = "array.shape",
+        [ARRAY_COUNT] = "array.element_count",
+        [ARRAY_GET] = "array.get"
     };
 
     Token name = function->intrinsic_name;
@@ -10218,6 +10326,48 @@ static bool check_intrinsic(const Source *source, const TypeNodes *types,
         return declaration_error(source, function->name, "main cannot be an intrinsic");
     if (function->ordinary_parameter_count != function->parameter_count)
         return declaration_error(source, name, "an intrinsic cannot have contextual parameters");
+    if (array_query(function->intrinsic_kind) || function->intrinsic_kind == ARRAY_TYPE_RANK) {
+        if (!is_core_source(c, function->module_id) || function->is_unsafe || function->takes_path ||
+            function->ellipsis.kind == TOKEN_ELLIPSIS)
+            return declaration_error(source, name, "invalid array role or owner");
+        for (size_t i = 0; i < function->type_parameter_count; i++)
+            if (function->type_parameters[i].bound_count ||
+                function->type_parameters[i].default_type != NO_TYPE_SYNTAX)
+                return declaration_error(source, name,
+                                         "array builtins require plain generic parameters");
+        for (size_t i = 0; i < c->program.count && &c->program.functions[i] != function; i++)
+            if (c->program.functions[i].intrinsic_kind == function->intrinsic_kind)
+                return declaration_error(source, name, "duplicate array role");
+        if (function->intrinsic_kind == ARRAY_TYPE_RANK)
+            return (!function->is_public && !function->impl_id && function->type_parameter_count == 1 &&
+                    !function->type_parameters[0].value_type && !function->parameter_count &&
+                    function->result_kind == TYPE_USIZE) ||
+                   declaration_error(source, name, "invalid rank helper");
+        if (!function->impl_id || c->program.impls[function->impl_id - 1].owner->kind != NAME_ARRAY ||
+            !function->is_public || !function->is_method ||
+            !array_for(&c->types, function->receiver_type) || function->type_parameter_count != 2 ||
+            function->parameter_count != (function->intrinsic_kind == ARRAY_GET ? 2u : 1u) ||
+            function->parameters[0].has_default || function->parameters[0].is_mutable)
+            return declaration_error(source, name, "invalid array builtin receiver or parameter list");
+        if (function->intrinsic_kind == ARRAY_GET) {
+            const TypeEntry *ret = type_entry(&c->types, function->result_kind);
+            return (function->ordinary_parameter_count == 2 &&
+                    function->parameters[1].type_kind == TYPE_USIZE &&
+                    !function->parameters[1].has_default && !function->parameters[1].is_mutable &&
+                    has_role(ret, c->types.option, 1) &&
+                    ret->arguments[0] == array_for(&c->types, function->receiver_type)->element) ||
+                   declaration_error(source, name, "expected get(self, index: usize) -> Option[T]");
+        }
+        if (function->intrinsic_kind != ARRAY_SHAPE)
+            return function->result_kind == TYPE_USIZE ||
+                   declaration_error(source, name, "expected usize result");
+        const ArrayType *shape = array_for(&c->types, function->result_kind);
+        const TypeEntry *rank = shape ? type_entry(&c->types, shape->symbolic) : NULL;
+        return (shape && shape->element == TYPE_USIZE && rank && rank->kind == KIND_FORMULA &&
+                rank->operation == TOKEN_LEFT_PAREN && rank->bits == ARRAY_TYPE_RANK &&
+                rank->lhs == function->receiver_type) ||
+               declaration_error(source, name, "expected shape result [rank_of[Self]()]usize");
+    }
     if (benchmark_service(function->intrinsic_kind))
         return check_benchmark_service(c, function) || declaration_error(source, name,
             "expected private std/benchmark operation with matching signature");
@@ -10422,8 +10572,8 @@ static bool formula(Compilation *c, TypeEntry node, TypeId *id) {
         const TypeEntry *e = &table->entries[i];
         if (e->kind == KIND_FORMULA && e->operation == node.operation && e->lhs == node.lhs &&
             e->rhs == node.rhs && e->alternative == node.alternative &&
-            e->value_type == node.value_type && e->query_type == node.query_type &&
-            e->query_module == node.query_module &&
+            e->value_type == node.value_type && e->bits == node.bits &&
+            e->query_type == node.query_type && e->query_module == node.query_module &&
             (symbolic || (e->application_site.source_id == node.application_site.source_id &&
                           e->application_site.start == node.application_site.start))) {
             *id = FIRST_DYNAMIC + (TypeId)i;
@@ -10444,7 +10594,10 @@ static bool early_layout(ValueContext v, Token op, const ModuleName *entry, cons
     Function *fn = entry && entry->kind == NAME_FUNCTION ? &c->program.functions[entry->target] : NULL;
     if (fn && fn->implementation == IMPL_INTRINSIC)
         identify_intrinsic(&c->sources.items[fn->name.source_id], fn);
-    if (!fn || (fn->intrinsic_kind != INTRINSIC_SIZE && fn->intrinsic_kind != INTRINSIC_ALIGN))
+    if (fn && fn->intrinsic_kind == ARRAY_TYPE_RANK && fn->module_id != v.module)
+        return declaration_error(src, op, "array rank helper is private");
+    if (!fn || (fn->intrinsic_kind != INTRINSIC_SIZE && fn->intrinsic_kind != INTRINSIC_ALIGN &&
+                fn->intrinsic_kind != ARRAY_TYPE_RANK))
         return declaration_error(src, op, "function call unavailable during type resolution");
     if (count != 1 || args[0].label.length)
         return declaration_error(src, op, "expected one layout type");
@@ -10655,6 +10808,18 @@ static bool evaluate_value_argument(Compilation *c, TypeScope scope, TypeId expr
     if (!entry || entry->kind != KIND_FORMULA) {
         *out = expr;
         return true;
+    }
+    // Self was resolved in the scope of this occurrence. An unknown
+    // element can add axes even when every written extent is concrete.
+    if (entry->operation == TOKEN_LEFT_PAREN && entry->bits == ARRAY_TYPE_RANK) {
+        TypeId tail = entry->lhs;
+        size_t rank = array_rank(&c->types, &tail);
+        const TypeEntry *element = type_entry(&c->types, tail);
+        if (element && element->kind == KIND_PARAMETER) {
+            *out = expr;
+            return true;
+        }
+        return intern_value(c, TYPE_USIZE, rank, out);
     }
     if (scope.arguments) {
         for (size_t i = 0; i < scope.count; i++)
@@ -11686,9 +11851,9 @@ static bool resolve_bounds(Compilation *c, Function *fn, TypeParameter *paramete
 static bool declare_type_parameters(Compilation *c, Function *fn) {
     const Source *source = &c->sources.items[fn->name.source_id];
     if ((fn->implementation != IMPL_SOURCE && !is_layout_query(fn->intrinsic_kind) &&
+         !array_query(fn->intrinsic_kind) && fn->intrinsic_kind != ARRAY_TYPE_RANK &&
          fn->intrinsic_kind != INTRINSIC_TEST_FAIL) ||
-        fn->abi != ABI_AVA ||
-        fn->requests_c_export)
+        fn->abi != ABI_AVA || fn->requests_c_export)
         return declaration_error(source, fn->name, "expected an ordinary generic Ava function");
     TypeTable *table = &c->types;
     TypeScope scope = {.count = fn->type_parameter_count};
@@ -13236,6 +13401,13 @@ static bool concrete_method(Compilation *c, TypeId type, const Trait *trait, Tok
 // A nested structure still dispatches to its own implementation. Only a
 // tuple or a generated comparison looks inside its children here.
 static bool prepare_comparisons(Compilation *c, TypeId type) {
+    const ArrayType *a = array_for(&c->types, type);
+    if (a) {
+        if (a->element < FIRST_DYNAMIC) return true;
+        size_t ignored;
+        const Trait *equal = c->types.equal_trait;
+        return concrete_method(c, a->element, equal, equal->requirements[0].name, &ignored);
+    }
     const AggregateType *shape = aggregate_for(&c->types, type);
     if (!shape) return true;
     const TypeId *elements = shape->elements;
@@ -13244,7 +13416,7 @@ static bool prepare_comparisons(Compilation *c, TypeId type) {
         TypeId child = elements[i];
         if (tuple_for(&c->types, child)) {
             if (!prepare_comparisons(c, child)) return false;
-        } else if (structure_for(c, child)) {
+        } else if (structure_for(c, child) || array_for(&c->types, child)) {
             size_t ignored;
             const Trait *equal = c->types.equal_trait;
             if (!concrete_method(c, child, equal, equal->requirements[0].name, &ignored))
@@ -13410,6 +13582,9 @@ static bool collect_signatures(Compilation *compilation) {
 
         if (function->implementation == IMPL_INTRINSIC)
             identify_intrinsic(source, function);
+        if (function->impl_id && program->impls[function->impl_id - 1].owner->kind == NAME_ARRAY &&
+            !array_query(function->intrinsic_kind))
+            return declaration_error(source, name, "expected an array builtin method");
         if (function->type_parameter_count &&
             (!declare_type_parameters(compilation, function) ||
              !check_type_defaults(compilation, function))) return false;
@@ -13903,8 +14078,10 @@ static bool bind_module_names(Compilation *compilation) {
 // of impl blocks or the spelling used by an importing module.
 static bool add_associated_name(Compilation *c, size_t impl_id, ModuleName member) {
     const ModuleName *owner = c->program.impls[impl_id - 1].owner;
-    TypeMembers *members = owner->kind == NAME_PRIMITIVE
-        ? &c->primitives[owner->target].members : &c->program.structures[owner->target].members;
+    TypeMembers *members;
+    if (owner->kind == NAME_ARRAY) members = &c->arrays.members;
+    else if (owner->kind == NAME_PRIMITIVE) members = &c->primitives[owner->target].members;
+    else members = &c->program.structures[owner->target].members;
     if (owner->kind == NAME_STRUCTURE) {
         const Enumeration *e = c->program.structures[owner->target].enumeration;
         if (e && e->has_payload)
@@ -14197,6 +14374,26 @@ static bool bind_impls(Compilation *c) {
         const TypeSyntax *target = type_node(&program->types, block->target);
         const TypeSyntax *applied = target->kind == TYPE_SYNTAX_APPLY ? target : NULL;
         if (applied) target = type_node(&program->types, applied->child);
+        if (target->kind == TYPE_SYNTAX_ARRAY) {
+            const Source *src = &c->sources.items[target->first.source_id];
+            if (!is_core_source(c, block->module_id))
+                return declaration_error(src, target->first, "array impl belongs in the selected core");
+            const TypeSyntax *n = type_node(&program->types, target->extent);
+            const TypeSyntax *t = type_node(&program->types, target->child);
+            if (applied || block->external_module.length || block->count != 2 ||
+                block->parameters[0].bound_count || block->parameters[1].bound_count ||
+                block->parameters[0].default_type != NO_TYPE_SYNTAX ||
+                block->parameters[1].default_type != NO_TYPE_SYNTAX ||
+                block->parameters[0].value_type != TYPE_USIZE || block->parameters[1].value_type ||
+                block->trait_path != NO_TYPE_SYNTAX || n->kind != TYPE_SYNTAX_NAME ||
+                n->formula_op.length || t->kind != TYPE_SYNTAX_NAME ||
+                !same_name(src, n->first, block->parameters[0].name) ||
+                !same_name(src, t->first, block->parameters[1].name))
+                return declaration_error(src, target->first, "expected impl[const N: usize, T] [N]T");
+            c->arrays.qualifier.kind = NAME_ARRAY;
+            block->owner = &c->arrays.qualifier;
+            continue;
+        }
         if (block->count && !applied)
             return declaration_error(&c->sources.items[target->first.source_id], target->first,
                                      "expected an applied type after impl parameters");
@@ -14265,6 +14462,11 @@ static bool bind_members(Compilation *c) {
     for (size_t i = 0; i < program->constant_count; i++) {
         const ModuleConstant *constant = &program->constants[i];
         if (!constant->scope.impl_id) continue;
+        if (program->impls[constant->scope.impl_id - 1].owner->kind == NAME_ARRAY) {
+            Token name = constant->declaration.name;
+            return declaration_error(&c->sources.items[name.source_id], name,
+                                     "expected an array builtin method");
+        }
         if (!inherit_owner(&program->impls[constant->scope.impl_id - 1],
                            &program->constants[i].scope)) return false;
         Token name = constant->declaration.name;
@@ -14589,7 +14791,7 @@ static bool check_module_constants(Compilation *compilation) {
 static bool public_owner(const Compilation *c, const Function *fn) {
     if (!fn->impl_id) return true;
     const ModuleName *owner = c->program.impls[fn->impl_id - 1].owner;
-    return owner->kind == NAME_PRIMITIVE || c->program.structures[owner->target].is_public;
+    return owner->kind != NAME_STRUCTURE || c->program.structures[owner->target].is_public;
 }
 
 static bool check_public_types(const Compilation *c) {
@@ -14943,7 +15145,7 @@ static void print_scope_calls(const Compilation *compilation, const Function *ca
     const Expressions *expressions = &caller->expressions;
     for (size_t j = 0; j < expressions->count; j++) {
         const Expression *call = &expressions->nodes[j];
-        if (call->layout_type || call->alternative) continue; // No executable call.
+        if (call->layout_type || call->array_role || call->alternative) continue; // No executable call.
         if (call->kind != EXPR_CALL && !call->calls_equality) continue;
         Token at = call->token;
         const Source *file = &compilation->sources.items[at.source_id];
@@ -14958,7 +15160,7 @@ static void print_scope_calls(const Compilation *compilation, const Function *ca
         }
         print_spelling(file, at);
         printf(" -> function %zu", call->function_index);
-        const Function *callee = &compilation->program.functions[call->function_index];
+        const Function *callee = checked_function(&compilation->program, call->function_index);
         if (callee->type_scope.arguments) {
             putchar(' ');
             if (callee->owner_count) {
@@ -14997,8 +15199,7 @@ static void print_calls(const Compilation *compilation) {
 static const Token *owner_name(const Program *program, const Function *scope) {
     if (!scope->impl_id || scope->is_anonymous) return NULL;
     const ImplBlock *block = &program->impls[scope->impl_id - 1];
-    if (block->owner->kind == NAME_PRIMITIVE)
-        return &type_node(&program->types, block->target)->first;
+    if (block->owner->kind != NAME_STRUCTURE) return &type_node(&program->types, block->target)->first;
     return &program->structures[block->owner->target].name;
 }
 
@@ -15070,6 +15271,10 @@ static void print_module_names(const Compilation *compilation) {
         print_spelling(&sources->items[decl->name.source_id], decl->name);
         putchar('\n');
         print_type_members(sources, &decl->members);
+    }
+    if (compilation->arrays.members.count) {
+        puts("impl [N]T");
+        print_type_members(sources, &compilation->arrays.members);
     }
     for (TypeId type = 1; type < FIRST_DYNAMIC; type++) {
         const TypeMembers *members = &compilation->primitives[type].members;
@@ -15210,7 +15415,7 @@ static void print_signatures(const Compilation *compilation) {
         print_owner(compilation, function);
         print_spelling(source, function->name);
         size_t split = function->ordinary_parameter_count;
-        if (is_layout_query(function->intrinsic_kind)) {
+        if (is_layout_query(function->intrinsic_kind) || function->intrinsic_kind == ARRAY_TYPE_RANK) {
             putchar('[');
             print_spelling(source, function->type_parameters[0].name);
             putchar(']');
@@ -15330,6 +15535,7 @@ typedef struct {
     const Compilation *c;
     size_t remaining;
     bool report;
+    const unsigned char *bytes; // Compact operands of a failed assertion.
 } ValuePrinter;
 
 static bool visit_value_part(ValuePrinter *p, size_t depth) {
@@ -15385,6 +15591,29 @@ static void write_checked_value(ValuePrinter *p, Value value, const Value *compo
     if (!visit_value_part(p, depth)) return;
     const Compilation *c = p->c;
     FILE *out = p->out;
+    const ArrayType *array = array_for(&c->types, value.type);
+    if (p->report && array) {
+        size_t stride = byte_size(&c->types, array->element);
+        fputc('[', out);
+        for (size_t i = 0; i < array->length; i++) {
+            if (i) fputs(", ", out);
+            if (!p->remaining) {
+                fputs("...", out);
+                break;
+            }
+            Value child = {.type = array->element, .first = value.first + i * stride};
+            if (aggregate_for(&c->types, child.type)) {
+                // A record here lives in compact bytes, not component slots.
+                if (visit_value_part(p, depth + 1)) fprintf(out, "<%zu bytes>", stride);
+                continue;
+            }
+            if (stride && !array_for(&c->types, child.type))
+                child.bits = read_bits(p->bytes + child.first, stride);
+            write_checked_value(p, child, components, depth + 1);
+        }
+        fputc(']', out);
+        return;
+    }
     if (stores_array(&c->types, value.type)) {
         fprintf(out, "<%zu bytes>", byte_size(&c->types, value.type));
         return;
@@ -15454,8 +15683,9 @@ static void print_checked_value(const Compilation *c, Value value, const Value *
     write_checked_value(&printer, value, components, 0);
 }
 
-static void report_value(FILE *out, const Compilation *c, Value value, const Value *components) {
-    ValuePrinter printer = {.out = out, .c = c, .report = true, .remaining = 64};
+static void report_value(FILE *out, const Compilation *c, Value value, const Value *components,
+                         const unsigned char *bytes) {
+    ValuePrinter printer = {.out = out, .c = c, .report = true, .remaining = 64, .bytes = bytes};
     write_checked_value(&printer, value, components, 0);
 }
 
@@ -15593,7 +15823,9 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
         print_spelling(printer->source, *spelling);
     }
     if (printer->checked) {
-        if (node->layout_type) {
+        if (node->array_role) {
+            printf(" [array method %zu]", node->function_index);
+        } else if (node->layout_type) {
             fputs(" [layout ", stdout);
             write_checked_type(stdout, printer->checked, node->layout_type);
             if (node->has_magnitude) printf(" = %" PRIu64, node->magnitude);
@@ -15694,7 +15926,9 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
                 putchar(' ');
                 print_spelling(printer->source, argument->label);
             }
-            if (printer->checked && !node->layout_type) {
+            if (printer->checked && node->array_role == ARRAY_GET) {
+                printf(" [axis %zu]", i);
+            } else if (printer->checked && !node->layout_type) {
                 if (argument->parameter_index != SIZE_MAX) {
                     printf(" [parameter %zu]", argument->parameter_index);
                 } else if (argument->word_type != TYPE_UNKNOWN) {
@@ -15971,6 +16205,7 @@ typedef struct {
 
 typedef struct {
     IrOpcode opcode;
+    bool guarded;     // IR_CHECK_INDEX reuses a verified successful branch.
     TypeId enum_type; // Concrete owner of a test or extraction.
     size_t variant;   // Declaration order. Payload positions are variant-relative.
     TypeId callee_type; // IR_CALL_INDIRECT expects this signature in operand.
@@ -16675,8 +16910,8 @@ static void print_ir(const Compilation *c, size_t index, const IrFunction *progr
             print_ir_aggregate(c, &instruction);
             break;
         case IR_CHECK_INDEX:
-            printf("    %%%zu = check_index.usize %%%zu, %" PRIu64 "\n",
-                   instruction.result, instruction.operand, instruction.literal);
+            printf("    %%%zu = %s_index.usize %%%zu, %" PRIu64 "\n", instruction.result,
+                   instruction.guarded ? "proven" : "check", instruction.operand, instruction.literal);
             break;
         case IR_PROJECT:
             fputs("    ", stdout);
@@ -17173,18 +17408,33 @@ static bool verify_arguments(const IrInstruction *op, const Signature *sig,
     return verify_operands(op, sig->parameters, flow, pc);
 }
 
-// Availability tells us that the value exists. Only the incoming
-// successful test tells us which of its alternatives is active.
-static bool proved_payload(const IrFunction *fn, const ControlFlow *flow, size_t pc) {
-    const IrInstruction *read = &fn->instructions[pc];
+// A dominating test alone does not establish success. A single incoming
+// edge must select the true arm, even if both targets name the same block.
+static const IrInstruction *successful_test(const IrFunction *fn, const ControlFlow *flow, size_t pc) {
     const BasicBlock *block = &flow->blocks[flow->block_at[pc]];
-    if (block->start == 0 || block->incoming != 1) return false;
+    if (!block->start || block->incoming != 1) return NULL;
     size_t end = flow->blocks[block->predecessor].end;
     const IrInstruction *edge = &fn->instructions[end];
     if (edge->opcode != IR_BRANCH || edge->target != block->start ||
-        !verify_operand(flow, end, edge->operand, TYPE_BOOL)) return false;
-    const IrInstruction *test = &fn->instructions[flow->definitions[edge->operand].pc];
-    return test->opcode == IR_IS_VARIANT && test->operand == read->operand &&
+        !verify_operand(flow, end, edge->operand, TYPE_BOOL))
+        return NULL;
+    return &fn->instructions[flow->definitions[edge->operand].pc];
+}
+
+static bool proved_index(const IrFunction *fn, const ControlFlow *flow, size_t pc) {
+    const IrInstruction *read = &fn->instructions[pc];
+    const IrInstruction *test = successful_test(fn, flow, pc);
+    if (!test || test->opcode != IR_LT || test->type != TYPE_USIZE || test->left != read->operand ||
+        !verify_operand(flow, test - fn->instructions, test->right, TYPE_USIZE))
+        return false;
+    const IrInstruction *bound = &fn->instructions[flow->definitions[test->right].pc];
+    return bound->opcode == IR_CONST && bound->literal == read->literal;
+}
+
+static bool proved_payload(const IrFunction *fn, const ControlFlow *flow, size_t pc) {
+    const IrInstruction *read = &fn->instructions[pc];
+    const IrInstruction *test = successful_test(fn, flow, pc);
+    return test && test->opcode == IR_IS_VARIANT && test->operand == read->operand &&
            test->enum_type == read->enum_type && test->variant == read->variant;
 }
 
@@ -17399,6 +17649,10 @@ static bool verify_instructions(const IrFunction *program, const ControlFlow *fl
             continue;
         }
         if (op == IR_CHECK_INDEX) {
+            if (instruction.guarded && !proved_index(program, flow, pc)) {
+                fputs("invalid array proof\n", stderr);
+                return false;
+            }
             if (type != TYPE_USIZE || !verify_operand(flow, pc, instruction.operand, TYPE_USIZE)) {
                 fprintf(stderr, "IR error at instruction %zu: invalid index check\n", pc);
                 return false;
@@ -18368,7 +18622,7 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
             continue;
         case IR_CHECK_INDEX:
             bits = values[instruction.operand].bits;
-            if (bits >= instruction.literal) {
+            if (!instruction.guarded && bits >= instruction.literal) {
                 vm->stop = TEST_FAULT;
                 if (!phase) return false;
                 return index_error(source, instruction.token,
@@ -18491,7 +18745,7 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
                 Value value = args[i].kind == IR_ARGUMENT_UNIT ? (Value){.type = TYPE_UNIT}
                                                               : values[args[i].index];
                 fputs(i == 1 ? "  actual   = " : "  expected = ", stderr);
-                report_value(stderr, vm->test_compilation, value, frame->components);
+                report_value(stderr, vm->test_compilation, value, frame->components, frame->bytes);
                 fputc('\n', stderr);
             }
             return false;
@@ -18676,7 +18930,8 @@ static void report_test(const Compilation *c, const SuiteCase *item,
     print_spelling(source, item->label);
     if (outcome == TEST_ERROR) {
         fputs(" returned ", stdout);
-        report_value(stdout, c, result->value, result->components);
+        report_value(stdout, c, result->value, result->components,
+                     (const unsigned char *)result->components);
     } else if (outcome == TEST_ASSERTION) {
         fputs(" (assertion failed)", stdout);
     } else if (outcome == TEST_LIMIT) {
@@ -19958,6 +20213,148 @@ fail:
     return false;
 }
 
+// Leave the failure edge for the caller to patch to None or loop completion.
+// Only the success block can certify this exact coordinate and extent.
+static bool guard_axis(Lowering *l, Token at, size_t raw, size_t limit, size_t *branch, size_t *out) {
+    IrFunction *ir = l->program;
+    size_t n, ok;
+    IrInstruction bound = {.opcode = IR_CONST, .type = TYPE_USIZE, .token = at, .literal = limit};
+    if (!emit_result(ir, bound, &n)) return false;
+    IrInstruction cmp = {.opcode = IR_LT, .type = TYPE_USIZE, .token = at, .left = raw, .right = n};
+    if (!emit_result(ir, cmp, &ok)) return false;
+    *branch = ir->count;
+    IrInstruction split = {.opcode = IR_BRANCH, .token = at, .operand = ok, .target = ir->count + 1};
+    IrInstruction proof = {.opcode = IR_CHECK_INDEX,
+                           .guarded = true,
+                           .token = at,
+                           .type = TYPE_USIZE,
+                           .operand = raw,
+                           .literal = limit};
+    return emit_ir(ir, split) && start_block(l, TYPE_UNKNOWN, NULL) && emit_result(ir, proof, out);
+}
+
+// Evaluate all arguments before the first guard. Reuse each coordinate's
+// slot for its branch index once the corresponding test has been emitted.
+static bool lower_get(Lowering *l, const Expression *node, TypeId type, IrLocation loc, size_t receiver,
+                      size_t *result) {
+    IrFunction *ir = l->program;
+    const TypeTable *types = ir->owner->types;
+    OutcomeRole option = types->option;
+    bool stored = loc.slot != SIZE_MAX;
+    IrInstruction op = {
+        .opcode = stored ? IR_LOAD : IR_PROJECT, .token = node->token, .operand = receiver};
+    size_t count = node->argument_count;
+    size_t *indices = calloc(count, sizeof *indices);
+    IrStep *steps = realloc(loc.steps, (loc.depth + count) * sizeof *steps);
+    if (!steps) {
+        free(loc.steps);
+        free(indices);
+        return false;
+    }
+    loc.steps = steps;
+    if (!indices) goto fail;
+    for (size_t i = 0; i < count; i++) {
+        if (!lower_expression(l, node->arguments[i].value_index, &indices[i])) goto fail;
+        if (l->terminated) {
+            free(indices);
+            free(steps);
+            return true;
+        }
+    }
+    for (size_t i = 0; i < count; i++) {
+        const ArrayType *a = array_for(types, type);
+        IrStep *step = &steps[loc.depth++];
+        step->kind = PATH_CHECKED;
+        if (!guard_axis(l, node->token, indices[i], a->length, &indices[i], &step->index)) goto fail;
+        type = a->element;
+    }
+    size_t value = LOWERED_UNIT, some, none, hit, miss;
+    if (type != TYPE_UNIT) {
+        if (stored && selected_type(ir, loc, &loc.selection) != type) goto fail;
+        op.type = type;
+        op.location = loc;
+        if (!emit_result(ir, op, &value)) goto fail;
+    } else {
+        free(steps); // Unit needs no load.
+    }
+    steps = NULL; // The read owns any remaining path.
+    IrInstruction make = {.opcode = IR_VARIANT,
+                          .type = node->type,
+                          .variant = option.success,
+                          .token = node->token,
+                          .argument_count = 1,
+                          .arguments = malloc(sizeof(IrArgument))};
+    if (!make.arguments) goto fail;
+    make.arguments[0] = lowered_argument(value);
+    if (!emit_result(ir, make, &some)) {
+        free(make.arguments);
+        goto fail;
+    }
+    if (!jump_to_join(l, node->type, some, &hit)) goto fail;
+    for (size_t i = 0; i < count; i++) ir->instructions[indices[i]].otherwise = ir->count;
+    free(indices);
+    IrInstruction absent = {
+        .opcode = IR_VARIANT, .type = node->type, .variant = option.failure, .token = node->token};
+    if (!start_block(l, TYPE_UNKNOWN, NULL) || !emit_result(ir, absent, &none) ||
+        !jump_to_join(l, node->type, none, &miss))
+        return false;
+    ir->instructions[hit].target = ir->instructions[miss].target = ir->count;
+    return start_block(l, node->type, result);
+fail:
+    free(steps);
+    free(indices);
+    return false;
+}
+
+// Resolve a stored receiver's path once. A query needs only its effects
+// and checks. A lookup reads the selected element after its arguments run.
+static bool lower_array_call(Lowering *l, const Expression *node, size_t *result) {
+    const Expression *receiver = &l->function->expressions.nodes[node->base_index], *base;
+    IrLocation loc = {0};
+    loc.slot = stored_root(l, receiver, &base, &loc.depth);
+    size_t value = IR_NO_VALUE;
+    if (loc.slot != SIZE_MAX) {
+        if (loc.depth && !prepare_path(l, receiver, base, &loc)) return false;
+    } else {
+        loc.depth = 0;
+        if (!lower_expression(l, node->base_index, &value)) return false;
+    }
+    if (l->terminated) return true;
+    if (node->array_role == ARRAY_GET) return lower_get(l, node, receiver->type, loc, value, result);
+    free(loc.steps);
+    IrFunction *ir = l->program;
+    const TypeTable *types = ir->owner->types;
+    TypeId type = receiver->type;
+    const ArrayType *first = array_for(types, type);
+    IrInstruction op = {.opcode = IR_CONST, .type = node->type, .token = node->token};
+    if (node->array_role != ARRAY_SHAPE) {
+        op.literal = node->array_role == ARRAY_LEN     ? first->length
+                     : node->array_role == ARRAY_COUNT ? first->element_count
+                                                       : array_rank(types, &type);
+        return emit_result(ir, op, result);
+    }
+    // The checked shape type already records the number of dimensions.
+    op.opcode = IR_ARRAY;
+    op.argument_count = array_for(types, node->type)->length;
+    op.arguments = calloc(op.argument_count, sizeof *op.arguments);
+    if (!op.arguments) return false;
+    for (size_t i = 0; i < op.argument_count; i++) {
+        const ArrayType *axis = array_for(types, type);
+        IrInstruction dim = {
+            .opcode = IR_CONST, .token = node->token, .type = TYPE_USIZE, .literal = axis->length};
+        size_t extent;
+        if (!emit_result(ir, dim, &extent)) {
+            free(op.arguments);
+            return false;
+        }
+        op.arguments[i] = lowered_argument(extent);
+        type = axis->element;
+    }
+    if (emit_result(ir, op, result)) return true;
+    free(op.arguments);
+    return false;
+}
+
 // A stored base is read after its indices. A computed base runs once first.
 static bool lower_selection(Lowering *l, size_t index, size_t *result) {
     const Expression *nodes = l->function->expressions.nodes;
@@ -20043,6 +20440,7 @@ static bool lower_value(Lowering *lowering, size_t index, size_t *result) {
     }
 
     if (node->kind == EXPR_CALL) {
+        if (node->array_role) return lower_array_call(lowering, node, result);
         if (node->layout_type) {
             if (!node->has_magnitude)
                 return declaration_error(source, node->token, "unresolved layout query reached lowering");
@@ -20596,6 +20994,61 @@ static bool lower_enum_equality(Lowering *l, TypeId owner, const AggregateType *
 
 // A saved Equal.equal needs an address. Its two immutable parameters
 // feed the same IR operations we use for the operator.
+// Emit one loop per array type. Compare elements through their own
+// equality implementation, including nested arrays and user methods.
+static bool compare_arrays(Lowering *l, Token at, const ArrayType *a, size_t *pair) {
+    IrFunction *ir = l->program;
+    const TypeTable *types = ir->owner->types;
+    size_t zero, enter, i, branch, checked, same, next, one, back, yes;
+    IrInstruction known = {.opcode = IR_CONST, .token = at, .type = TYPE_USIZE};
+    if (!emit_result(ir, known, &zero) || !jump_to_join(l, TYPE_USIZE, zero, &enter)) return false;
+    size_t head = ir->count;
+    ir->instructions[enter].target = head;
+    if (!start_block(l, TYPE_USIZE, &i) || !guard_axis(l, at, i, a->length, &branch, &checked))
+        return false;
+    size_t parts[2] = {LOWERED_UNIT, LOWERED_UNIT};
+    if (a->element != TYPE_UNIT) {
+        for (size_t j = 0; j < 2; j++) {
+            IrStep *step = malloc(sizeof *step);
+            if (!step) return false;
+            *step = (IrStep){PATH_CHECKED, checked};
+            IrInstruction read = {.opcode = IR_PROJECT,
+                                  .token = at,
+                                  .operand = pair[j],
+                                  .type = a->element,
+                                  .location = {.depth = 1, .steps = step, .slot = SIZE_MAX}};
+            if (!emit_result(ir, read, &parts[j])) {
+                free(step);
+                return false;
+            }
+        }
+    }
+    const TypeEntry *entry = type_entry(types, a->element);
+    if (entry && entry->equal_slot) {
+        if (!emit_equal_call(ir, at, entry->equal_slot - 1, parts[0], parts[1], &same)) return false;
+    } else if (a->element == TYPE_UNIT) {
+        IrInstruction unit = {.opcode = IR_CONST, .type = TYPE_BOOL, .literal = 1, .token = at};
+        if (!emit_result(ir, unit, &same)) return false;
+    } else {
+        IrInstruction test = {
+            .opcode = IR_EQ, .token = at, .type = a->element, .left = parts[0], .right = parts[1]};
+        if (!emit_result(ir, test, &same)) return false;
+    }
+    size_t compare = ir->count;
+    IrInstruction split = {.opcode = IR_BRANCH, .operand = same, .token = at, .target = compare + 1};
+    if (!emit_ir(ir, split) || !start_block(l, TYPE_UNKNOWN, NULL)) return false;
+    known.literal = 1;
+    if (!emit_result(ir, known, &one)) return false;
+    IrInstruction add = {.opcode = IR_ADD, .type = TYPE_USIZE, .token = at, .left = i, .right = one};
+    if (!emit_result(ir, add, &next) || !jump_to_join(l, TYPE_USIZE, next, &back)) return false;
+    ir->instructions[back].target = head;
+    ir->instructions[compare].otherwise = ir->count;
+    if (!start_block(l, TYPE_UNKNOWN, NULL) || !emit_return(l, same)) return false;
+    ir->instructions[branch].otherwise = ir->count;
+    known.type = TYPE_BOOL;
+    return start_block(l, TYPE_UNKNOWN, NULL) && emit_result(ir, known, &yes) && emit_return(l, yes);
+}
+
 static bool lower_equal_function(Lowering *lowering) {
     size_t values[2], result;
     lowering->locations = values;
@@ -20604,6 +21057,8 @@ static bool lower_equal_function(Lowering *lowering) {
     TypeId type = ir->parameters[0].type_kind;
     Token op = lowering->function->name;
     op.kind = TOKEN_EQUAL;
+    const ArrayType *a = array_for(ir->owner->types, type);
+    if (a) return compare_arrays(lowering, op, a, values);
     const AggregateType *shape = ir_aggregate(ir->owner, type);
     if (shape) {
         if (shape->alternatives)

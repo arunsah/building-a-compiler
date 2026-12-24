@@ -1,0 +1,8 @@
+fn first[const N: usize, T](items: [N]T) -> Option[T] {
+    items.get(0)
+}
+fn main() -> i32 {
+    let a = first([[10, 20], [30, 40]]) ?? [0, 0]
+    let b: [0]i32 = []
+    a[1] + (first(b) ?? 22)
+}
