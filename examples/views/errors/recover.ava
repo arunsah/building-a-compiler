@@ -1,0 +1,12 @@
+fn update(data: &mut [?]i32, a: Range, b: Range) -> void {
+    data.check_disjoint(a, b) catch _ { () }
+    let left = &mut data[a]
+    let right = &mut data[b]
+    left[0] += right[0]
+}
+
+fn main() -> i32 {
+    var data = [1, 2, 3]
+    update(&mut data, 0..2, 1..)
+    data[0]
+}

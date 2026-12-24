@@ -1,0 +1,59 @@
+import "std/testing" { assert_eq }
+
+fn inspect(v: &[?, ?]i32) -> i32 {
+    let dims = v.shape()
+    let s: [2]isize = v.byte_strides()
+    if dims != [3, 2] or s != [-16, 8] { return -1 }
+    if v.rank() != 2 or v.element_count() != 6 { return -2 }
+    var sum = 0
+    var i: usize = 0
+    while i < v.len() {
+        let row = &v[i, ..]
+        sum += (row.get(0) ?? 0) + row[1]
+        i += 1
+    }
+    sum
+}
+
+fn main() -> i32 {
+    let m = [
+        [1, 2, 3, 4],
+        [5, 6, 7, 8],
+        [9, 10, 11, 12],
+    ]
+    let v = &m[.., ..].reversed(axis = 0).step_by(2, axis = 1)
+    if v[1, 1] != 7 { return -3 }
+    inspect(v)
+}
+
+test "a negative row stride and a positive column stride" {
+    const known = main()
+    assert_eq(known, 36)
+    assert_eq(main(), known)
+}
+
+fn second(batch: &[?, 4]i32) -> [4]i32 {
+    batch.get(1) ?? [0, 0, 0, 0]
+}
+
+test "a scalar removes one axis and a range leaves the suffix intact" {
+    let m: [2, 3, 4]i32 = 5
+    let batch = &m[1, ..]
+    assert_eq(second(batch), [5, 5, 5, 5])
+    let line = &batch[.., 2]
+    assert_eq(line.byte_strides(), [16isize])
+    assert_eq(line[2], 5)
+}
+
+test "an empty row exists even when its first cell does not" {
+    let m: [3, 0]i32 = 0
+    let rows = &m[..]
+    assert_eq(rows.len(), 3usize)
+    assert_eq(rows.is_empty(), false)
+    assert_eq(rows.element_count(), 0usize)
+    assert_eq(rows.get(1).is_some(), true)
+    assert_eq(rows.get(1, 0).is_none(), true)
+    let none = &m[3.., ..]
+    assert_eq(none.is_empty(), true)
+    assert_eq(none.shape(), [0usize, 0usize])
+}

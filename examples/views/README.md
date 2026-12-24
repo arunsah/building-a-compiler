@@ -1,4 +1,8 @@
-# Shared views · Lesson 34, Part A
+# Slices and views · Lesson 34
+
+A parameter of type `&mut [?]u8` can borrow a whole writable array with `fill(buffer)` or a selection with `fill(buffer[..n])`. The explicit `fill(&mut buffer)` works too. A local view still starts with `&` or `&mut`.
+
+## Part A · Read an occupied prefix
 
 A scanner has four slots. Three contain the tokens for `4+2`. The fourth still holds a digit from an earlier scan. Run these commands from the checkout after rebuilding the compiler.
 
@@ -36,4 +40,31 @@ The [conflict example](errors/conflict.ava) keeps a child view alive across a wr
 
 Try checking the other rejected examples. [A local selection](errors/bare.ava) needs an explicit `&`. [An array literal](errors/temporary.ava) needs a local owner. [A shared view](errors/write.ava) permits reads only.
 
-This checkpoint supports shared rank-one views in the interpreter and during required evaluation. The compiler diagnoses attempts to emit native code that still uses views. Ordinary ranges and fixed arrays continue to support native code.
+## Part B · Write six pixels
+
+[Pixels](pixels.ava) reads alternate columns from the bottom row upwards and writes the last two columns of the same frame. The input and output share rows. Their column selections prove they can be used together.
+
+```sh
+./ava run examples/views/pixels.ava
+./ava show ir examples/views/axes.ava
+./ava test examples/views
+```
+
+The result is 42. Change `4..` to `2..4` in the output selection inside `render`. The width stays two but the writer now competes with the reader for column two. The checker rejects the second borrow.
+
+| Program | Result | Experiment |
+|---|---:|---|
+| [axes.ava](axes.ava) | 36 | Read a 3 × 2 view with byte strides −16 and 8. Check the difference between an empty row and a missing one. |
+| [walks.ava](walks.ava) | 531642 | Swap the order of stepping and reversal. Compare the first selected positions. |
+| [regions.ava](regions.ava) | 42 | Borrow separate columns and alternate elements. Write through a parent between two live child regions. |
+| [forward.ava](forward.ava) | 42 | Remove the early return to expose a write before the next iteration reads the input. |
+| [bands.ava](bands.ava) | 42 | Validate runtime ranges before either mutable borrow. Distinguish invalid bounds, overlap and an empty band. |
+| [tile.ava](tile.ava) | 23569356 | Copy the top-right square before and after a write. Lend two complete rows directly. |
+
+### What does a check establish?
+
+Use `data.check_disjoint(a, b, axis = 1)?` to propagate a bounds or overlap failure. Use `data.disjoint(a, b, axis = 1)` when a Boolean suffices. Keep the selectors in immutable bindings and use the same logical axis of the same receiver. The successful path establishes separation. A shared parent still permits reads only.
+
+Run `./ava check` on [overlapping walks](errors/overlap.ava), [a continuing failure handler](errors/recover.ava), [a column passed as a contiguous array](errors/layout.ava) and [a copy without known dimensions](errors/unknown-copy.ava) to see the diagnostics. Run `./ava run examples/views/errors/zero-step.ava` to see why even an empty selection requires a positive step.
+
+At this checkpoint, view operations execute in the interpreter and during compile-time evaluation. Native emission and published interfaces for views come later. Fixed arrays and ordinary ranges still support native code.

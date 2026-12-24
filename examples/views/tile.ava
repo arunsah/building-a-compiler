@@ -1,0 +1,55 @@
+import "std/testing" { assert_eq }
+
+fn digits(t: &[2, 2]i32) -> i32 {
+    t[0, 0] * 1000 + t[0, 1] * 100 + t[1, 0] * 10 + t[1, 1]
+}
+
+fn main() -> i32 {
+    var m = [[1, 2, 3], [4, 5, 6], [7, 8, 9]]
+    let tile = &m[..2, 1..]
+    let saved = tile.copy()
+    m[0, 1] = 9
+    let again = &m[..2, 1..]
+    let fresh = again.copy()
+    digits(saved) * 10000 + digits(fresh)
+}
+
+test "gather in logical order and keep both snapshots" {
+    const saved = main()
+    assert_eq(saved, 23569356)
+    assert_eq(main(), saved)
+}
+
+test "two complete rows can supply one address" {
+    let wide = [[1, 2], [3, 4], [5, 6]]
+    let top = &wide[..2, ..]
+    assert_eq(digits(top), 1234)
+    let copy = wide.copy()
+    assert_eq(copy, wide)
+}
+
+fn clear(t: &mut [2, 2]i32) -> void { t[0, 0] = 0 }
+
+test "a fixed mutable reborrow writes directly into the original array" {
+    var m = [[1, 2], [3, 4], [5, 6]]
+    let top: &mut [2, 2]i32 = &mut m[..2, ..]
+    clear(top)
+    assert_eq(m[0, 0], 0)
+}
+
+fn change(m: &mut [3, 3]i32) -> i32 {
+    m[0, 1] = 9
+    let v = &m[..2, 1..]
+    let t = v.copy()
+    digits(t)
+}
+
+fn combine(saved: [2, 2]i32, after: i32) -> i32 {
+    digits(saved) * 10000 + after
+}
+
+test "a copy finishes before the next argument changes its source" {
+    var m = [[1, 2, 3], [4, 5, 6], [7, 8, 9]]
+    let v = &m[..2, 1..]
+    assert_eq(combine(v.copy(), change(&mut m)), 23569356)
+}

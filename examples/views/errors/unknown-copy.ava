@@ -1,0 +1,9 @@
+fn save(v: &[?, ?]i32) -> [2, 2]i32 {
+    let owned: [2, 2]i32 = v.copy()
+    owned
+}
+
+fn main() -> i32 {
+    let m = [[1, 2], [3, 4]]
+    save(m)[0, 0]
+}

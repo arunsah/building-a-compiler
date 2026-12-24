@@ -1,0 +1,33 @@
+import "std/testing" { assert_eq }
+
+fn digits(line: &[?]i32) -> i32 {
+    line[0] * 100 + line[1] * 10 + line[2]
+}
+
+fn main() -> i32 {
+    let data = [1, 2, 3, 4, 5, 6]
+    let a = &data[..].step_by(2).reversed()
+    let b = &data[..].reversed().step_by(2)
+    digits(a) * 1000 + digits(b)
+}
+
+test "reversing before sampling changes the origin" {
+    assert_eq(main(), 531642)
+    let data = [1, 2, 3, 4, 5, 6]
+    let request = (..).reversed().step_by(2)
+    let line = &data[request]
+    assert_eq(digits(line), 642)
+    let saved = line.copy()
+    assert_eq(saved, [6, 4, 2])
+    let forward = &data[(..).step_by(2).reversed()]
+    assert_eq(forward.copy(), [5, 3, 1])
+    assert_eq(line.byte_strides(), [-8isize])
+}
+
+test "a singleton does not need the product of stride and step" {
+    let data = [1, 2, 3, 4, 5, 6]
+    let line = &data[..].step_by(0usize - 1)
+    assert_eq(line.len(), 1usize)
+    assert_eq(line.byte_strides(), [0isize])
+    assert_eq(line[0], 1)
+}

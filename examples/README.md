@@ -914,4 +914,4 @@ Start with [one decoder](benchmarks/digits.ava). Run it as an application, selec
 
 ## Slices and views · Lesson 34
 
-[Limit a scanner to the occupied prefix](views/scanner.ava), [borrow overlapping intervals](views/selection.ava) and [follow the descriptors through calls](views/frames.ava). The [Part A guide](views/README.md) includes boundary errors and examples to run with the interpreter.
+[Limit a scanner to the occupied prefix](views/scanner.ava), [borrow overlapping intervals](views/selection.ava) and [follow the descriptors through calls](views/frames.ava). [Select alternate columns](views/axes.ava), [check two bands before writing](views/bands.ava) and [copy a strided tile](views/tile.ava). The [guide to Parts A and B](views/README.md) includes examples, expected results and rejected programs.

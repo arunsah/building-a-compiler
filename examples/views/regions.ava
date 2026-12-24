@@ -1,0 +1,47 @@
+import "std/testing" { assert_eq }
+
+fn add(left: &mut [?]i32, right: &mut [?]i32) -> void {
+    left[0] += 2
+    right[1] += left[0]
+}
+
+fn main() -> i32 {
+    var m = [[10, 20], [1, 30], [5, 6]]
+    let first = &mut m[.., 0]
+    let second = &mut m[.., 1]
+    add(first, second)
+    m[1, 1]
+}
+
+test "two columns share a matrix" { assert_eq(main(), 42) }
+
+test "the parent retains access between children" {
+    var data = [10, 20, 30, 40, 50, 60]
+    let parent = &mut data[1..6]
+    let left = &mut parent[..2]
+    let right = &parent[3..]
+    parent[2] += 1
+    left[0] += right[0]
+    parent[0] += 1
+    assert_eq(data, [10, 71, 30, 41, 50, 60])
+}
+
+test "a reversed writer visits only the even positions" {
+    var data = [1, 2, 3, 4, 5, 6]
+    let even = &mut data[..].step_by(2).reversed()
+    let odd = &mut data[1..].step_by(2)
+    add(even, odd)
+    assert_eq(data, [1, 2, 3, 11, 7, 6])
+}
+
+fn split(data: &mut [?]i32, mid: usize) -> void {
+    let prefix = &mut data[..mid]
+    let suffix = &mut data[mid..]
+    add(prefix, suffix)
+}
+
+test "adjacent ranges share a stable endpoint" {
+    var data = [10, 20, 30, 30]
+    split(&mut data, 2)
+    assert_eq(data[3], 42)
+}

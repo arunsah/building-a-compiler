@@ -1,0 +1,5 @@
+fn main() -> i32 {
+    let data = [1, 2, 3]
+    let empty = &data[3..].step_by(0)
+    empty.len() as i32
+}

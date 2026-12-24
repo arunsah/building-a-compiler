@@ -7,3 +7,31 @@ pub enum Range[T = usize] {
     Until(T, T),
     Through(T, T),
 }
+
+// A traversal retains the order of operations until an axis supplies its length.
+pub struct Traversal[T] {
+    source: T,
+    step: usize,
+    reverse: bool,
+}
+
+impl[T] Range[T] {
+    pub fn step_by(self, step: usize) -> Traversal[Self] {
+        Traversal { source = self, step, reverse = false }
+    }
+    pub fn reversed(self) -> Traversal[Self] {
+        Traversal { source = self, step = 1, reverse = true }
+    }
+}
+
+impl[T] Traversal[T] {
+    pub fn step_by(self, step: usize) -> Traversal[Self] {
+        Traversal { source = self, step, reverse = false }
+    }
+    pub fn reversed(self) -> Traversal[Self] {
+        Traversal { source = self, step = 1, reverse = true }
+    }
+}
+
+@derive(Equal)
+pub enum BorrowError { Bounds, Overlap }

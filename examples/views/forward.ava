@@ -1,0 +1,36 @@
+import "std/testing" { assert_eq }
+
+fn record(value: i32) -> void with (out: &mut [?]i32) {
+    out[0] += value
+}
+
+fn forward(value: i32) -> void with (out: &mut [?]i32) {
+    record(value)
+}
+
+fn sum(stop: bool) -> i32 {
+    var m = [[10, 20], [12, 0]]
+    let input = &m[0][..]
+    let output = &mut m[1, ..]
+    var i: usize = 0
+    while i < input.len() {
+        forward(input[i]) with (out = output)
+        if stop {
+            m[0, 0] = 1
+            return output[0]
+        }
+        i += 1
+    }
+    m[0, 0] = 2
+    output[0]
+}
+
+fn main() -> i32 {
+    if sum(true) != 22 { return -1 }
+    sum(false)
+}
+
+test "the last read depends on the way out of the loop" {
+    assert_eq(sum(true), 22)
+    assert_eq(sum(false), 42)
+}

@@ -1,0 +1,58 @@
+import "std/testing" { assert_eq }
+
+fn apply(data: &mut [2, 6]i32, a: Range, b: Range) -> Result[void, BorrowError] {
+    data.check_disjoint(a, b, axis = 1)?;
+    let left = &mut data[.., a]
+    let right = &mut data[.., b]
+    if left.shape()[1] > 0 and right.shape()[1] > 0 {
+        left[0, 0] += 1
+        right[0, 0] += left[0, 0]
+    }
+    Result.Ok(())
+}
+
+fn main() -> i32 {
+    var data = [[10, 20, 30, 31, 50, 60], [1, 2, 3, 4, 5, 6]]
+    let saved = data
+    match apply(&mut data, 0..2, 1..7) {
+        Result.Err(e) -> { if e != BorrowError.Bounds { return -1 } },
+        _ -> { return -2 },
+    }
+    match apply(&mut data, 0..2, 1..4) {
+        Result.Err(e) -> { if e != BorrowError.Overlap { return -3 } },
+        _ -> { return -4 },
+    }
+    apply(&mut data, 0..2, 1..1) catch _ { return -5 }
+    if data != saved { return -6 }
+    apply(&mut data, 0..2, 3..5) catch _ { return -7 }
+    data[0, 3]
+}
+
+test "validate before the first write" { assert_eq(main(), 42) }
+
+test "the source extent determines whether the walks meet" {
+    let data = [1, 2, 3, 4, 5]
+    let a = 0..1
+    let b = (..).reversed().step_by(2)
+    let four = &data[..4]
+    assert_eq(four.disjoint(a, b), true)
+    assert_eq(data.disjoint(a, b), false)
+}
+
+fn add_if_separate(data: &mut [?]i32, a: Range, b: Range) -> bool {
+    if data.disjoint(a, b) {
+        let x = &mut data[a]
+        let y = &mut data[b]
+        if x.is_empty() or y.is_empty() { return false }
+        y[0] += x[0]
+        return true
+    }
+    false
+}
+
+test "the predicate grants evidence only on its successful edge" {
+    var data = [2, 3, 40]
+    assert_eq(add_if_separate(&mut data, 0..2, 1..), false)
+    assert_eq(add_if_separate(&mut data, 0..2, 2..), true)
+    assert_eq(data[2], 42)
+}
