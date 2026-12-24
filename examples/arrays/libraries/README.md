@@ -21,7 +21,60 @@ chmod +x "$out/product"
 echo $?
 ```
 
-The product is `[[58, 64], [139, 154]]`. The client returns 154. Try adding one to the bottom-right entry in the provider and relinking the original client object. It now returns 155. A client reading the top-right entry would return 64 in both cases. Changing the left parameter to `[3, 2]i32` and adapting the body to transpose it back produces a different symbol. The old client cannot link.
+The product is `[[58, 64], [139, 154]]`. The client returns 154.
+
+## Which cell would expose a mistake?
+
+Keep the same shell and temporary directory. Make a second client that reads the top-right cell. The [third client](client/check-product.ava) compares the whole product with a known answer and returns zero on success. Compile each client just once.
+
+```sh
+sed 's/answer\[1, 1\]/answer[0, 1]/' "$out/client.ava" > "$out/top.ava"
+./ava emit obj "$out/top.ava" "$out/top.o"
+./ava emit obj "$out/check-product.ava" "$out/check-product.o"
+```
+
+Introduce an error in the public wrapper. Compare the generated interfaces, then link the same objects against both providers.
+
+```sh
+sed '/^    matmul(left, right)$/c\
+    var answer = matmul(left, right)\
+    answer[1, 1] += 1\
+    answer
+' "$d/provider/matmul.ava" > "$out/changed.ava"
+./ava emit obj "$out/changed.ava" "$out/altered.o" --as-library --module acme.matrix
+cmp "$out/matrix.ava" "$out/altered.ava"
+for lib in matrix altered; do
+    for name in client top check-product; do
+        ./ava link "$out/$name.o" "$out/$lib.o" "$out/$name-$lib"
+    done
+done
+```
+
+On Linux x86-64, capture the status of each executable. Several intentionally return nonzero values.
+
+```sh
+for name in client top check-product; do
+    for lib in matrix altered; do
+        file="$out/$name-$lib"
+        chmod +x "$file"
+        code=0
+        "$file" || code=$?
+        echo "$name-$lib returned $code"
+    done
+done
+```
+
+| Client | Original | Altered |
+| --- | ---: | ---: |
+| Bottom-right cell | 154 | 155 |
+| Top-right cell | 64 | 64 |
+| Whole product | 0 | 1 |
+
+The interfaces compare equal. Only the bottom-right entry changed, so the top-right observation misses the error. Run `./ava test "$out/changed.ava"` to see the failed provider assertion and both matrices.
+
+## What if the parameter changes shape?
+
+Changing the left parameter to `[3, 2]i32` and adapting the body to transpose it back produces a different symbol. The old client cannot link.
 
 To reproduce the mismatch, keep the private multiplication function and replace the wrapper. Drop the original main and tests because they still call the old signature.
 

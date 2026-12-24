@@ -899,3 +899,7 @@ Start with [one decoder](benchmarks/digits.ava). Run it as an application, selec
 ## Fixed-size arrays · Lesson 32
 
 [Read a row](arrays/shapes.ava) using either bracket spelling, [count initialiser evaluations](arrays/initialisers.ava) and [save a row across a swap](arrays/swap.ava). The [array guide](arrays/README.md) follows a constant callback into runtime IR and shows why a second loop iteration can expose a faulty copy.
+
+[Infer a matrix shape](arrays/parameters/README.md), [look up a missing element](arrays/operations/README.md) and [multiply two matrices](arrays/operations/matmul.ava). Compare [a saved row in a native frame](arrays/native/README.md) with [an array passed across a call](arrays/calls/README.md).
+
+[Link a matrix client twice](arrays/libraries/README.md#which-cell-would-expose-a-mistake) and see how a single observation can miss an incorrect result. Then try [appending a token](arrays/append.ava). Why does the caller still see an empty buffer?
