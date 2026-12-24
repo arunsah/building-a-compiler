@@ -1,0 +1,17 @@
+fn adjust(a: i32, b: i32, c: i32, d: i32, e: i32,
+          mark: [100]void, var data: [9]u8) -> [9]u8 with (delta: u8) {
+    data[8] += delta
+    data
+}
+
+fn main() -> i32 {
+    let data: [9]u8 = [1, 2, 3, 4, 5, 6, 7, 8, 40]
+    var n = 0
+    let marks: [100]void = ()
+    let direct = adjust(1, 2, 3, 4, 5, { n += 1; marks }, data) with (delta = 2)
+    let f = adjust
+    let via = f(1, 2, 3, 4, 5, { n += 1; marks }, data) with (delta = 2)
+    if n != 2 or data[8] != 40 or direct[8] != 42 { return -1 }
+    if via != direct or via != [1, 2, 3, 4, 5, 6, 7, 8, 42] { return -1 }
+    via[8] as i32
+}

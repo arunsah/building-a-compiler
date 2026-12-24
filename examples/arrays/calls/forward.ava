@@ -1,0 +1,14 @@
+// The address of the input itself arrives on the stack.
+fn relay(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32,
+         bytes: [17]u8, depth: i32) -> [17]u8 {
+    if depth == 0 { bytes } else { relay(a, b, c, d, e, f, bytes, depth - 1) }
+}
+
+fn main() -> i32 {
+    var data: [17]u8 = 7
+    data[16] = 42
+    let operation = relay
+    let result = operation(1, 2, 3, 4, 5, 6, data, 3)
+    if result != data { return -1 }
+    result[16] as i32
+}

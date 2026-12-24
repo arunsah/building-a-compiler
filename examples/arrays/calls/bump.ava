@@ -1,0 +1,12 @@
+fn bump(var data: [17]u8, extra: u8) -> [17]u8 {
+    data[0] += extra
+    data
+}
+
+fn main() -> i32 {
+    var data: [17]u8 = 10
+    let a = bump(data, { data[0] = 30; 2 })
+    let b = bump(a, data[0])
+    if data[0] != 30 or a[16] != 10 or b[16] != 10 { return -1 }
+    (a[0] as i32) + (b[0] as i32)
+}

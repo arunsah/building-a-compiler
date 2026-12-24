@@ -18402,6 +18402,7 @@ static void transfer_field(Frame *f, unsigned char *p, Value *v, TypeId id, bool
     const ObjectLayout *layout = &type_entry(types, id)->layout;
     size_t end = shape->count;
     const Enumeration *e = shape->alternatives;
+    if (!load) memset(p, 0, n); // Retire padding and any previous variant.
     if (e && load) memset(f->components + v->first, 0, shape->component_count * sizeof(Value));
     for (size_t i = 0; i < end;) {
         TypeId child = shape->elements[i];
@@ -18440,8 +18441,8 @@ static void construct_bytes(Frame *f, const IrInstruction *op) {
     const AggregateType *shape = aggregate_for(types, op->type);
     const ObjectLayout *layout = &type_entry(types, op->type)->layout;
     size_t first = 0;
+    if (!a) memset(p, 0, size);
     if (op->opcode == IR_VARIANT) {
-        memset(p, 0, size);
         write_bits(p, byte_size(types, shape->elements[0]), op->variant);
         first = shape->alternatives->variants[op->variant].first;
     }
@@ -21298,6 +21299,7 @@ typedef enum {
     OPERAND_INCOMING,  // Stack argument above rbp.
     OPERAND_OUTGOING,  // Stack argument at or above rsp.
     OPERAND_INDIRECT,  // A word at [base register - offset].
+    OPERAND_FRAGMENT,  // Exact-width part of a compact home at [rbp - offset].
     OPERAND_REGION,    // Compact home below rbp, possibly unaligned.
     OPERAND_ELEMENT,   // Exact-width access at [rdi + offset].
     OPERAND_DIVISION_LABEL,
@@ -21557,18 +21559,43 @@ static const Signature *call_signature(const IrProgram *owner, const IrInstructi
 }
 
 // A wide input consumes one ordinary argument location for its address.
-// Its private frame range still holds all its components.
 enum { INLINE_ARGUMENT_WORDS = 2 };
 
 static size_t argument_words(size_t components) {
     return components > INLINE_ARGUMENT_WORDS ? 1 : components;
 }
 
+// A compact value travels in memory order. Its frame storage is still byte-sized.
+typedef struct {
+    size_t bytes, words;
+    bool compact, indirect;
+} CallLayout;
+
+static CallLayout call_layout(const TypeTable *types, TypeId type) {
+    if (type == TYPE_UNIT) return (CallLayout){0};
+    bool compact = stores_array(types, type);
+    const AggregateType *shape = aggregate_for(types, type);
+    size_t bytes = compact ? byte_size(types, type) : 0;
+    size_t words = compact ? bytes / SLOT_BYTES + (bytes % SLOT_BYTES != 0)
+                           : shape ? shape->component_count : 1;
+    return (CallLayout){bytes, words, compact, words > INLINE_ARGUMENT_WORDS};
+}
+
+// A wide array parameter borrows its caller's immutable snapshot. Its only
+// scalar slot saves that address. A var parameter has a separate IR_STORE.
+static size_t definition_slots(const IrFunction *ir, const IrInstruction *op, TypeId type) {
+    if (op->opcode == IR_PARAM) {
+        CallLayout layout = call_layout(ir->owner->types, type);
+        if (layout.compact && layout.indirect) return 1;
+    }
+    return component_slots(ir, type);
+}
+
 // Count physical words after the IR verifier has matched the arguments.
 static size_t physical_argument_count(const IrFunction *ir, const Signature *signature) {
     size_t count = 0;
     for (size_t i = 0; i < signature->count; i++) {
-        count += argument_words(component_slots(ir, signature->parameters[i]));
+        count += argument_words(call_layout(ir->owner->types, signature->parameters[i]).words);
     }
     return count;
 }
@@ -21660,6 +21687,10 @@ static bool compact_regions(const IrFunction *ir, const MachineFunction *fn,
         TypeId type = ir_result_type(op);
         if (!stores_array(types, type)) continue;
         size_t id = op->result;
+        if (op->opcode == IR_PARAM && call_layout(types, type).indirect) {
+            if (verify) ok = fn->regions[id] == 0;
+            continue;
+        }
         const IrInstruction *next = op + 1;
         if (op->opcode == IR_FILL && uses[id] == 1 && pc + 1 < ir->count &&
             next->opcode == IR_STORE && !next->location.depth && next->operand == id) {
@@ -21705,14 +21736,14 @@ static bool plan_frame(const IrFunction *ir, MachineFunction *fn) {
         TypeId type = ir_result_type(op);
         if (type == TYPE_UNKNOWN) continue;
         fn->value_types[op->result] = type;
-        if (!place_slots(fn, &fn->values[op->result], component_slots(ir, type))) return false;
+        if (!place_slots(fn, &fn->values[op->result], definition_slots(ir, op, type))) return false;
     }
     for (size_t i = 0; i < ir->local_count; i++) {
         size_t count = component_slots(ir, ir->local_types[i]);
         if (!place_slots(fn, &fn->locals[i], count)) return false;
     }
     // Append the address after the values and locals, leaving their offsets intact.
-    bool wide = component_slots(ir, ir->result_kind) > REGISTER_RESULTS;
+    bool wide = call_layout(ir->owner->types, ir->result_kind).indirect;
     if (!place_slots(fn, &fn->result_address, wide ? 1 : 0)) return false;
     size_t used = fn->slot_count * SLOT_BYTES;
     const TypeTable *types = ir->owner->types;
@@ -22176,6 +22207,79 @@ static const char *benchmark_symbol(IntrinsicKind kind) {
     }
 }
 
+// Only borrowed parameters have an address slot instead of an inline region.
+static bool value_address(MachineProgram *m, MachineRegister dst, size_t id) {
+    const MachineFunction *fn = &m->functions[m->current_function];
+    MachineOperand target = reg(dst, WIDTH_64);
+    if (fn->values[id].count) return emit2(m, X64_MOV, target, value_slot(fn, id));
+    MachineOperand home = {.kind = OPERAND_REGION, .offset = fn->regions[id]};
+    return emit2(m, X64_STACK_ADDRESS, target, home);
+}
+
+// Pack high fragments first so the next load into ax or al preserves them.
+// Unpacking proceeds in reverse. Neither direction touches a neighbouring byte.
+static bool emit_packed_word(MachineProgram *m, size_t home, size_t bytes, size_t k,
+                             MachineOperand location, bool send) {
+    MachineOperand rax = reg(X64_RAX, WIDTH_64);
+    bool scratch = location.kind == OPERAND_REGISTER && location.reg == X64_RAX;
+    size_t offset = k * SLOT_BYTES, n = bytes - offset;
+    if (n > SLOT_BYTES) n = SLOT_BYTES;
+    if (send && n < 4 && !emit2(m, X64_MOV, reg(X64_RAX, WIDTH_32), imm(0))) return false;
+    if (!send && !scratch && !emit2(m, X64_MOV, rax, location)) return false;
+    for (size_t step = 0; step < 4; step++) {
+        size_t width = send ? (size_t)SLOT_BYTES >> step : (size_t)1 << step;
+        if (!(n & width)) continue;
+        size_t start = n & (width - 1);
+        MachineOperand acc = reg(X64_RAX, (RegisterWidth)(8 * width));
+        MachineOperand mem = {.kind = OPERAND_FRAGMENT, .width = acc.width,
+                              .offset = home - offset - start};
+        bool shift = n - start > width;
+        if (!send && !emit2(m, X64_MOV, mem, acc)) return false;
+        if (shift && !emit2(m, send ? X64_SHL : X64_SHR, rax, imm(width * 8))) return false;
+        if (send && !emit2(m, X64_MOV, acc, mem)) return false;
+    }
+    return !send || scratch || emit2(m, X64_MOV, location, rax);
+}
+
+static bool compact_argument(MachineProgram *m, size_t id, size_t *physical, bool send) {
+    const MachineFunction *fn = &m->functions[m->current_function];
+    CallLayout layout = call_layout(m->types, fn->value_types[id]);
+    OperandKind side = send ? OPERAND_OUTGOING : OPERAND_INCOMING;
+    if (layout.indirect) {
+        MachineOperand location = argument_location((*physical)++, side);
+        if (!send) return transfer_word(m, value_slot(fn, id), location);
+        if (location.kind == OPERAND_REGISTER) return value_address(m, location.reg, id);
+        return value_address(m, X64_RAX, id) &&
+               emit2(m, X64_MOV, location, reg(X64_RAX, WIDTH_64));
+    }
+    for (size_t k = 0; k < layout.words; k++) {
+        MachineOperand location = argument_location((*physical)++, side);
+        if (!emit_packed_word(m, fn->regions[id], layout.bytes, k, location, send))
+            return false;
+    }
+    return true;
+}
+
+static bool compact_result(MachineProgram *m, size_t id, bool send) {
+    const MachineFunction *fn = &m->functions[m->current_function];
+    CallLayout layout = call_layout(m->types, fn->value_types[id]);
+    if (layout.indirect) {
+        if (!send) return true; // The callee has already filled our result home.
+        return emit2(m, X64_MOV, reg(X64_RDI, WIDTH_64), stack_slot(fn->result_address.first))
+            && value_address(m, X64_RSI, id)
+            && emit2(m, X64_MOV, reg(X64_RCX, WIDTH_32), imm(layout.bytes))
+            && emit0(m, X64_REP_MOVSB);
+    }
+    // rax is also our scratch register. Send it last and collect it first.
+    for (size_t i = 0; i < layout.words; i++) {
+        size_t k = send ? layout.words - 1 - i : i;
+        MachineOperand location = reg(result_registers[k], WIDTH_64);
+        if (!emit_packed_word(m, fn->regions[id], layout.bytes, k, location, send))
+            return false;
+    }
+    return true;
+}
+
 static bool emit_call(MachineProgram *machine, const IrInstruction *call) {
     const MachineFunction *fn = &machine->functions[machine->current_function];
     size_t physical = 0;
@@ -22183,6 +22287,10 @@ static bool emit_call(MachineProgram *machine, const IrInstruction *call) {
         IrArgument argument = call->arguments[i];
         if (argument.kind == IR_ARGUMENT_UNIT) continue;
 
+        if (stores_array(machine->types, fn->value_types[argument.index])) {
+            if (!compact_argument(machine, argument.index, &physical, true)) return false;
+            continue;
+        }
         ComponentRange range = fn->values[argument.index];
         if (range.count > INLINE_ARGUMENT_WORDS) {
             MachineOperand destination = argument_location(physical++, OPERAND_OUTGOING);
@@ -22198,6 +22306,9 @@ static bool emit_call(MachineProgram *machine, const IrInstruction *call) {
     // Let the callee write straight into the result's private slots.
     if (call->type != TYPE_UNIT) {
         ComponentRange result = fn->values[call->result];
+        CallLayout layout = call_layout(machine->types, call->type);
+        if (layout.compact && layout.indirect &&
+            !value_address(machine, X64_R10, call->result)) return false;
         if (result.count > REGISTER_RESULTS &&
             !emit2(machine, X64_STACK_ADDRESS, reg(X64_R10, WIDTH_64),
                    stack_slot(result.first))) return false;
@@ -22305,10 +22416,22 @@ static bool repeat_bytes(MachineProgram *m, MachineOpcode op, size_t count) {
     return emit2(m, X64_MOV, reg(X64_RCX, WIDTH_32), imm(count)) && emit0(m, op);
 }
 
+static bool clear_region(MachineProgram *m, size_t dst, size_t n) {
+    return region_address(m, X64_RDI, dst) && emit2(m, X64_MOV, reg(X64_RAX, WIDTH_64), imm(0))
+        && repeat_bytes(m, X64_REP_STOSB, n);
+}
+
 static bool copy_region(MachineProgram *m, size_t to, size_t from, size_t n) {
     if (!n || to == from) return true;
     // All other transfers go between distinct homes, including saved rows.
     return region_address(m, X64_RDI, to) && region_address(m, X64_RSI, from)
+        && repeat_bytes(m, X64_REP_MOVSB, n);
+}
+
+static bool copy_value_bytes(MachineProgram *m, size_t to, size_t id, size_t n) {
+    const MachineFunction *fn = &m->functions[m->current_function];
+    if (!fn->values[id].count) return copy_region(m, to, fn->regions[id], n);
+    return region_address(m, X64_RDI, to) && value_address(m, X64_RSI, id)
         && repeat_bytes(m, X64_REP_MOVSB, n);
 }
 
@@ -22334,6 +22457,13 @@ static bool transfer_slots(MachineProgram *m, TypeId type, size_t slot, size_t o
     }
     const ObjectLayout *layout = &type_entry(m->types, type)->layout;
     const Enumeration *e = shape->alternatives;
+    if (!load && !offset) {
+        // Reset padding and inactive payload bytes before filling the fields.
+        // Restore the base after stosb for the following field accesses.
+        MachineOperand base = reg(X64_RDI, WIDTH_64), saved = reg(X64_RDX, WIDTH_64);
+        if (!emit2(m, X64_MOV, saved, base) || !emit2(m, X64_MOV, rax, imm(0)) ||
+            !repeat_bytes(m, X64_REP_STOSB, n) || !emit2(m, X64_MOV, base, saved)) return false;
+    }
     if (e && load) {
         if (!emit2(m, X64_MOV, rax, imm(0))) return false;
         for (size_t i = 1; i < shape->component_count; i++)
@@ -22362,7 +22492,7 @@ static bool transfer_slots(MachineProgram *m, TypeId type, size_t slot, size_t o
 static bool pack_value(MachineProgram *m, size_t distance, size_t id, TypeId type) {
     const MachineFunction *fn = &m->functions[m->current_function];
     if (stores_array(m->types, type))
-        return copy_region(m, distance, fn->regions[id], byte_size(m->types, type));
+        return copy_value_bytes(m, distance, id, byte_size(m->types, type));
     return region_address(m, X64_RDI, distance)
         && transfer_slots(m, type, fn->values[id].first, 0, false);
 }
@@ -22397,11 +22527,10 @@ static bool emit_compact_constructor(MachineProgram *m, const IrInstruction *op)
     const ArrayType *a = array_for(m->types, op->type);
     const AggregateType *shape = aggregate_for(m->types, op->type);
     size_t first = 0;
+    if (!a && !clear_region(m, dst, n)) return false;
     if (op->opcode == IR_VARIANT) {
-        MachineOperand rax = reg(X64_RAX, WIDTH_64);
-        if (!region_address(m, X64_RDI, dst) || !emit2(m, X64_MOV, rax, imm(0)) ||
-            !repeat_bytes(m, X64_REP_STOSB, n) || !region_address(m, X64_RDI, dst) ||
-            !emit2(m, X64_MOV, rax, imm(op->variant)) ||
+        if (!region_address(m, X64_RDI, dst) ||
+            !emit2(m, X64_MOV, reg(X64_RAX, WIDTH_64), imm(op->variant)) ||
             !element_word(m, 0, byte_size(m->types, shape->elements[0]), false)) return false;
         first = shape->alternatives->variants[op->variant].first;
     }
@@ -22443,6 +22572,7 @@ static bool materialise_bytes(MachineProgram *m, TypeId type, const unsigned cha
         }
         const AggregateType *shape = aggregate_for(m->types, type);
         const ObjectLayout *layout = &type_entry(m->types, type)->layout;
+        if (!clear_region(m, dst, n)) return false;
         size_t first = 0, end = shape->count;
         if (shape->alternatives) {
             TypeId tag = shape->elements[0];
@@ -22494,10 +22624,16 @@ static bool emit_access(MachineProgram *m, const IrInstruction *op,
             field += aggregate_for(m->types, parent)->alternatives->variants[op->variant].first;
         fixed = a ? field * n : type_entry(m->types, parent)->layout.offsets[field];
     }
-    if (!loc.depth && compact)
+    bool borrowed = (op->opcode == IR_PROJECT || op->opcode == IR_PAYLOAD) &&
+                    fn->values[op->operand].count;
+    if (!loc.depth && compact && !borrowed)
         return load ? copy_region(m, fn->regions[value], base - fixed, n)
-                    : copy_region(m, base - fixed, fn->regions[value], n);
-    if (!region_address(m, dst, base - fixed)) return false;
+                    : copy_value_bytes(m, base - fixed, value, n);
+    if (borrowed) {
+        if (!value_address(m, dst, op->operand)) return false;
+        if (fixed && (!emit2(m, X64_MOV, rcx, imm(fixed)) ||
+                      !emit2(m, X64_ADD, address, rcx))) return false;
+    } else if (!region_address(m, dst, base - fixed)) return false;
     for (size_t i = 0; i < loc.depth; i++) {
         IrStep step = loc.steps[i];
         size_t offset;
@@ -22520,7 +22656,7 @@ static bool emit_access(MachineProgram *m, const IrInstruction *op,
                        !emit2(m, X64_ADD, address, rcx))) return false;
     }
     if (!compact) return transfer_slots(m, op->type, fn->values[value].first, 0, load);
-    return region_address(m, load ? X64_RDI : X64_RSI, fn->regions[value])
+    return value_address(m, load ? X64_RDI : X64_RSI, value)
         && repeat_bytes(m, X64_REP_MOVSB, n);
 }
 
@@ -22528,21 +22664,6 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
     MachineFunction *function = &machine->functions[machine->current_function];
     machine->next_label = ir->count;
     const TypeTable *types = machine->types;
-    // Array arguments and results require their own ABI classification.
-    for (size_t i = 0; i < ir->count; i++) {
-        const IrInstruction *op = &ir->instructions[i];
-        if (op->opcode != IR_PARAM && op->opcode != IR_RETURN &&
-            op->opcode != IR_CALL && op->opcode != IR_CALL_INDIRECT) continue;
-        bool array = stores_array(types, op->type);
-        if (op->opcode == IR_CALL || op->opcode == IR_CALL_INDIRECT) {
-            const Signature *sig = call_signature(ir->owner, op);
-            for (size_t j = 0; j < sig->count; j++) array |= stores_array(types, sig->parameters[j]);
-        }
-        if (array) {
-            fputs("backend: native array parameters and results are not yet supported\n", stderr);
-            return false;
-        }
-    }
     function->begin = machine->count;
     if (!plan_frame(ir, function) || !emit_prologue(machine, function)) {
         return false;
@@ -22571,7 +22692,7 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
         case IR_IS_VARIANT:
             if (stores_array(types, instruction.enum_type)) {
                 TypeId tag = aggregate_for(types, instruction.enum_type)->elements[0];
-                if (!region_address(machine, X64_RDI, function->regions[instruction.operand]) ||
+                if (!value_address(machine, X64_RDI, instruction.operand) ||
                     !element_word(machine, 0, byte_size(types, tag), true) ||
                     !normalise_result(machine, tag) ||
                     !emit2(machine, X64_CMP, rax, imm(instruction.variant)) ||
@@ -22603,9 +22724,8 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
                 ir->instructions[i - 1].result == instruction.arguments[0].index &&
                 !ir->instructions[i - 1].literal && instruction.seed_type < FIRST_DYNAMIC) {
                 size_t size = byte_size(types, instruction.type);
-                if (size && (!region_address(machine, X64_RDI, function->regions[instruction.result]) ||
-                             !emit2(machine, X64_MOV, rax, imm(0)) ||
-                             !repeat_bytes(machine, X64_REP_STOSB, size))) return false;
+                if (size && !clear_region(machine, function->regions[instruction.result], size))
+                    return false;
                 continue;
             }
             if (!emit_compact_constructor(machine, &instruction)) return false;
@@ -22667,7 +22787,9 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
         case IR_PARAM: {
             if (instruction.type == TYPE_UNIT) continue;
             ComponentRange range = function->values[instruction.result];
-            if (range.count > INLINE_ARGUMENT_WORDS) {
+            if (stores_array(types, instruction.type)) {
+                if (!compact_argument(machine, instruction.result, &physical, false)) return false;
+            } else if (range.count > INLINE_ARGUMENT_WORDS) {
                 MachineOperand input = argument_location(physical++, OPERAND_INCOMING);
                 if (!receive_wide_argument(machine, input, range)) return false;
             } else {
@@ -22718,6 +22840,10 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
             if (!emit_call(machine, &instruction)) return false;
             if (instruction.type == TYPE_UNIT) continue;
 
+            if (stores_array(types, instruction.type)) {
+                if (!compact_result(machine, instruction.result, false)) return false;
+                continue;
+            }
             if (ir_aggregate(ir->owner, instruction.type)) {
                 ComponentRange result = function->values[instruction.result];
                 if (result.count > REGISTER_RESULTS) continue; // Already in our frame.
@@ -22851,8 +22977,8 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
         case IR_JUMP:
             if (stores_array(types, instruction.type)) {
                 size_t target = ir->instructions[instruction.target].result;
-                if (!copy_region(machine, function->regions[target],
-                                 function->regions[instruction.operand], byte_size(types, instruction.type)) ||
+                if (!copy_value_bytes(machine, function->regions[target], instruction.operand,
+                                      byte_size(types, instruction.type)) ||
                     !emit1(machine, X64_JMP, block_label(machine, instruction.target))) return false;
                 continue;
             }
@@ -22860,7 +22986,9 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
             continue;
 
         case IR_RETURN:
-            if (instruction.type != TYPE_UNIT) {
+            if (stores_array(types, instruction.type)) {
+                if (!compact_result(machine, instruction.operand, true)) return false;
+            } else if (instruction.type != TYPE_UNIT) {
                 ComponentRange result = function->values[instruction.operand];
                 if (result.count > REGISTER_RESULTS) {
                     if (!emit_wide_return(machine, function, result)) return false;
@@ -23349,6 +23477,10 @@ static bool valid_indirect_word(MachineOperand memory) {
            memory.offset % SLOT_BYTES == 0;
 }
 
+static bool byte_access(MachineOperand op) {
+    return op.kind == OPERAND_ELEMENT || op.kind == OPERAND_FRAGMENT;
+}
+
 // Check the operand forms supported by this encoder, a subset of x86-64.
 static bool valid_instruction(MachineInstruction instruction) {
     MachineOperand first = instruction.first;
@@ -23359,7 +23491,8 @@ static bool valid_instruction(MachineInstruction instruction) {
         if (instruction.opcode == X64_CMP)
             return first.width == WIDTH_64 && first.reg != X64_R10 &&
                    second.kind == OPERAND_IMMEDIATE && second.immediate == 0;
-        return instruction.opcode == X64_MOV && first.width == WIDTH_64 && valid_slot(second);
+        return instruction.opcode == X64_MOV && first.width == WIDTH_64 &&
+               (valid_slot(second) || is_register64(second, X64_RAX));
     }
     if (extended_register(second)) {
         if (instruction.opcode != X64_MOV || second.width != WIDTH_64) return false;
@@ -23380,8 +23513,7 @@ static bool valid_instruction(MachineInstruction instruction) {
         return first.kind == OPERAND_REGISTER && first.width == WIDTH_64 &&
                (first.reg == X64_R10 || first.reg == X64_RAX || argument_register(first.reg)) &&
                ((second.kind == OPERAND_STACK && valid_slot(second)) ||
-                (second.kind == OPERAND_REGION && second.offset && second.offset <= NATIVE_FRAME_LIMIT &&
-                 (first.reg == X64_RSI || first.reg == X64_RDI)));
+                (second.kind == OPERAND_REGION && second.offset && second.offset <= NATIVE_FRAME_LIMIT));
     case X64_CALL_INDIRECT:
         return first.kind == OPERAND_STACK && valid_slot(first)
             && second.kind == OPERAND_NONE;
@@ -23434,6 +23566,9 @@ static bool valid_instruction(MachineInstruction instruction) {
     case X64_SHL:
     case X64_SHR:
     case X64_SAR:
+        if (second.kind == OPERAND_IMMEDIATE)
+            return instruction.opcode != X64_SAR && is_register64(first, X64_RAX) &&
+                   (second.immediate == 8 || second.immediate == 16);
         return register_name(first) && first.width >= WIDTH_32
             && second.kind == OPERAND_REGISTER && second.reg == X64_RCX
             && second.width == WIDTH_8;
@@ -23455,9 +23590,9 @@ static bool valid_instruction(MachineInstruction instruction) {
         return register_name(second) && first.width == second.width;
 
     case X64_MOV:
-        if (first.kind == OPERAND_ELEMENT || second.kind == OPERAND_ELEMENT) {
-            MachineOperand mem = first.kind == OPERAND_ELEMENT ? first : second;
-            MachineOperand acc = first.kind == OPERAND_ELEMENT ? second : first;
+        if (byte_access(first) || byte_access(second)) {
+            MachineOperand mem = byte_access(first) ? first : second;
+            MachineOperand acc = byte_access(first) ? second : first;
             return register_name(acc) && acc.reg == X64_RAX && mem.width == acc.width &&
                    mem.offset <= NATIVE_FRAME_LIMIT;
         }
@@ -23513,7 +23648,7 @@ static bool verify_frame(const MachineFunction *fn, const IrFunction *body, size
         if (type == TYPE_UNKNOWN) continue;
         if (fn->value_types[op->result] != type) return false;
         ComponentRange range = fn->values[op->result];
-        if (range.first != next || range.count != component_slots(body, type) ||
+        if (range.first != next || range.count != definition_slots(body, op, type) ||
             range.count > fn->slot_count - next) return false;
         next += range.count;
     }
@@ -23523,7 +23658,7 @@ static bool verify_frame(const MachineFunction *fn, const IrFunction *body, size
             range.count > fn->slot_count - next) return false;
         next += range.count;
     }
-    size_t saved = component_slots(body, body->result_kind) > 2 ? 1 : 0;
+    size_t saved = call_layout(body->owner->types, body->result_kind).indirect ? 1 : 0;
     if (fn->result_address.first != next || fn->result_address.count != saved) return false;
     next += saved;
     // Check the size independently of the planner's rounding calculation.
@@ -23540,6 +23675,9 @@ static bool verify_frame(const MachineFunction *fn, const IrFunction *body, size
 static bool slot_in_frame(MachineOperand operand, const MachineFunction *fn,
                           size_t incoming, size_t outgoing) {
     size_t slot = operand.offset / SLOT_BYTES;
+    if (operand.kind == OPERAND_FRAGMENT)
+        return operand.offset >= fn->slot_count * SLOT_BYTES + operand.width / 8 &&
+               operand.offset <= fn->frame_size - outgoing * SLOT_BYTES;
     if (operand.kind == OPERAND_REGION)
         return operand.offset > fn->slot_count * SLOT_BYTES &&
                operand.offset <= fn->frame_size - outgoing * SLOT_BYTES;
@@ -23648,27 +23786,111 @@ static bool verify_call_ranges(const IrFunction *body, const MachineFunction *fn
     for (size_t i = 0; i < sig->count; i++) {
         TypeId type = sig->parameters[i];
         IrArgument arg = call->arguments[i];
+        if (sig->abi == ABI_C && stores_array(body->owner->types, type)) return false;
         if (type == TYPE_UNIT) {
             if (arg.kind != IR_ARGUMENT_UNIT) return false;
         } else if (arg.kind != IR_ARGUMENT_VALUE || arg.index >= body->value_count ||
                    fn->value_types[arg.index] != type ||
-                   fn->values[arg.index].count != component_slots(body, type)) return false;
+                   (!stores_array(body->owner->types, type) &&
+                    fn->values[arg.index].count != component_slots(body, type))) return false;
     }
     return true;
+}
+
+static bool addresses_value(MachineInstruction op, const MachineFunction *fn,
+                            MachineRegister dst, size_t id) {
+    if (fn->values[id].count) return moves_slot(fn, op, dst, id, true);
+    return op.opcode == X64_STACK_ADDRESS && is_register64(op.first, dst) &&
+           op.second.kind == OPERAND_REGION && op.second.offset == fn->regions[id];
+}
+
+// Read a send backwards and a receive forwards. In either case we encounter
+// the ABI location first and can check consecutive bytes from low to high.
+static bool verify_packed_word(const MachineInstruction *code, size_t *cursor, size_t limit,
+                               bool send, MachineOperand location, size_t home, size_t bytes) {
+    if (send ? *cursor < limit : *cursor > limit) return false;
+    size_t available = send ? *cursor - limit : limit - *cursor;
+    if (!(location.kind == OPERAND_REGISTER && location.reg == X64_RAX)) {
+        if (!available) return false;
+        available--;
+        MachineInstruction op = code[send ? --*cursor : (*cursor)++];
+        MachineOperand endpoint = send ? op.first : op.second;
+        if (op.opcode != X64_MOV || !is_register64(send ? op.second : op.first, X64_RAX) ||
+            endpoint.kind != location.kind) return false;
+        if (location.kind == OPERAND_REGISTER) {
+            if (!is_register64(endpoint, location.reg)) return false;
+        } else if (endpoint.offset != location.offset) return false;
+    }
+    if (bytes > SLOT_BYTES) bytes = SLOT_BYTES;
+    bool clear = send && bytes < 4;
+    while (bytes) {
+        size_t width = bytes & (0 - bytes);
+        if (!available) return false;
+        available--;
+        MachineInstruction op = code[send ? --*cursor : (*cursor)++];
+        MachineOperand mem = send ? op.second : op.first;
+        if (op.opcode != X64_MOV || mem.kind != OPERAND_FRAGMENT ||
+            mem.offset != home || mem.width != 8 * width) return false;
+        home -= width;
+        bytes -= width;
+        if (!bytes) break;
+        if (!available) return false;
+        available--;
+        op = code[send ? --*cursor : (*cursor)++];
+        if (op.opcode != (send ? X64_SHL : X64_SHR) ||
+            op.second.kind != OPERAND_IMMEDIATE || op.second.immediate != 8 * width)
+            return false;
+    }
+    if (clear) {
+        if (!available) return false;
+        MachineInstruction op = code[--*cursor];
+        if (op.opcode != X64_MOV || op.first.kind != OPERAND_REGISTER ||
+            op.first.reg != X64_RAX || op.first.width != WIDTH_32 ||
+            op.second.kind != OPERAND_IMMEDIATE || op.second.immediate != 0) return false;
+    }
+    return true;
+}
+
+static bool verify_compact_result(const MachineProgram *p, const MachineFunction *fn,
+                                  size_t cursor, size_t limit, size_t id, bool send) {
+    const MachineInstruction *code = p->instructions;
+    CallLayout layout = call_layout(p->types, fn->value_types[id]);
+    if (layout.indirect && send) {
+        if (cursor - limit != 4) return false;
+        MachineInstruction count = code[limit + 2];
+        return moves_word(code[limit], X64_RDI, fn->result_address.first, true)
+            && addresses_value(code[limit + 1], fn, X64_RSI, id)
+            && count.opcode == X64_MOV && count.first.kind == OPERAND_REGISTER
+            && count.first.reg == X64_RCX && count.first.width == WIDTH_32
+            && count.second.kind == OPERAND_IMMEDIATE && count.second.immediate == layout.bytes
+            && code[limit + 3].opcode == X64_REP_MOVSB;
+    }
+    for (size_t k = 0; !layout.indirect && k < layout.words; k++) {
+        MachineOperand location = reg(k ? X64_RDX : X64_RAX, WIDTH_64);
+        if (!verify_packed_word(code, &cursor, limit, send, location,
+                                fn->regions[id] - k * SLOT_BYTES, layout.bytes - k * SLOT_BYTES))
+            return false;
+    }
+    return cursor == limit;
 }
 
 // The selector emits a contiguous sequence of argument moves before each call.
 // Derive the destinations from the ABI independently of argument_location.
 static bool verify_call_arguments(const MachineProgram *program, const MachineFunction *fn,
                                   size_t i, const IrInstruction *call, size_t count,
-                                  size_t addresses) {
+                                  size_t addresses, size_t start) {
     const MachineInstruction *code = program->instructions;
     size_t cursor = i;
 
     // The last argument may itself be an address. Only a wide result
     // requires an extra address in r10 immediately before the call.
-    if (call->type != TYPE_UNIT && fn->values[call->result].count > 2) {
-        if (!addresses || cursor == fn->begin ||
+    CallLayout result = call_layout(program->types, call->type);
+    if (cursor < start) return false;
+    if (result.compact && result.indirect) {
+        if (cursor == start || !addresses_value(code[--cursor], fn, X64_R10, call->result))
+            return false;
+    } else if (call->type != TYPE_UNIT && fn->values[call->result].count > 2) {
+        if (!addresses || cursor == start ||
             !forms_address(code[--cursor], X64_R10, fn->values[call->result].first)) {
             fprintf(stderr, "backend: wrong result destination in %s at instruction %zu\n",
                     fn->symbol, i);
@@ -23678,7 +23900,7 @@ static bool verify_call_arguments(const MachineProgram *program, const MachineFu
     }
 
     size_t stack = count > EXPECTED_REGISTERS ? count - EXPECTED_REGISTERS : 0;
-    size_t available = cursor - fn->begin;
+    size_t available = cursor - start;
     if (count > available || stack > available - count) {
         fprintf(stderr, "backend: incomplete arguments in %s at instruction %zu\n", fn->symbol, i);
         return false;
@@ -23691,12 +23913,25 @@ static bool verify_call_arguments(const MachineProgram *program, const MachineFu
         if (argument.kind == IR_ARGUMENT_UNIT) continue;
 
         ComponentRange range = fn->values[argument.index];
-        bool indirect = range.count > 2;
-        size_t words = indirect ? 1 : range.count;
+        CallLayout layout = call_layout(program->types, fn->value_types[argument.index]);
+        bool indirect = layout.indirect;
+        size_t words = argument_words(layout.words);
         if (words > physical) return false;
         // The last component of the last argument is closest to the call.
         for (size_t k = words; k > 0; k--) {
             size_t j = --physical;
+            if (layout.compact && !indirect) {
+                MachineOperand location = j < EXPECTED_REGISTERS
+                    ? reg(expected_registers[j], WIDTH_64)
+                    : (MachineOperand){.kind = OPERAND_OUTGOING,
+                                       .offset = (j - EXPECTED_REGISTERS) * SLOT_BYTES};
+                size_t offset = (k - 1) * SLOT_BYTES;
+                if (!verify_packed_word(code, &cursor, start, true, location,
+                                        fn->regions[argument.index] - offset, layout.bytes - offset))
+                    return false;
+                continue;
+            }
+            if (cursor - start < (j < EXPECTED_REGISTERS ? 1u : 2u)) return false;
             MachineRegister dest;
             if (j < EXPECTED_REGISTERS) {
                 dest = expected_registers[j];
@@ -23712,7 +23947,9 @@ static bool verify_call_arguments(const MachineProgram *program, const MachineFu
                 }
                 dest = X64_RAX;
             }
-            if (indirect) {
+            if (layout.compact) {
+                if (!addresses_value(code[--cursor], fn, dest, argument.index)) return false;
+            } else if (indirect) {
                 if (!addresses || !forms_address(code[--cursor], dest, range.first)) {
                     fprintf(stderr, "backend: wrong argument %zu address in %s at instruction %zu\n",
                             n, fn->symbol, cursor);
@@ -23730,7 +23967,7 @@ static bool verify_call_arguments(const MachineProgram *program, const MachineFu
         fprintf(stderr, "backend: unexpected address before call in %s\n", fn->symbol);
         return false;
     }
-    return physical == 0;
+    return physical == 0 && cursor == start;
 }
 
 // Both operands must be views of the return register.
@@ -23796,20 +24033,22 @@ static bool verify_result_words(const MachineInstruction *code, size_t available
 
 // At ret, walk back over pop rbp and mov rsp, rbp to the completed result.
 static bool verify_return(const MachineProgram *program, const MachineFunction *fn,
-                          size_t i, const IrInstruction *op) {
+                          size_t i, const IrInstruction *op, size_t start) {
     const MachineInstruction *code = program->instructions;
-    if (i - fn->begin < 2) return false;
+    if (i < start || i - start < 2) return false;
     MachineInstruction reset = code[i - 2];
     MachineInstruction pop = code[i - 1];
     if (reset.opcode != X64_MOV || !is_register64(reset.first, X64_RSP) ||
         !is_register64(reset.second, X64_RBP) ||
         pop.opcode != X64_POP || !is_register64(pop.first, X64_RBP)) return false;
 
+    if (stores_array(program->types, op->type))
+        return verify_compact_result(program, fn, i - 2, start, op->operand, true);
     ComponentRange range = {0};
     if (op->type != TYPE_UNIT) range = fn->values[op->operand];
     if (range.count > 2) {
         // One reload and two moves per component precede the epilogue.
-        size_t available = i - fn->begin - 2;
+        size_t available = i - start - 2;
         if (available == 0 || range.count > (available - 1) / 2) return false;
         size_t cursor = i - 2 - (1 + 2 * range.count);
         if (!moves_word(code[cursor++], X64_R10, fn->result_address.first, true)) return false;
@@ -23821,16 +24060,19 @@ static bool verify_return(const MachineProgram *program, const MachineFunction *
         }
         return true;
     }
-    if (range.count > i - fn->begin - 2) return false;
-    size_t start = i - 2 - range.count;
-    return verify_result_words(&code[start], range.count, range, RETURN_WORDS);
+    if (range.count > i - start - 2) return false;
+    size_t first = i - 2 - range.count;
+    return verify_result_words(&code[first], range.count, range, RETURN_WORDS);
 }
 
 static bool verify_call_result(const MachineProgram *program, const MachineFunction *fn,
-                               size_t i, const IrInstruction *call, FunctionAbi abi) {
+                               size_t i, const IrInstruction *call, FunctionAbi abi, size_t end) {
     const MachineInstruction *code = program->instructions;
     size_t cursor = i + 1;
     TypeId type = call->type;
+    if (stores_array(program->types, type))
+        return abi == ABI_AVA && cursor <= end &&
+               verify_compact_result(program, fn, cursor, end, call->result, false);
     if (type == TYPE_UNIT) {
         // The selector places result moves immediately after the call.
         if (cursor < fn->end && reads_return_register(code[cursor])) {
@@ -23946,6 +24188,24 @@ static bool verify_parameters(const MachineProgram *program, const MachineFuncti
         TypeId type = param->type;
         if (type == TYPE_UNIT) continue;
 
+        CallLayout layout = call_layout(program->types, type);
+        if (layout.compact) {
+            if (body->abi != ABI_AVA) return false;
+            for (size_t k = 0; k < argument_words(layout.words); k++, physical++) {
+                bool stack = physical >= EXPECTED_REGISTERS;
+                MachineOperand source = stack
+                    ? (MachineOperand){.kind = OPERAND_INCOMING, .offset = incoming_offset(physical)}
+                    : reg(expected_registers[physical], WIDTH_64);
+                if (layout.indirect) {
+                    if (stack && (cursor == end || !loads_input(code[cursor++], physical))) return false;
+                    if (cursor == end || !moves_slot(fn, code[cursor++], stack ? X64_RAX : source.reg,
+                                                     param->result, false)) return false;
+                } else if (!verify_packed_word(code, &cursor, end, false, source,
+                                               fn->regions[param->result] - k * SLOT_BYTES,
+                                               layout.bytes - k * SLOT_BYTES)) return false;
+            }
+            continue;
+        }
         bool callback = signature_for(program->types, type) != NULL;
         bool extend = body->abi == ABI_C && !callback &&
                       type != TYPE_I64 && type != TYPE_U64 && type != TYPE_USIZE;
@@ -24071,9 +24331,11 @@ static bool verify_access(const MachineProgram *p, const MachineFunction *fn,
     MachineRegister dst = op->opcode != IR_STORE && stores_array(p->types, op->type)
                         ? X64_RSI : X64_RDI;
     const MachineInstruction *code = p->instructions;
-    if (i == end || code[i].opcode != X64_STACK_ADDRESS ||
-        !is_register64(code[i].first, dst) || code[i].second.kind != OPERAND_REGION ||
-        code[i].second.offset != home) return false;
+    if (i == end) return false;
+    if (project) {
+        if (!addresses_value(code[i], fn, dst, op->operand)) return false;
+    } else if (code[i].opcode != X64_STACK_ADDRESS || !is_register64(code[i].first, dst) ||
+               code[i].second.kind != OPERAND_REGION || code[i].second.offset != home) return false;
     i++;
     for (size_t k = 0; k < loc.depth; k++) {
         IrStep step = loc.steps[k];
@@ -24129,8 +24391,8 @@ static bool verify_body(const MachineProgram *program, size_t index,
     size_t end = function->end;
     size_t inputs = 0;
     for (size_t i = 0; i < body->parameter_count; i++) {
-        size_t components = component_slots(body, body->parameters[i].type_kind);
-        inputs += components > 2 ? 1 : components;
+        CallLayout layout = call_layout(program->types, body->parameters[i].type_kind);
+        inputs += argument_words(layout.words);
     }
     size_t incoming = inputs > EXPECTED_REGISTERS ? inputs - EXPECTED_REGISTERS : 0;
     size_t outgoing = outgoing_slots(body);
@@ -24176,7 +24438,10 @@ static bool verify_body(const MachineProgram *program, size_t index,
         }
         parameters++;
     }
-    if (!verify_parameters(program, function, body, parameters)) return false;
+    if (!verify_parameters(program, function, body, parameters)) {
+        fprintf(stderr, "backend: invalid parameter transfer in %s\n", function->symbol);
+        return false;
+    }
     size_t stores = 0;
     size_t addresses = 0;
 
@@ -24242,7 +24507,8 @@ static bool verify_body(const MachineProgram *program, size_t index,
         }
         if (expected == IR_RETURN) {
             size_t words = component_slots(body, op->type);
-            if (stores != (words > 2 ? words : 0) || !verify_return(program, function, i, op)) {
+            if (stores != (words > 2 ? words : 0) ||
+                !verify_return(program, function, i, op, function->starts[pc - 1])) {
                 fprintf(stderr, "backend: invalid return in %s at instruction %zu\n",
                         function->symbol, i);
                 return false;
@@ -24290,8 +24556,10 @@ static bool verify_body(const MachineProgram *program, size_t index,
             return false;
         }
         size_t words = physical_argument_count(body, signature);
-        if (!verify_call_arguments(program, function, i, op, words, addresses) ||
-            !verify_call_result(program, function, i, op, signature->abi)) {
+        if (!verify_call_arguments(program, function, i, op, words, addresses, function->starts[pc - 1]) ||
+            !verify_call_result(program, function, i, op, signature->abi, function->starts[pc])) {
+            fprintf(stderr, "backend: invalid call transfer in %s at instruction %zu\n",
+                    function->symbol, i);
             return false;
         }
         addresses = 0;
@@ -24636,12 +24904,13 @@ static bool encode_mov(ByteBuffer *buffer, MachineOperand destination,
     if (wide) {
         uint8_t prefix = REX_W;
         if (extended_register(source)) prefix |= REX_R_BIT;
+        if (extended_register(destination)) prefix |= REX_B_BIT;
         if (!emit_byte(buffer, prefix)) return false;
     }
 
     if (source.kind == OPERAND_REGISTER) {
         uint8_t src = register_code(source.reg);
-        uint8_t operands = modrm(REGISTER_MODE, src & 7, dst);
+        uint8_t operands = modrm(REGISTER_MODE, src & 7, dst & 7);
         return emit_byte(buffer, 0x89) && emit_byte(buffer, operands);
     }
 
@@ -24681,6 +24950,7 @@ static bool encode_memory(ByteBuffer *buffer, uint8_t opcode,
     case OPERAND_ELEMENT:
         base = X64_RDI;
         break;
+    case OPERAND_FRAGMENT:
     case OPERAND_REGION:
     case OPERAND_STACK:
         base = X64_RBP;
@@ -24711,7 +24981,7 @@ static bool encode_memory(ByteBuffer *buffer, uint8_t opcode,
     uint8_t mode = fits_signed_8(displacement) ? 1 : 2;
     if (displacement == 0 && (base_code & 7) != 5) mode = 0;
     uint8_t operands = modrm(mode, code & 7, base_code & 7);
-    if (memory.kind == OPERAND_ELEMENT && memory.width != WIDTH_64) {
+    if (byte_access(memory) && memory.width != WIDTH_64) {
         if (memory.width == WIDTH_16 && !emit_byte(buffer, 0x66)) return false;
         if (memory.width == WIDTH_8) opcode--;
     } else if (!emit_byte(buffer, prefix)) return false;
@@ -24878,6 +25148,10 @@ static bool encode_shift(ByteBuffer *buffer, MachineInstruction item) {
     }
 
     uint8_t dst = register_code(item.first.reg);
+    if (item.second.kind == OPERAND_IMMEDIATE)
+        return emit_byte(buffer, 0xc1)
+            && emit_byte(buffer, modrm(REGISTER_MODE, extension, dst))
+            && emit_byte(buffer, (uint8_t)item.second.immediate);
     return emit_byte(buffer, 0xd3)
         && emit_byte(buffer, modrm(REGISTER_MODE, extension, dst));
 }
@@ -25014,10 +25288,10 @@ static bool encode_instruction(ByteBuffer *buffer, MachineInstruction instructio
                 && emit_byte(buffer, modrm(1, register_code(first.reg), register_code(second.reg)))
                 && emit_byte(buffer, (uint8_t)second.offset);
         }
-        if (valid_slot(first) || first.kind == OPERAND_INDIRECT || first.kind == OPERAND_ELEMENT) {
+        if (valid_slot(first) || first.kind == OPERAND_INDIRECT || byte_access(first)) {
             return encode_memory(buffer, 0x89, second.reg, first);
         }
-        if (valid_slot(second) || second.kind == OPERAND_INDIRECT || second.kind == OPERAND_ELEMENT) {
+        if (valid_slot(second) || second.kind == OPERAND_INDIRECT || byte_access(second)) {
             return encode_memory(buffer, 0x8b, first.reg, second);
         }
         return encode_mov(buffer, first, second);
@@ -25346,6 +25620,11 @@ static void print_operand(MachineOperand operand) {
     }
     case OPERAND_ELEMENT:
         printf("%s PTR [rdi + %zu]", operand.width == WIDTH_8 ? "BYTE" :
+               operand.width == WIDTH_16 ? "WORD" : operand.width == WIDTH_32 ? "DWORD" : "QWORD",
+               operand.offset);
+        break;
+    case OPERAND_FRAGMENT:
+        printf("%s PTR [rbp - %zu]", operand.width == WIDTH_8 ? "BYTE" :
                operand.width == WIDTH_16 ? "WORD" : operand.width == WIDTH_32 ? "DWORD" : "QWORD",
                operand.offset);
         break;

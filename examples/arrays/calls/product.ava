@@ -1,0 +1,38 @@
+// A row of left and a column of right must have the same length Q.
+fn matmul[const P: usize, const Q: usize, const N: usize](
+    left: [P, Q]i32,
+    right: [Q, N]i32,
+) -> [P, N]i32 {
+    var result: [P, N]i32 = 0
+    var i: usize = 0
+    while i < P {
+        var j: usize = 0
+        while j < N {
+            var k: usize = 0
+            while k < Q {
+                result[i, j] += left[i, k] * right[k, j]
+                k += 1
+            }
+            j += 1
+        }
+        i += 1
+    }
+    result
+}
+
+// The concrete result fits in two registers.
+fn product(left: [2, 3]i32, right: [3, 2]i32) -> [2, 2]i32 {
+    matmul(left, right)
+}
+
+const LEFT: [2, 3]i32 = [[1, 2, 3], [4, 5, 6]]
+const RIGHT: [3, 2]i32 = [[7, 8], [9, 10], [11, 12]]
+
+fn main() -> i32 {
+    let a = product(LEFT, RIGHT)
+    let right: [3, 3]i32 = [[7, 8, 1], [9, 10, 0], [11, 12, 1]]
+    let b = matmul(LEFT, right)
+    if a != [[58, 64], [139, 154]] { return -1 }
+    if b != [[58, 64, 4], [139, 154, 10]] { return -1 }
+    a[1, 1]
+}

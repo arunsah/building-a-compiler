@@ -1,0 +1,16 @@
+import "std/os/linux" {numbers, raw, errors}
+
+fn probe(var data: [17]u8) -> [17]u8 {
+    // SAFETY: LSEEK takes three integers and ignores the extra word.
+    // Descriptor -1 is invalid. Preparing the fourth word overwrites r10.
+    let status = unsafe { raw.syscall(numbers.LSEEK, -1, 0, 0usize, 123usize) }
+    if status == -errors.EBADF { data[16] += 2 }
+    data
+}
+
+fn main() -> i32 {
+    let data: [17]u8 = 40
+    let result = probe(data)
+    if data[16] != 40 or result[0] != 40 { return -1 }
+    result[16] as i32
+}

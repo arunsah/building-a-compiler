@@ -1,0 +1,15 @@
+// Six scalars leave both words of the array on the stack.
+fn keep(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32,
+        bytes: [15]u8, last: u8) -> [15]u8 {
+    if bytes[14] != last {
+        let empty: [15]u8 = 0
+        return empty
+    }
+    bytes
+}
+
+fn main() -> i32 {
+    let data: [15]u8 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 255]
+    let result = keep(1, 2, 3, 4, 5, 6, data, 255)
+    if result == data { 42 } else { 0 }
+}

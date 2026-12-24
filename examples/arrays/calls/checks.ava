@@ -1,0 +1,38 @@
+import "std/testing" { assert_eq }
+
+fn keep[const N: usize](data: [N]u8) -> [N]u8 { data }
+
+test "a zero-byte argument still runs" {
+    var n = 0
+    let empty: [0]u8 = 0
+    let result = keep({ n += 1; empty })
+    assert_eq(n, 1)
+    assert_eq(result.len(), 0)
+}
+
+test "a seven-byte tail retains every byte" {
+    let data: [15]u8 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 255]
+    assert_eq(keep(data), data)
+}
+
+fn change(var data: [17]u8, extra: u8) -> [17]u8 {
+    data[0] += extra
+    data
+}
+
+test "later arguments cannot change a snapshot" {
+    var data: [17]u8 = 10
+    let saved = change(data, { data[0] = 30; 2 })
+    assert_eq(saved[0], 12)
+    assert_eq(data[0], 30)
+}
+
+test "a second result has its own destination" {
+    let data: [17]u8 = 10
+    let first = change(data, 2)
+    let f = change
+    let second = f(first, 30)
+    assert_eq(first[0], 12)
+    assert_eq(second[0], 42)
+    assert_eq(second[16], 10)
+}

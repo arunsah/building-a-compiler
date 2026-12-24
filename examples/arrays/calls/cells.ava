@@ -1,0 +1,15 @@
+struct Cell { value: i32, tag: u8 }
+
+fn row(cells: [2]Cell) -> [2]Cell { cells }
+fn relay(x: Option[[9]u8]) -> Option[[9]u8] { x }
+
+fn main() -> i32 {
+    let data: [9]u8 = 22
+    let some = relay(Option.Some(data))
+    let missing = relay(Option.None)
+    let cells = row([Cell { value = 20, tag = 7 }, Cell { value = 19, tag = 3 }])
+    if missing != Option.None or cells[1].tag != 3 { return -1 }
+    let fallback: [9]u8 = 0
+    let bytes = some ?? fallback
+    cells[0].value + (bytes[8] as i32)
+}

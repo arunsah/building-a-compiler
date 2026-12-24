@@ -1,0 +1,17 @@
+struct Packet { tag: u8, data: [17]u8 }
+enum Message { Ready(Packet), Empty }
+
+fn wrap(packet: Packet) -> Message { Message.Ready(packet) }
+
+fn read(message: Message) -> i32 {
+    match message {
+        Message.Ready(packet) -> (packet.tag as i32) + (packet.data[16] as i32),
+        Message.Empty -> 0,
+    }
+}
+
+fn main() -> i32 {
+    let data: [17]u8 = 40
+    let msg = wrap(Packet { tag = 2, data })
+    read(msg) + read(Message.Empty)
+}

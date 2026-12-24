@@ -1,6 +1,6 @@
 # Fixed-size arrays
 
-Run these commands from the repository root. See [Native array storage and indexing](native/README.md) to compare the interpreter and Linux x86-64 backend. Passing or returning arrays across native calls comes next.
+Run these commands from the repository root. See [Native array storage and indexing](native/README.md) to compare the interpreter and Linux x86-64 backend. See [Passing and returning arrays](calls/README.md) for direct and indirect calls, snapshots and result storage.
 
 ```sh
 ./ava run examples/arrays/shapes.ava

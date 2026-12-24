@@ -1,0 +1,17 @@
+fn add(a: u8, b: u8) -> u8 { a + b }
+
+fn combine(var data: [17]u8) -> [17]u8 {
+    data[0] = add(data[0], data[16])
+    data
+}
+
+fn main() -> i32 {
+    var data: [17]u8 = 0
+    data[0] = 20
+    data[16] = 22
+    let first = combine(data)
+    let f = combine
+    let second = f(first)
+    if data[0] != 20 or second[0] != 64 { return -1 }
+    first[0] as i32
+}
