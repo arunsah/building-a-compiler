@@ -1,0 +1,36 @@
+import "std/testing" { assert_eq }
+
+struct Scanner {
+    tokens: [2]i32,
+    used: usize,
+}
+
+impl Scanner {
+    fn peek(self: &Self) -> i32 {
+        self.tokens[self.used - 1]
+    }
+
+    fn append(self: &mut Self, token: i32) -> void {
+        self.tokens[self.used] = token
+        self.used += 1
+    }
+}
+
+fn try_append(s: &mut Scanner, stop: bool, count: &mut i32) -> void {
+    s.append({
+        count += 1
+        if stop { return () }
+        s.peek()
+    })
+}
+
+fn main() -> i32 {
+    var scanner = Scanner { tokens = [21, 0], used = 1 }
+    var attempts = 0
+    try_append(&mut scanner, true, &mut attempts)
+    100 * attempts + 10 * (scanner.used as i32) + scanner.tokens[1]
+}
+
+test "an early exit cancels receiver activation" {
+    assert_eq(main(), 110)
+}

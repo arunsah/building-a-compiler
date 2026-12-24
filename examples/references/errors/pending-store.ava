@@ -1,0 +1,6 @@
+fn main() -> i32 {
+    var n = 21
+    let r = &mut n
+    r += n
+    n
+}

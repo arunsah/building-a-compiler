@@ -1,0 +1,53 @@
+import "std/testing" { assert_eq }
+
+struct Arena { slots: [6]i32, used: usize }
+struct List { start: usize = 0, length: usize = 0, capacity: usize = 0 }
+enum ListError { Exhausted }
+
+impl List {
+    fn append(self: &mut Self, value: i32) -> Result[void, ListError] with (arena: &mut Arena) {
+        if self.length == self.capacity {
+            let next: usize = if self.capacity == 0 { 2 } else { self.capacity * 2 }
+            if next > 6 - arena.used { return Result.Err(ListError.Exhausted) }
+
+            let start = arena.used
+            var i: usize = 0
+            while i < self.length {
+                arena.slots[start + i] = arena.slots[self.start + i]
+                i += 1
+            }
+            arena.used += next
+            self.start = start
+            self.capacity = next
+        }
+        arena.slots[self.start + self.length] = value
+        self.length += 1
+        Result.Ok(())
+    }
+
+    fn get(self: &Self, i: usize) -> Option[i32] with (arena: &Arena) {
+        if i >= self.length { return Option.None }
+        Option.Some(arena.slots[self.start + i])
+    }
+}
+
+fn collect() -> Result[i32, ListError] with (arena: &mut Arena) {
+    var items = List {}
+    items.append(10)?
+    items.append(11)?
+    items.append(21)?
+    Result.Ok((items.get(0) ?? 0) + (items.get(1) ?? 0) + (items.get(2) ?? 0))
+}
+
+fn main() -> i32 {
+    var storage = Arena { slots = [0, 0, 0, 0, 0, 0], used = 0 }
+    let result = collect() with (arena = &mut storage)
+    match result {
+        Result.Ok(n) -> n,
+        Result.Err(_) -> -1,
+    }
+}
+
+test "a list grows in the same arena" {
+    assert_eq(main(), 42)
+}

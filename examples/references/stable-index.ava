@@ -1,0 +1,19 @@
+fn exchange[T](a: &mut T, b: &mut T) -> void {
+    let saved = a
+    a = b
+    b = saved
+}
+
+fn snapshot(m: &mut [2, 2]i32, i: usize, var j: usize) -> void {
+    let saved = j
+    if i != saved {
+        j = i
+        exchange(&mut m[i], &mut m[saved])
+    }
+}
+
+fn main() -> i32 {
+    var m: [2, 2]i32 = [[1, 2], [3, 4]]
+    snapshot(&mut m, 0, 1)
+    1000 * m[0, 0] + 100 * m[0, 1] + 10 * m[1, 0] + m[1, 1]
+}

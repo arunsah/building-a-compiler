@@ -1,0 +1,16 @@
+import "std/testing" { assert_eq }
+
+fn bump(value: i32) -> void with (out: &mut i32) { out += value }
+fn use_callback(f: fn(i32) -> void with (out: &mut i32)) -> void with (out: &mut i32) {
+    f(2)
+}
+
+fn main() -> i32 {
+    var n = 40
+    use_callback(bump) with (out = &mut n)
+    n
+}
+
+test "an indirect call reborrows a contextual parameter" {
+    assert_eq(main(), 42)
+}

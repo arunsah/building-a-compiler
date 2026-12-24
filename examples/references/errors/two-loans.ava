@@ -1,0 +1,7 @@
+fn main() -> i32 {
+    var x = 1
+    let a = &mut x
+    let b = &mut x
+    a += 2
+    b
+}

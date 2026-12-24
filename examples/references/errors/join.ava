@@ -1,0 +1,9 @@
+fn change(flag: bool) -> i32 {
+    var n = 40
+    let r = &mut n
+    if flag { n; }
+    r += 2
+    n
+}
+
+fn main() -> i32 { change(true) + change(false) }

@@ -84,4 +84,48 @@ Compare [same.ava](errors/same.ava), [prefix.ava](errors/prefix.ava) and [unknow
 
 Run `./ava run examples/references/errors/bounds.ava` to see the row check fail before evaluation of the column. This example passes static checking.
 
-This checkpoint covers ordinary parameters in the checker and interpreter. Named local loans, native emission and library interfaces follow later in Lesson 33.
+## How long does a borrow last?
+
+Run these examples with `./ava run examples/references/FILE.ava`. Use `./ava show ir` to see when each call borrows its arguments.
+
+| File | Result | What to look for |
+|---|---:|---|
+| [last-use.ava](last-use.ava) | 45 | Each branch has its own final use |
+| [loans.ava](loans.ava) | 42 | Two exclusive loans select different tuple fields |
+| [fresh.ava](fresh.ava) | 42 | A loop creates a fresh loan each time |
+| [named-row.ava](named-row.ava) | 42 | Changing the index leaves a saved row in place |
+| [guarded-rows.ava](guarded-rows.ava) | 3412 | An early return proves the rows differ |
+| [guarded-cells.ava](guarded-cells.ava) | 62 | The false edge of `or` preserves both facts |
+| [stable-index.ava](stable-index.ava) | 3412 | A snapshot retains its value after an assignment |
+| [receiver.ava](receiver.ava) | 42 | Reading the last token finishes before the append |
+| [holder.ava](holder.ava) | 42 | Infer the receiver type for two generic methods |
+| [selected-receiver.ava](selected-receiver.ava) | 2200 | The receiver is selected before an argument changes the index |
+| [cancel.ava](cancel.ava) | 110 | An early return cancels the call |
+| [contextual.ava](contextual.ava) | 42 | Three reborrows of the same output |
+| [roles.ava](roles.ava) | 42 | A callback takes a contextual reference |
+| [scratch.ava](scratch.ava) | 2444 | An override redirects just one reservation |
+| [grow.ava](grow.ava) | 42 | A list grows from two slots to four in a six-slot arena |
+| [scanner.ava](scanner.ava) | 6 | Scan five bytes into three tokens |
+| [recover.ava](recover.ava) | 4 | Inspect the prefix on the returning error path |
+| [propagate.ava](propagate.ava) | 147 | An argument propagates an error before the method can run |
+| [retry.ava](retry.ava) | 449 | Reuse the output after two failed scans |
+
+The list is a bounded storage experiment. Its offsets are meaningful only inside the same arena. Changing the provider between calls could select unrelated storage.
+
+### Try a conflict
+
+Compare [a loan reused across iterations](errors/next-iteration.ava) with [a fresh loan](fresh.ava). The diagnostic can point to a later use on an earlier line. Compare [a method that holds a shared argument during activation](errors/activation.ava) with [a short peek](receiver.ava). The latter returns an owned integer.
+
+Run `./ava check examples/references/errors/implicit.ava` to see which implicit argument conflicts with the explicit one. Try [an uncalled generic](errors/uncalled.ava), [two loans of one owner](errors/two-loans.ava) and [recovery that falls through](errors/recovery.ava).
+
+### Check the scanner
+
+```sh
+./ava test examples/references/scanner.ava
+./ava run examples/references/retry.ava
+./ava show ir examples/references/contextual.ava
+```
+
+The scanner tests check all four token slots, including unused slots. The retry reads `4x2`, stops at the invalid byte, then scans `+234` into the same buffer. The last digit finds a full buffer. The answer encodes the first sum, final count and final sum.
+
+This checkpoint covers source checking, IR and interpretation. Native reference support follows in Part C.

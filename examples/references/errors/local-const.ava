@@ -1,0 +1,8 @@
+fn main() -> i32 {
+    var n = 10
+    const y = {
+        let t = &n
+        t
+    }
+    y
+}

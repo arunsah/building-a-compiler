@@ -1,0 +1,17 @@
+fn exchange[T](a: &mut T, b: &mut T) -> void {
+    let saved = a
+    a = b
+    b = saved
+}
+
+fn reorder(m: &mut [3, 2]i32, i: usize, j: usize, enabled: bool) -> void {
+    if i == j and not enabled { return () }
+    exchange(&mut m[i, 1], &mut m[j, 1])
+}
+
+fn main() -> i32 {
+    var m: [3, 2]i32 = [[1, 2], [3, 4], [5, 6]]
+    reorder(&mut m, 0, 2, true)
+    reorder(&mut m, 3, 3, true)
+    10 * m[0, 1] + m[2, 1]
+}

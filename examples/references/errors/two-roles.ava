@@ -1,0 +1,7 @@
+struct Arena { used: i32 }
+fn dual() -> void with (out: &mut Arena, scratch: &mut Arena) { () }
+fn main() -> i32 {
+    var storage = Arena { used = 0 }
+    dual() with (out = &mut storage, scratch = &mut storage)
+    0
+}

@@ -1,0 +1,21 @@
+import "std/testing" { assert_eq }
+
+struct Holder[T] { value: T }
+
+impl[T] Holder[T] {
+    fn set(self: &mut Self, value: T) -> void { self.value = value }
+    fn get(self: &Self) -> T { self.value }
+}
+
+fn main() -> i32 {
+    var h = Holder { value = 40 }
+    h.set(h.get() + 2)
+    h.get()
+}
+
+test "borrow the specialised receiver and keep the ordered read" {
+    assert_eq(main(), 42)
+    var h = Holder { value = true }
+    h.set(not h.get())
+    assert_eq(h.get(), false)
+}

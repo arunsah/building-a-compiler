@@ -1,0 +1,14 @@
+struct Arena { used: i32 }
+
+fn reserve(bytes: i32) -> i32 with (arena: &mut Arena) {
+    let start = arena.used
+    arena.used += bytes
+    start
+}
+
+fn report(start: i32) -> i32 with (arena: &Arena) {
+    arena.used * 100 + start
+}
+
+fn build() -> i32 with (arena: &Arena) { reserve(4) }
+fn main() -> i32 { 0 }

@@ -1,0 +1,23 @@
+import "std/testing" { assert_eq }
+
+fn update(stop: bool) -> i32 {
+    var n = 20
+    let r = &mut n
+    r += 1
+
+    if stop {
+        n += 1
+        return n
+    }
+
+    r += 2
+    n
+}
+
+fn main() -> i32 {
+    update(true) + update(false)
+}
+
+test "the return path releases the owner" {
+    assert_eq(main(), 45)
+}

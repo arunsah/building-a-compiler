@@ -1,0 +1,7 @@
+fn broken[T](var x: T) -> T {
+    let r = &mut x
+    let old = x
+    r
+}
+
+fn main() -> i32 { 0 }

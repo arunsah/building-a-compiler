@@ -1,0 +1,21 @@
+struct Scanner {
+    tokens: [2]i32,
+    used: usize,
+}
+
+impl Scanner {
+    fn peek(self: &Self) -> i32 {
+        self.tokens[self.used - 1]
+    }
+
+    fn append(self: &mut Self, token: i32) -> void {
+        self.tokens[self.used] = token
+        self.used += 1
+    }
+}
+
+fn main() -> i32 {
+    var scanner = Scanner { tokens = [21, 0], used = 1 }
+    scanner.append({ scanner.used = 0; 42 })
+    scanner.tokens[0] + scanner.tokens[1]
+}

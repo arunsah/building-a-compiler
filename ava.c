@@ -1010,6 +1010,7 @@ typedef struct {
 typedef struct {
     size_t parameter_index; // Destination in the callee.
     size_t binding_index;   // Source in the caller.
+    TypeId borrow_type;
 } ForwardedArgument;
 
 // An abstract use can carry a caller's type parameter into a callee slot.
@@ -1087,6 +1088,8 @@ typedef struct {
     bool compares_with_calls; // A tuple comparison may also invoke methods.
     bool calls_equality; // A structure comparison has a concrete call target.
     const Trait *bound_trait; // Choice made in the abstract body, before substitution.
+    bool is_binding;       // Resolved local leaf, even through a place projection.
+    TypeId receiver_borrow;
     bool has_receiver;     // A dot call supplies parameter zero from base_index.
     size_t function_index; // A function reference or direct call target.
     Argument *arguments;
@@ -5959,6 +5962,8 @@ static Relation compare_paths(const IrStep *a, size_t na, const IrStep *b, size_
 typedef struct Loan {
     size_t binding;
     bool exclusive;
+    bool reserved;
+    Token role;
     Token at;
     struct Loan *previous;
     size_t depth;
@@ -5966,6 +5971,7 @@ typedef struct Loan {
 } Loan;
 
 typedef struct ActiveBindings {
+    bool *needs_flow; // Shared by nested scopes of this checked body.
     Loan *loans;
     const Expression *selection_base;
     size_t *indices;
@@ -6149,16 +6155,22 @@ static bool check_parts(const ActiveBindings *active, size_t binding,
                         bool exclusive, Token at, const IrStep *steps, size_t depth) {
     for (const Loan *loan = active->loans; loan; loan = loan->previous) {
         if (loan->binding != binding) continue;
-        if (!exclusive && !loan->exclusive) continue;
+        if (!exclusive && (!loan->exclusive || loan->reserved)) continue;
         Relation relation = compare_paths(loan->steps, loan->depth, steps, depth);
         if (relation == SEPARATE) continue;
+        // A source path may establish that two runtime indices differ.
+        if (relation == UNPROVED && active->needs_flow) {
+            *active->needs_flow = true;
+            continue;
+        }
         const Sources *sources = &active->compilation->sources;
         name_location(sources, at, relation == UNPROVED
             ? "error: cannot prove indexed selections are separate\n" : exclusive
             ? "error: cannot take exclusive access while this binding is borrowed\n"
             : "error: cannot read a binding while it is exclusively borrowed\n");
-        name_location(sources, loan->at, loan->exclusive
-            ? "note: exclusive borrow begins here and lasts through the call\n"
+        name_location(sources, loan->at, loan->reserved
+            ? "note: mutable receiver reserved here until invocation\n"
+            : loan->exclusive ? "note: exclusive borrow begins here and lasts through the call\n"
             : "note: shared borrow begins here and lasts through the call\n");
         return false;
     }
@@ -6191,6 +6203,7 @@ static bool place_binding(const Source *source, Function *fn, ActiveBindings *ac
     if (place->kind != EXPR_LEAF || place->token.kind != TOKEN_IDENTIFIER ||
         !find_binding(source, &fn->bindings, active, place->token, &place->binding_index))
         return declaration_error(source, place->token, "expected an addressable local or parameter");
+    place->is_binding = true;
     if (place->type_argument_count) return reject_type_arguments(source, place);
     const Binding *b = &fn->bindings.items[place->binding_index];
     if (!b->type || b->constant_decl)
@@ -6206,6 +6219,7 @@ static bool resolve_name(const Source *source, Function *scope,
     if (node->kind == EXPR_LEAF) {
         const Bindings *bindings = &scope->bindings;
         if (find_binding(source, bindings, active, name, &node->binding_index)) {
+            node->is_binding = true;
             if (node->type_argument_count) return reject_type_arguments(source, node);
             node->type = bindings->items[node->binding_index].type;
             const TypeEntry *ref = reference_for(active->compilation, node->type);
@@ -7707,25 +7721,40 @@ static bool match_context_arguments(const Source *source, Function *caller,
     return true;
 }
 
-// Fixed signatures already tell us the type required at each position.
-static bool check_context_arguments(const Source *source, Function *caller,
-                                    ActiveBindings *active, Expression *call, Signature sig) {
-    if (!match_context_arguments(source, caller, active, call, sig)) return false;
+static bool check_argument(const Source *, Function *, ActiveBindings *, Argument *, TypeId);
+
+static void note_forwarded(const Sources *sources, Token at, Token role, Token provider) {
+    name_location(sources, at, "note: conflicting implicit argument for '");
+    fwrite(sources->items[role.source_id].bytes + role.start, 1, role.length, stderr);
+    fputs("'\n", stderr);
+    name_location(sources, provider, "note: contextual parameter declared here\n");
+}
+
+// The role was selected earlier. The temporary permission begins here.
+static bool check_forwarded(const Source *source, Function *caller,
+                            ActiveBindings *active, Expression *call, Signature sig) {
     const Compilation *c = active->compilation;
     const Sources *sources = &c->sources;
-    for (size_t i = call->ordinary_argument_count; i < call->argument_count; i++) {
-        Argument arg = call->arguments[i];
-        if (!visit_expected_expression(source, caller, active, arg.value_index,
-                                       sig.parameters[arg.parameter_index], "the argument"))
-            return false;
-    }
     for (size_t i = 0; i < call->forwarded_count; i++) {
-        ForwardedArgument arg = call->forwarded[i];
-        size_t slot = arg.parameter_index;
+        ForwardedArgument *arg = &call->forwarded[i];
+        size_t slot = arg->parameter_index;
         Token role = sig.roles[slot - sig.ordinary_count];
-        const Binding *binding = &caller->bindings.items[arg.binding_index];
-        if (!check_access(active, arg.binding_index, false, call->token)) return false;
-        if (binding->type != sig.parameters[slot]) {
+        const Binding *binding = &caller->bindings.items[arg->binding_index];
+        const TypeEntry *need = reference_for(c, sig.parameters[slot]);
+        const TypeEntry *have = reference_for(c, binding->type);
+        if (need && (!binding->is_parameter || !have ||
+                     (need->exclusive && !have->exclusive))) {
+            call_error(sources, call->token, "cannot forward required reference for", role);
+            name_location(sources, binding->name, "note: provider lacks the required permission\n");
+            return false;
+        }
+        if (!check_access(active, arg->binding_index, need && need->exclusive, call->token)) {
+            note_forwarded(sources, call->token, role, binding->name);
+            return false;
+        }
+        TypeId expected = need ? need->referent : sig.parameters[slot];
+        TypeId actual = have ? have->referent : binding->type;
+        if (actual != expected) {
             call_error(sources, call->token, "incompatible context for", role);
             Token site = caller->is_case && binding->is_parameter ? caller->name : binding->name;
             fprintf(stderr, "%s:%zu:%zu: note: provider has type '",
@@ -7735,8 +7764,30 @@ static bool check_context_arguments(const Source *source, Function *caller,
             note_context_requirement(c, caller, call, slot, sig.parameters[slot]);
             return false;
         }
+        if (need) {
+            Loan *child = calloc(1, sizeof *child);
+            if (!child) return false;
+            child->previous = active->loans;
+            child->binding = arg->binding_index;
+            child->exclusive = need->exclusive;
+            child->at = call->token;
+            child->role = role;
+            active->loans = child;
+            arg->borrow_type = sig.parameters[slot];
+        }
     }
     return true;
+}
+
+static bool check_context_arguments(const Source *source, Function *caller,
+                                    ActiveBindings *active, Expression *call, Signature sig) {
+    if (!match_context_arguments(source, caller, active, call, sig)) return false;
+    for (size_t i = call->ordinary_argument_count; i < call->argument_count; i++) {
+        Argument *arg = &call->arguments[i];
+        if (!check_argument(source, caller, active, arg, sig.parameters[arg->parameter_index]))
+            return false;
+    }
+    return check_forwarded(source, caller, active, call, sig);
 }
 
 // Match positions and labels without checking expressions or reordering them.
@@ -7800,13 +7851,13 @@ static bool check_input(const Source *source, Function *fn, ActiveBindings *acti
                         Argument *arg, TypeId expected, bool infer) {
     Compilation *c = active->compilation;
     const TypeEntry *ref = reference_for(c, expected);
-    if (!ref)
+    if (!ref && !infer)
         return visit_expected_expression(source, fn, active, arg->value_index,
                                          expected, "the argument");
 
-    bool exclusive = ref->exclusive;
-    TypeId referent = ref->referent;
     Expression *value = &fn->expressions.nodes[arg->value_index];
+    bool exclusive = ref ? ref->exclusive : value->mut_start != 0;
+    TypeId referent = ref ? ref->referent : TYPE_UNKNOWN;
     bool marked = value->kind == EXPR_UNARY && value->token.kind == TOKEN_BIT_AND;
     Expression *place = marked ? &fn->expressions.nodes[value->operand] : value;
     if (!check_place(source, fn, active, marked ? value->operand : arg->value_index, true))
@@ -7892,6 +7943,9 @@ static bool check_direct_call(const Source *source, Function *caller,
     }
     call->type = is_template(callee) ? applied.result : callee->result_kind;
     // Inference has already checked both lists and selected the providers.
+    if (call->receiver_borrow)
+        call->receiver_borrow = is_template(callee) ? applied.parameters[0]
+                                                   : callee->parameters[0].type_kind;
     if (infer) return true;
     size_t end = callee->ordinary_parameter_count;
     for (size_t i = 0; i < call->ordinary_argument_count; i++) {
@@ -8180,7 +8234,56 @@ static bool check_call(const Source *source, Function *caller,
             if (array_query(fn->intrinsic_kind))
                 return check_array_call(source, caller, active, call, fn);
         }
-        if (call->has_receiver) return check_direct_call(source, caller, active, call, expected, NULL);
+        if (call->has_receiver) {
+            Compilation *c = active->compilation;
+            const Function *fn = checked_function(&c->program, call->function_index);
+            const TypeEntry *ref = reference_for(c, fn->parameters[0].type_kind);
+            if (!ref) return check_direct_call(source, caller, active, call, expected, NULL);
+            call->receiver_borrow = fn->parameters[0].type_kind;
+            // The receiver expression was checked once by check_projection.
+            const Expression *base = &caller->expressions.nodes[call->base_index], *root;
+            size_t depth = path_depth(caller->expressions.nodes, base, &root);
+            if (!root->is_binding || caller->bindings.items[root->binding_index].constant_decl)
+                return declaration_error(source, base->token, "expected an addressable receiver");
+            Binding *b = &caller->bindings.items[root->binding_index];
+            const TypeEntry *parent = reference_for(c, b->type);
+            if (ref->exclusive && !(parent ? parent->exclusive : b->is_mutable))
+                return declaration_error(source, base->token, "receiver requires write access");
+            Loan *self = calloc(1, sizeof *self + depth * sizeof *self->steps);
+            if (!self) return false;
+            self->binding = root->binding_index;
+            self->exclusive = self->reserved = ref->exclusive;
+            self->at = callee->token;
+            self->depth = depth;
+            collect_steps(caller->expressions.nodes, base, root, self->steps, depth);
+            if (!check_parts(active, self->binding, self->exclusive, self->at, self->steps, depth)) {
+                free(self);
+                return false;
+            }
+            if (!parent) b->address_taken = true;
+            self->previous = active->loans;
+            active->loans = self;
+            if (!check_direct_call(source, caller, active, call, expected, NULL)) return false;
+            if (self->reserved && expression_flow(caller, (size_t)(call - caller->expressions.nodes)) != FLOW_EXITS) {
+                for (Loan *arg = active->loans; arg != self; arg = arg->previous) {
+                    if (arg->binding != self->binding) continue;
+                    Relation relation = compare_paths(arg->steps, arg->depth, self->steps, depth);
+                    if (relation == SEPARATE) continue;
+                    if (relation == UNPROVED && active->needs_flow) {
+                        *active->needs_flow = true;
+                        continue;
+                    }
+                    name_location(&c->sources, self->at,
+                                  "error: cannot activate exclusive receiver while an argument borrows it\n");
+                    if (arg->role.length)
+                        note_forwarded(&c->sources, arg->at, arg->role, caller->bindings.items[arg->binding].name);
+                    else name_location(&c->sources, arg->at, "note: argument remains borrowed through this call\n");
+                    return false;
+                }
+                self->reserved = false;
+            }
+            return true;
+        }
     } else if (is_name_expression(callee)) {
         if (!check_named_expression(source, caller, active, callee, USE_CALLEE, TYPE_UNKNOWN)) return false;
         if (callee->is_function_ref) {
@@ -9978,12 +10081,45 @@ static bool bind_pattern(const Source *source, Function *function, ActiveBinding
     return true;
 }
 
+static bool resolve_input(Compilation *, size_t, TypeScope, TypeSyntaxIndex, TypeId *);
+
 static bool check_declaration(const Source *source, Function *function, ActiveBindings *active,
                               size_t scope_start, Statement *statement) {
     Bindings *bindings = &function->bindings;
     if (!statement->has_pattern &&
         !check_declaration_name(source, bindings, active, scope_start, statement->name))
         return false;
+
+    // A local reference has a fixed origin. Its uses determine the end of the loan.
+    Expression *init = &function->expressions.nodes[statement->value_index];
+    if (init->kind == EXPR_UNARY && init->token.kind == TOKEN_BIT_AND) {
+        if (statement->is_contextual)
+            return declaration_error(source, init->token, "a borrowed lexical provider is not supported");
+        if (statement->keyword.kind != TOKEN_LET || statement->has_pattern || !active->needs_flow)
+            return declaration_error(source, init->token, "a local borrow requires a simple let binding");
+        *active->needs_flow = true;
+        Compilation *c = active->compilation;
+        Argument arg = {.value_index = statement->value_index};
+        if (!check_input(source, function, active, &arg, TYPE_UNKNOWN, true)) return false;
+        Loan *loan = active->loans;
+        active->loans = loan->previous;
+        bool derived = reference_for(c, bindings->items[loan->binding].type) != NULL;
+        free(loan);
+        if (derived) return declaration_error(source, init->token, "expected an owned place");
+        if (statement->has_type) {
+            TypeScope visible = function->type_scope;
+            visible.locals = bindings;
+            visible.active = active;
+            TypeId type;
+            if (!resolve_input(c, function->module_id, visible, statement->type, &type) ||
+                !check_expected_type(c, init->token, type, arg.borrow_type, "the local borrow"))
+                return false;
+        }
+        statement->declared_type = arg.borrow_type;
+        statement->binding_index = record_binding(bindings, active, statement,
+                                                  statement->name, arg.borrow_type, 0);
+        return true;
+    }
 
     TypeId type = TYPE_UNKNOWN;
     TypeScope visible = function->type_scope;
@@ -11387,12 +11523,6 @@ static bool resolve_type(Compilation *c, size_t module_id, TypeScope scope,
             free_signature(&s);
             return false;
         }
-        const TypeEntry *ref = reference_for(c, s.parameters[i]);
-        if (ref && i >= s.ordinary_count) {
-            free_signature(&s);
-            return declaration_error(source, type_node(types, input.type)->first,
-                                     "only ordinary reference parameters are supported here");
-        }
         if (s.abi == ABI_C && !is_c_value(c, s.parameters[i])) {
             free_signature(&s);
             return declaration_error(source, type_node(types, input.type)->first,
@@ -12047,10 +12177,8 @@ static bool check_signature(Compilation *c, Function *function, const Signature 
         if (ref && parameter->has_default)
             return declaration_error(source, name, "a reference parameter cannot have a default");
         if (ref && (parameter->is_mutable ||
-                    i >= function->ordinary_parameter_count ||
-                    function->abi == ABI_C || function->implementation != IMPL_SOURCE ||
-                    function->is_method))
-            return declaration_error(source, name, "only ordinary reference parameters are supported here");
+                    function->abi == ABI_C || function->implementation != IMPL_SOURCE))
+            return declaration_error(source, name, "invalid reference parameter");
         if (i == function->ordinary_parameter_count) saw_default = false;
         if (parameter->has_default) {
             saw_default = true;
@@ -12125,7 +12253,8 @@ static bool check_method(const Compilation *c, const Function *function) {
     const ImplBlock *block = &c->program.impls[function->impl_id - 1];
     TypeId type = function->receiver_type;
     const Parameter *receiver = &function->parameters[0];
-    if (receiver->type_kind != type)
+    const TypeEntry *ref = reference_for(c, receiver->type_kind);
+    if ((ref ? ref->referent : receiver->type_kind) != type)
         return check_expected_type(c, receiver->name, type, receiver->type_kind,
                                    "the receiver");
 
@@ -13408,9 +13537,12 @@ static bool infer_call(const Source *source, Function *caller, ActiveBindings *a
     CallInference m;
     bool ok = start_inference(&m, c, caller, name);
     if (call->array_hint && array_for(&c->types, fn->result_kind)) expected = call->array_hint;
-    if (ok && call->has_receiver)
-        ok = match_type(&m, fn->parameters[0].type_kind,
+    if (ok && call->has_receiver) {
+        TypeId formal = fn->parameters[0].type_kind;
+        const TypeEntry *ref = reference_for(c, formal);
+        ok = match_type(&m, ref ? ref->referent : formal,
                         caller->expressions.nodes[call->base_index].type, call->token);
+    }
     if (ok && expected != TYPE_UNKNOWN &&
         expression_flow(caller, (size_t)(call - caller->expressions.nodes)) != FLOW_EXITS)
         ok = match_type(&m, fn->result_kind, expected, call->token);
@@ -13422,8 +13554,10 @@ static bool infer_call(const Source *source, Function *caller, ActiveBindings *a
         ForwardedArgument arg = call->forwarded[i];
         const Binding *binding = &caller->bindings.items[arg.binding_index];
         TypeId formal = fn->parameters[arg.parameter_index].type_kind;
-        ok = check_access(active, arg.binding_index, false, call->token) &&
-             match_type(&m, formal, binding->type, binding->name);
+        const TypeEntry *need = reference_for(c, formal);
+        const TypeEntry *have = reference_for(c, binding->type);
+        ok = match_type(&m, need ? need->referent : formal,
+                        have ? have->referent : binding->type, binding->name);
     }
     for (size_t i = 0; ok && i < call->argument_count; i++) {
         Argument arg = call->arguments[i];
@@ -13443,7 +13577,8 @@ static bool infer_call(const Source *source, Function *caller, ActiveBindings *a
     free_inference_inputs(&m);
     if (!ok) return false;
     call->function_index = name->function_index;
-    return true;
+    const Signature *sig = signature_for(&c->types, name->type);
+    return !call->forwarded_count || (sig && check_forwarded(source, caller, active, call, *sig));
 }
 
 // Only written fields participate in inference. An omitted field will
@@ -15001,6 +15136,364 @@ static bool interface_data(const Compilation *c, const Function *scope, size_t i
 
 enum { MAX_CONSTANT_DEPTH = 128 };
 
+// Ordered source accesses survive even in an unspecialised function or a
+// discarded expression. Edges point to continuations. Zero denotes an exit.
+typedef struct {
+    size_t next, other;
+    size_t root;        // Binding plus one, or zero for a control point.
+    size_t local;       // Binding introduced by let, plus one.
+    size_t until;       // A temporary argument lasts through its call.
+    size_t guard;       // Comparison expression plus one on a separating edge.
+    const Expression *place;
+    Token at;
+    bool write, reserved;
+} Access;
+
+typedef struct {
+    const Compilation *c;
+    const Function *fn;
+    const Expression *nodes;
+    Access *events;
+    size_t count, capacity, leave, repeat;
+    bool failed;
+} BorrowFlow;
+
+static size_t add_access(BorrowFlow *g, Access event) {
+    if (g->failed) return 0;
+    if (g->count == g->capacity) {
+        Access *more = grow_type_array(g->events, &g->capacity, sizeof *more);
+        if (!more) { g->failed = true; return 0; }
+        g->events = more;
+    }
+    g->events[g->count] = event;
+    return g->count++;
+}
+
+static size_t access_expr(BorrowFlow *, size_t, size_t);
+static size_t access_block(BorrowFlow *, const Block *, size_t);
+
+// The two successors of a short-circuit test can carry different proofs.
+static size_t access_test(BorrowFlow *g, size_t index, size_t yes, size_t no) {
+    const Expression *x = &g->nodes[index];
+    if (x->kind == EXPR_UNARY && x->token.kind == TOKEN_NOT)
+        return access_test(g, x->operand, no, yes);
+    if (x->kind == EXPR_BINARY) {
+        TokenKind op = x->token.kind;
+        if (op == TOKEN_AND)
+            return access_test(g, x->left, access_test(g, x->right, yes, no), no);
+        if (op == TOKEN_OR)
+            return access_test(g, x->left, yes, access_test(g, x->right, yes, no));
+        if (op == TOKEN_NOT_EQUAL || op == TOKEN_LESS || op == TOKEN_GREATER)
+            yes = add_access(g, (Access){.guard = index + 1, .next = yes});
+        if (op == TOKEN_EQUAL || op == TOKEN_LESS_EQUAL || op == TOKEN_GREATER_EQUAL)
+            no = add_access(g, (Access){.guard = index + 1, .next = no});
+    }
+    return access_expr(g, index, add_access(g, (Access){.next = yes, .other = no}));
+}
+
+// Visit indices in evaluation order, without treating a projection as a
+// simultaneous read of every enclosing aggregate.
+static size_t coordinates(BorrowFlow *g, const Expression *x, size_t next) {
+    while ((x->kind == EXPR_PROJECT || x->kind == EXPR_BRACKETS) && !x->property_owner) {
+        if (x->kind == EXPR_BRACKETS)
+            for (size_t i = x->tuple.count; i-- > 0;)
+                next = access_expr(g, x->tuple.elements[i], next);
+        x = &g->nodes[x->base_index];
+    }
+    if (x->is_binding) return next;
+    if (x->property_owner) return access_expr(g, x->base_index, next);
+    return access_expr(g, (size_t)(x - g->nodes), next);
+}
+
+static size_t access_place(BorrowFlow *g, const Expression *x, Access event) {
+    const Expression *root;
+    path_depth(g->nodes, x, &root);
+    if (!root->is_binding) return event.next;
+    event.root = root->binding_index + 1;
+    event.place = x;
+    if (!event.at.length) event.at = x->token;
+    return add_access(g, event);
+}
+
+static size_t access_pattern(BorrowFlow *g, const Expression *p, size_t next) {
+    if (p->kind != EXPR_TUPLE)
+        return access_place(g, p, (Access){.write = true, .next = next});
+    for (size_t i = p->tuple.count; i-- > 0;)
+        next = access_pattern(g, &g->nodes[p->tuple.elements[i]], next);
+    return next;
+}
+
+static size_t access_call(BorrowFlow *g, const Expression *x, size_t next) {
+    size_t call = add_access(g, (Access){.next = next});
+    next = call;
+    const TypeEntry *self = reference_for(g->c, x->receiver_borrow);
+    const Expression *base = x->has_receiver ? &g->nodes[x->base_index] : NULL;
+    if (self && self->exclusive)
+        next = access_place(g, base, (Access){.write = true, .next = next});
+    size_t activation = next;
+    for (size_t i = x->forwarded_count; i-- > 0;) {
+        ForwardedArgument f = x->forwarded[i];
+        const TypeEntry *ref = reference_for(g->c, f.borrow_type);
+        next = add_access(g, (Access){.next = next, .root = f.binding_index + 1,
+                          .at = x->token, .until = ref ? call : 0, .write = ref && ref->exclusive});
+    }
+    for (size_t i = x->argument_count; i-- > 0;) {
+        Argument arg = x->arguments[i];
+        const TypeEntry *ref = reference_for(g->c, arg.borrow_type);
+        if (!ref) {
+            next = access_expr(g, arg.value_index, next);
+            continue;
+        }
+        const Expression *v = &g->nodes[arg.value_index];
+        const Expression *place = v->kind == EXPR_UNARY ? &g->nodes[v->operand] : v;
+        next = access_place(g, place, (Access){.next = next, .write = ref->exclusive,
+                                               .at = v->token, .until = call});
+        next = coordinates(g, place, next);
+    }
+    if (self) {
+        next = access_place(g, base, (Access){.next = next, .until = activation,
+                                               .reserved = self->exclusive});
+        return coordinates(g, base, next);
+    }
+    if (base) return access_expr(g, x->base_index, next);
+    return x->is_indirect ? access_expr(g, x->callee_index, next) : next;
+}
+
+static size_t access_expr(BorrowFlow *g, size_t index, size_t next) {
+    const Expression *x = &g->nodes[index];
+    switch (x->kind) {
+    case EXPR_BLOCK: return access_block(g, &x->block, next);
+    case EXPR_IF: {
+        size_t yes = access_expr(g, x->then_index, next);
+        size_t no = x->has_else ? access_expr(g, x->else_index, next) : next;
+        return access_test(g, x->condition_index, yes, no);
+    }
+    case EXPR_MATCH: {
+        size_t rest = 0;
+        for (size_t i = x->arm_count; i-- > 0;) {
+            MatchArm arm = x->arms[i];
+            size_t body = access_expr(g, arm.body, next);
+            if (arm.guard != SIZE_MAX) body = access_test(g, arm.guard, body, rest);
+            rest = add_access(g, (Access){.next = body, .other = rest});
+        }
+        return x->operand == SIZE_MAX ? rest : access_expr(g, x->operand, rest);
+    }
+    case EXPR_LEAF: return access_place(g, x, (Access){.next = next});
+    case EXPR_BRACKETS:
+    case EXPR_PROJECT:
+        return coordinates(g, x, access_place(g, x, (Access){.next = next}));
+    case EXPR_CALL:
+    case EXPR_STRUCT: return access_call(g, x, next);
+    case EXPR_ARRAY:
+    case EXPR_TUPLE:
+        for (size_t i = x->tuple.count; i-- > 0;)
+            next = access_expr(g, x->tuple.elements[i], next);
+        return next;
+    case EXPR_BINARY:
+        if (x->token.kind == TOKEN_AND || x->token.kind == TOKEN_OR)
+            return access_test(g, index, next, next);
+        return access_expr(g, x->left, access_expr(g, x->right, next));
+    case EXPR_FALLBACK:
+    case EXPR_CATCH: {
+        size_t recover = access_expr(g, x->right, next);
+        return access_expr(g, x->left, add_access(g, (Access){.next = next, .other = recover}));
+    }
+    case EXPR_PROPAGATE: return access_expr(g, x->left, next);
+    case EXPR_CAST:
+    case EXPR_CONST:
+    case EXPR_UNARY: return access_expr(g, x->operand, next);
+    case EXPR_UNIT:
+    case EXPR_MEMBER:
+    case EXPR_ANONYMOUS_FUNCTION: return next;
+    }
+    return next;
+}
+
+static size_t access_block(BorrowFlow *g, const Block *block, size_t next) {
+    for (size_t i = block->count; i-- > 0;) {
+        const Statement *s = &block->statements[i];
+        switch (s->kind) {
+        case STMT_WHILE: {
+            size_t leave = g->leave, repeat = g->repeat;
+            size_t head = add_access(g, (Access){0});
+            g->leave = next;
+            g->repeat = head;
+            size_t body = access_expr(g, s->body_index, head);
+            g->leave = leave;
+            g->repeat = repeat;
+            size_t test = access_test(g, s->condition_index, body, next);
+            if (!g->failed) g->events[head].next = test;
+            next = head;
+            break;
+        }
+        case STMT_CONTINUE: next = g->repeat; break;
+        case STMT_BREAK: next = g->leave; break;
+        case STMT_ASSIGNMENT: {
+            const Expression *p = &g->nodes[s->target_index];
+            next = access_pattern(g, p, next);
+            next = access_expr(g, s->value_index, next);
+            if (s->assignment_operator.kind != TOKEN_ASSIGN)
+                next = access_place(g, p, (Access){.next = next});
+            if (!s->has_pattern) next = coordinates(g, p, next);
+            break;
+        }
+        case STMT_DECLARATION: {
+            const TypeEntry *ref = reference_for(g->c, s->declared_type);
+            if (!ref) { next = access_expr(g, s->value_index, next); break; }
+            const Expression *init = &g->nodes[s->value_index];
+            const Expression *place = &g->nodes[init->operand];
+            next = access_place(g, place, (Access){.next = next, .local = s->binding_index + 1,
+                                                   .at = init->token, .write = ref->exclusive});
+            next = coordinates(g, place, next);
+            break;
+        }
+        case STMT_RETURN: next = access_expr(g, s->value_index, 0); break;
+        case STMT_RESULT:
+        case STMT_DISCARD:
+        case STMT_EXPRESSION: next = access_expr(g, s->value_index, next); break;
+        }
+    }
+    return next;
+}
+
+// Only immutable integer bindings identify the same value across uses.
+static size_t stable_coordinate(const BorrowFlow *g, size_t index) {
+    const Expression *x = &g->nodes[index];
+    if (!x->is_binding) return 0;
+    const Binding *b = &g->fn->bindings.items[x->binding_index];
+    return !b->is_mutable && is_integer(b->type) ? x->binding_index + 1 : 0;
+}
+
+// Remove edges proving a != b. If the access is still reachable, some
+// incoming path lacks that fact. With a == 0 this computes ordinary reachability.
+static void reach_access(const BorrowFlow *g, size_t entry, size_t a, size_t b,
+                         bool *seen, size_t *work) {
+    memset(seen, 0, g->count * sizeof *seen);
+    if (!entry) return;
+    size_t count = 0;
+    work[count++] = entry;
+    seen[entry] = true;
+    while (count) {
+        const Access *event = &g->events[work[--count]];
+        if (a && event->guard) {
+            const Expression *test = &g->nodes[event->guard - 1];
+            size_t x = stable_coordinate(g, test->left), y = stable_coordinate(g, test->right);
+            if ((a == x && b == y) || (a == y && b == x)) continue;
+        }
+        size_t edges[] = {event->next, event->other};
+        for (size_t i = 0; i < 2; i++) {
+            size_t id = edges[i];
+            if (id && !seen[id]) { work[count++] = id; seen[id] = true; }
+        }
+    }
+}
+
+static size_t access_path(const BorrowFlow *g, const Access *event, IrStep *path) {
+    if (!event->place) return 0;
+    const Expression *root;
+    size_t depth = path_depth(g->nodes, event->place, &root);
+    collect_steps(g->nodes, event->place, root, path, depth);
+    return depth;
+}
+
+static bool prove_axis(const BorrowFlow *g, size_t entry, size_t id,
+                       const IrStep *left, size_t n, const IrStep *right, size_t m,
+                       bool *seen, size_t *work) {
+    for (size_t i = 0; i < n && i < m; i++) {
+        if (left[i].kind != PATH_CHECKED || right[i].kind != PATH_CHECKED) continue;
+        size_t a = stable_coordinate(g, left[i].index);
+        size_t b = stable_coordinate(g, right[i].index);
+        if (!a || !b || a == b) continue;
+        reach_access(g, entry, a, b, seen, work);
+        if (!seen[id]) return true;
+    }
+    return false;
+}
+
+// Solve one loan at a time. Keep a witness use for every live entry,
+// including the invocation that still needs an earlier written argument.
+static void live_uses(const BorrowFlow *g, size_t def, size_t *use) {
+    const Access *loan = &g->events[def];
+    memset(use, 0, g->count * sizeof *use);
+    if (loan->until) use[loan->until] = def;
+    if (loan->local) {
+        for (size_t i = 1; i < g->count; i++) {
+            const Access *e = &g->events[i];
+            if (e->root != loan->local) continue;
+            use[i] = i;
+            if (e->until) use[e->until] = i;
+        }
+    }
+    bool changed;
+    do {
+        changed = false;
+        for (size_t i = 1; i < g->count; i++) {
+            if (i == def || use[i]) continue;
+            const Access *e = &g->events[i];
+            use[i] = use[e->next] ? use[e->next] : use[e->other];
+            if (use[i]) changed = true;
+        }
+    } while (changed);
+}
+
+static bool check_access_graph(const BorrowFlow *g, size_t entry) {
+    if (g->failed) return false;
+    size_t depth = 1;
+    for (size_t i = 1; i < g->count; i++) {
+        const Expression *root, *x = g->events[i].place;
+        size_t d = x ? path_depth(g->nodes, x, &root) : 0;
+        if (d > depth) depth = d;
+    }
+    size_t *use = calloc(g->count, sizeof *use), *work = calloc(g->count, sizeof *work);
+    bool *reachable = calloc(g->count, sizeof *reachable), *seen = calloc(g->count, sizeof *seen);
+    IrStep *left = calloc(depth, sizeof *left), *right = calloc(depth, sizeof *right);
+    bool ok = use && work && reachable && seen && left && right;
+    if (ok) reach_access(g, entry, 0, 0, reachable, work);
+    const Sources *sources = &g->c->sources;
+    for (size_t def = g->count; ok && def-- > 1;) {
+        const Access *loan = &g->events[def];
+        if (!reachable[def] || (!loan->local && !loan->until)) continue;
+        live_uses(g, def, use);
+        size_t n = access_path(g, loan, left);
+        for (size_t i = g->count; i-- > 1;) {
+            const Access *event = &g->events[i];
+            if (!reachable[i] || !use[i] || i == loan->until || event->root != loan->root ||
+                (!loan->write && !event->write)) continue;
+            size_t m = access_path(g, event, right);
+            Relation relation = compare_paths(left, n, right, m);
+            if (relation == SEPARATE || (relation == UNPROVED &&
+                prove_axis(g, entry, i, left, n, right, m, seen, work))) continue;
+            if (loan->local) {
+                name_location(sources, event->at, "error: owner access conflicts with a live borrow\n");
+                name_location(sources, loan->at, "note: borrow begins here\n");
+                name_location(sources, g->events[use[i]].at, "note: borrow still needed here\n");
+            } else {
+                name_location(sources, event->at, relation == UNPROVED
+                              ? "error: cannot prove indexed selections are separate\n"
+                              : "error: access conflicts with a pending argument\n");
+                name_location(sources, loan->at, loan->reserved
+                              ? "note: mutable receiver reserved here until invocation\n"
+                              : loan->write ? "note: exclusive borrow begins here and lasts through the call\n"
+                              : "note: shared borrow begins here and lasts through the call\n");
+            }
+            ok = false;
+            break;
+        }
+    }
+    free(left); free(right); free(use); free(work); free(seen); free(reachable);
+    return ok;
+}
+
+static bool check_borrow_flow(const Compilation *c, const Function *fn, size_t expr) {
+    BorrowFlow g = {.c = c, .fn = fn, .nodes = fn->expressions.nodes};
+    add_access(&g, (Access){0});
+    size_t entry = expr == SIZE_MAX ? access_block(&g, &fn->body, 0) : access_expr(&g, expr, 0);
+    bool ok = check_access_graph(&g, entry);
+    free(g.events);
+    return ok;
+}
+
+
 static bool check_module_constant(Compilation *compilation,
                                   ModuleConstant *constant, Token use, size_t depth) {
     if (constant->state == INIT_CHECKED) return true;
@@ -15020,12 +15513,15 @@ static bool check_module_constant(Compilation *compilation,
     constant->state = INIT_CHECKING;
     Function *scope = &constant->scope;
     const Source *source = &sources->items[decl->name.source_id];
+    bool flow = false;
     ActiveBindings active = {
+        .needs_flow = &flow,
         .compilation = compilation,
         .constant_depth = depth + 1
     };
     if (!prepare_bindings(scope, &active)) return false;
     bool ok = check_initialiser(source, scope, &active, decl, &scope->result_kind) &&
+              (!flow || check_borrow_flow(compilation, scope, decl->value_index)) &&
               interface_data(compilation, scope, decl->value_index);
     free_inference(&active.results);
     free(active.indices);
@@ -15199,11 +15695,14 @@ static bool check_default_view(Compilation *c, const Structure *decl, Function *
     for (size_t j = 0; j < decl->field_count; j++) {
         const Field *field = &decl->fields[j];
         if (!field->has_default) continue;
+        bool flow = false;
         ActiveBindings local = {
+            .needs_flow = &flow,
             .indices = storage.indices, .compilation = c, .default_owner = scope,
         };
         bool ok = check_initial_value(source, scope, &local, field->default_index,
                                       elements ? elements[j] : field->type_kind, "the field default") &&
+                  (!flow || check_borrow_flow(c, scope, field->default_index)) &&
                   external_field_default(c, decl, scope, field);
         free_inference(&local.results);
         if (!ok) {
@@ -15337,13 +15836,16 @@ static bool check_defaults(const Source *source, Function *function,
 
         // Leave the body's active parameter indices untouched. Each default
         // starts with an empty list in the unused part of the same array.
+        bool flow = false;
         ActiveBindings local = {
+            .needs_flow = &flow,
             .indices = &body->indices[body->count],
             .compilation = body->compilation,
             .default_owner = function,
         };
         bool ok = visit_expected_expression(source, function, &local, parameter->default_index,
                                             parameter->type_kind, "the parameter default") &&
+                  (!flow || check_borrow_flow(body->compilation, function, parameter->default_index)) &&
                   interface_data(body->compilation, function, parameter->default_index);
         free_inference(&local.results);
         if (!ok) {
@@ -15362,7 +15864,9 @@ static bool check_defaults(const Source *source, Function *function,
 static bool check_function(Compilation *compilation, Function *function,
                            const ScopeLink *outer) {
     const Source *source = &compilation->sources.items[function->name.source_id];
+    bool flow = false;
     ActiveBindings active = {
+        .needs_flow = &flow,
         .compilation = compilation,
         .outer = outer,
         .constant_depth = outer ? outer->active->constant_depth : 0,
@@ -15380,6 +15884,7 @@ static bool check_function(Compilation *compilation, Function *function,
         ok = visit_block(source, function, &active, &function->body, function->result_kind, 0);
         if (ok && function->result_kind == TYPE_UNKNOWN)
             ok = finish_result(source, function, &active);
+        if (ok && flow) ok = check_borrow_flow(compilation, function, SIZE_MAX);
     }
     Token first = {0};
     if (active.results.root) first = active.results.positions[active.results.root].first;
@@ -20312,15 +20817,39 @@ static bool lower_call(Lowering *lowering, const Expression *node, size_t *resul
         }
     }
 
-    // Save the receiver before an argument can replace the original binding.
+    // Keep checked coordinates while evaluating the arguments. Only a mutable
+    // dot receiver delays its exclusive grant until the invocation.
+    IrInstruction pending = {0};
     if (node->has_receiver) {
-        size_t receiver;
-        bool ok = lower_expression(lowering, node->base_index, &receiver);
+        TypeId type = node->receiver_borrow;
+        const TypeEntry *ref = ir_ref(caller->owner, type);
+        size_t receiver = SIZE_MAX;
+        bool ok = true;
+        if (ref) {
+            const Expression *nodes = lowering->function->expressions.nodes;
+            const Expression *base = &nodes[node->base_index], *root;
+            IrInstruction op = {.opcode = IR_BORROW, .type = type, .token = base->token};
+            op.location.depth = path_depth(nodes, base, &root);
+            op.location.slot = lowering->locations[root->binding_index];
+            op.location.root_type = root->type;
+            TypeId binding = lowering->function->bindings.items[root->binding_index].type;
+            op.location.through_reference = ir_ref(caller->owner, binding) != NULL;
+            if (op.location.slot == SIZE_MAX) {
+                free(call.arguments);
+                IrInstruction missing = {.opcode = IR_UNAVAILABLE, .type = node->type, .token = base->token};
+                return emit_result(caller, missing, result);
+            }
+            if (op.location.depth) ok = prepare_path(lowering, base, root, &op.location);
+            if (ok && !lowering->terminated) {
+                if (ref->exclusive) pending = op;
+                else if (!(ok = emit_result(caller, op, &receiver))) free(op.location.steps);
+            }
+        } else ok = lower_expression(lowering, node->base_index, &receiver);
         if (!ok || lowering->terminated) {
             free(call.arguments);
             return ok;
         }
-        call.arguments[0] = lowered_argument(receiver);
+        if (!ref || !ref->exclusive) call.arguments[0] = lowered_argument(receiver);
     }
 
     // Visit expressions in source order. Only their results change places.
@@ -20341,7 +20870,7 @@ static bool lower_call(Lowering *lowering, const Expression *node, size_t *resul
             borrow.location.slot = lowering->locations[index];
             if (borrow.location.slot == SIZE_MAX) {
                 // Independent evaluation has no access to the enclosing runtime frame.
-                free(call.arguments);
+                free(pending.location.steps); free(call.arguments);
                 IrInstruction missing = {.opcode = IR_UNAVAILABLE, .type = node->type,
                     .token = arg->kind == EXPR_UNARY
                         ? lowering->function->expressions.nodes[arg->operand].token : arg->token};
@@ -20359,23 +20888,47 @@ static bool lower_call(Lowering *lowering, const Expression *node, size_t *resul
             ok = lower_expression(lowering, argument->value_index, &value);
         }
         if (!ok || lowering->terminated) {
-            free(call.arguments);
+            free(pending.location.steps); free(call.arguments);
             return ok;
         }
         call.arguments[argument->parameter_index] = lowered_argument(value);
     }
 
-    // The checker recorded pairs in parameter order. Read after all written arguments.
+    // Take the temporary view directly from the parent's reference value.
     for (size_t i = 0; i < node->forwarded_count; i++) {
         ForwardedArgument pair = node->forwarded[i];
-        // An implicit read has no written identifier at the call site.
         Token provider = lowering->function->bindings.items[pair.binding_index].name;
         size_t value;
-        if (!lower_binding_read(lowering, pair.binding_index, provider, &value)) {
+        bool ok;
+        if (pair.borrow_type) {
+            IrInstruction borrow = {.opcode = IR_BORROW, .type = pair.borrow_type,
+                                    .token = node->token};
+            borrow.location.through_reference = true;
+            borrow.location.slot = lowering->locations[pair.binding_index];
+            if (borrow.location.slot == SIZE_MAX) {
+                free(pending.location.steps);
+                free(call.arguments);
+                IrInstruction missing = {.opcode = IR_UNAVAILABLE, .type = node->type, .token = provider};
+                return emit_result(caller, missing, result);
+            }
+            ok = emit_result(caller, borrow, &value);
+        } else ok = lower_binding_read(lowering, pair.binding_index, provider, &value);
+        if (!ok) {
+            free(pending.location.steps);
             free(call.arguments);
             return false;
         }
         call.arguments[pair.parameter_index] = lowered_argument(value);
+    }
+
+    if (pending.opcode == IR_BORROW) {
+        size_t receiver;
+        if (!emit_result(caller, pending, &receiver)) {
+            free(pending.location.steps);
+            free(call.arguments);
+            return false;
+        }
+        call.arguments[0] = lowered_argument(receiver);
     }
 
     // Only a direct call can request a default from a declaration.
@@ -21187,6 +21740,27 @@ static bool lower_pattern(Lowering *lowering, size_t index, size_t value, bool a
 }
 
 static bool lower_declaration(Lowering *lowering, const Statement *statement) {
+    if (ir_ref(lowering->program->owner, statement->declared_type)) {
+        const Expression *nodes = lowering->function->expressions.nodes;
+        const Expression *init = &nodes[statement->value_index];
+        const Expression *place = &nodes[init->operand], *root;
+        IrInstruction op = {.opcode = IR_BORROW,
+                            .type = statement->declared_type, .token = init->token};
+        op.location.depth = path_depth(nodes, place, &root);
+        op.location.slot = lowering->locations[root->binding_index];
+        if (op.location.slot == SIZE_MAX) {
+            IrInstruction missing = {.opcode = IR_UNAVAILABLE, .type = TYPE_BOOL, .token = root->token};
+            size_t unused;
+            return emit_result(lowering->program, missing, &unused);
+        }
+        op.location.root_type = root->type;
+        if (op.location.depth && !prepare_path(lowering, place, root, &op.location)) return false;
+        if (lowering->terminated) return true;
+        if (emit_result(lowering->program, op, &lowering->locations[statement->binding_index]))
+            return true;
+        free(op.location.steps);
+        return false;
+    }
     Token keyword = statement->keyword;
     // A nested const still runs when its enclosing calculation reaches it.
     if (lowering->purpose != LOWER_EVALUATION && !lowering->program->label_scope &&

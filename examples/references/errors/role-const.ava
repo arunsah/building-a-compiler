@@ -1,0 +1,11 @@
+fn read() -> i32 with (arena: &i32) { arena }
+
+fn evaluate() -> i32 with (arena: &i32) {
+    const y = read()
+    y
+}
+
+fn main() -> i32 {
+    let a = 42
+    evaluate() with (arena = a)
+}

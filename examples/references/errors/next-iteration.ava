@@ -1,0 +1,11 @@
+fn main() -> i32 {
+    var n = 40
+    var i = 0
+    let r = &mut n
+    while i < 2 {
+        r += 1
+        let seen = n
+        i += 1
+    }
+    n
+}

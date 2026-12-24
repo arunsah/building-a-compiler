@@ -1,0 +1,33 @@
+import "std/testing" { assert_eq }
+
+struct Counter { used: i32 }
+
+impl Counter {
+    fn add(self: &mut Self, value: i32) -> void {
+        self.used += value
+    }
+}
+
+fn attempt(counter: &mut Counter, tries: &mut i32) -> Result[void, i32] {
+    let value: Result[i32, i32] = Result.Err(7)
+    counter.add({
+        tries += 1
+        value?
+    })
+    Result.Ok(())
+}
+
+fn main() -> i32 {
+    var counter = Counter { used = 4 }
+    var tries = 0
+    let result = attempt(&mut counter, &mut tries)
+    let error = match result {
+        Result.Ok(_) -> 0,
+        Result.Err(n) -> n,
+    }
+    100 * tries + 10 * counter.used + error
+}
+
+test "argument propagation prevents invocation" {
+    assert_eq(main(), 147)
+}

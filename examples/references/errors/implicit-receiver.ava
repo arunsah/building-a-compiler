@@ -1,0 +1,4 @@
+struct Arena { used: i32 }
+impl Arena { fn inspect(self: &mut Self) -> void with (arena: &Arena) { () } }
+fn helper() -> void with (arena: &mut Arena) { arena.inspect() }
+fn main() -> i32 { 0 }

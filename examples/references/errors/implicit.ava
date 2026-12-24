@@ -1,0 +1,4 @@
+struct Arena { used: i32 }
+fn combine(other: &mut Arena) -> void with (arena: &mut Arena) { () }
+fn helper() -> void with (arena: &mut Arena) { combine(arena) }
+fn main() -> i32 { 0 }

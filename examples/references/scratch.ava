@@ -1,0 +1,30 @@
+import "std/testing" { assert_eq }
+
+struct Arena { used: i32 }
+
+fn reserve(bytes: i32) -> i32 with (arena: &mut Arena) {
+    let start = arena.used
+    arena.used += bytes
+    start
+}
+
+fn report(start: i32) -> i32 with (arena: &Arena) {
+    arena.used * 100 + start
+}
+
+fn build() -> i32 with (arena: &mut Arena) {
+    var scratch = Arena { used = 100 }
+    let a = reserve(4)
+    let b = reserve(8) with (arena = &mut scratch)
+    let c = report(reserve(2))
+    a + b + c + scratch.used
+}
+
+fn main() -> i32 {
+    var storage = Arena { used = 16 }
+    build() with (arena = &mut storage)
+}
+
+test "the scratch override affects only one call" {
+    assert_eq(main(), 2444)
+}

@@ -1,0 +1,27 @@
+import "std/testing" { assert_eq }
+
+struct Scanner { tokens: [2]i32, used: usize }
+
+fn append(token: i32) -> void with (out: &mut Scanner) {
+    out.tokens[out.used] = token
+    out.used += 1
+}
+
+fn peek() -> i32 with (out: &Scanner) {
+    out.tokens[out.used - 1]
+}
+
+fn scan() -> void with (out: &mut Scanner) {
+    append(21)
+    append(peek())
+}
+
+fn main() -> i32 {
+    var scanner = Scanner { tokens = [0, 0], used = 0 }
+    scan() with (out = scanner)
+    scanner.tokens[0] + scanner.tokens[1]
+}
+
+test "a shared observation ends before the next append" {
+    assert_eq(main(), 42)
+}

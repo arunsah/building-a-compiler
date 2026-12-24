@@ -1,0 +1,127 @@
+import "std/testing" { assert_eq, TestContext }
+
+enum Token { Empty, Digit(i32), Plus }
+enum ScanError { Full, Invalid }
+
+struct Scanner {
+    tokens: [4]Token,
+    used: usize,
+}
+
+fn append(b: u8) -> Result[void, ScanError] with (out: &mut Scanner) {
+    if out.used == 4 { return Result.Err(ScanError.Full) }
+
+    let token = if b == 43 {
+        Token.Plus
+    } else if b >= 48 and b <= 57 {
+        Token.Digit((b - 48) as i32)
+    } else {
+        return Result.Err(ScanError.Invalid)
+    }
+
+    out.tokens[out.used] = token
+    out.used += 1
+    Result.Ok(())
+}
+
+fn scan[const N: usize](input: &[N]u8) -> Result[void, ScanError] with (out: &mut Scanner) {
+    var i: usize = 0
+    while i < N {
+        let b = input[i]
+        i += 1
+        if b == 32 { continue }
+        append(b)?;
+    }
+    Result.Ok(())
+}
+
+impl Scanner {
+    fn sum(self: &Self) -> i32 {
+        var total = 0
+        var i: usize = 0
+        while i < self.used {
+            total += match self.tokens[i] {
+                Token.Digit(n) -> n,
+                Token.Plus -> 0,
+                Token.Empty -> { return -3 },
+            }
+            i += 1
+        }
+        total
+    }
+}
+
+fn main() -> i32 {
+    let input: [5]u8 = [52, 32, 43, 32, 50]
+    let tokens: [4]Token = Token.Empty
+    var scanner = Scanner { tokens, used = 0 }
+    let target = &mut scanner
+    let result = scan(input) with (out = target)
+    match result {
+        Result.Ok(_) -> scanner.sum(),
+        Result.Err(error) -> match error {
+            ScanError.Full -> -1,
+            ScanError.Invalid -> -2,
+        },
+    }
+}
+
+fn status(error: ScanError) -> i32 {
+    match error {
+        ScanError.Full -> -1,
+        ScanError.Invalid -> -2,
+    }
+}
+
+fn digit(token: Token) -> i32 {
+    match token {
+        Token.Digit(n) -> n,
+        Token.Plus -> -1,
+        Token.Empty -> -2,
+    }
+}
+
+fn checked[const N: usize](input: &[N]u8, expected: [4]i32, count: usize, code: i32) -> void with (runner: TestContext) {
+    let tokens: [4]Token = Token.Empty
+    var scanner = Scanner { tokens, used = 0 }
+    let result = scan(input) with (out = &mut scanner)
+    let actual = match result {
+        Result.Ok(_) -> 0,
+        Result.Err(e) -> status(e),
+    }
+    assert_eq(actual, code)
+    assert_eq(scanner.used, count)
+    var i: usize = 0
+    while i < 4 {
+        assert_eq(digit(scanner.tokens[i]), expected[i])
+        i += 1
+    }
+}
+
+test "a plus occupies a slot even though it adds zero" {
+    let data: [5]u8 = [52, 32, 43, 32, 50]
+    checked(data, [4, -1, 2, -2], 3, 0)
+    const answer = main()
+    assert_eq(answer, 6)
+}
+
+test "spaces do not call append" {
+    let spaces: [2]u8 = [32, 32]
+    let trailing: [5]u8 = [49, 50, 51, 52, 32]
+    checked(spaces, [-2, -2, -2, -2], 0, 0)
+    checked(trailing, [1, 2, 3, 4], 4, 0)
+}
+
+test "capacity is checked before decoding" {
+    let exact: [4]u8 = [49, 50, 51, 52]
+    let extra: [5]u8 = [49, 50, 51, 52, 53]
+    let invalid: [5]u8 = [49, 50, 51, 52, 120]
+    checked(exact, [1, 2, 3, 4], 4, 0)
+    checked(extra, [1, 2, 3, 4], 4, -1)
+    checked(invalid, [1, 2, 3, 4], 4, -1)
+}
+
+test "an invalid byte leaves the successful prefix" {
+    let invalid: [2]u8 = [52, 120]
+    checked(invalid, [4, -2, -2, -2], 1, -2)
+}

@@ -903,3 +903,7 @@ Start with [one decoder](benchmarks/digits.ava). Run it as an application, selec
 [Infer a matrix shape](arrays/parameters/README.md), [look up a missing element](arrays/operations/README.md) and [multiply two matrices](arrays/operations/matmul.ava). Compare [a saved row in a native frame](arrays/native/README.md) with [an array passed across a call](arrays/calls/README.md).
 
 [Link a matrix client twice](arrays/libraries/README.md#which-cell-would-expose-a-mistake) and see how a single observation can miss an incorrect result. Then try [appending a token](arrays/append.ava). Why does the caller still see an empty buffer?
+
+## References and borrowing · Lesson 33
+
+[Compare copies and loans](references/README.md), [exchange two rows](references/guarded-rows.ava) and [select a receiver before evaluating its argument](references/selected-receiver.ava). Then [scan into a caller's buffer](references/scanner.ava) and [reuse the prefix after a failed append](references/retry.ava).

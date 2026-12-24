@@ -1,0 +1,62 @@
+enum Token { Empty, Digit(i32), Plus }
+enum ScanError { Full, Invalid }
+
+struct Scanner {
+    tokens: [4]Token,
+    used: usize,
+}
+
+fn append(b: u8) -> Result[void, ScanError] with (out: &mut Scanner) {
+    if out.used == 4 { return Result.Err(ScanError.Full) }
+
+    let token = if b == 43 {
+        Token.Plus
+    } else if b >= 48 and b <= 57 {
+        Token.Digit((b - 48) as i32)
+    } else {
+        return Result.Err(ScanError.Invalid)
+    }
+
+    out.tokens[out.used] = token
+    out.used += 1
+    Result.Ok(())
+}
+
+fn scan[const N: usize](input: &[N]u8) -> Result[void, ScanError] with (out: &mut Scanner) {
+    var i: usize = 0
+    while i < N {
+        let b = input[i]
+        i += 1
+        if b == 32 { continue }
+        append(b)?;
+    }
+    Result.Ok(())
+}
+
+impl Scanner {
+    fn sum(self: &Self) -> i32 {
+        var total = 0
+        var i: usize = 0
+        while i < self.used {
+            total += match self.tokens[i] {
+                Token.Digit(n) -> n,
+                Token.Plus -> 0,
+                Token.Empty -> { return -3 },
+            }
+            i += 1
+        }
+        total
+    }
+}
+
+fn main() -> i32 {
+    let input: [2]u8 = [52, 120]
+    let tokens: [4]Token = Token.Empty
+    var scanner = Scanner { tokens, used = 0 }
+    let target = &mut scanner
+    let result = scan(input) with (out = target)
+    result catch error {
+        let old = scanner.sum()
+    }
+    target.sum()
+}

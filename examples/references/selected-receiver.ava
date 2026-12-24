@@ -1,0 +1,36 @@
+import "std/testing" { assert_eq }
+
+struct Scanner {
+    tokens: [2]i32,
+    used: usize,
+}
+
+impl Scanner {
+    fn peek(self: &Self) -> i32 {
+        self.tokens[self.used - 1]
+    }
+
+    fn append(self: &mut Self, token: i32) -> void {
+        self.tokens[self.used] = token
+        self.used += 1
+    }
+}
+
+fn main() -> i32 {
+    var scanners = [
+        Scanner { tokens = [10, 0], used = 1 },
+        Scanner { tokens = [20, 0], used = 1 },
+    ]
+
+    var i: usize = 0
+    scanners[i].append({
+        i = 1
+        scanners[i].peek() + 2
+    })
+
+    100 * scanners[0].tokens[1] + scanners[1].tokens[1]
+}
+
+test "the receiver keeps its original coordinate" {
+    assert_eq(main(), 2200)
+}

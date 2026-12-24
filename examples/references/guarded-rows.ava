@@ -1,0 +1,16 @@
+fn exchange[T](a: &mut T, b: &mut T) -> void {
+    let saved = a
+    a = b
+    b = saved
+}
+
+fn swap_rows(m: &mut [2, 2]i32, i: usize, j: usize) -> void {
+    if i == j { return () }
+    exchange(&mut m[i], &mut m[j])
+}
+
+fn main() -> i32 {
+    var m: [2, 2]i32 = [[1, 2], [3, 4]]
+    swap_rows(&mut m, 0, 1)
+    1000 * m[0, 0] + 100 * m[0, 1] + 10 * m[1, 0] + m[1, 1]
+}

@@ -1,0 +1,49 @@
+import "std/testing" { assert_eq }
+
+fn main() -> i32 {
+    var p = (21, 5)
+    let left: &mut i32 = &mut p.0
+    let right = &mut p.1
+
+    left += 1
+    right += 15
+    p.0 + p.1
+}
+
+test "independent tuple fields can stay borrowed together" {
+    assert_eq(main(), 42)
+}
+
+test "a named pair of rows can use a fact from the enclosing guard" {
+    var rows: [2, 2]i32 = [[10, 20], [30, 40]]
+    let i: usize = 0
+    let j: usize = 1
+    if i != j {
+        let a = &mut rows[i]
+        let b = &mut rows[j]
+        a[0] += 2
+        b[1] += a[0]
+    }
+    assert_eq(rows[1, 1], 52)
+}
+
+test "shared readers expire independently before a write" {
+    var value = 20
+    let a = &value
+    let b = &value
+    let total = a + b
+    value = total + 2
+    assert_eq(value, 42)
+}
+
+test "a loan outside a loop stays live on the back edge" {
+    var n = 40
+    let r = &mut n
+    var i = 0
+    while i < 2 {
+        i += 1
+        r += 1
+        continue
+    }
+    assert_eq(n, 42)
+}
