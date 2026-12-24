@@ -1,0 +1,6 @@
+import "./grid.ava" { Matrix as Tile, first_in_second_row }
+
+fn main() -> i32 {
+    let m = Tile[u8, 2, 3] { data = [[10, 20, 30], [42, 50, 60]] }
+    first_in_second_row(m)
+}

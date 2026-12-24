@@ -1,3 +1,5 @@
+import "./outcomes.ava" { Option }
+
 // The rank of Self can depend on T after substitution.
 builtin "array.type_rank" fn rank_of[T]() -> usize
 

@@ -1,0 +1,8 @@
+pub struct Matrix[T, const Rows: usize, const Cols: usize = Rows, const Checked: bool = true] {
+    pub data: [Rows, Cols]T,
+}
+
+// The flag is part of the type even though it occupies no bytes.
+pub fn first_in_second_row(m: Matrix[u8, 2, 1 + 2, true]) -> i32 {
+    m.data[1, 0] as i32
+}

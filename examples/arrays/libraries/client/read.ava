@@ -1,0 +1,6 @@
+import "./grid.ava" { cell as read }
+
+fn main() -> i32 {
+    let data: [2][3]u8 = [[10, 20, 30], [40, 50, 60]]
+    read(data)
+}

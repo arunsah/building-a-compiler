@@ -1,0 +1,19 @@
+pub struct Pixel {
+    pub channel: u8,
+    pub value: i32,
+}
+
+pub struct Palette {
+    pub row: [3]u8 = [10, 20, 30],
+}
+
+impl Palette {
+    pub const LEVELS: [3]u8 = [40, 41, 42]
+}
+
+pub fn sum(pixels: [2]Pixel = [
+    Pixel { channel = 3, value = 2 },
+    Pixel { channel = 20, value = 40 },
+]) -> i32 {
+    pixels[0].value + pixels[1].value
+}

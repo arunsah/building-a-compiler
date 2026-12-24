@@ -1922,7 +1922,8 @@ typedef enum {
     INTERFACE_TUPLES,
     INTERFACE_STRUCTURES,
     INTERFACE_DATA,
-    INTERFACE_FORMULAS
+    INTERFACE_FORMULAS,
+    INTERFACE_ARRAYS
 } InterfaceFormat;
 
 typedef struct {
@@ -1947,9 +1948,9 @@ typedef struct {
     BuiltinMembers arrays;
     BuiltinMembers primitives[FIRST_DYNAMIC];
     Program program;
-    bool has_array_values; // Separate compilation needs array-aware interfaces.
     TypeTable types;
     InterfaceFormat interface_format;
+    bool needs_layout_alias;
     bool needs_core;
     char core_alias[48];
     LibraryRoots libraries;
@@ -4771,7 +4772,8 @@ static const char *const interface_prefixes[] = {
     [INTERFACE_TUPLES]    = INTERFACE_PREFIX("3"),
     [INTERFACE_STRUCTURES] = INTERFACE_PREFIX("4"),
     [INTERFACE_DATA] = INTERFACE_PREFIX("5"),
-    [INTERFACE_FORMULAS] = INTERFACE_PREFIX("6")
+    [INTERFACE_FORMULAS] = INTERFACE_PREFIX("6"),
+    [INTERFACE_ARRAYS] = INTERFACE_PREFIX("7")
 };
 
 static bool check_interface_header(const Source *file, const Target *target) {
@@ -6955,8 +6957,11 @@ static void write_resolved_type(FILE *out, const Compilation *c, TypeId id, cons
     }
     const TypeEntry *entry = type_entry(&c->types, id);
     if (entry && entry->kind == KIND_FORMULA) {
+        // Preserve the tree when a generated interface is parsed again.
+        if (alias) fputc('(', out);
         Token op = entry->application_site;
         if (entry->operation == TOKEN_LEFT_PAREN) {
+            if (alias && *alias) fprintf(out, "%s.", alias);
             fputs(entry->bits == ARRAY_TYPE_RANK  ? "rank_of["
                   : entry->bits == INTRINSIC_SIZE ? "size_of["
                                                   : "align_of[",
@@ -6977,9 +6982,10 @@ static void write_resolved_type(FILE *out, const Compilation *c, TypeId id, cons
                 fputc(' ', out);
             }
             fwrite(c->sources.items[op.source_id].bytes + op.start, 1, op.length, out);
-            if (entry->rhs) fputc(' ', out);
+            if (entry->rhs || op.kind == TOKEN_NOT) fputc(' ', out);
             write_resolved_type(out, c, entry->rhs ? entry->rhs : entry->lhs, alias);
         }
+        if (alias) fputc(')', out);
         return;
     }
     if (entry && entry->kind == KIND_VALUE) {
@@ -7807,6 +7813,13 @@ static void use_index_form(Function *fn, Expression *node) {
 static void resolve_brackets(Function *fn, const ActiveBindings *active, Expression *node) {
     if (!node->index_form) return;
     const ModuleName *name = name_prefix(fn, active, node);
+    if (!name && node->kind == EXPR_MEMBER && !node->inferred_variant) {
+        const Expression *base = &fn->expressions.nodes[node->base_index];
+        const ModuleName *owner = name_prefix(fn, active, base);
+        const Compilation *c = active->compilation;
+        if (owner && is_type_name(owner))
+            name = type_member(c, owner_type(c, owner), node->token);
+    }
     if ((name && name->kind == NAME_CONSTANT) ||
         (!name && node->kind == EXPR_LEAF)) use_index_form(fn, node);
 }
@@ -7834,7 +7847,6 @@ static bool check_coordinate(const Source *source, Function *fn, ActiveBindings 
 static bool check_indices(const Source *source, Function *fn, ActiveBindings *active,
                           Expression *node) {
     TypeId type = fn->expressions.nodes[node->base_index].type;
-    active->compilation->has_array_values = true;
     for (size_t i = 0; i < node->tuple.count; i++) {
         size_t child = node->tuple.elements[i];
         Expression *index = &fn->expressions.nodes[child];
@@ -7871,7 +7883,6 @@ static bool check_array_call(const Source *source, Function *caller, ActiveBindi
     if (callee->type_argument_count) return reject_type_arguments(source, callee);
     TypeId type = caller->expressions.nodes[call->base_index].type;
     call->array_role = fn->intrinsic_kind;
-    c->has_array_values = true;
     if (call->array_role == ARRAY_GET) {
         if (!call->argument_count || call->ordinary_argument_count != call->argument_count)
             return declaration_error(source, call->token, "get requires one or more coordinates");
@@ -8064,7 +8075,6 @@ static bool needs_array_hint(Function *fn, size_t index) {
 static bool check_array(const Source *source, Function *fn, ActiveBindings *active,
                         Expression *node, TypeId expected) {
     Compilation *c = active->compilation;
-    c->has_array_values = true;
     const ArrayType *array = array_for(&c->types, expected);
     size_t count = node->tuple.count;
     if (array && !array->symbolic && array->length != count) {
@@ -9579,7 +9589,6 @@ static bool check_initial_value(const Source *source, Function *fn, ActiveBindin
     Compilation *c = active->compilation;
     if (!array_for(&c->types, expected) || supplies_list(fn, index))
         return visit_expected_expression(source, fn, active, index, expected, role);
-    c->has_array_values = true;
     TypeId leaf = array_leaf(&c->types, expected);
     Expression *value = &fn->expressions.nodes[index];
 
@@ -14630,6 +14639,7 @@ static bool interface_data(const Compilation *c, const Function *scope, size_t i
         if (node->token.kind == TOKEN_MINUS &&
             scope->expressions.nodes[node->operand].token.kind == TOKEN_INTEGER) return true;
         break;
+    case EXPR_ARRAY:
     case EXPR_TUPLE:
         for (size_t i = 0; i < node->tuple.count; i++)
             if (!interface_data(c, scope, node->tuple.elements[i])) return false;
@@ -14825,9 +14835,11 @@ static bool external_field_default(const Compilation *c, const Structure *decl,
                                    const Function *scope, const Field *field) {
     if (!decl->external_module.length) return true;
     const Source *source = &c->sources.items[field->name.source_id];
-    const char *prefix = interface_prefixes[INTERFACE_FORMULAS];
+    const char *formula = interface_prefixes[INTERFACE_FORMULAS];
+    const char *arrays = interface_prefixes[INTERFACE_ARRAYS];
     if (decl->type_parameter_count && field->type_kind == TYPE_USIZE &&
-        source->length >= strlen(prefix) && !memcmp(source->bytes, prefix, strlen(prefix))) {
+        ((source->length >= strlen(formula) && !memcmp(source->bytes, formula, strlen(formula))) ||
+         (source->length >= strlen(arrays) && !memcmp(source->bytes, arrays, strlen(arrays))))) {
         if (layout_formula(c, scope, field->default_index, NULL, NULL, NULL)) return true;
         return declaration_error(source, scope->expressions.nodes[field->default_index].token,
                                  "unsupported external field formula");
@@ -14919,6 +14931,8 @@ static bool same_formula(const Compilation *c, const Structure *a, size_t i,
     if (x->kind == EXPR_BINARY)
         return x->token.kind == y->token.kind && same_formula(c, a, x->left, b, y->left) &&
                same_formula(c, a, x->right, b, y->right);
+    if (x->kind == EXPR_UNIT) return true;
+    if (x->kind == EXPR_LEAF && x->type == TYPE_BOOL) return x->token.kind == y->token.kind;
     return x->kind == EXPR_LEAF && x->token.kind == TOKEN_INTEGER &&
            y->token.kind == TOKEN_INTEGER && x->magnitude == y->magnitude;
 }
@@ -26997,18 +27011,25 @@ static bool field_equals(LinkField field, const char *word) {
            memcmp(field.start, word, field.length) == 0;
 }
 
-static bool field_count(LinkField field, char tag, size_t *count) {
-    if (field.length < 2 || field.start[0] != tag) return false;
-    if (field.length > 2 && field.start[1] == '0') return false;
-
-    size_t value = 0;
-    for (size_t i = 1; i < field.length; i++) {
+static bool decimal_field(LinkField field, uint64_t *number) {
+    if (!field.length || (field.length > 1 && field.start[0] == '0')) return false;
+    uint64_t value = 0;
+    for (size_t i = 0; i < field.length; i++) {
         if (!is_ascii_digit(field.start[i])) return false;
         size_t digit = field.start[i] - '0';
-        if (value > (SIZE_MAX - digit) / 10) return false;
+        if (value > (UINT64_MAX - digit) / 10) return false;
         value = value * 10 + digit;
     }
-    *count = value;
+    *number = value;
+    return true;
+}
+
+static bool field_count(LinkField field, char tag, size_t *count) {
+    uint64_t value;
+    if (!field.length || field.start[0] != tag ||
+        !decimal_field((LinkField){field.start + 1, field.length - 1}, &value) ||
+        value > SIZE_MAX) return false;
+    *count = (size_t)value;
     return true;
 }
 
@@ -27048,9 +27069,36 @@ static void print_link_field(LinkField field);
 static bool read_link_signature(const char **p, LinkSignature *sig, size_t depth, LinkScan *scan);
 static void print_link_signature(const LinkSignature *sig);
 
+// Value arguments occur only in nominal applications. Decode the declared
+// width before interpreting the bits, so 255u8 and -1i8 stay distinct.
+static bool read_link_value(const char **p, bool print) {
+    LinkField name = next_link_field(p);
+    LinkField field = next_link_field(p);
+    uint64_t bits;
+    if (!field.length || field.start[0] != 'n' ||
+        !decimal_field((LinkField){field.start + 1, field.length - 1}, &bits)) return false;
+    for (TypeId t = TYPE_UNIT; t < FIRST_DYNAMIC; t++) {
+        if ((!is_integer(t) && t != TYPE_BOOL) || !field_equals(name, type_names[t])) continue;
+        if (bits > value_mask(t)) return false;
+        if (print) {
+            write_value(stderr, make_value(t, bits));
+            if (t != TYPE_BOOL) fputs(type_names[t], stderr);
+        }
+        return true;
+    }
+    return false;
+}
+
 // Consume exactly one type. Only print after validating the entire symbol.
 static bool read_link_type(const char **p, size_t depth, bool print, LinkScan *scan) {
     LinkField tag = next_link_field(p);
+    if (tag.length >= 3 && !memcmp(tag.start, "arr", 3)) {
+        uint64_t length;
+        LinkField extent = {tag.start + 3, tag.length - 3};
+        if (depth >= MAX_LINK_NESTING || !decimal_field(extent, &length)) return false;
+        if (print) fprintf(stderr, "[%" PRIu64 "]", length);
+        return read_link_type(p, depth + 1, print, scan);
+    }
     if (tag.length && tag.start[0] == 't') {
         size_t count;
         if (depth >= MAX_LINK_NESTING || !field_count(tag, 't', &count) || count == 0)
@@ -27091,7 +27139,11 @@ static bool read_link_type(const char **p, size_t depth, bool print, LinkScan *s
             for (size_t i = 0; i < count; i++) {
                 const char *at = *p;
                 if (print && i) fputs(", ", stderr);
-                if (!read_link_type(p, depth + 1, print, scan)) return false;
+                const char *next = *p;
+                if (field_equals(next_link_field(&next), "val")) {
+                    *p = next;
+                    if (!read_link_value(p, print)) return false;
+                } else if (!read_link_type(p, depth + 1, print, scan)) return false;
                 if (scan && scan->difference && at <= scan->difference && scan->difference < *p) {
                     scan->owner = name;
                     scan->argument[depth] = i + 1;
@@ -28186,14 +28238,18 @@ static bool prepare_link_type(Compilation *c, TypeId id, size_t depth) {
     TypeTable *table = &c->types;
     const TypeEntry *entry = type_entry(table, id);
     if (!entry || entry->link_seen) return true;
-    if (entry->kind == KIND_ARRAY)
-        return declaration_error(&c->sources.items[entry->application_site.source_id],
-                                 entry->application_site, "array link names are not yet supported");
     if (depth > MAX_LINK_NESTING) {
         fputs("ava: type nested too deeply in link name\n", stderr);
         return false;
     }
     table->entries[id - FIRST_DYNAMIC].link_seen = true;
+
+    if (entry->kind == KIND_ARRAY) {
+        if (entry->array.symbolic)
+            return declaration_error(&c->sources.items[entry->application_site.source_id],
+                                     entry->application_site, "unresolved extent in link name");
+        return prepare_link_type(c, entry->array.element, depth + 1);
+    }
 
     // Preparing another application may move the type and signature tables.
     // Keep the separately allocated child lists and scalar IDs across calls.
@@ -28233,6 +28289,14 @@ static bool symbol_type(SymbolWriter *writer, TypeId type, size_t depth) {
         return false;
     }
 
+    const ArrayType *array = array_for(&c->types, type);
+    if (array) {
+        char field[sizeof ".arr" + 20];
+        int n = snprintf(field, sizeof field, ".arr%" PRIu64, array->length);
+        return !array->symbolic && n > 0 && (size_t)n < sizeof field &&
+               symbol_text(out, field) && symbol_type(writer, array->element, depth + 1);
+    }
+
     const Structure *decl = structure_for(c, type);
     if (decl) {
         const TypeEntry *entry = type_entry(&c->types, type);
@@ -28256,8 +28320,18 @@ static bool symbol_type(SymbolWriter *writer, TypeId type, size_t depth) {
         if (!symbol_count_field(out, 's', number) || !symbol_owner(out, c, decl)) return false;
         if (entry->argument_count) {
             if (!symbol_count_field(out, 'g', entry->argument_count)) return false;
-            for (size_t i = 0; i < entry->argument_count; i++)
-                if (!symbol_type(writer, entry->arguments[i], depth + 1)) return false;
+            for (size_t i = 0; i < entry->argument_count; i++) {
+                TypeId arg = entry->arguments[i];
+                const TypeEntry *value = type_entry(&c->types, arg);
+                if (value && value->kind == KIND_VALUE) {
+                    char field[sizeof ".n" + 20];
+                    int n = snprintf(field, sizeof field, ".n%" PRIu64,
+                                     value->bits & value_mask(value->value_type));
+                    if (n < 0 || (size_t)n >= sizeof field || !symbol_text(out, ".val.") ||
+                        !symbol_text(out, type_names[value->value_type]) ||
+                        !symbol_text(out, field)) return false;
+                } else if (!symbol_type(writer, arg, depth + 1)) return false;
+            }
         }
         const Enumeration *e = decl->enumeration;
         if (e) {
@@ -28467,7 +28541,7 @@ static bool open_structure(const Structure *decl) {
 // computed value may have no such expression. Its saved data is authoritative.
 static const Expression *element_source(const Function *scope, const Expression *expr,
                                         size_t index) {
-    if (expr->kind == EXPR_TUPLE && index < expr->tuple.count)
+    if ((expr->kind == EXPR_TUPLE || expr->kind == EXPR_ARRAY) && index < expr->tuple.count)
         return &scope->expressions.nodes[expr->tuple.elements[index]];
     if (expr->kind == EXPR_STRUCT) {
         for (size_t i = 0; i < expr->argument_count; i++) {
@@ -28479,10 +28553,33 @@ static const Expression *element_source(const Function *scope, const Expression 
     return expr;
 }
 
+// Once inside compact storage, even an ordinary tuple uses byte offsets.
+static Value compact_part(const TypeTable *types, const Value *storage, TypeId type,
+                          size_t offset) {
+    if (type == TYPE_UNIT || aggregate_for(types, type) || array_for(types, type))
+        return (Value){.type = type, .first = offset};
+    const unsigned char *bytes = (const unsigned char *)storage;
+    return (Value){.type = type, .bits = read_bits(bytes + offset, byte_size(types, type))};
+}
+
 // With no stream, validate exactly the same leaves before creating either file.
 static bool write_default_value(FILE *out, const Compilation *c, const Function *scope,
                                 Token at, const Expression *expr, Value value,
-                                const Value *components) {
+                                const Value *components, bool compact) {
+    const TypeTable *types = &c->types;
+    const ArrayType *array = array_for(types, value.type);
+    if (array) {
+        size_t stride = byte_size(types, array->element);
+        if (out) fputc('[', out);
+        for (size_t i = 0; i < array->length; i++) {
+            if (out && i) fputs(", ", out);
+            Value item = compact_part(types, components, array->element, value.first + i * stride);
+            const Expression *part = element_source(scope, expr, i);
+            if (!write_default_value(out, c, scope, at, part, item, components, true)) return false;
+        }
+        if (out) fputc(']', out);
+        return true;
+    }
     const Structure *record = structure_for(c, value.type);
     const AggregateType *shape = aggregate_for(&c->types, value.type);
     if (record && expr->is_module_constant && expr->type == value.type) {
@@ -28520,9 +28617,12 @@ static bool write_default_value(FILE *out, const Compilation *c, const Function 
                 write_interface_name(out, &c->sources, record->fields[i].name);
                 fputs(" = ", out);
             }
-            Value item = saved_element(&c->types, components, value, shape, i);
+            Value item = compact
+                ? compact_part(types, components, shape->elements[i],
+                               value.first + type_entry(types, value.type)->layout.offsets[i])
+                : saved_element(types, components, value, shape, i);
             const Expression *part = element_source(scope, expr, i);
-            if (!write_default_value(out, c, scope, at, part, item, components)) return false;
+            if (!write_default_value(out, c, scope, at, part, item, components, compact)) return false;
         }
         if (out) {
             if (record) fputs(shape->count ? " }" : "}", out);
@@ -28541,6 +28641,24 @@ static bool write_default_value(FILE *out, const Compilation *c, const Function 
     return true;
 }
 
+// A literal fill does not depend on the number of elements. Keep its seed
+// in the generic declaration until the client supplies the dimensions.
+static bool literal_fill(FILE *out, const Expression *e) {
+    if (!e->fill_type) return false;
+    if (e->kind == EXPR_UNIT) {
+        if (out) fputs("()", out);
+        return true;
+    }
+    if (e->kind != EXPR_LEAF) return false;
+    if (e->token.kind == TOKEN_TRUE || e->token.kind == TOKEN_FALSE) {
+        if (out) fputs(e->token.kind == TOKEN_TRUE ? "true" : "false", out);
+        return true;
+    }
+    if (e->token.kind != TOKEN_INTEGER || !is_integer(e->type)) return false;
+    if (out) fprintf(out, "%" PRIu64 "%s", e->magnitude, type_names[e->type]);
+    return true;
+}
+
 static bool interface_value(FILE *out, const Compilation *c, const Function *scope,
                             Token at, TypeId type, size_t index, const IrCalculation *entry) {
     const SavedValue *saved = &entry->saved;
@@ -28548,8 +28666,12 @@ static bool interface_value(FILE *out, const Compilation *c, const Function *sco
         fputs("ava: unresolved interface value\n", stderr);
         return false;
     }
-    return write_default_value(out, c, scope, at, &scope->expressions.nodes[index],
-                               saved->value, saved->components);
+    const Expression *expr = &scope->expressions.nodes[index];
+    // Only declarations that accepted a fill may use its short spelling.
+    // A parameter default containing units still needs the full list.
+    if (literal_fill(out, expr)) return true;
+    return write_default_value(out, c, scope, at, expr, saved->value, saved->components,
+                               stores_array(&c->types, type));
 }
 
 static bool interface_default(FILE *out, const Compilation *c, const Function *decl,
@@ -28625,7 +28747,8 @@ static bool interface_field_default(FILE *out, const Compilation *c, const IrPro
                                     const Structure *decl, size_t j) {
     const Field *f = &decl->fields[j];
     if (decl->type_parameter_count)
-        return layout_formula(c, &decl->defaults, f->default_index, NULL, out, ir);
+        return literal_fill(out, &decl->defaults.expressions.nodes[f->default_index]) ||
+               layout_formula(c, &decl->defaults, f->default_index, NULL, out, ir);
     size_t row = (size_t)(decl - c->program.structures);
     return interface_value(out, c, &decl->defaults, f->name, f->type_kind,
                            f->default_index, &ir->field_defaults[row][j]);
@@ -28667,6 +28790,18 @@ static bool include_interface_function(Compilation *c, size_t index) {
 static bool include_interface_type(Compilation *c, TypeId type) {
     const TypeEntry *entry = type_entry(&c->types, type);
     if (!entry || entry->kind == KIND_PARAMETER) return true;
+    if (entry->kind == KIND_VALUE) return true;
+    if (entry->kind == KIND_FORMULA) {
+        if (entry->operation == TOKEN_LEFT_PAREN) c->needs_layout_alias = true;
+        return include_interface_type(c, entry->lhs) &&
+               (!entry->rhs || include_interface_type(c, entry->rhs)) &&
+               (!entry->alternative || include_interface_type(c, entry->alternative));
+    }
+    if (entry->kind == KIND_ARRAY) {
+        c->interface_format = INTERFACE_ARRAYS;
+        return (!entry->array.symbolic || include_interface_type(c, entry->array.symbolic)) &&
+               include_interface_type(c, entry->array.element);
+    }
     if (entry->kind == KIND_STRUCTURE) {
         Structure *decl = &c->program.structures[entry->index];
         if (decl->type_parameter_count || decl->enumeration || decl->derive_impl) {
@@ -28701,6 +28836,8 @@ static bool include_interface_type(Compilation *c, TypeId type) {
 static bool describable_comparison(Compilation *c, TypeId type, Token at) {
     const TypeEntry *entry = type_entry(&c->types, type);
     if (!entry || entry->comparison_checked) return true;
+    if (entry->kind == KIND_ARRAY)
+        return describable_comparison(c, entry->array.element, at);
     const Structure *owner = structure_for(c, type);
     if (owner && !owner->derive_impl) {
         call_error(&c->sources, at, "cannot regenerate handwritten equality for", owner->name);
@@ -28721,9 +28858,7 @@ static bool include_description(Compilation *c, const Structure *decl) {
         for (size_t j = 0; j < p->bound_count; j++)
             if (p->bounds[j].trait != c->types.equal_trait)
                 return call_error(&c->sources, p->name, "cannot publish trait bound on", p->name);
-        if (p->value_type)
-            return declaration_error(&c->sources.items[p->name.source_id], p->name,
-                                     "value parameters in generated interfaces are not yet available");
+        if (p->value_type) c->interface_format = INTERFACE_ARRAYS;
         if (p->default_type != NO_TYPE_SYNTAX && !include_interface_type(c, p->fallback))
             return false;
     }
@@ -28736,9 +28871,11 @@ static bool include_description(Compilation *c, const Structure *decl) {
         if (decl->derive_impl && !describable_comparison(c, field->type_kind, field->name))
             return false;
         if (field->has_default && decl->type_parameter_count && (e || open_structure(decl))) {
+            if (literal_fill(NULL, &decl->defaults.expressions.nodes[field->default_index])) continue;
             if (field->type_kind == TYPE_USIZE &&
                 layout_formula(c, &decl->defaults, field->default_index, c, NULL, NULL)) {
-                c->interface_format = INTERFACE_FORMULAS;
+                if (c->interface_format < INTERFACE_FORMULAS) c->interface_format = INTERFACE_FORMULAS;
+                c->needs_layout_alias = true;
                 continue;
             }
             call_error(&c->sources, field->name, "cannot publish generic field default", field->name);
@@ -28815,7 +28952,7 @@ static bool plan_interface(Compilation *c) {
             }
         }
     } while (changed);
-    if (c->needs_core || c->interface_format == INTERFACE_FORMULAS) {
+    if (c->needs_core || c->needs_layout_alias) {
         const char *prefix = c->needs_core ? "core" : "layout";
         size_t suffix = 0;
         do {
@@ -28864,7 +29001,9 @@ static void write_type_parameters(FILE *out, const Compilation *c, const Structu
     for (size_t i = 0; i < decl->type_parameter_count; i++) {
         const TypeParameter *p = &decl->type_parameters[i];
         if (i) fputs(", ", out);
+        if (p->value_type) fputs("const ", out);
         write_interface_name(out, &c->sources, p->name);
+        if (p->value_type) fprintf(out, ": %s", type_names[p->value_type]);
         if (p->bound_count) fputs(": Equal", out);
         if (p->default_type != NO_TYPE_SYNTAX) {
             fputs(" = ", out);
@@ -30030,26 +30169,49 @@ static bool process_ir(const Compilation *compilation, const IrProgram *ir,
 
 // Compare the saved scalar leaves. Distinct function indices can denote
 // the same external symbol when two independently generated files meet.
+static bool same_saved_leaf(const Compilation *c, Value x, Value y) {
+    if (x.type != y.type) return false;
+    if (x.bits == y.bits) return true;
+    if (!signature_for(&c->types, x.type)) return false;
+    const Function *f = &c->program.functions[x.bits], *g = &c->program.functions[y.bits];
+    if (!is_external_ava(f) || !is_external_ava(g) ||
+        !same_spelling(&c->sources, f->external_module, g->external_module) ||
+        !same_spelling(&c->sources, f->external_name, g->external_name)) return false;
+    if (!!f->impl_id != !!g->impl_id) return false;
+    if (f->impl_id && owner_type(c, c->program.impls[f->impl_id - 1].owner) !=
+                      owner_type(c, c->program.impls[g->impl_id - 1].owner)) return false;
+    return true;
+}
+
+static bool same_compact_value(const Compilation *c, const Value *a, const Value *b,
+                               TypeId type, size_t offset) {
+    const TypeTable *types = &c->types;
+    size_t size = byte_size(types, type);
+    if (!size) return true;
+    if (!carries_callback(types, type))
+        return !memcmp((const unsigned char *)a + offset, (const unsigned char *)b + offset, size);
+    const ArrayType *array = array_for(types, type);
+    const AggregateType *shape = aggregate_for(types, type);
+    if (!array && !shape)
+        return same_saved_leaf(c, compact_part(types, a, type, offset),
+                                compact_part(types, b, type, offset));
+    size_t count = array ? array->length : shape->count;
+    for (size_t i = 0; i < count; i++) {
+        TypeId child = array ? array->element : shape->elements[i];
+        size_t at = array ? i * byte_size(types, child) : type_entry(types, type)->layout.offsets[i];
+        if (!same_compact_value(c, a, b, child, offset + at)) return false;
+    }
+    return true;
+}
+
 static bool same_saved_value(const Compilation *c, const SavedValue *a, const SavedValue *b) {
     if (a->value.type != b->value.type) return false;
-    // Interfaces cannot publish array values yet. Never read compact bytes as cells.
-    if (stores_array(&c->types, a->value.type)) return false;
+    if (stores_array(&c->types, a->value.type))
+        return same_compact_value(c, a->components, b->components, a->value.type, 0);
     const AggregateType *shape = aggregate_for(&c->types, a->value.type);
-    size_t count = shape ? shape->component_count : 1;
-    for (size_t i = 0; i < count; i++) {
-        Value x = shape ? a->components[i] : a->value;
-        Value y = shape ? b->components[i] : b->value;
-        if (x.type != y.type) return false;
-        if (x.bits == y.bits) continue;
-        if (!signature_for(&c->types, x.type)) return false;
-        const Function *f = &c->program.functions[x.bits], *g = &c->program.functions[y.bits];
-        if (!is_external_ava(f) || !is_external_ava(g) ||
-            !same_spelling(&c->sources, f->external_module, g->external_module) ||
-            !same_spelling(&c->sources, f->external_name, g->external_name)) return false;
-        if (!!f->impl_id != !!g->impl_id) return false;
-        if (f->impl_id && owner_type(c, c->program.impls[f->impl_id - 1].owner) !=
-                          owner_type(c, c->program.impls[g->impl_id - 1].owner)) return false;
-    }
+    if (!shape) return same_saved_leaf(c, a->value, b->value);
+    for (size_t i = 0; i < shape->component_count; i++)
+        if (!same_saved_leaf(c, a->components[i], b->components[i])) return false;
     return true;
 }
 
@@ -30150,23 +30312,8 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
                            const char *output_path) {
     const Sources *sources = &compilation->sources;
     Program *program = &compilation->program;
-    // Keep array-bearing public interfaces out of the old symbol encoder.
-    for (size_t i = 0; i < program->count; i++) {
-        const Function *fn = &program->functions[i];
-        if (is_template(fn)) continue;
-        bool array = stores_array(&compilation->types, fn->result_kind);
-        for (size_t j = 0; j < fn->parameter_count && !array; j++)
-            array = stores_array(&compilation->types, fn->parameters[j].type_kind);
-        if (array) compilation->has_array_values = true;
-    }
     IrProgram evaluation = {.sources = sources, .types = &compilation->types};
     IrProgram runtime = {.sources = sources, .types = &compilation->types};
-    if (compilation->has_array_values &&
-        (action == SHOW_INTERFACE || action == SHOW_LINK_NAMES ||
-         (compilation->library_module && needs_machine(action)))) {
-        fputs("array library interfaces are not yet supported\n", stderr);
-        return false;
-    }
     bool ok = prepare_evaluation(sources, program, &evaluation);
     if (ok && action == SHOW_EVAL_IR) {
         ok = process_ir(compilation, &evaluation, NULL, action, output_path);

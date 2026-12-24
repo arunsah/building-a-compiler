@@ -1,0 +1,7 @@
+import "./colors.ava" { Palette, sum }
+
+fn main() -> i32 {
+    let palette = Palette {}
+    if palette.row[2] != 30 or Palette.LEVELS[2] != 42 { return 1 }
+    sum()
+}

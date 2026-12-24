@@ -15,6 +15,10 @@ See [Compile-time values and dimensions](parameters/README.md) for generic lengt
 
 See [Array queries, lookup and equality](operations/README.md) for recoverable indexing, comparing complete arrays and multiplying matrices at compile time or runtime.
 
+See [Arrays across a library boundary](libraries/README.md) to compile a matrix provider and its client separately, change a default and try an incompatible shape.
+
+Compare [append](append.ava) with [scanner](scanner.ava). Running `./ava run examples/arrays/append.ava` returns `-3`. The helper advances the count to one but writes the digit into its own copy of the buffer. The caller still sees `Token.Empty` at position zero.
+
 ## What does the shape tell us?
 
 | Example | Look for | Result |
