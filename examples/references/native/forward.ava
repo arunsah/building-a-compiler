@@ -1,0 +1,12 @@
+fn inc(x: &mut u32) -> void { x += 1 }
+
+fn change(m: &mut [2, 3]u32) -> void {
+    inc(&mut m[1, 1])
+}
+
+fn main() -> i32 {
+    var m: [2, 3]u32 = 41
+    change(&mut m)
+    if m[0, 1] != 41 or m[1, 2] != 41 { return -1 }
+    m[1, 1] as i32
+}

@@ -1,0 +1,22 @@
+struct Pair { x: u8, y: u8 }
+
+fn edit(var p: Pair, change: bool) -> i32 {
+    let saved = p
+
+    if change {
+        let y = &mut p.y
+        p.x = 22
+        y += 2
+    }
+
+    if saved.x != 10 or saved.y != 40 { return -1 }
+    100 * (p.x as i32) + (p.y as i32)
+}
+
+fn main() -> i32 {
+    let original = Pair { x = 10, y = 40 }
+    let a = edit(original, false)
+    let b = edit(original, true)
+    if a != 1040 or original.x != 10 or original.y != 40 { return -2 }
+    b
+}

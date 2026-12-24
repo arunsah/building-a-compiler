@@ -1,0 +1,10 @@
+import "./exclusive.ava" { first }
+
+fn inspect(data: &mut [17]u8) -> i32 {
+    first(data)
+}
+
+fn main() -> i32 {
+    var data: [17]u8 = 42
+    inspect(&mut data)
+}

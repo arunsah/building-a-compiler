@@ -1,0 +1,9 @@
+struct Pixel { red: u8, green: u8, blue: u8 }
+
+fn main() -> i32 {
+    var pixels: [3]Pixel = Pixel { red = 1, green = 2, blue = 3 }
+    let p = &mut pixels
+    let i: usize = 1
+    p[i].green = 40
+    (p[1].green as i32) + (p[1].blue as i32)
+}

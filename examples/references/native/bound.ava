@@ -1,0 +1,25 @@
+import "std/testing" { assert_eq }
+
+fn main() -> i32 {
+    var n = 21
+    double(&mut n)
+    n
+}
+
+trait Scale {
+    fn scale(self, factor: i32) -> Self
+}
+
+impl Scale for i32 {
+    fn scale(self, factor: i32) -> Self { self * factor }
+}
+
+// While checking this body the receiver belongs to the trait requirement.
+// Only the concrete call in main selects the implementation for i32.
+fn double[T: Scale](n: &mut T) -> void {
+    n = n.scale(2)
+}
+
+test "a trait method reads a borrowed receiver before assignment" {
+    assert_eq(42, main())
+}

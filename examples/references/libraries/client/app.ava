@@ -1,0 +1,17 @@
+import "./api.ava" { Token, Scanner, ScanError, scan5 }
+
+fn main() -> i32 {
+    let input: [5]u8 = [52, 32, 43, 32, 50]
+    let tokens: [4]Token = Token.Empty
+    var scanner = Scanner { tokens, used = 0 }
+    let result = scan5(input) with (out = &mut scanner)
+    if scanner.used != 3 { return 99 }
+    match scanner.tokens[3] {
+        Token.Empty -> (),
+        _ -> { return 98 },
+    }
+    match result {
+        Result.Ok(_) -> scanner.sum(),
+        Result.Err(_) -> 97,
+    }
+}

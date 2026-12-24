@@ -1,0 +1,6 @@
+fn first(data: [17]u8) -> i32 { data[0] as i32 }
+
+fn main() -> i32 {
+    let data: [17]u8 = 42
+    first(data)
+}

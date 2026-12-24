@@ -1,0 +1,15 @@
+struct Cell { x: i8, active: bool, y: u8 }
+
+fn edit(cell: &mut Cell) -> i32 {
+    let old = cell.x as i32
+    cell.x += 1
+    cell.active = not cell.active
+    old
+}
+
+fn main() -> i32 {
+    var cell = Cell { x = -1, active = true, y = 42 }
+    let old = edit(&mut cell)
+    if old != -1 or cell.x != 0 or cell.active { return -1 }
+    cell.y as i32
+}

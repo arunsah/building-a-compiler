@@ -1,0 +1,9 @@
+fn touch(a: &mut [0]u64, b: &mut [0]u64) -> i32 {
+    a = b
+    42
+}
+
+fn main() -> i32 {
+    var rows: [2, 0]u64 = 0
+    touch(&mut rows[0], &mut rows[2])
+}

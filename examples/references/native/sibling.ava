@@ -1,0 +1,12 @@
+struct Pair { x: u8, y: u8 }
+
+fn main() -> i32 {
+    var a = Pair { x = 1, y = 2 }
+    var b = Pair { x = 3, y = 4 }
+    let saved = b
+    let y = &mut b.y
+    a.x += 1
+    b.x = 5
+    y += a.x
+    100 * (saved.y as i32) + 10 * (b.x as i32) + (b.y as i32)
+}

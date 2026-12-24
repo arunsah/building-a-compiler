@@ -1,0 +1,18 @@
+import "std/testing" { assert_eq }
+
+fn repaint(row: &mut [17]u8, colour: u8) -> void {
+    let filled: [17]u8 = colour
+    row = filled
+}
+
+fn main() -> i32 {
+    var image: [3, 17]u8 = 1
+    repaint(&mut image[1], 42)
+    if image[0, 16] != 1 or image[2, 0] != 1 { return -1 }
+    if image[1, 0] != 42 { return -2 }
+    image[1, 16] as i32
+}
+
+test "a fill through a reborrow changes only the selected row" {
+    assert_eq(42, main())
+}

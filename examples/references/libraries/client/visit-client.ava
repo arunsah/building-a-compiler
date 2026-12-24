@@ -1,0 +1,7 @@
+import "./visit.ava" { visit }
+
+fn read(x: &i32) -> i32 { x }
+fn main() -> i32 {
+    var n = 42
+    visit(&mut n, read)
+}

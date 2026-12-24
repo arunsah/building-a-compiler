@@ -1,0 +1,12 @@
+struct Packet {
+    tag: u64,
+    row: [0]u64,
+}
+
+fn inspect(row: &[0]u64, tag: u64) -> i32 { tag as i32 }
+fn forward(p: &Packet) -> i32 { inspect(&p.row, p.tag) }
+
+fn main() -> i32 {
+    let p = Packet { tag = 42, row = [] }
+    forward(p)
+}

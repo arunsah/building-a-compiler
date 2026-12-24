@@ -1,0 +1,9 @@
+fn score(a: i32, b: i32, c: i32, d: i32, e: i32,
+         row: [0]u64, last: i32) -> i32 {
+    a + b + c + d + e + last
+}
+
+fn main() -> i32 {
+    let row: [0]u64 = 0
+    score(1, 2, 3, 4, 5, row, 27)
+}

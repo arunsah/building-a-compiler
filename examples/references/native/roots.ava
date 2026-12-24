@@ -1,0 +1,29 @@
+struct Pair { x: u8, y: u8 }
+struct Block { entries: [2]Pair }
+enum Choice { Empty, Some(Pair) }
+
+impl Pair {
+    fn total(self: &Self) -> i32 { (self.x as i32) + (self.y as i32) }
+}
+
+fn read(value: &Pair) -> i32 { value.total() }
+
+fn score(p: Pair) -> i32 {
+    var plain = p
+    plain.x += 1
+    let second = p
+    let nested = (1u32, (p, true))
+    let choice = Choice.Some(p)
+    let selected = &choice
+    let block = Block { entries = [p, p] }
+    let first = read(p)
+    let another = second.total()
+    let inside = read(nested.1.0)
+    let tag = match selected {
+        Choice.Empty -> 0,
+        Choice.Some(v) -> v.y as i32,
+    }
+    first + another + inside + tag + read(block.entries[1]) + (plain.x as i32)
+}
+
+fn main() -> i32 { score(Pair { x = 10, y = 40 }) }

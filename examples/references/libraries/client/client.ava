@@ -1,0 +1,5 @@
+import "./shared.ava" { first }
+fn main() -> i32 {
+    let data: [17]u8 = 42
+    first(data)
+}

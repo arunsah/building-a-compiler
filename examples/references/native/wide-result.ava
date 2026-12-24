@@ -1,0 +1,14 @@
+fn copy(input: &[17]u8) -> [17]u8 { input }
+
+fn revise(data: &mut [17]u8) -> [17]u8 {
+    let saved = copy(data)
+    data[0] += 2
+    saved
+}
+
+fn main() -> i32 {
+    var a: [17]u8 = 40
+    let before = revise(&mut a)
+    if before[0] != 40 or before[16] != 40 or a[16] != 40 { return -1 }
+    a[0] as i32
+}

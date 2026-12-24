@@ -1,0 +1,9 @@
+struct Cell { left: i8, right: u8 }
+fn main() -> i32 {
+    var data: [3]Cell = Cell { left = -1, right = 7 }
+    let cells = &mut data
+    let i: usize = 1
+    cells[i].right = 43
+    if cells[2].left != -1 { return -1 }
+    (cells[i].left as i32) + (cells[i].right as i32)
+}

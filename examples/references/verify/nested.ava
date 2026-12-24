@@ -1,0 +1,49 @@
+import "std/testing" { assert_eq }
+
+struct Reading {
+    delta: i8,
+    active: bool,
+    count: u16,
+}
+
+enum Event {
+    Empty,
+    Sample(Reading),
+    Code(u32),
+}
+
+struct Record {
+    before: u8,
+    event: Event,
+    after: u8,
+}
+
+fn replace(dst: &mut Record, src: &Record) -> Record {
+    let saved = dst
+    dst = src
+    saved
+}
+
+fn score(record: &Record) -> i32 {
+    if record.before != 9 or record.after != 7 { return -1 }
+    match record.event {
+        Event.Empty -> 0,
+        Event.Sample(r) -> if r.active { (r.count as i32) + (r.delta as i32) } else { -2 },
+        Event.Code(n) -> n as i32,
+    }
+}
+
+fn main() -> i32 {
+    let reading = Reading { delta = -2, active = true, count = 300 }
+    let src = Record { before = 9, event = Event.Sample(reading), after = 7 }
+    var dst = Record { before = 9, event = Event.Code(42), after = 7 }
+    let saved = replace(&mut dst, src)
+    if score(dst) != 298 { return -3 }
+    dst.event = Event.Empty
+    if score(dst) != 0 or score(src) != 298 { return -4 }
+    score(saved)
+}
+
+test "a borrowed record copies the active payload and preserves its neighbours" {
+    assert_eq(42, main())
+}

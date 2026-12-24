@@ -1,0 +1,11 @@
+fn change(data: &mut [17]u8) -> i32 {
+    data[0] = 99
+    data[0] as i32
+}
+
+fn main() -> i32 {
+    var data: [17]u8 = 42
+    let x = change(&mut data)
+    if x != 99 { return -1 }
+    data[0] as i32
+}

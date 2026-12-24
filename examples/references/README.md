@@ -2,7 +2,7 @@
 
 Compare `advance(index)` and `advance(&mut index)` when the parameter is `index: &mut usize`. Both borrow the same writable location. An explicit `&index` requests shared access and fails here. A value parameter still receives a copy. Keep the marker on a named local loan.
 
-Run these examples with the Lesson 33 interpreter. From the repository root, compare a writable copy with a loan of the caller's integer.
+The compiler can interpret these examples or generate Linux x86-64 code. From the repository root, compare a writable copy with a loan of the caller's integer.
 
 ```sh
 ./ava run examples/references/cursor.ava
@@ -128,4 +128,55 @@ Run `./ava check examples/references/errors/implicit.ava` to see which implicit 
 
 The scanner tests check all four token slots, including unused slots. The retry reads `4x2`, stops at the invalid byte, then scans `+234` into the same buffer. The last digit finds a full buffer. The answer encodes the first sum, final count and final sum.
 
-This checkpoint covers source checking, IR and interpretation. Native reference support follows in Part C.
+## Where does the address go?
+
+Run these commands from the repository root. The compiler emits Linux x86-64 code on both macOS and Linux.
+
+```sh
+d=examples/references
+./ava show asm "$d/native/value.ava"
+./ava show asm "$d/native/reference.ava"
+./ava show ir "$d/empty/rows.ava"
+./ava show asm "$d/verify/borrowed.ava"
+./ava test "$d/native"
+./ava test "$d/verify"
+```
+
+| Example | Result from `ava run` | What to inspect |
+|---|---:|---|
+| [Pair](native/pair.ava) | 2242 | One contiguous home for a writable parameter whose field is borrowed |
+| [Roots](native/roots.ava) | 251 | Parameters, tuples, receivers, enums and array elements |
+| [Sibling](native/sibling.ava) | 456 | Updating one field preserves a snapshot of the original pair |
+| [Read](native/read.ava), [writable copy](native/value.ava), [reference](native/reference.ava) | 42, 42, 99 | Compare the 17-byte copy and the store through the incoming address |
+| [Fields](native/fields.ava) | 42 | Signed byte load, Boolean update and untouched neighbour |
+| [Forward](native/forward.ava) | 42 | The middle element of row one begins 16 bytes from the base |
+| [Fill](native/fill.ava) | 42 | A repeated value fills only the selected row |
+| [Bound](native/bound.ava) | 42 | A trait method takes the current value through a generic reference |
+| [Seventh argument](native/seventh.ava) | 42 | A direct and an indirect call each pass one address on the stack |
+| [Wide result](native/wide-result.ava) | 42 | The result destination survives a nested call |
+| [Two references](native/exercise.ava) | 67 | Find the sixth and seventh arguments, then follow the reborrow |
+
+For a native run on Linux x86-64, use a new output path.
+
+```sh
+out=$(mktemp -d)
+./ava build examples/references/native/reference.ava "$out/app"
+chmod +x "$out/app"
+status=0
+"$out/app" || status=$?
+echo "$status"
+```
+
+The exit status is 99. A process status only preserves the low eight bits. Use `ava run` to read larger answers, or compare the full value inside Ava before returning.
+
+## Can two empty rows overlap?
+
+[The empty value](empty/value.ava) leaves the last integer in `r9`. [A reference](empty/ref.ava) takes that register, so the last integer travels on the stack. Both return 42. In [rows](empty/rows.ava) both arguments carry the same aligned placeholder. They identify distinct logical rows. Compare the rejected [duplicate loan](errors/empty-overlap.ava) and [invalid index](errors/empty-index.ava).
+
+Check an [empty field in a nonempty packet](empty/project.ava), count [index and assignment effects](empty/effects.ava), then [combine the two rules](empty/exercise.ava). All three return 42.
+
+## What should the verifier check?
+
+[Borrowed cells](verify/borrowed.ava) checks the adjacent signed byte after a write. [Block](verify/block.ava) reads the last byte of a 17-byte copy. [Nested](verify/nested.ava) changes the active variant and checks both neighbouring fields. Each returns 42. [Pixel](verify/pixel.ava) returns 43. Change the assignment to write blue and it returns 42. Both programs are valid. Only a behavioural test can tell which field the author intended.
+
+Continue with [separate compilation](libraries/README.md). A direct [Ava reference in a C declaration](errors/c-reference.ava) is rejected.

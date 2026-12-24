@@ -1,0 +1,10 @@
+fn main() -> i32 {
+    var calls = 0
+    var marks: [3]void = ()
+    let mark = &mut marks[{ calls += 1; 1 }]
+    mark = { calls += 1; () }
+    var rows: [2, 0]u64 = 0
+    let row = &mut rows[{ calls += 1; 1 }]
+    row = { calls += 1; [] }
+    38 + calls
+}

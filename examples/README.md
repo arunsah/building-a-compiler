@@ -907,3 +907,5 @@ Start with [one decoder](benchmarks/digits.ava). Run it as an application, selec
 ## References and borrowing · Lesson 33
 
 [Compare copies and loans](references/README.md), [exchange two rows](references/guarded-rows.ava) and [select a receiver before evaluating its argument](references/selected-receiver.ava). Then [scan into a caller's buffer](references/scanner.ava) and [reuse the prefix after a failed append](references/retry.ava).
+
+[Follow a reference into a native frame](references/README.md#where-does-the-address-go), [borrow two empty rows](references/empty/rows.ava) and [check a nested enum transfer](references/verify/nested.ava). Then [relink a frozen client](references/libraries/README.md) after changing a library's borrowing permissions.

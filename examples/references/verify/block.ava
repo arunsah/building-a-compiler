@@ -1,0 +1,10 @@
+fn copy(dst: &mut [17]u8, src: &[17]u8) -> void {
+    dst = src
+}
+
+fn main() -> i32 {
+    var dst: [17]u8 = 0
+    let src: [17]u8 = 42
+    copy(&mut dst, &src)
+    dst[16] as i32
+}

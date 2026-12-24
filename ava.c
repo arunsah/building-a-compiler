@@ -1937,7 +1937,8 @@ typedef enum {
     INTERFACE_STRUCTURES,
     INTERFACE_DATA,
     INTERFACE_FORMULAS,
-    INTERFACE_ARRAYS
+    INTERFACE_ARRAYS,
+    INTERFACE_REFERENCES
 } InterfaceFormat;
 
 typedef struct {
@@ -4804,7 +4805,8 @@ static const char *const interface_prefixes[] = {
     [INTERFACE_STRUCTURES] = INTERFACE_PREFIX("4"),
     [INTERFACE_DATA] = INTERFACE_PREFIX("5"),
     [INTERFACE_FORMULAS] = INTERFACE_PREFIX("6"),
-    [INTERFACE_ARRAYS] = INTERFACE_PREFIX("7")
+    [INTERFACE_ARRAYS] = INTERFACE_PREFIX("7"),
+    [INTERFACE_REFERENCES] = INTERFACE_PREFIX("8")
 };
 
 static bool check_interface_header(const Source *file, const Target *target) {
@@ -8229,14 +8231,12 @@ static bool check_call(const Source *source, Function *caller,
         return select_trait_function(source, caller, active, callee, call, expected);
     if (selects_from_value(caller, active, callee)) {
         if (!check_projection(source, caller, active, callee, call)) return false;
-        if (call->has_receiver && !call->bound_trait) {
-            const Function *fn = checked_function(&active->compilation->program, call->function_index);
-            if (array_query(fn->intrinsic_kind))
-                return check_array_call(source, caller, active, call, fn);
-        }
         if (call->has_receiver) {
             Compilation *c = active->compilation;
-            const Function *fn = checked_function(&c->program, call->function_index);
+            // During generic checking only the trait requirement may be known.
+            const Function *fn = checked_callee(c, call);
+            if (array_query(fn->intrinsic_kind))
+                return check_array_call(source, caller, active, call, fn);
             const TypeEntry *ref = reference_for(c, fn->parameters[0].type_kind);
             if (!ref) return check_direct_call(source, caller, active, call, expected, NULL);
             call->receiver_borrow = fn->parameters[0].type_kind;
@@ -12176,8 +12176,10 @@ static bool check_signature(Compilation *c, Function *function, const Signature 
         const TypeEntry *ref = reference_for(c, parameter->type_kind);
         if (ref && parameter->has_default)
             return declaration_error(source, name, "a reference parameter cannot have a default");
+        if (ref && function->abi == ABI_C)
+            return declaration_error(source, name, "a C parameter cannot be an Ava reference");
         if (ref && (parameter->is_mutable ||
-                    function->abi == ABI_C || function->implementation != IMPL_SOURCE))
+                    (function->implementation != IMPL_SOURCE && !is_external_ava(function))))
             return declaration_error(source, name, "invalid reference parameter");
         if (i == function->ordinary_parameter_count) saw_default = false;
         if (parameter->has_default) {
@@ -15677,8 +15679,10 @@ static bool external_field_default(const Compilation *c, const Structure *decl,
     const Source *source = &c->sources.items[field->name.source_id];
     const char *formula = interface_prefixes[INTERFACE_FORMULAS];
     const char *arrays = interface_prefixes[INTERFACE_ARRAYS];
+    const char *refs = interface_prefixes[INTERFACE_REFERENCES];
     if (decl->type_parameter_count && field->type_kind == TYPE_USIZE &&
         ((source->length >= strlen(formula) && !memcmp(source->bytes, formula, strlen(formula))) ||
+         (source->length >= strlen(refs) && !memcmp(source->bytes, refs, strlen(refs))) ||
          (source->length >= strlen(arrays) && !memcmp(source->bytes, arrays, strlen(arrays))))) {
         if (layout_formula(c, scope, field->default_index, NULL, NULL, NULL)) return true;
         return declaration_error(source, scope->expressions.nodes[field->default_index].token,
@@ -22527,6 +22531,7 @@ typedef struct {
     TypeId *value_types;    // A projection needs the type of its source aggregate.
     ComponentRange *values; // Indexed by IR value number.
     ComponentRange *locals; // Indexed by IR local number.
+    bool *byte_locals; // Arrays and direct loan roots use the target's byte layout.
     size_t *regions; // Compact bases, values followed by locals.
     size_t *starts;  // First machine instruction for each IR operation.
     ComponentRange result_address; // One saved address for a wide return, otherwise empty.
@@ -22560,6 +22565,7 @@ static void free_machine(MachineProgram *machine) {
         free(message);
     }
     for (size_t i = 0; i < machine->function_count; i++) {
+        free(machine->functions[i].byte_locals);
         free(machine->functions[i].regions);
         free(machine->functions[i].starts);
         free(machine->functions[i].value_types);
@@ -22775,15 +22781,16 @@ static bool place_slots(MachineFunction *fn, ComponentRange *range, size_t count
     return true;
 }
 
-// Array-bearing values have a byte distance from rbp in addition to their
-// (empty) range of scalar slots. Zero bytes require no address.
+// Arrays and address-taken locals have a byte distance from rbp in addition
+// to their empty range of scalar slots. Zero bytes require no backing storage.
 enum { NATIVE_FRAME_LIMIT = 1024 * 1024 };
 
 static bool place_region(const TypeTable *types, TypeId type, size_t *used,
                          size_t *home, bool verify) {
     size_t n = byte_size(types, type);
     if (!n) return *home == 0;
-    size_t a = type_entry(types, type)->layout.alignment;
+    size_t a = type < FIRST_DYNAMIC || signature_for(types, type)
+             ? n : type_entry(types, type)->layout.alignment;
     if (!a || a > STACK_ALIGNMENT || n > SIZE_MAX - *used ||
         a - 1 > SIZE_MAX - *used - n) return false;
     *used = (*used + n + a - 1) / a * a;
@@ -22814,6 +22821,21 @@ static size_t *compact_uses(const IrFunction *ir) {
     return uses;
 }
 
+// Select one representation per root before assigning offsets. A reborrow
+// already has an address. Its slot names a value, not a local.
+static bool *mark_byte_locals(const IrFunction *body) {
+    bool *homes = calloc(body->local_count, sizeof *homes);
+    if (!homes) return NULL;
+    for (size_t i = 0; i < body->local_count; i++)
+        homes[i] = stores_array(body->owner->types, body->local_types[i]);
+    for (size_t pc = 0; pc < body->count; pc++) {
+        const IrInstruction *op = &body->instructions[pc];
+        if (op->opcode == IR_BORROW && !op->location.through_reference)
+            homes[op->location.slot] = true;
+    }
+    return homes;
+}
+
 static bool compact_regions(const IrFunction *ir, const MachineFunction *fn,
                             size_t *used, bool verify) {
     const TypeTable *types = ir->owner->types;
@@ -22831,7 +22853,7 @@ static bool compact_regions(const IrFunction *ir, const MachineFunction *fn,
         }
         const IrInstruction *next = op + 1;
         if (op->opcode == IR_FILL && uses[id] == 1 && pc + 1 < ir->count &&
-            next->opcode == IR_STORE && !next->location.depth && next->operand == id) {
+            stores_whole_local(next) && next->operand == id) {
             if (verify) ok = fn->regions[id] == fn->regions[ir->value_count + next->location.slot];
             continue;
         }
@@ -22839,14 +22861,14 @@ static bool compact_regions(const IrFunction *ir, const MachineFunction *fn,
     }
     for (size_t i = 0; ok && i < ir->local_count; i++) {
         TypeId type = ir->local_types[i];
-        if (stores_array(types, type))
+        if (fn->byte_locals[i])
             ok = place_region(types, type, used, &fn->regions[ir->value_count + i], verify);
     }
     if (ok && !verify) {
         for (size_t i = 1; i < ir->count; i++) {
             const IrInstruction *store = &ir->instructions[i];
             const IrInstruction *fill = store - 1;
-            if (store->opcode == IR_STORE && !store->location.depth &&
+            if (stores_whole_local(store) &&
                 fill->opcode == IR_FILL && store->operand == fill->result && uses[fill->result] == 1)
                 fn->regions[fill->result] = fn->regions[ir->value_count + store->location.slot];
         }
@@ -22862,9 +22884,12 @@ static bool plan_frame(const IrFunction *ir, MachineFunction *fn) {
         fn->value_types = calloc(ir->value_count, sizeof *fn->value_types);
         fn->values = calloc(ir->value_count, sizeof *fn->values);
     }
-    if (ir->local_count) fn->locals = calloc(ir->local_count, sizeof *fn->locals);
+    if (ir->local_count) {
+        fn->locals = calloc(ir->local_count, sizeof *fn->locals);
+        fn->byte_locals = mark_byte_locals(ir);
+    }
     if ((ir->value_count && (!fn->value_types || !fn->values)) ||
-        (ir->local_count && !fn->locals)) {
+        (ir->local_count && (!fn->locals || !fn->byte_locals))) {
         perror("calloc");
         return false;
     }
@@ -22877,7 +22902,7 @@ static bool plan_frame(const IrFunction *ir, MachineFunction *fn) {
         if (!place_slots(fn, &fn->values[op->result], definition_slots(ir, op, type))) return false;
     }
     for (size_t i = 0; i < ir->local_count; i++) {
-        size_t count = component_slots(ir, ir->local_types[i]);
+        size_t count = fn->byte_locals[i] ? 0 : component_slots(ir, ir->local_types[i]);
         if (!place_slots(fn, &fn->locals[i], count)) return false;
     }
     // Append the address after the values and locals, leaving their offsets intact.
@@ -22887,13 +22912,13 @@ static bool plan_frame(const IrFunction *ir, MachineFunction *fn) {
     const TypeTable *types = ir->owner->types;
     bool compact = false;
     for (size_t i = 0; i < ir->value_count; i++) compact |= stores_array(types, fn->value_types[i]);
-    for (size_t i = 0; i < ir->local_count; i++) compact |= stores_array(types, ir->local_types[i]);
+    for (size_t i = 0; i < ir->local_count; i++) compact |= fn->byte_locals[i];
     size_t outgoing = outgoing_slots(ir);
     if (compact) {
         fn->regions = calloc(ir->value_count + ir->local_count, sizeof *fn->regions);
         if (!fn->regions) return false;
         if (!compact_regions(ir, fn, &used, false) || used > SIZE_MAX - 7) {
-            fprintf(stderr, "backend: array frame size overflow in %s\n", fn->symbol);
+            fprintf(stderr, "backend: frame size overflow in %s\n", fn->symbol);
             return false;
         }
     }
@@ -23745,12 +23770,21 @@ static bool materialise_bytes(MachineProgram *m, TypeId type, const unsigned cha
 // Both halves of a compound assignment use the same immutable indices.
 static bool emit_access(MachineProgram *m, const IrInstruction *op,
                         TypeId parent, size_t base, bool load, size_t value) {
-    size_t n = byte_size(m->types, op->type);
+    bool taking = op->opcode == IR_BORROW;
+    const MachineFunction *fn = &m->functions[m->current_function];
+    TypeId selected = taking ? type_entry(m->types, op->type)->referent : op->type;
+    size_t n = byte_size(m->types, selected);
+    if (taking && !n) {
+        // An empty projection has a logical path, but no addressable bytes.
+        size_t align = selected == TYPE_UNIT ? 1 : type_entry(m->types, selected)->layout.alignment;
+        MachineOperand rax = reg(X64_RAX, WIDTH_64);
+        return emit2(m, X64_MOV, rax, imm(align)) &&
+               emit2(m, X64_MOV, value_slot(fn, value), rax);
+    }
     // Even an empty array can have a syntactic success path (for example get).
     // No coordinate can reach a nonempty element of a zero-byte parent.
     if (!n || !byte_size(m->types, parent)) return true;
-    const MachineFunction *fn = &m->functions[m->current_function];
-    bool compact = stores_array(m->types, op->type);
+    bool compact = !taking && stores_array(m->types, op->type);
     MachineRegister dst = compact && load ? X64_RSI : X64_RDI;
     MachineOperand address = reg(dst, WIDTH_64), rcx = reg(X64_RCX, WIDTH_64);
     size_t fixed = 0;
@@ -23764,10 +23798,12 @@ static bool emit_access(MachineProgram *m, const IrInstruction *op,
     }
     bool borrowed = (op->opcode == IR_PROJECT || op->opcode == IR_PAYLOAD) &&
                     fn->values[op->operand].count;
-    if (!loc.depth && compact && !borrowed)
+    if (!loc.depth && compact && !borrowed && !loc.through_reference)
         return load ? copy_region(m, fn->regions[value], base - fixed, n)
                     : copy_value_bytes(m, base - fixed, value, n);
-    if (borrowed) {
+    if (loc.through_reference) {
+        if (!emit2(m, X64_MOV, address, value_slot(fn, loc.slot))) return false;
+    } else if (borrowed) {
         if (!value_address(m, dst, op->operand)) return false;
         if (fixed && (!emit2(m, X64_MOV, rcx, imm(fixed)) ||
                       !emit2(m, X64_ADD, address, rcx))) return false;
@@ -23793,6 +23829,7 @@ static bool emit_access(MachineProgram *m, const IrInstruction *op,
         if (offset && (!emit2(m, X64_MOV, rcx, imm(offset)) ||
                        !emit2(m, X64_ADD, address, rcx))) return false;
     }
+    if (taking) return emit2(m, X64_MOV, value_slot(fn, value), address);
     if (!compact) return transfer_slots(m, op->type, fn->values[value].first, 0, load);
     return value_address(m, load ? X64_RDI : X64_RSI, value)
         && repeat_bytes(m, X64_REP_MOVSB, n);
@@ -24022,14 +24059,15 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
             break;
 
         case IR_BORROW:
-            return false; // Native emission remains gated at this checkpoint.
         case IR_LOAD:
         case IR_STORE: {
             IrLocation loc = instruction.location;
-            TypeId parent = ir->local_types[loc.slot];
-            if (stores_array(types, parent)) {
-                bool load = instruction.opcode == IR_LOAD;
-                size_t base = function->regions[ir->value_count + loc.slot];
+            TypeId parent = loc.through_reference
+                ? ir_ref(ir->owner, function->value_types[loc.slot])->referent
+                : ir->local_types[loc.slot];
+            if (loc.through_reference || function->byte_locals[loc.slot]) {
+                bool load = instruction.opcode != IR_STORE;
+                size_t base = loc.through_reference ? 0 : function->regions[ir->value_count + loc.slot];
                 if (!emit_access(machine, &instruction, parent, base, load,
                                  load ? instruction.result : instruction.operand)) return false;
                 continue;
@@ -24781,12 +24819,22 @@ static bool verify_frame(const MachineFunction *fn, const IrFunction *body, size
     if ((body->value_count && (!fn->value_types || !fn->values)) ||
         (body->local_count && !fn->locals) ||
         fn->slot_count > MAX_FRAME_SLOTS) return false;
+    if (body->local_count) {
+        bool *expected = mark_byte_locals(body);
+        if (!expected || !fn->byte_locals) { free(expected); return false; }
+        bool match = true;
+        for (size_t i = 0; i < body->local_count; i++)
+            if (expected[i] != fn->byte_locals[i] || (expected[i] && !fn->regions)) match = false;
+        free(expected);
+        if (!match) return false;
+    }
     size_t next = 0;
     for (size_t pc = 0; pc < body->count; pc++) {
         const IrInstruction *op = &body->instructions[pc];
         TypeId type = ir_result_type(op);
         if (type == TYPE_UNKNOWN) continue;
-        if (fn->value_types[op->result] != type) return false;
+        if (fn->value_types[op->result] != type ||
+            (stores_array(body->owner->types, type) && !fn->regions)) return false;
         ComponentRange range = fn->values[op->result];
         if (range.first != next || range.count != definition_slots(body, op, type) ||
             range.count > fn->slot_count - next) return false;
@@ -24794,8 +24842,9 @@ static bool verify_frame(const MachineFunction *fn, const IrFunction *body, size
     }
     for (size_t i = 0; i < body->local_count; i++) {
         ComponentRange range = fn->locals[i];
-        if (range.first != next || range.count != component_slots(body, body->local_types[i]) ||
-            range.count > fn->slot_count - next) return false;
+        size_t count = fn->byte_locals[i] ? 0 : component_slots(body, body->local_types[i]);
+        if (range.first != next || range.count != count || count > fn->slot_count - next)
+            return false;
         next += range.count;
     }
     size_t saved = call_layout(body->owner->types, body->result_kind).indirect ? 1 : 0;
@@ -25458,24 +25507,154 @@ static bool verify_index(const MachineProgram *p, const MachineFunction *fn,
     return false;
 }
 
+static bool same_label(MachineOperand a, MachineOperand b) {
+    if (a.kind != b.kind) return false;
+    if (a.kind == OPERAND_LABEL) return string_equals(a.label, b.label);
+    return a.function_index == b.function_index && a.id == b.id;
+}
+
+static bool transfer_count(MachineInstruction move, size_t n) {
+    return move.opcode == X64_MOV && move.first.kind == OPERAND_REGISTER &&
+           move.first.reg == X64_RCX && move.first.width == WIDTH_32 &&
+           move.second.kind == OPERAND_IMMEDIATE && move.second.immediate == n;
+}
+
+static bool region_base(MachineInstruction op, MachineRegister dst, size_t home) {
+    return op.opcode == X64_STACK_ADDRESS && is_register64(op.first, dst) &&
+           op.second.kind == OPERAND_REGION && op.second.offset == home;
+}
+
+static bool zero_accumulator(MachineInstruction op) {
+    return op.opcode == X64_MOV && is_register64(op.first, X64_RAX) &&
+           op.second.kind == OPERAND_IMMEDIATE && op.second.immediate == 0;
+}
+
+// Match a typed transfer from the byte address in rdi to component slots
+// (or the reverse). The enclosing access must consume its entire range.
+static bool verify_components(const MachineProgram *p, size_t *cursor, size_t end,
+                              TypeId type, size_t slot, size_t offset, bool load) {
+    size_t n = byte_size(p->types, type);
+    if (!n) return true;
+    const MachineInstruction *code = p->instructions;
+    const AggregateType *shape = aggregate_for(p->types, type);
+    size_t i = *cursor;
+    if (!shape) {
+        if (end - i < (load && n < 8 ? 3u : 2u)) return false;
+        if (!load && !moves_word(code[i++], X64_RAX, slot, true)) return false;
+        MachineInstruction move = code[i++];
+        MachineOperand mem = load ? move.second : move.first;
+        MachineOperand acc = load ? move.first : move.second;
+        if (move.opcode != X64_MOV || mem.kind != OPERAND_ELEMENT || mem.offset != offset ||
+            mem.width != 8 * n || acc.kind != OPERAND_REGISTER ||
+            acc.reg != X64_RAX || acc.width != mem.width) return false;
+        if (load && n < 8 && !valid_result_extension(code[i++], type)) return false;
+        if (load && !moves_word(code[i++], X64_RAX, slot, false)) return false;
+        *cursor = i;
+        return true;
+    }
+
+    // Stores clear the destination's padding and inactive payload bytes.
+    // Loads of a variant leave all unused result cells zero.
+    const Enumeration *e = shape->alternatives;
+    if (!load && !offset) {
+        if (end - i < 5 || code[i].opcode != X64_MOV ||
+            !is_register64(code[i].first, X64_RDX) || !is_register64(code[i].second, X64_RDI) ||
+            !zero_accumulator(code[i+1]) || !transfer_count(code[i+2], n) ||
+            code[i+3].opcode != X64_REP_STOSB || code[i+4].opcode != X64_MOV ||
+            !is_register64(code[i+4].first, X64_RDI) ||
+            !is_register64(code[i+4].second, X64_RDX)) return false;
+        i += 5;
+    } else if (load && e) {
+        if (i == end || !zero_accumulator(code[i++])) return false;
+        for (size_t k = 1; k < shape->component_count; k++)
+            if (i == end || !moves_word(code[i++], X64_RAX, slot + k, false)) return false;
+    }
+    const ObjectLayout *layout = &type_entry(p->types, type)->layout;
+    size_t fields = e ? 1 : shape->count;
+    for (size_t k = 0; k < fields; k++)
+        if (!verify_components(p, &i, end, shape->elements[k], slot + shape->ranges[k].first,
+                               offset + layout->offsets[k], load)) return false;
+
+    // Check each discriminant and its branch around the payload, including
+    // the common join. Payloads can contain yet another tagged value.
+    if (e) {
+        MachineOperand done = {0};
+        for (size_t k = 0; k < e->length; k++) {
+            const Variant *v = &e->variants[k];
+            if (!v->count) continue;
+            if (end - i < 3 || !moves_word(code[i], X64_RAX, slot, true) ||
+                code[i+1].opcode != X64_CMP || !is_register64(code[i+1].first, X64_RAX) ||
+                code[i+1].second.kind != OPERAND_IMMEDIATE || code[i+1].second.immediate != k ||
+                code[i+2].opcode != X64_JNE || code[i+2].first.kind != OPERAND_BLOCK_LABEL)
+                return false;
+            MachineOperand skip = code[i+2].first;
+            i += 3;
+            for (size_t j = v->first; j < v->first + v->count; j++)
+                if (!verify_components(p, &i, end, shape->elements[j], slot + shape->ranges[j].first,
+                                       offset + layout->offsets[j], load)) return false;
+            if (end - i < 2 || code[i].opcode != X64_JMP ||
+                code[i].first.kind != OPERAND_BLOCK_LABEL ||
+                (done.kind && !same_label(done, code[i].first)) ||
+                code[i+1].opcode != MACHINE_LABEL || !same_label(skip, code[i+1].first))
+                return false;
+            done = code[i].first;
+            i += 2;
+        }
+        if (i == end || code[i].opcode != MACHINE_LABEL ||
+            code[i].first.kind != OPERAND_BLOCK_LABEL ||
+            (done.kind && !same_label(done, code[i].first))) return false;
+        i++;
+    }
+    *cursor = i;
+    return true;
+}
+
 // Rewalk the typed path. A valid multiply by the wrong stride is still a bug.
 static bool verify_access(const MachineProgram *p, const MachineFunction *fn,
                           const IrFunction *body, const IrInstruction *op,
                           size_t i, size_t end) {
     IrLocation loc = op->location;
     bool project = op->opcode == IR_PROJECT;
-    TypeId parent = project ? fn->value_types[op->operand] : body->local_types[loc.slot];
-    if (!stores_array(p->types, parent)) return true;
-    if (!byte_size(p->types, op->type) || !byte_size(p->types, parent)) return i == end;
-    size_t home = fn->regions[project ? op->operand : body->value_count + loc.slot];
-    MachineRegister dst = op->opcode != IR_STORE && stores_array(p->types, op->type)
-                        ? X64_RSI : X64_RDI;
+    TypeId parent = project ? fn->value_types[op->operand] : loc.through_reference
+        ? ir_ref(body->owner, fn->value_types[loc.slot])->referent : body->local_types[loc.slot];
+    if (project ? !stores_array(p->types, parent) :
+        (!loc.through_reference && !fn->byte_locals[loc.slot])) return true;
+    bool taking = op->opcode == IR_BORROW;
+    if (taking) {
+        TypeId target = ir_ref(body->owner, op->type)->referent;
+        if (!byte_size(p->types, target)) {
+            const MachineInstruction *seq = p->instructions + i;
+            size_t align = target == TYPE_UNIT ? 1 : type_entry(p->types, target)->layout.alignment;
+            return end - i == 2 && seq[0].opcode == X64_MOV &&
+                is_register64(seq[0].first, X64_RAX) && seq[0].second.kind == OPERAND_IMMEDIATE &&
+                seq[0].second.immediate == align && moves_slot(fn, seq[1], X64_RAX, op->result, false);
+        }
+    }
+    bool load = op->opcode != IR_STORE;
+    size_t value = load ? op->result : op->operand;
+    bool compact = !taking && stores_array(p->types, op->type);
+    if ((!taking && !byte_size(p->types, op->type)) || !byte_size(p->types, parent))
+        return i == end;
+    size_t home = loc.through_reference ? 0 :
+        fn->regions[project ? op->operand : body->value_count + loc.slot];
     const MachineInstruction *code = p->instructions;
+    if (!loc.depth && compact && !loc.through_reference && !project) {
+        // A single-use fill can already occupy this local's entire region.
+        if (!load && !fn->values[value].count && fn->regions[value] == home) return i == end;
+        if (end - i != 4 || !transfer_count(code[i+2], byte_size(p->types, op->type)) ||
+            code[i+3].opcode != X64_REP_MOVSB) return false;
+        return load ? addresses_value(code[i], fn, X64_RDI, value) &&
+                      region_base(code[i+1], X64_RSI, home)
+                    : region_base(code[i], X64_RDI, home) &&
+                      addresses_value(code[i+1], fn, X64_RSI, value);
+    }
+    MachineRegister dst = load && compact ? X64_RSI : X64_RDI;
     if (i == end) return false;
     if (project) {
         if (!addresses_value(code[i], fn, dst, op->operand)) return false;
-    } else if (code[i].opcode != X64_STACK_ADDRESS || !is_register64(code[i].first, dst) ||
-               code[i].second.kind != OPERAND_REGION || code[i].second.offset != home) return false;
+    } else if (loc.through_reference) {
+        if (!moves_slot(fn, code[i], dst, loc.slot, true)) return false;
+    } else if (!region_base(code[i], dst, home)) return false;
     i++;
     for (size_t k = 0; k < loc.depth; k++) {
         IrStep step = loc.steps[k];
@@ -25507,10 +25686,17 @@ static bool verify_access(const MachineProgram *p, const MachineFunction *fn,
             !is_register64(code[i].second, X64_RCX)) return false;
         i++;
     }
-    return i < end;
+// Section 16 experiment. Called after independently checking the typed path.
+    if (taking)
+        return end - i == 1 && moves_slot(fn, code[i], X64_RDI, value, false);
+    if (compact)
+        return end - i == 3 && addresses_value(code[i], fn, load ? X64_RDI : X64_RSI, value) &&
+               transfer_count(code[i+1], byte_size(p->types, op->type)) &&
+               code[i+2].opcode == X64_REP_MOVSB;
+    return verify_components(p, &i, end, op->type, fn->values[value].first, 0, load) && i == end;
 }
 
-static bool verify_indexing(const MachineProgram *p, const MachineFunction *fn,
+static bool verify_memory_accesses(const MachineProgram *p, const MachineFunction *fn,
                             const IrFunction *body) {
     if (!fn->starts || fn->starts[body->count] != fn->end) return false;
     for (size_t pc = 0; pc < body->count; pc++) {
@@ -25518,8 +25704,9 @@ static bool verify_indexing(const MachineProgram *p, const MachineFunction *fn,
         size_t i = fn->starts[pc], end = fn->starts[pc + 1];
         if (i < fn->begin || end < i || end > fn->end) return false;
         if (op->opcode == IR_CHECK_INDEX && !verify_index(p, fn, op, i, end)) return false;
-        if ((op->opcode == IR_LOAD || op->opcode == IR_STORE || op->opcode == IR_PROJECT) &&
-            op->location.depth && !verify_access(p, fn, body, op, i, end)) return false;
+        if ((op->opcode == IR_LOAD || op->opcode == IR_STORE || op->opcode == IR_BORROW ||
+             (op->opcode == IR_PROJECT && op->location.depth)) &&
+            !verify_access(p, fn, body, op, i, end)) return false;
     }
     return true;
 }
@@ -25541,8 +25728,8 @@ static bool verify_body(const MachineProgram *program, size_t index,
         return false;
     }
 
-    if (!verify_indexing(program, function, body)) {
-        fprintf(stderr, "backend: invalid index check or array address in %s\n", function->symbol);
+    if (!verify_memory_accesses(program, function, body)) {
+        fprintf(stderr, "backend: invalid index check or array address/transfer in %s\n", function->symbol);
         return false;
     }
 
@@ -26447,12 +26634,6 @@ static bool encode_instruction(ByteBuffer *buffer, MachineInstruction instructio
 
     fputs("encoder: unsupported instruction form\n", stderr);
     return false;
-}
-
-static bool same_label(MachineOperand a, MachineOperand b) {
-    if (a.kind != b.kind) return false;
-    if (a.kind == OPERAND_LABEL) return string_equals(a.label, b.label);
-    return a.function_index == b.function_index && a.id == b.id;
 }
 
 static bool find_label(const MachineProgram *program, const size_t *offsets,
@@ -28218,6 +28399,11 @@ static bool read_link_value(const char **p, bool print) {
 // Consume exactly one type. Only print after validating the entire symbol.
 static bool read_link_type(const char **p, size_t depth, bool print, LinkScan *scan) {
     LinkField tag = next_link_field(p);
+    if (field_equals(tag, "ref") || field_equals(tag, "mutref")) {
+        if (depth >= MAX_LINK_NESTING) return false;
+        if (print) fputs(field_equals(tag, "ref") ? "&" : "&mut ", stderr);
+        return read_link_type(p, depth + 1, print, scan);
+    }
     if (tag.length >= 3 && !memcmp(tag.start, "arr", 3)) {
         uint64_t length;
         LinkField extent = {tag.start + 3, tag.length - 3};
@@ -29369,6 +29555,8 @@ static bool prepare_link_type(Compilation *c, TypeId id, size_t depth) {
         return false;
     }
     table->entries[id - FIRST_DYNAMIC].link_seen = true;
+    if (entry->kind == KIND_REFERENCE)
+        return prepare_link_type(c, entry->referent, depth + 1);
 
     if (entry->kind == KIND_ARRAY) {
         if (entry->array.symbolic)
@@ -29414,6 +29602,11 @@ static bool symbol_type(SymbolWriter *writer, TypeId type, size_t depth) {
         fputs("ava: type nested too deeply in link name\n", stderr);
         return false;
     }
+
+    const TypeEntry *ref = reference_for(c, type);
+    if (ref)
+        return symbol_text(out, ref->exclusive ? ".mutref" : ".ref") &&
+               symbol_type(writer, ref->referent, depth + 1);
 
     const ArrayType *array = array_for(&c->types, type);
     if (array) {
@@ -29916,6 +30109,10 @@ static bool include_interface_function(Compilation *c, size_t index) {
 static bool include_interface_type(Compilation *c, TypeId type) {
     const TypeEntry *entry = type_entry(&c->types, type);
     if (!entry || entry->kind == KIND_PARAMETER) return true;
+    if (entry->kind == KIND_REFERENCE) {
+        c->interface_format = INTERFACE_REFERENCES;
+        return include_interface_type(c, entry->referent);
+    }
     if (entry->kind == KIND_VALUE) return true;
     if (entry->kind == KIND_FORMULA) {
         if (entry->operation == TOKEN_LEFT_PAREN) c->needs_layout_alias = true;
@@ -29924,7 +30121,7 @@ static bool include_interface_type(Compilation *c, TypeId type) {
                (!entry->alternative || include_interface_type(c, entry->alternative));
     }
     if (entry->kind == KIND_ARRAY) {
-        c->interface_format = INTERFACE_ARRAYS;
+        if (c->interface_format < INTERFACE_ARRAYS) c->interface_format = INTERFACE_ARRAYS;
         return (!entry->array.symbolic || include_interface_type(c, entry->array.symbolic)) &&
                include_interface_type(c, entry->array.element);
     }
@@ -29984,7 +30181,8 @@ static bool include_description(Compilation *c, const Structure *decl) {
         for (size_t j = 0; j < p->bound_count; j++)
             if (p->bounds[j].trait != c->types.equal_trait)
                 return call_error(&c->sources, p->name, "cannot publish trait bound on", p->name);
-        if (p->value_type) c->interface_format = INTERFACE_ARRAYS;
+        if (p->value_type && c->interface_format < INTERFACE_ARRAYS)
+            c->interface_format = INTERFACE_ARRAYS;
         if (p->default_type != NO_TYPE_SYNTAX && !include_interface_type(c, p->fallback))
             return false;
     }
@@ -31580,17 +31778,6 @@ static int process_program(Compilation *compilation, ParsedAction action,
             if (function->requirement &&
                 !check_function(compilation, function->requirement, NULL)) return 1;
             if (!check_function(compilation, function, NULL)) return 1;
-        }
-        // Native code and published interfaces follow in Part C.
-        if (needs_machine(action) || action == SHOW_TARGET_IR || action == SHOW_LINK_NAMES ||
-            action == SHOW_INTERFACE || compilation->library_module) {
-            for (size_t i = 0; i < program->types.count; i++) {
-                const TypeSyntax *node = &program->types.nodes[i];
-                if (node->kind != TYPE_SYNTAX_REFERENCE) continue;
-                declaration_error(&sources->items[node->first.source_id], node->first,
-                                  "native and library references are not yet supported");
-                return 1;
-            }
         }
         // Planning the interface selects exported methods too. A shape found
         // only in a link name can still queue field defaults and bounds.
