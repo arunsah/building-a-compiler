@@ -1,0 +1,2 @@
+struct Loop { data: [size_of[Loop]()]i32 }
+fn main() -> i32 { 0 }

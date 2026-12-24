@@ -1,0 +1,15 @@
+fn capacity[
+    const Rows: usize = 2,
+    const Columns: usize = Rows,
+    const Capacity: usize = Rows * Columns,
+]() -> usize {
+    Capacity
+}
+
+fn main() -> i32 {
+    let a = capacity()
+    let b = capacity[Columns = 5]()
+    let c = capacity[Columns = 5, Capacity = 8]()
+    let d = capacity[18446744073709551615, 2, 4]()
+    (a + b + c + d) as i32
+}

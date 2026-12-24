@@ -1,0 +1,5 @@
+struct Buffer[T, const N: usize] { data: [N]T }
+impl[T, const N: u8] Buffer[T, N] {
+    fn remaining(self) -> usize { 0 }
+}
+fn main() -> i32 { 42 }

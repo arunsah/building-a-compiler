@@ -1,0 +1,126 @@
+import "std/testing" { assert_eq }
+import "./support/dimensions.ava" as dims
+
+fn repeat[const N: usize, T](value: T) -> [N]T {
+    let copies: [N]T = value
+    copies
+}
+
+fn grid[const N: usize, T](value: T) -> [2, N]T {
+    let copies: [2, N]T = value
+    copies
+}
+
+fn padded[const N: usize](x: i32) -> [N + 1]i32 {
+    repeat[N + 1](x)
+}
+
+test "a named expression and a positional length agree" {
+    assert_eq(repeat[N = 1 + 2](7u8)[2], repeat[3](7u8)[2])
+}
+
+test "a zero extent still evaluates its seed" {
+    var n = 0
+    let empty = repeat[0]({ n += 1; n })
+    assert_eq(n, 1)
+}
+
+test "a generic seed can itself be a row" {
+    var m = grid[3]([1, 20])
+    m[0, 0, 1] += 2
+    assert_eq(m[0, 0, 1], 22)
+    assert_eq(m[1, 2, 1], 20)
+}
+
+test "a wrapped call sees the declared array type" {
+    let a: [2]u8 = { repeat(7) }
+    let b: [2]u8 = if true { repeat(7) } else { repeat(5) }
+    assert_eq(a[1], b[1])
+}
+
+test "abstract and concrete lengths agree" {
+    let a = padded[3](42)
+    assert_eq(a[3], 42)
+}
+
+fn count[const Rows: usize = 2, const Columns: usize = Rows,
+         const Capacity: usize = Rows * Columns]() -> usize {
+    Capacity
+}
+
+test "later defaults use earlier overrides" {
+    assert_eq(count(), 4usize)
+    assert_eq(count[Columns = 5](), 10usize)
+    assert_eq(count[Columns = 5, Capacity = 8](), 8usize)
+    assert_eq(count[3](), 9usize)
+}
+
+fn safe[const N: usize, const Ready: bool = N != 0 and 64 / N > 0]() -> bool {
+    Ready
+}
+
+test "the second condition is lazy" {
+    assert_eq(safe[0](), false)
+    assert_eq(safe[8](), true)
+}
+
+fn last[const N: usize](padded: [2 * (N + 1) - 1]i32, row: [N]i32) -> i32 {
+    padded[N] + row[0]
+}
+
+test "an earlier expression can depend on a later argument" {
+    assert_eq(last([1, 2, 32, 4, 5], [10, 20]), 42)
+}
+
+fn half[const N: i8, const Q: i8 = N / 2]() -> i32 {
+    Q as i32
+}
+
+test "division preserves the signed width" {
+    assert_eq(half[-128i8](), -64)
+}
+
+struct Pixel { id: u32, active: bool }
+
+fn extent[T, const N: usize = size_of[T]() + align_of[T]()]() -> usize {
+    N
+}
+
+test "layout queries can supply value arguments" {
+    let a: [size_of[Pixel]()]i32 = 30
+    assert_eq(a[7] + extent[Pixel]() as i32, 42)
+}
+
+test "a qualified constant keeps its defining module" {
+    let a: [dims.WIDTH * dims.HEIGHT]u8 = 7
+    assert_eq(a[5], 7u8)
+    assert_eq(dims.SAFE, 2usize)
+}
+
+fn width[const N: usize](a: [N]i32) -> usize { N }
+fn pair[const N: usize]() -> [N]i32 { [10, 32] }
+
+test "an empty literal supplies zero when the element type is known" {
+    assert_eq(width([]), 0usize)
+    assert_eq(width([1, 2]), 2usize)
+}
+
+test "a list in a generic body is checked against its concrete length" {
+    let a = pair[2]()
+    assert_eq(a[0] + a[1], 42)
+}
+
+struct Bytes { data: [size_of[Pixel]()]u8 }
+
+test "an earlier structure can supply a field extent" {
+    assert_eq(size_of[Bytes](), 8usize)
+}
+
+fn shadow[const N: usize]() -> usize {
+    let N = N + 1
+    N
+}
+
+test "a local binding can shadow a compile-time value" {
+    assert_eq(shadow[41](), 42usize)
+}

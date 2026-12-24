@@ -1,0 +1,13 @@
+struct Tile[
+    const Rows: usize = 2,
+    const Columns: usize = Rows,
+    const Capacity: usize = Rows * Columns,
+] {
+    values: [Rows, Columns]i32,
+    scratch: [Capacity]i32 = 0,
+}
+
+fn main() -> i32 {
+    let tile = Tile { values = [[1, 2, 3], [4, 5, 6]] }
+    tile.values[1, 2] + tile.scratch[5]
+}

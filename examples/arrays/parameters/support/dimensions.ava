@@ -1,0 +1,4 @@
+pub const WIDTH: usize = 1 + 2
+pub const HEIGHT = 2usize
+pub const BASE: usize = HEIGHT * WIDTH
+pub const SAFE: usize = if WIDTH > 0 { 6 / WIDTH } else { 0 }

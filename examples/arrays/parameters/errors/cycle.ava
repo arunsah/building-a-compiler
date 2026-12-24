@@ -1,0 +1,3 @@
+const WIDTH: usize = HEIGHT + 1
+const HEIGHT: usize = WIDTH + 1
+fn main() -> i32 { let x: [WIDTH]i32 = 0; x[0] }

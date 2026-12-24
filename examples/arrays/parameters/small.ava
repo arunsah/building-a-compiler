@@ -1,0 +1,7 @@
+fn offset[const Bias: u8](x: u8) -> u8 {
+    x + Bias
+}
+
+fn main() -> i32 {
+    (offset[2](40) as i32) + (offset[250 + 10](252) as i32)
+}

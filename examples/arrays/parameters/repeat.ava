@@ -1,0 +1,11 @@
+fn repeat[const N: usize, T](value: T) -> [N]T {
+    let copies: [N]T = value
+    copies
+}
+
+fn main() -> i32 {
+    let a = repeat[3](7u8)
+    let b = repeat[N = 1 + 2](9u8)
+    let c = repeat[3](26)
+    (a[0] as i32) + (b[1] as i32) + c[2]
+}

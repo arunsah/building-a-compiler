@@ -1,0 +1,6 @@
+import "./support/dimensions.ava" as d
+fn count[const N: usize = d.BASE + 1]() -> usize { N }
+fn main() -> i32 {
+    let x: [d.WIDTH * d.HEIGHT + 1]i32 = 5
+    (count() + count[(2 + 3) * 2]() + d.SAFE) as i32 + x[6]
+}

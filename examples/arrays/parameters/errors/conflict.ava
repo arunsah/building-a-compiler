@@ -1,0 +1,9 @@
+fn pair[const N: usize](a: [N]i32, b: [N]i32) -> i32 {
+    a[0] + b[0]
+}
+
+fn main() -> i32 {
+    let a = [1, 2, 3]
+    let b = [4, 5]
+    pair(a, b)
+}

@@ -1,0 +1,7 @@
+fn pair[const N: usize]() -> [N]i32 {
+    [10, 32]
+}
+
+fn main() -> i32 {
+    pair[3]()[0]
+}

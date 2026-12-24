@@ -11,6 +11,8 @@ Run these commands from the repository root. The interpreter now supports checke
 ./ava test examples/arrays
 ```
 
+See [Compile-time values and dimensions](parameters/README.md) for generic lengths, inference and dependent defaults.
+
 ## What does the shape tell us?
 
 | Example | Look for | Result |

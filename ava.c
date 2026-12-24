@@ -878,6 +878,9 @@ typedef enum {
 
 typedef struct {
     TypeSyntaxKind kind;
+    Token formula_op; // Shared syntax for value arguments, lengths and defaults.
+    TypeSyntaxIndex arg1, arg2, arg3;
+    TypeSyntaxIndex extent;
     TypeId ordinal_type; // Private, compiler-chosen tag width.
     size_t self_impl; // Nonzero only for Self written inside an impl.
     Token first;
@@ -909,10 +912,12 @@ typedef struct {
 // A declaration introduces names. Each use supplies written types in source order.
 typedef struct {
     Token name;
+    TypeId value_type;
     TypeSyntaxIndex default_type; // NO_TYPE_SYNTAX when omitted.
     bool is_self; // The implicit parameter of one trait.
     Bound *bounds;
     size_t bound_count, bound_capacity;
+    bool checking_default;
     TypeId fallback; // Checked once, in terms of earlier parameters.
 } TypeParameter;
 
@@ -1048,6 +1053,7 @@ typedef struct {
     size_t callee_index;   // Expression to the left of the argument list.
     bool is_function_ref;  // A name that resolves to a function declaration.
     bool is_indirect;      // A call through a value in callee_index.
+    TypeId array_hint;
     TypeId fill_type; // A declaration may copy this seed into a complete array.
     TypeId layout_type; // A query about a type, with no runtime arguments.
     bool compares_with_calls; // A tuple comparison may also invoke methods.
@@ -1158,6 +1164,8 @@ enum {
 };
 
 typedef struct {
+    const Bindings *locals;
+    const struct ActiveBindings *active;
     TypeId first; // Consecutive abstract IDs belonging to one declaration.
     size_t count;
     TypeId *arguments; // Substitutions in declaration order. May still mention an outer type.
@@ -1238,6 +1246,8 @@ typedef enum {
 
 typedef struct {
     bool is_public;
+    bool resolving_value;
+    TypeId early_value;
     bool metadata; // Checked by the constant evaluator, absent from name lookup.
     InitialiserState state;
     Statement declaration;
@@ -1696,7 +1706,9 @@ typedef enum {
     KIND_TUPLE,
     KIND_ARRAY,
     KIND_STRUCTURE,
-    KIND_PARAMETER
+    KIND_PARAMETER,
+    KIND_VALUE,
+    KIND_FORMULA
 } TypeKind;
 
 typedef struct {
@@ -1708,13 +1720,26 @@ typedef struct {
 // One immediate element type per axis, regardless of the number of positions.
 typedef struct {
     TypeId element;
+    TypeId symbolic;
     uint64_t length;
     uint64_t element_count; // Product of consecutive array extents, including this one.
 } ArrayType;
 
+typedef struct ValueMemo {
+    TypeId left, right, result;
+    struct ValueMemo *next;
+} ValueMemo;
+
 typedef struct {
     TypeKind kind;
     ArrayType array; // KIND_ARRAY only.
+    TokenKind operation;
+    TypeId lhs, rhs, alternative;
+    ValueMemo *memo;
+    TypeSyntaxIndex query_type;
+    size_t query_module;
+    TypeId value_type;
+    uint64_t bits;
     uint32_t index; // Position in the description array for this kind.
     const TypeParameter *parameter; // Borrowed from the declaration for KIND_PARAMETER.
     size_t equal_slot; // One plus the selected concrete function index, zero until requested.
@@ -1810,6 +1835,12 @@ static void free_type_table(TypeTable *table) {
     free(table->signatures);
     free(table->tuples);
     for (size_t i = 0; i < table->count; i++) {
+        ValueMemo *memo = table->entries[i].memo;
+        while (memo) {
+            ValueMemo *next = memo->next;
+            free(memo);
+            memo = next;
+        }
         if (table->entries[i].defaults) {
             free_function(table->entries[i].defaults);
             free(table->entries[i].defaults);
@@ -2365,12 +2396,31 @@ static bool parse_type_argument_list(Parser *parser, TypeArgument **args, size_t
 static bool parse_type(Parser *parser, TypePosition position,
                        const char *message, TypeSyntaxIndex *index);
 
-// For now each axis is an integer token. Keep its own source position.
+enum {
+    PREC_NONE,
+    PREC_OR,
+    PREC_AND,
+    PREC_COMPARE,
+    PREC_FALLBACK,
+    PREC_BIT_OR,
+    PREC_BIT_XOR,
+    PREC_BIT_AND,
+    PREC_SHIFT,
+    PREC_SUM,
+    PREC_PRODUCT,
+
+    PREC_LOWEST = PREC_OR
+};
+
+static bool parse_value_argument(Parser *, int, TypeSyntaxIndex *);
+
 // Build [2,3]T and [2][3]T from the innermost axis out.
 static bool parse_array_axis(Parser *p, TypePosition position, TypeSyntaxIndex *index) {
-    Token extent;
-    if (!take_token(p, TOKEN_INTEGER, "expected an array length", &extent)) return false;
-    TypeSyntax axis = {.kind = TYPE_SYNTAX_ARRAY, .first = extent};
+    TypeSyntax axis = {.kind = TYPE_SYNTAX_ARRAY, .first = p->current};
+    if (p->current.kind == TOKEN_RIGHT_BRACKET || p->current.kind == TOKEN_COMMA)
+        return !p->probing_types &&
+               declaration_error(p->lexer.source, p->current, "expected an array length");
+    if (!parse_value_argument(p, PREC_LOWEST, &axis.extent)) return false;
     if (p->current.kind == TOKEN_COMMA) {
         if (!advance_token(p)) return false;
     } else if (p->current.kind != TOKEN_RIGHT_BRACKET) {
@@ -2541,22 +2591,6 @@ static bool append_expression(Expressions *list, Expression node, size_t *index)
     list->count++;
     return true;
 }
-
-enum {
-    PREC_NONE,
-    PREC_OR,
-    PREC_AND,
-    PREC_COMPARE,
-    PREC_FALLBACK,
-    PREC_BIT_OR,
-    PREC_BIT_XOR,
-    PREC_BIT_AND,
-    PREC_SHIFT,
-    PREC_SUM,
-    PREC_PRODUCT,
-
-    PREC_LOWEST = PREC_OR
-};
 
 static const struct {
     TokenKind kind;
@@ -2808,13 +2842,99 @@ static bool parse_where(Parser *parser, Function *fn) {
     return true;
 }
 
-// The declaration and reference own their lists, including partially parsed
-// ones on failure. Only the type indices refer into the program's type nodes.
+// Type resolution runs before general function bodies are available. Keep
+// source tokens for the early subset, including operators in an ambiguous a[i+1].
+static bool value_tail(Parser *p, int minimum, TypeSyntaxIndex *out) {
+    TypeNodes *types = &p->program->types;
+    for (;;) {
+        Token op = p->current;
+        int prec = binary_precedence(op.kind);
+        if (prec < minimum || op.kind == TOKEN_FALLBACK) return true;
+        TypeSyntax x = {.kind = TYPE_SYNTAX_NAME,
+                        .first = type_node(types, *out)->first,
+                        .formula_op = op,
+                        .arg1 = *out};
+        if (!advance_token(p) || !parse_value_argument(p, prec + 1, &x.arg2)) return false;
+        x.last = type_node(types, x.arg2)->last;
+        if (!append_type(types, x, out)) return false;
+        if (prec == PREC_COMPARE && binary_precedence(p->current.kind) == PREC_COMPARE)
+            return !p->probing_types &&
+                   declaration_error(p->lexer.source, p->current, "chained comparison");
+    }
+}
+
+static bool parse_value_argument(Parser *p, int minimum, TypeSyntaxIndex *out) {
+    Token t = p->current;
+    TypeSyntax x = {.kind = TYPE_SYNTAX_NAME, .first = t, .last = t};
+    TypeNodes *types = &p->program->types;
+    if (t.kind == TOKEN_IF) {
+        x.formula_op = t;
+        if (!advance_token(p) || !parse_value_argument(p, PREC_LOWEST, &x.arg1) ||
+            !expect_token(p, TOKEN_LEFT_BRACE, "expected '{'") ||
+            !parse_value_argument(p, PREC_LOWEST, &x.arg2) ||
+            !expect_token(p, TOKEN_RIGHT_BRACE, "expected '}'") ||
+            !expect_token(p, TOKEN_ELSE, "expected else") ||
+            !expect_token(p, TOKEN_LEFT_BRACE, "expected '{'") ||
+            !parse_value_argument(p, PREC_LOWEST, &x.arg3) ||
+            !take_token(p, TOKEN_RIGHT_BRACE, "expected '}'", &x.last))
+            return false;
+    } else if (t.kind == TOKEN_LEFT_PAREN) {
+        x.kind = TYPE_SYNTAX_GROUP;
+        if (!advance_token(p) || !parse_value_argument(p, PREC_LOWEST, &x.child) ||
+            !take_token(p, TOKEN_RIGHT_PAREN, "expected ')'", &x.last))
+            return false;
+    } else if (t.kind == TOKEN_MINUS || t.kind == TOKEN_NOT || t.kind == TOKEN_BIT_NOT) {
+        x.formula_op = t;
+        x.arg2 = NO_TYPE_SYNTAX;
+        if (!advance_token(p) || !parse_value_argument(p, PREC_PRODUCT + 1, &x.arg1)) return false;
+        x.last = type_node(types, x.arg1)->last;
+    } else if (t.kind == TOKEN_IDENTIFIER) {
+        if (!parse_type(p, TYPE_INDEPENDENT, "expected a constant", out)) return false;
+        if (p->current.kind != TOKEN_LEFT_PAREN) return value_tail(p, minimum, out);
+        if (type_node(types, *out)->kind != TYPE_SYNTAX_APPLY)
+            return !p->probing_types &&
+                   declaration_error(p->lexer.source, t,
+                                     "function call unavailable during type resolution");
+        x.formula_op = p->current;
+        x.arg1 = *out;
+        if (!advance_token(p) || !take_token(p, TOKEN_RIGHT_PAREN, "expected ')'", &x.last))
+            return false;
+    } else {
+        if (t.kind != TOKEN_INTEGER && t.kind != TOKEN_TRUE && t.kind != TOKEN_FALSE)
+            return !p->probing_types &&
+                   declaration_error(p->lexer.source, t, "expected a compile-time value");
+        if (!advance_token(p)) return false;
+    }
+    return append_type(types, x, out) && value_tail(p, minimum, out);
+}
+
+static bool parse_slot(Parser *p, TypeSyntaxIndex *out) {
+    TokenKind k = p->current.kind;
+    if (k == TOKEN_LEFT_PAREN || k == TOKEN_IDENTIFIER) {
+        Parser probe = *p;
+        probe.probing_types = true;
+        TypeNodes *types = &p->program->types;
+        size_t mark = types->count;
+        if (parse_type(&probe, TYPE_INDEPENDENT, "expected a type argument", out) &&
+            probe.current.kind != TOKEN_LEFT_PAREN) {
+            probe.probing_types = p->probing_types;
+            *p = probe;
+            return value_tail(p, PREC_LOWEST, out);
+        }
+        truncate_types(types, mark);
+    }
+    if (k == TOKEN_LEFT_BRACKET || k == TOKEN_FN || k == TOKEN_UNSAFE)
+        return parse_type(p, TYPE_INDEPENDENT, "expected a type argument", out);
+    return parse_value_argument(p, PREC_LOWEST, out);
+}
+
 static bool parse_type_parameter_list(Parser *parser, TypeParameter **params, size_t *count) {
     if (!advance_token(parser)) return false;
     size_t capacity = 0;
     for (;;) {
         TypeParameter parameter = {.default_type = NO_TYPE_SYNTAX};
+        bool value = parser->current.kind == TOKEN_CONST;
+        if (value && !advance_token(parser)) return false;
         if (!take_token(parser, TOKEN_IDENTIFIER, "expected a type parameter name",
                         &parameter.name)) return false;
         if (*count == capacity) {
@@ -2824,11 +2944,23 @@ static bool parse_type_parameter_list(Parser *parser, TypeParameter **params, si
         }
         (*params)[(*count)++] = parameter;
         TypeParameter *slot = &(*params)[(*count) - 1];
-        if (parser->current.kind == TOKEN_COLON && !parse_bounds(parser, slot)) return false;
+        if (value) {
+            Token type;
+            if (!expect_token(parser, TOKEN_COLON, "expected a value parameter type") ||
+                !take_token(parser, TOKEN_IDENTIFIER, "expected an integer type or bool", &type))
+                return false;
+            slot->value_type = lookup_type(parser->lexer.source, type);
+            if (!is_integer(slot->value_type) && slot->value_type != TYPE_BOOL)
+                return declaration_error(parser->lexer.source, type, "expected an integer type or bool");
+        } else if (parser->current.kind == TOKEN_COLON && !parse_bounds(parser, slot))
+            return false;
         if (parser->current.kind == TOKEN_ASSIGN) {
-            if (!advance_token(parser) ||
-                !parse_type(parser, TYPE_INDEPENDENT, "expected a default type",
-                            &slot->default_type)) return false;
+            if (!advance_token(parser)) return false;
+            if (value) {
+                if (!parse_value_argument(parser, PREC_LOWEST, &slot->default_type)) return false;
+            } else if (!parse_type(parser, TYPE_INDEPENDENT, "expected a default type",
+                                   &slot->default_type))
+                return false;
         }
         if (parser->current.kind != TOKEN_COMMA) break;
         if (!advance_token(parser)) return false;
@@ -2850,9 +2982,8 @@ static bool parse_type_argument_list(Parser *parser, TypeArgument **args, size_t
     size_t capacity = 0;
     for (;;) {
         TypeArgument argument = {0};
-        if (!parse_argument_label(parser, &argument.label) ||
-            !parse_type(parser, TYPE_INDEPENDENT, "expected a type argument",
-                        &argument.type)) return false;
+        if (!parse_argument_label(parser, &argument.label)) return false;
+        if (!parse_slot(parser, &argument.type)) return false;
         if (*count == capacity) {
             TypeArgument *items = grow_type_array(*args, &capacity, sizeof *items);
             if (!items) return false;
@@ -2886,6 +3017,35 @@ static bool coordinate_syntax(const TypeNodes *types, TypeSyntaxIndex id) {
 static bool coordinate_node(Parser *p, TypeSyntaxIndex id, size_t *out) {
     const TypeSyntax *n = type_node(&p->program->types, id);
     Expression x = {.kind = EXPR_LEAF, .token = n->first};
+    if (n->formula_op.length) {
+        x.token = n->formula_op;
+        if (x.token.kind == TOKEN_IF) {
+            x.kind = EXPR_IF;
+            x.has_else = true;
+            if (!coordinate_node(p, n->arg1, &x.condition_index) ||
+                !coordinate_node(p, n->arg2, &x.then_index) ||
+                !coordinate_node(p, n->arg3, &x.else_index))
+                return false;
+        } else if (x.token.kind == TOKEN_LEFT_PAREN) {
+            const TypeSyntax *callee = type_node(&p->program->types, n->arg1);
+            if (!coordinate_node(p, callee->child, &x.callee_index)) return false;
+            Expression *base = &p->expressions->nodes[x.callee_index];
+            size_t bytes = callee->argument_count * sizeof(TypeArgument);
+            base->type_arguments = malloc(bytes);
+            if (!base->type_arguments) return false;
+            memcpy(base->type_arguments, callee->arguments, bytes);
+            base->type_argument_count = callee->argument_count;
+            x.kind = EXPR_CALL;
+        } else if (n->arg2 == NO_TYPE_SYNTAX) {
+            x.kind = EXPR_UNARY;
+            if (!coordinate_node(p, n->arg1, &x.operand)) return false;
+        } else {
+            x.kind = EXPR_BINARY;
+            if (!coordinate_node(p, n->arg1, &x.left) || !coordinate_node(p, n->arg2, &x.right))
+                return false;
+        }
+        return append_expression(p->expressions, x, out);
+    }
     if (n->kind == TYPE_SYNTAX_GROUP) return coordinate_node(p, n->child, out);
     if (n->kind != TYPE_SYNTAX_NAME && !coordinate_node(p, n->child, &x.base_index))
         return false;
@@ -5689,7 +5849,7 @@ static void free_inference(ResultInference *results) {
     free(results->pending);
 }
 
-typedef struct {
+typedef struct ActiveBindings {
     size_t *indices;
     size_t count;
     size_t loop_depth;
@@ -6603,13 +6763,13 @@ static bool intern_signature(Compilation *c, Signature candidate, TypeId *id) {
 
 // Type identity depends on the immediate element and the numerical extent.
 // A saved source token is only used to report layout errors.
-static bool intern_array(Compilation *c, TypeId element, uint64_t length,
-                         Token at, TypeId *id) {
+static bool intern_extent(Compilation *c, TypeId element, uint64_t length, TypeId symbol, Token at,
+                          TypeId *id) {
     TypeTable *table = &c->types;
     for (size_t i = 0; i < table->count; i++) {
         TypeId candidate = FIRST_DYNAMIC + (TypeId)i;
         const ArrayType *a = array_for(table, candidate);
-        if (a && a->element == element && a->length == length) {
+        if (a && a->symbolic == symbol && a->element == element && a->length == length) {
             *id = candidate;
             return true;
         }
@@ -6624,11 +6784,17 @@ static bool intern_array(Compilation *c, TypeId element, uint64_t length,
         return declaration_error(source, at, "array element count exceeds target usize");
     if (!reserve_type(table, KIND_ARRAY)) return false;
     *id = FIRST_DYNAMIC + (TypeId)table->count;
-    table->entries[table->count++] = (TypeEntry){
-        .kind = KIND_ARRAY, .application_site = at,
-        .array = {.element = element, .length = length, .element_count = length * per_element}
-    };
+    table->entries[table->count++] = (TypeEntry){.kind = KIND_ARRAY,
+                                                 .application_site = at,
+                                                 .array = {.element = element,
+                                                           .symbolic = symbol,
+                                                           .length = length,
+                                                           .element_count = length * per_element}};
     return true;
+}
+
+static bool intern_array(Compilation *c, TypeId element, uint64_t length, Token at, TypeId *id) {
+    return intern_extent(c, element, length, 0, at, id);
 }
 
 // Interning a tuple can precede resolution of a structure it contains.
@@ -6759,10 +6925,48 @@ static void write_resolved_type(FILE *out, const Compilation *c, TypeId id, cons
         return;
     }
     const TypeEntry *entry = type_entry(&c->types, id);
+    if (entry && entry->kind == KIND_FORMULA) {
+        Token op = entry->application_site;
+        if (entry->operation == TOKEN_LEFT_PAREN) {
+            fputs(entry->bits == INTRINSIC_SIZE ? "size_of[" : "align_of[", out);
+            write_resolved_type(out, c, entry->lhs, alias);
+            fputs("]()", out);
+        } else if (entry->operation == TOKEN_IF) {
+            fputs("if ", out);
+            write_resolved_type(out, c, entry->lhs, alias);
+            fputs(" { ", out);
+            write_resolved_type(out, c, entry->rhs, alias);
+            fputs(" } else { ", out);
+            write_resolved_type(out, c, entry->alternative, alias);
+            fputs(" }", out);
+        } else {
+            if (entry->rhs) {
+                write_resolved_type(out, c, entry->lhs, alias);
+                fputc(' ', out);
+            }
+            fwrite(c->sources.items[op.source_id].bytes + op.start, 1, op.length, out);
+            if (entry->rhs) fputc(' ', out);
+            write_resolved_type(out, c, entry->rhs ? entry->rhs : entry->lhs, alias);
+        }
+        return;
+    }
+    if (entry && entry->kind == KIND_VALUE) {
+        if (entry->value_type == TYPE_BOOL)
+            fputs(entry->bits ? "true" : "false", out);
+        else if (is_signed_integer(entry->value_type))
+            fprintf(out, "%" PRId64 "%s", signed_value(make_value(entry->value_type, entry->bits)),
+                    type_names[entry->value_type]);
+        else
+            fprintf(out, "%" PRIu64 "%s", entry->bits, type_names[entry->value_type]);
+        return;
+    }
     if (entry && entry->kind == KIND_ARRAY) {
         fputc('[', out);
         for (;;) {
-            fprintf(out, "%" PRIu64, entry->array.length);
+            if (entry->array.symbolic)
+                write_resolved_type(out, c, entry->array.symbolic, alias);
+            else
+                fprintf(out, "%" PRIu64, entry->array.length);
             id = entry->array.element;
             entry = type_entry(&c->types, id);
             if (!entry || entry->kind != KIND_ARRAY) break;
@@ -7590,6 +7794,7 @@ static bool check_indices(const Source *source, Function *fn, ActiveBindings *ac
         const ArrayType *a = array_for(&active->compilation->types, type);
         if (!a) return declaration_error(source, index->token, "expected an array to index");
         uint64_t length = a->length;
+        bool symbolic = a->symbolic != 0;
         type = a->element;
         if (!visit_expected_expression(source, fn, active, child, TYPE_USIZE,
                                        "an array index")) return false;
@@ -7598,7 +7803,7 @@ static bool check_indices(const Source *source, Function *fn, ActiveBindings *ac
             if (arg->kind == EXPR_LEAF && arg->token.kind == TOKEN_INTEGER && arg->magnitude)
                 return declaration_error(source, index->token, "array index cannot be negative");
         }
-        if (index->kind == EXPR_LEAF && index->token.kind == TOKEN_INTEGER &&
+        if (!symbolic && index->kind == EXPR_LEAF && index->token.kind == TOKEN_INTEGER &&
             index->magnitude >= length)
             return index_error(source, index->token, "", index->magnitude, length);
     }
@@ -7760,7 +7965,7 @@ static bool check_array(const Source *source, Function *fn, ActiveBindings *acti
     c->has_array_values = true;
     const ArrayType *array = array_for(&c->types, expected);
     size_t count = node->tuple.count;
-    if (array && array->length != count) {
+    if (array && !array->symbolic && array->length != count) {
         Token at = node->token;
         fprintf(stderr, "%s:%zu:%zu: error: expected %" PRIu64
                         " array element%s, found %zu\n",
@@ -8474,6 +8679,8 @@ static bool check_comparison(const Source *source, Function *function,
 
     Compilation *c = active->compilation;
     const TypeEntry *entry = type_entry(types, type);
+    if (equality && entry && entry->kind == KIND_ARRAY)
+        return declaration_error(source, op, "array equality is not yet available");
     if (entry && entry->kind == KIND_PARAMETER) {
         if (equality && c->types.equal_trait && satisfies(c, type, c->types.equal_trait)) {
             node->bound_trait = c->types.equal_trait;
@@ -8835,8 +9042,19 @@ static bool check_propagation(const Source *source, const Function *fn,
            check_destination(source, active->compilation, fn, node);
 }
 
+static bool visit_node(const Source *, Function *, ActiveBindings *, size_t, TypeId);
 static bool visit_expression(const Source *source, Function *function,
                              ActiveBindings *active, size_t index, TypeId expected) {
+    TypeScope saved = function->type_scope;
+    function->type_scope.locals = &function->bindings;
+    function->type_scope.active = active;
+    bool ok = visit_node(source, function, active, index, expected);
+    function->type_scope = saved;
+    return ok;
+}
+
+static bool visit_node(const Source *source, Function *function, ActiveBindings *active, size_t index,
+                       TypeId expected) {
     Expression *node = &function->expressions.nodes[index];
 
     resolve_brackets(function, active, node);
@@ -8877,6 +9095,28 @@ static bool visit_expression(const Source *source, Function *function,
             return check_projection(source, function, active, node, NULL);
         return check_named_expression(source, function, active, node, USE_VALUE, expected);
     case EXPR_LEAF:
+        if (node->token.kind == TOKEN_IDENTIFIER) {
+            size_t binding;
+            if (find_binding(source, &function->bindings, active, node->token, &binding))
+                return check_named_expression(source, function, active, node, USE_VALUE, expected);
+            TypeScope scope = function->type_scope;
+            for (size_t i = 0; i < scope.count; i++) {
+                const TypeParameter *p =
+                    type_entry(&active->compilation->types, scope.first + (TypeId)i)->parameter;
+                if (!p->value_type ||
+                    !same_spelling(&active->compilation->sources, p->name, node->token))
+                    continue;
+                node->type = p->value_type;
+                if (scope.arguments) {
+                    const TypeEntry *e = type_entry(&active->compilation->types, scope.arguments[i]);
+                    if (!e || e->kind != KIND_VALUE) return false;
+                    node->magnitude = e->bits;
+                    node->token.kind = p->value_type == TYPE_BOOL ? (e->bits ? TOKEN_TRUE : TOKEN_FALSE)
+                                                                  : TOKEN_INTEGER;
+                }
+                return true;
+            }
+        }
         if (node->token.kind == TOKEN_DOT)
             return declaration_error(source, node->token, "only a layout offset query accepts a field path");
         if (is_name_expression(node))
@@ -9212,6 +9452,24 @@ static bool supplies_list(const Function *fn, size_t index) {
     return x->kind == EXPR_ARRAY;
 }
 
+// An array-producing call can use the whole annotation even when a scalar
+// would also have been legal. Only result expressions inherit the hint.
+static void array_result_hint(Function *fn, size_t index, TypeId type) {
+    Expression *x = &fn->expressions.nodes[index];
+    if (x->kind == EXPR_CALL) x->array_hint = type;
+    if (x->kind == EXPR_CONST) array_result_hint(fn, x->operand, type);
+    if (x->kind == EXPR_BLOCK) {
+        const Statement *tail = block_result(&x->block);
+        if (tail) array_result_hint(fn, tail->value_index, type);
+    }
+    if (x->kind == EXPR_IF) {
+        array_result_hint(fn, x->then_index, type);
+        if (x->has_else) array_result_hint(fn, x->else_index, type);
+    }
+    if (x->kind == EXPR_MATCH)
+        for (size_t i = 0; i < x->arm_count; i++) array_result_hint(fn, x->arms[i].body, type);
+}
+
 // Only typed declarations and field defaults can request a fill. Resolve
 // the expression once, keeping its own type for the seed instruction.
 static bool check_initial_value(const Source *source, Function *fn, ActiveBindings *active,
@@ -9226,6 +9484,7 @@ static bool check_initial_value(const Source *source, Function *fn, ActiveBindin
     // A conditional may select two existing arrays. Let the branches establish
     // the result when neither supplies a list or needs a literal width.
     TypeId hint = leaf;
+    array_result_hint(fn, index, expected);
     if ((value->kind == EXPR_IF || value->kind == EXPR_MATCH ||
          value->kind == EXPR_BLOCK || value->kind == EXPR_CONST) &&
         !needs_integer_type(fn, index))
@@ -9234,6 +9493,22 @@ static bool check_initial_value(const Source *source, Function *fn, ActiveBindin
         supply_integer_type(fn, index, is_integer(leaf) ? leaf : TYPE_I32);
     if (!visit_expression(source, fn, active, index, hint)) return false;
     if (expression_flow(fn, index) == FLOW_EXITS || value->type == expected) return true;
+    if (fn->type_scope.arguments && fn->syntax && fn->template_index < c->program.count &&
+        c->program.functions[fn->template_index].syntax == fn->syntax) {
+        const Expression *pattern = &c->program.functions[fn->template_index].expressions.nodes[index];
+        if (pattern->fill_type) {
+            TypeId seed = expected;
+            TypeId abstract = pattern->fill_type;
+            while (abstract != pattern->type) {
+                const ArrayType *axis = array_for(&c->types, abstract);
+                const ArrayType *actual = array_for(&c->types, seed);
+                if (!axis || !actual) return false;
+                abstract = axis->element;
+                seed = actual->element;
+            }
+            leaf = seed;
+        }
+    }
     if (value->type != leaf) {
         TypeId wanted = array_for(&c->types, value->type) ? expected : leaf;
         return check_expected_type(c, value->token, wanted, value->type, role);
@@ -9322,9 +9597,11 @@ static bool check_declaration(const Source *source, Function *function, ActiveBi
         return false;
 
     TypeId type = TYPE_UNKNOWN;
+    TypeScope visible = function->type_scope;
+    visible.locals = &function->bindings;
+    visible.active = active;
     if (statement->has_type &&
-        !resolve_type(active->compilation, function->module_id, function->type_scope,
-                      statement->type, &type))
+        !resolve_type(active->compilation, function->module_id, visible, statement->type, &type))
         return false;
     if (!check_initialiser(source, function, active, statement, &type)) return false;
     statement->declared_type = type;
@@ -10060,6 +10337,429 @@ static bool check_field_bounds(Compilation *c) {
     return true;
 }
 
+static bool intern_value(Compilation *c, TypeId expected, uint64_t bits, TypeId *out) {
+    TypeTable *table = &c->types;
+    for (size_t i = 0; i < table->count; i++) {
+        TypeEntry *e = &table->entries[i];
+        if (e->kind == KIND_VALUE && e->value_type == expected && e->bits == bits) {
+            *out = FIRST_DYNAMIC + (TypeId)i;
+            return true;
+        }
+    }
+    if (!reserve_type(table, KIND_VALUE)) return false;
+    *out = FIRST_DYNAMIC + (TypeId)table->count;
+    table->entries[table->count++] =
+        (TypeEntry){.kind = KIND_VALUE, .value_type = expected, .bits = bits};
+    return true;
+}
+
+static bool layout_of(Compilation *, TypeId, ObjectLayout *);
+static bool mentions_parameters(Compilation *, TypeId, TypeId, size_t);
+static bool evaluate_value_argument(Compilation *, TypeScope, TypeId, TypeId *);
+static bool early_operation(const Source *, Token, Value, Value, uint64_t *);
+
+// Value positions share one typed expression graph. A module constant already
+// has ordinary expression syntax, so read it in its defining scope without
+// modifying or evaluating its later IR initialiser.
+typedef struct {
+    Compilation *c;
+    size_t module;
+    TypeScope scope;
+    size_t limit;
+    Function *constant;
+} ValueContext;
+
+static bool bind_value(ValueContext, size_t, TypeId, TypeId *);
+
+static TypeId value_kind(const TypeTable *table, TypeId id) {
+    const TypeEntry *e = type_entry(table, id);
+    if (!e) return TYPE_UNKNOWN;
+    return e->kind == KIND_PARAMETER ? e->parameter->value_type : e->value_type;
+}
+
+static bool early_constant(Compilation *c, const ModuleName *name, Token use, TypeId *id) {
+    const Source *source = &c->sources.items[use.source_id];
+    if (!name || name->kind != NAME_CONSTANT)
+        return declaration_error(source, use, "expected a compile-time value");
+    ModuleConstant *constant = &c->program.constants[name->target];
+    if (constant->resolving_value)
+        return declaration_error(source, use, "circular dependency in compile-time value");
+    if (!constant->early_value) {
+        constant->resolving_value = true;
+        const Statement *d = &constant->declaration;
+        ValueContext inner = {.c = c, .module = constant->scope.module_id, .constant = &constant->scope};
+        TypeId type = TYPE_UNKNOWN, expression;
+        bool ok = !d->has_type || resolve_type(c, inner.module, inner.scope, d->type, &type);
+        if (ok && type && type != TYPE_BOOL && !is_integer(type))
+            ok = declaration_error(&c->sources.items[d->name.source_id], d->name,
+                                   "expected an integer or Boolean constant");
+        if (ok)
+            ok = bind_value(inner, d->value_index, type, &expression) &&
+                 evaluate_value_argument(c, inner.scope, expression, &constant->early_value);
+        constant->resolving_value = false;
+        if (!ok) {
+            name_location(&c->sources, use, "note: constant required here during type resolution\n");
+            return false;
+        }
+    }
+    *id = constant->early_value;
+    return true;
+}
+
+static bool symbolic_value(const TypeTable *table, TypeId id) {
+    const TypeEntry *e = type_entry(table, id);
+    return e && (e->kind == KIND_PARAMETER ||
+                 (e->kind == KIND_FORMULA &&
+                  (symbolic_value(table, e->lhs) || symbolic_value(table, e->rhs) ||
+                   symbolic_value(table, e->alternative))));
+}
+
+static bool formula(Compilation *c, TypeEntry node, TypeId *id) {
+    TypeTable *table = &c->types;
+    bool symbolic = symbolic_value(table, node.lhs) || symbolic_value(table, node.rhs) ||
+                    symbolic_value(table, node.alternative);
+    for (size_t i = 0; i < table->count; i++) {
+        const TypeEntry *e = &table->entries[i];
+        if (e->kind == KIND_FORMULA && e->operation == node.operation && e->lhs == node.lhs &&
+            e->rhs == node.rhs && e->alternative == node.alternative &&
+            e->value_type == node.value_type && e->query_type == node.query_type &&
+            e->query_module == node.query_module &&
+            (symbolic || (e->application_site.source_id == node.application_site.source_id &&
+                          e->application_site.start == node.application_site.start))) {
+            *id = FIRST_DYNAMIC + (TypeId)i;
+            return true;
+        }
+    }
+    if (!reserve_type(table, KIND_FORMULA)) return false;
+    *id = FIRST_DYNAMIC + (TypeId)table->count;
+    node.kind = KIND_FORMULA;
+    table->entries[table->count++] = node;
+    return true;
+}
+
+static bool early_layout(ValueContext v, Token op, const ModuleName *entry, const TypeArgument *args,
+                         size_t count, TypeId *out) {
+    Compilation *c = v.c;
+    const Source *src = &c->sources.items[op.source_id];
+    Function *fn = entry && entry->kind == NAME_FUNCTION ? &c->program.functions[entry->target] : NULL;
+    if (fn && fn->implementation == IMPL_INTRINSIC)
+        identify_intrinsic(&c->sources.items[fn->name.source_id], fn);
+    if (!fn || (fn->intrinsic_kind != INTRINSIC_SIZE && fn->intrinsic_kind != INTRINSIC_ALIGN))
+        return declaration_error(src, op, "function call unavailable during type resolution");
+    if (count != 1 || args[0].label.length)
+        return declaration_error(src, op, "expected one layout type");
+    TypeId type;
+    if (!resolve_type(c, v.module, v.scope, args[0].type, &type)) return false;
+    if (mentions_parameters(c, type, v.scope.first + (TypeId)v.limit, v.scope.count - v.limit))
+        return declaration_error(src, op, "a value default can refer only to earlier parameters");
+    return formula(c,
+                   (TypeEntry){.lhs = type,
+                               .operation = TOKEN_LEFT_PAREN,
+                               .application_site = op,
+                               .query_type = args[0].type,
+                               .query_module = v.module,
+                               .bits = fn->intrinsic_kind,
+                               .value_type = TYPE_USIZE},
+                   out);
+}
+
+// A flexible literal on the left of a comparison takes its width from
+// the other operand, just as in an ordinary expression.
+static bool flexible_number(ValueContext v, size_t i) {
+    if (v.constant) return needs_integer_type(v.constant, i);
+    const TypeSyntax *n = ungroup_type(&v.c->program.types, i);
+    if (!n->formula_op.length) return n->first.kind == TOKEN_INTEGER && !n->first.suffix_type;
+    if (n->formula_op.kind == TOKEN_LEFT_PAREN || n->formula_op.kind == TOKEN_IF) return false;
+    return flexible_number(v, n->arg1) && (n->arg2 == NO_TYPE_SYNTAX || flexible_number(v, n->arg2));
+}
+
+static bool bind_term(ValueContext v, size_t index, TypeId expected, TypeId *out, Token *site) {
+    Compilation *c = v.c;
+    const Function *fn = v.constant;
+    const TypeSyntax *n = fn ? NULL : ungroup_type(&c->program.types, index);
+    const Expression *x = fn ? &fn->expressions.nodes[index] : NULL;
+    Token t = *site = fn ? x->token : n->first;
+    const Source *src = &c->sources.items[t.source_id];
+    Token op = {0};
+    size_t left = 0, right = NO_TYPE_SYNTAX, alt = 0;
+    if (fn) {
+        switch (x->kind) {
+        case EXPR_BLOCK: {
+            const Statement *tail = block_result(&x->block);
+            if (tail && x->block.count == 1) return bind_value(v, tail->value_index, expected, out);
+            break;
+        }
+        case EXPR_CONST:
+            return bind_value(v, x->operand, expected, out);
+        case EXPR_IF:
+            if (!x->has_else) break;
+            op = t;
+            left = x->condition_index;
+            right = x->then_index;
+            alt = x->else_index;
+            break;
+        case EXPR_UNARY:
+            op = t;
+            left = x->operand;
+            break;
+        case EXPR_BINARY:
+            op = t;
+            left = x->left;
+            right = x->right;
+            break;
+        case EXPR_CALL: {
+            const Expression *callee = &fn->expressions.nodes[x->callee_index];
+            if (x->argument_count || (callee->kind != EXPR_LEAF && callee->kind != EXPR_MEMBER))
+                return declaration_error(src, t, "function call unavailable during type resolution");
+            return early_layout(v, t, literal_path(c, fn, callee), callee->type_arguments,
+                                callee->type_argument_count, out);
+        }
+        case EXPR_MEMBER:
+            return early_constant(c, literal_path(c, fn, x), t, out);
+        case EXPR_LEAF:
+            break;
+        default:
+            return declaration_error(src, t, "expression unavailable during type resolution");
+        }
+        if (!op.length && x->kind != EXPR_LEAF)
+            return declaration_error(src, t, "expected a single constant expression");
+    } else {
+        op = n->formula_op;
+        left = n->arg1;
+        right = n->arg2;
+        alt = n->arg3;
+        if (op.length && op.kind == TOKEN_LEFT_PAREN) {
+            const TypeSyntax *callee = type_node(&c->program.types, left);
+            return early_layout(v, op,
+                                type_path(c, v.module, type_node(&c->program.types, callee->child)),
+                                callee->arguments, callee->argument_count, out);
+        }
+        if (n->kind == TYPE_SYNTAX_QUALIFIED)
+            return early_constant(c, type_path(c, v.module, n), n->last, out);
+        if (n->kind != TYPE_SYNTAX_NAME)
+            return declaration_error(src, t, "expected a compile-time value");
+    }
+    if (!op.length) {
+        if (t.kind == TOKEN_IDENTIFIER) {
+            size_t binding;
+            if (v.scope.active && find_binding(src, v.scope.locals, v.scope.active, t, &binding))
+                return declaration_error(src, t, "expected a compile-time value, found a local binding");
+            for (size_t i = 0; i < v.scope.count; i++) {
+                TypeId id = v.scope.first + (TypeId)i;
+                const TypeParameter *p = type_entry(&c->types, id)->parameter;
+                if (!same_spelling(&c->sources, p->name, t)) continue;
+                if (i >= v.limit)
+                    return declaration_error(src, t,
+                                             "a value default can refer only to earlier parameters");
+                if (!p->value_type) return declaration_error(src, t, "expected a compile-time value");
+                *out = id;
+                return true;
+            }
+            return early_constant(c, visible_name(c, v.module, t, false), t, out);
+        }
+        if (t.kind == TOKEN_TRUE || t.kind == TOKEN_FALSE)
+            return intern_value(c, TYPE_BOOL, t.kind == TOKEN_TRUE, out);
+        if (t.kind != TOKEN_INTEGER) return declaration_error(src, t, "expected a compile-time value");
+        Expression lit = {.token = t, .type = is_integer(expected) ? expected : TYPE_UNKNOWN};
+        if (!check_integer_literal(src, &lit, false)) return false;
+        return intern_value(c, lit.type, lit.magnitude, out);
+    }
+    *site = op;
+    bool cond = op.kind == TOKEN_IF, cmp = binary_precedence(op.kind) == PREC_COMPARE;
+    bool logic = op.kind == TOKEN_AND || op.kind == TOKEN_OR || op.kind == TOKEN_NOT;
+    bool unary = right == NO_TYPE_SYNTAX;
+    if (!cond && !unary && (!binary_precedence(op.kind) || op.kind == TOKEN_FALLBACK))
+        return declaration_error(src, op, "unsupported compile-time operator");
+    TypeId a = 0, b = 0, d = 0;
+    TypeId hint = cond || logic ? TYPE_BOOL : cmp ? TYPE_UNKNOWN : expected;
+    if (!hint && !unary && !is_shift(op.kind) && flexible_number(v, left) &&
+        !flexible_number(v, right)) {
+        if (!bind_value(v, right, 0, &b)) return false;
+        hint = value_kind(&c->types, b);
+    }
+    if (unary && op.kind == TOKEN_MINUS) {
+        Token token =
+            fn ? fn->expressions.nodes[left].token : ungroup_type(&c->program.types, left)->first;
+        if (token.kind == TOKEN_INTEGER &&
+            (fn ? fn->expressions.nodes[left].kind == EXPR_LEAF
+                : !ungroup_type(&c->program.types, left)->formula_op.length)) {
+            Expression lit = {.token = token, .type = hint};
+            if (hint == TYPE_BOOL) return declaration_error(src, op, "expected an integer");
+            if (!check_integer_literal(src, &lit, true)) return false;
+            if (!intern_value(c, lit.type, lit.magnitude, &a)) return false;
+        }
+    }
+    if (!a && !bind_value(v, left, hint, &a)) return false;
+    TypeId type = value_kind(&c->types, a);
+    if (cond) {
+        if (!expected && flexible_number(v, right) && !flexible_number(v, alt)) {
+            if (!bind_value(v, alt, 0, &d)) return false;
+            expected = value_kind(&c->types, d);
+        }
+        if (!bind_value(v, right, expected, &b)) return false;
+        type = value_kind(&c->types, b);
+        if (!d && !bind_value(v, alt, type, &d)) return false;
+    } else {
+        if (!logic && !is_integer(type) && op.kind != TOKEN_EQUAL && op.kind != TOKEN_NOT_EQUAL)
+            return declaration_error(src, op, "expected integer operands");
+        if (!unary && !b && !bind_value(v, right, is_shift(op.kind) ? TYPE_USIZE : type, &b))
+            return false;
+        if (cmp) type = TYPE_BOOL;
+    }
+    return formula(c,
+                   (TypeEntry){.lhs = a,
+                               .rhs = b,
+                               .alternative = d,
+                               .operation = op.kind,
+                               .application_site = op,
+                               .value_type = type},
+                   out);
+}
+
+static bool bind_value(ValueContext v, size_t index, TypeId expected, TypeId *out) {
+    Token site;
+    if (!bind_term(v, index, expected, out, &site)) return false;
+    if (expected && value_kind(&v.c->types, *out) != expected)
+        return declaration_error(&v.c->sources.items[site.source_id], site,
+                                 "wrong compile-time argument type");
+    return true;
+}
+
+// An abstract caller may supply its own parameter instead of a concrete
+// length. Substitute without executing a possibly unselected branch.
+static bool rebind_formula(Compilation *c, TypeScope scope, TypeId id, TypeId *out) {
+    if (id >= scope.first && id - scope.first < scope.count) {
+        *out = scope.arguments[id - scope.first];
+        return *out != 0;
+    }
+    const TypeEntry *entry = type_entry(&c->types, id);
+    if (!entry || entry->kind != KIND_FORMULA) {
+        *out = id;
+        return true;
+    }
+    TypeEntry node = *entry;
+    node.memo = NULL;
+    if (!rebind_formula(c, scope, node.lhs, &node.lhs) ||
+        !rebind_formula(c, scope, node.rhs, &node.rhs) ||
+        !rebind_formula(c, scope, node.alternative, &node.alternative))
+        return false;
+    return formula(c, node, out);
+}
+
+static bool evaluate_value_argument(Compilation *c, TypeScope scope, TypeId expr, TypeId *out) {
+    if (expr >= scope.first && expr - scope.first < scope.count) {
+        *out = scope.arguments ? scope.arguments[expr - scope.first] : expr;
+        return *out != 0;
+    }
+    const TypeEntry *entry = type_entry(&c->types, expr);
+    if (!entry || entry->kind != KIND_FORMULA) {
+        *out = expr;
+        return true;
+    }
+    if (scope.arguments) {
+        for (size_t i = 0; i < scope.count; i++)
+            if (symbolic_value(&c->types, scope.arguments[i]) &&
+                mentions_parameters(c, expr, scope.first + (TypeId)i, 1))
+                return rebind_formula(c, scope, expr, out);
+    }
+    // Resolving a type or interning an operand can move the table.
+    TypeEntry node = *entry;
+    Token op = node.application_site;
+    const Source *src = &c->sources.items[op.source_id];
+    if (node.operation == TOKEN_LEFT_PAREN) {
+        TypeId type = node.lhs;
+        if (scope.arguments && !resolve_type(c, node.query_module, scope, node.query_type, &type))
+            return false;
+        if (!scope.arguments && mentions_parameters(c, type, scope.first, scope.count)) {
+            *out = expr;
+            return true;
+        }
+        ObjectLayout layout;
+        if (!layout_of(c, type, &layout))
+            return declaration_error(src, op, "incomplete or circular layout during type resolution");
+        return intern_value(c, TYPE_USIZE, node.bits == INTRINSIC_SIZE ? layout.size : layout.alignment,
+                            out);
+    }
+    TypeId a, b = 0;
+    if (!evaluate_value_argument(c, scope, node.lhs, &a)) return false;
+    const TypeEntry *x = type_entry(&c->types, a);
+    if (!x) return false;
+    if (x->kind != KIND_VALUE) {
+        *out = expr;
+        return true;
+    }
+    Value left = make_value(x->value_type, x->bits), right = {0};
+    if (node.operation == TOKEN_IF)
+        return evaluate_value_argument(c, scope, left.bits ? node.rhs : node.alternative, out);
+    if ((node.operation == TOKEN_AND && !left.bits) || (node.operation == TOKEN_OR && left.bits)) {
+        *out = a;
+        return true;
+    }
+    if (node.rhs) {
+        if (!evaluate_value_argument(c, scope, node.rhs, &b)) return false;
+        const TypeEntry *y = type_entry(&c->types, b);
+        if (!y || y->kind != KIND_VALUE) {
+            *out = expr;
+            return true;
+        }
+        right = make_value(y->value_type, y->bits);
+    }
+    ValueMemo *head = type_entry(&c->types, expr)->memo;
+    for (ValueMemo *m = head; m; m = m->next) {
+        if (m->left == a && m->right == b) {
+            *out = m->result;
+            return true;
+        }
+    }
+    uint64_t bits;
+    if (!early_operation(src, op, left, right, &bits) ||
+        !intern_value(c, node.value_type, bits & value_mask(node.value_type), out))
+        return false;
+    ValueMemo *memo = malloc(sizeof *memo);
+    if (!memo) {
+        perror("malloc");
+        return false;
+    }
+    *memo = (ValueMemo){a, b, *out, head};
+    c->types.entries[expr - FIRST_DYNAMIC].memo = memo;
+    return true;
+}
+
+static bool resolve_slot(Compilation *c, size_t module, TypeScope scope, TypeSyntaxIndex syntax,
+                         TypeId expected, TypeId *out) {
+    if (!expected) {
+        const TypeSyntax *arg = ungroup_type(&c->program.types, syntax);
+        Token t = arg->first;
+        if (arg->kind == TYPE_SYNTAX_NAME && (arg->formula_op.length || t.kind == TOKEN_INTEGER ||
+                                              t.kind == TOKEN_TRUE || t.kind == TOKEN_FALSE))
+            return declaration_error(&c->sources.items[t.source_id], t, "expected a type argument");
+        return resolve_type(c, module, scope, syntax, out);
+    }
+    ValueContext v = {.c = c, .module = module, .scope = scope, .limit = scope.count};
+    TypeId expr;
+    if (!bind_value(v, syntax, expected, &expr)) return false;
+    if (!scope.arguments && mentions_parameters(c, expr, scope.first, scope.count)) {
+        *out = expr;
+        return true;
+    }
+    return evaluate_value_argument(c, scope, expr, out);
+}
+
+static bool validate_defaults(Compilation *c, TypeScope scope, Token site) {
+    for (size_t i = 0; i < scope.count; i++) {
+        const TypeParameter *p = type_entry(&c->types, scope.first + (TypeId)i)->parameter;
+        if (!p->value_type || !p->fallback) continue;
+        // A symbolic dependency remains an obligation of the concrete
+        // application. Independent defaults can still be checked now.
+        TypeId ignored;
+        if (!evaluate_value_argument(c, scope, p->fallback, &ignored)) {
+            name_location(&c->sources, site, "note: default required by this application\n");
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool resolve_application_body(Compilation *c, size_t module_id, TypeScope scope,
                                      const TypeSyntax *node, TypeId *id) {
     const TypeSyntax *path = type_node(&c->program.types, node->child);
@@ -10069,6 +10769,8 @@ static bool resolve_application_body(Compilation *c, size_t module_id, TypeScope
     if (name->kind != NAME_STRUCTURE)
         return declaration_error(source, path->last, "expected a generic structure");
     const Structure *decl = &c->program.structures[name->target];
+    Function header = structure_header(decl);
+    if (!check_type_defaults(c, &header)) return false;
     size_t count = decl->type_parameter_count;
     if (!count || node->argument_count > count)
         return declaration_error(source, path->last, "wrong number of structure type arguments");
@@ -10091,7 +10793,8 @@ static bool resolve_application_body(Compilation *c, size_t module_id, TypeScope
             ok = declaration_error(source, path->last, "positional type argument after named argument");
             break;
         }
-        ok = resolve_type(c, module_id, scope, arg.type, &args[slot]);
+        ok = resolve_slot(c, module_id, scope, arg.type, decl->type_parameters[slot].value_type,
+                          &args[slot]);
     }
     TypeScope parameters = decl->scope;
     parameters.arguments = args;
@@ -10100,11 +10803,14 @@ static bool resolve_application_body(Compilation *c, size_t module_id, TypeScope
         if (!args[i]) {
             if (p->default_type == NO_TYPE_SYNTAX)
                 ok = declaration_error(source, path->last, "missing structure type argument");
+            else if (p->value_type)
+                ok = evaluate_value_argument(c, parameters, p->fallback, &args[i]);
             else
                 ok = resolve_type(c, decl->module_id, parameters, p->default_type, &args[i]);
         }
         if (ok) ok = field_bound(c, p, args[i], path->last);
     }
+    if (ok) ok = validate_defaults(c, parameters, path->last);
     if (ok) ok = intern_structure(&c->types, decl->representative, args, count, id);
     if (ok) record_application(&c->types, *id, path->last);
     free(args);
@@ -10130,14 +10836,18 @@ static bool resolve_type(Compilation *c, size_t module_id, TypeScope scope,
     const TypeSyntax *node = ungroup_type(types, index);
     const Source *source = &c->sources.items[node->first.source_id];
     if (node->kind == TYPE_SYNTAX_ARRAY) {
-        Expression extent = {.token = node->first, .type = TYPE_USIZE};
-        if (extent.token.suffix_type && extent.token.suffix_type != TYPE_USIZE)
-            return declaration_error(source, extent.token, "expected an array length of type usize");
-        if (!check_integer_literal(source, &extent, false)) return false;
-        TypeId element;
-        if (!resolve_type(c, module_id, scope, node->child, &element)) return false;
-        return intern_array(c, element, extent.magnitude, extent.token, id);
+        TypeId length, element;
+        if (node->first.suffix_type && node->first.suffix_type != TYPE_USIZE)
+            return declaration_error(source, node->first, "expected an array length of type usize");
+        if (!resolve_slot(c, module_id, scope, node->extent, TYPE_USIZE, &length) ||
+            !resolve_type(c, module_id, scope, node->child, &element))
+            return false;
+        const TypeEntry *e = type_entry(&c->types, length);
+        if (e->kind != KIND_VALUE) return intern_extent(c, element, 0, length, node->first, id);
+        return intern_array(c, element, e->bits, node->first, id);
     }
+    if (node->kind == TYPE_SYNTAX_NAME && node->formula_op.length)
+        return declaration_error(source, node->first, "expected a type");
     if (node->kind == TYPE_SYNTAX_NAME && node->self_impl) {
         const ImplBlock *block = &c->program.impls[node->self_impl - 1];
         return resolve_type(c, block->module_id, scope, block->target, id);
@@ -10148,6 +10858,8 @@ static bool resolve_type(Compilation *c, size_t module_id, TypeScope scope,
             const TypeEntry *entry = type_entry(&c->types, candidate);
             if (entry->parameter->is_self ? spelling_equals(source, &node->first, "Self")
                                           : same_spelling(&c->sources, node->first, entry->parameter->name)) {
+                if (entry->parameter->value_type)
+                    return declaration_error(source, node->first, "expected a type");
                 *id = scope.arguments ? scope.arguments[i] : candidate;
                 return true;
             }
@@ -10355,7 +11067,9 @@ static bool queue_defaults(Compilation *c, TypeId id);
 static bool prepare_shape(Compilation *c, TypeId id, size_t depth) {
     TypeTable *table = &c->types;
     const TypeEntry *entry = type_entry(table, id);
-    if (!entry || entry->kind == KIND_FUNCTION || entry->kind == KIND_PARAMETER) return true;
+    if (!entry || entry->kind == KIND_FUNCTION || entry->kind == KIND_VALUE ||
+        entry->kind == KIND_FORMULA || entry->kind == KIND_PARAMETER)
+        return true;
     if (entry->planning == STRUCT_COMPLETE) return true;
     if (depth >= MAX_INLINE_DEPTH) return inline_limit();
     if (entry->kind == KIND_ARRAY)
@@ -10464,7 +11178,7 @@ static bool matching_descriptions(const Compilation *c, const Structure *a, cons
         return copy_error(c, b->name, a->name, "conflicting derivation for");
     for (size_t j = 0; j < a->type_parameter_count; j++) {
         const TypeParameter *u = &a->type_parameters[j], *v = &b->type_parameters[j];
-        if (u->bound_count != v->bound_count ||
+        if (u->value_type != v->value_type || u->bound_count != v->bound_count ||
             !same_query_type(c, a->scope, u->fallback, b->scope, v->fallback))
             return copy_error(c, v->name, u->name, "conflicting generic parameter");
         for (size_t k = 0; k < u->bound_count; k++)
@@ -10624,6 +11338,9 @@ static bool layout_alternatives(Compilation *c, const AggregateType *shape,
     return true;
 }
 
+static bool layout_fields(Compilation *, TypeId, const Structure *, const AggregateType *,
+                          ObjectLayout *);
+
 static bool layout_of(Compilation *c, TypeId id, ObjectLayout *out) {
     if (id == TYPE_UNIT) {
         *out = (ObjectLayout){.alignment = 1};
@@ -10641,6 +11358,7 @@ static bool layout_of(Compilation *c, TypeId id, ObjectLayout *out) {
 
     const ArrayType *array = array_for(&c->types, id);
     if (array) {
+        if (array->symbolic) return false;
         TypeEntry *entry = &c->types.entries[id - FIRST_DYNAMIC];
         if (!entry->layout.alignment) {
             ObjectLayout child;
@@ -10656,15 +11374,43 @@ static bool layout_of(Compilation *c, TypeId id, ObjectLayout *out) {
         return true;
     }
 
-    const Structure *decl = structure_for(c, id);
-    const AggregateType *shape = aggregate_for(&c->types, id);
-    if (!shape) return false;
-    ObjectLayout *cached = &c->types.entries[id - FIRST_DYNAMIC].layout;
+    if (id < FIRST_DYNAMIC) return false;
+    TypeEntry *entry = &c->types.entries[id - FIRST_DYNAMIC];
+    ObjectLayout *cached = &entry->layout;
     if (cached->alignment) {
         *out = *cached;
         return true;
     }
 
+    const Structure *decl = structure_for(c, id);
+    const AggregateType *shape = aggregate_for(&c->types, id);
+    if (shape) return layout_fields(c, id, decl, shape, out);
+
+    // An earlier record can have all its field types before we collect
+    // structure shapes. Borrow the same layout algorithm for that query.
+    if (!decl || !c->types.resolving_fields || entry->argument_count ||
+        entry->planning == STRUCT_VISITING)
+        return false;
+    AggregateType early = {.count = decl->field_count};
+    if (decl->enumeration && decl->enumeration->has_payload) early.alternatives = decl->enumeration;
+    if (early.count) {
+        early.elements = calloc(early.count, sizeof *early.elements);
+        if (!early.elements) {
+            perror("calloc");
+            return false;
+        }
+    }
+    for (size_t i = 0; i < early.count; i++) early.elements[i] = decl->fields[i].type_kind;
+    StructureState saved = entry->planning;
+    entry->planning = STRUCT_VISITING;
+    bool ok = layout_fields(c, id, decl, &early, out);
+    entry->planning = saved;
+    free(early.elements);
+    return ok;
+}
+
+static bool layout_fields(Compilation *c, TypeId id, const Structure *decl, const AggregateType *shape,
+                          ObjectLayout *out) {
     size_t count = shape->count;
     ObjectLayout layout = {.alignment = 1};
     if (count) {
@@ -10707,13 +11453,14 @@ static bool layout_of(Compilation *c, TypeId id, ObjectLayout *out) {
         free(layout.offsets);
         return layout_overflow(c, id, decl ? decl->name : (Token){0});
     }
-    *cached = layout;
+    c->types.entries[id - FIRST_DYNAMIC].layout = layout;
     *out = layout;
     return true;
 }
 
 static bool needs_layout(const TypeTable *types, const TypeEntry *entry) {
     if (entry->kind == KIND_ARRAY) {
+        if (entry->array.symbolic) return false;
         const TypeEntry *child = type_entry(types, entry->array.element);
         return !child || child->kind == KIND_FUNCTION || needs_layout(types, child);
     }
@@ -10984,9 +11731,16 @@ static bool inspect_argument(const TypeTable *types, TypeId id, TypeScope caller
     (*remaining)--;
     const TypeEntry *entry = type_entry(types, id);
     if (entry && entry->kind == KIND_ARRAY)
-        return inspect_argument(types, entry->array.element, caller,
-                                depth + 1, remaining, dependency);
-    if (!entry) return true;
+        return (!entry->array.symbolic || inspect_argument(types, entry->array.symbolic, caller,
+                                                           depth + 1, remaining, dependency)) &&
+               inspect_argument(types, entry->array.element, caller, depth + 1, remaining, dependency);
+    if (entry && entry->kind == KIND_FORMULA)
+        return inspect_argument(types, entry->lhs, caller, depth + 1, remaining, dependency) &&
+               (!entry->rhs ||
+                inspect_argument(types, entry->rhs, caller, depth + 1, remaining, dependency)) &&
+               (!entry->alternative ||
+                inspect_argument(types, entry->alternative, caller, depth + 1, remaining, dependency));
+    if (!entry || entry->kind == KIND_VALUE) return true;
     if (entry->kind == KIND_STRUCTURE) {
         for (size_t i = 0; i < entry->argument_count; i++)
             if (!inspect_argument(types, entry->arguments[i], caller,
@@ -11184,13 +11938,17 @@ static bool explicit_types(Compilation *c, const Function *caller, const Express
             if (slot == fn->type_parameter_count)
                 return call_error(sources, arg.label, "unknown type parameter", arg.label);
             if (arguments[slot])
-                return call_error(sources, arg.label, "duplicate type argument for", arg.label);
+                return call_error(sources, arg.label,
+                                  fn->type_parameters[slot].value_type ? "duplicate value argument for"
+                                                                       : "duplicate type argument for",
+                                  arg.label);
         } else if (named) {
             Token at = type_node(&c->program.types, arg.type)->first;
             return declaration_error(source, at, "positional type argument after named argument");
         }
         if (origins) origins[slot] = type_node(&c->program.types, arg.type)->first;
-        if (!resolve_type(c, caller->module_id, caller->type_scope, arg.type, &arguments[slot]))
+        if (!resolve_slot(c, caller->module_id, caller->type_scope, arg.type,
+                          fn->type_parameters[slot].value_type, &arguments[slot]))
             return false;
     }
     return true;
@@ -11223,10 +11981,13 @@ static bool resolve_member_owner(Compilation *c, const Function *scope, const Mo
         if (!args[i]) {
             if (p->default_type == NO_TYPE_SYNTAX)
                 ok = call_error(&c->sources, path->token, "missing type argument for", p->name);
+            else if (p->value_type)
+                ok = evaluate_value_argument(c, head.type_scope, p->fallback, &args[i]);
             else ok = resolve_type(c, head.module_id, head.type_scope, p->default_type, &args[i]);
         }
         if (ok) ok = check_bounds(c, p, args[i], path->token);
     }
+    if (ok) ok = validate_defaults(c, head.type_scope, path->token);
     if (ok) ok = intern_structure(&c->types, decl->representative, args, count, id);
     if (ok) record_application(&c->types, *id, path->token);
     free(args);
@@ -11328,6 +12089,12 @@ static bool specialise(Compilation *c, const Function *caller, Expression *name,
             free(arguments);
             return false;
         }
+    }
+    TypeScope resolved = fn->type_scope;
+    resolved.arguments = arguments;
+    if (!validate_defaults(c, resolved, at)) {
+        free(arguments);
+        return false;
     }
     // An existing key always wins, even if its body is still being checked.
     if (!is_template(caller)) {
@@ -11433,11 +12200,20 @@ typedef struct {
     struct CallInference *reference; // One set of answers for this occurrence.
 } InferenceInput;
 
+typedef struct {
+    TypeId formula;
+    TypeId actual;
+    Token site;
+} PendingExtent;
+
 typedef struct CallInference {
+    PendingExtent *pending;
+    size_t pending_count, pending_capacity;
     Compilation *c;
     const Function *fn;
     TypeScope scope;
     Token *origins;
+    Token request;
     bool changed;
     InferenceInput *inputs;
     size_t count;
@@ -11446,6 +12222,69 @@ typedef struct CallInference {
 
 static bool inference_slot(TypeScope scope, TypeId type) {
     return type >= scope.first && type - scope.first < scope.count;
+}
+
+static bool check_pending_extents(const CallInference *m) {
+    for (size_t i = 0; i < m->pending_count; i++) {
+        PendingExtent p = m->pending[i];
+        TypeId computed;
+        if (!evaluate_value_argument(m->c, m->scope, p.formula, &computed)) return false;
+        if (computed != p.actual) {
+            name_location(&m->c->sources, p.site, "error: expected length ");
+            write_resolved_type(stderr, m->c, computed, NULL);
+            fputs(", found ", stderr);
+            write_resolved_type(stderr, m->c, p.actual, NULL);
+            fputc('\n', stderr);
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool match_dimension(CallInference *m, TypeId symbol, TypeId value, Token at) {
+    Compilation *c = m->c;
+    size_t slot = symbol - m->scope.first;
+    TypeId prior = m->scope.arguments[slot];
+    if (prior && prior != value) {
+        Token name = m->fn->type_parameters[slot].name;
+        name_location(&c->sources, at, "error: conflicting dimension ");
+        fwrite(c->sources.items[name.source_id].bytes + name.start, 1, name.length, stderr);
+        fputs(", expected ", stderr);
+        write_resolved_type(stderr, c, prior, NULL);
+        fputs(", found ", stderr);
+        write_resolved_type(stderr, c, value, NULL);
+        fputc('\n', stderr);
+        name_location(&c->sources, m->origins[slot], "note: dimension first determined here\n");
+        return false;
+    }
+    if (!prior) {
+        m->scope.arguments[slot] = value;
+        m->origins[slot] = at;
+        m->changed = true;
+    }
+    return true;
+}
+
+// Even [] establishes a length. Match just the written axes first so
+// an available element type can guide an empty row or a narrow literal.
+static bool literal_dimensions(CallInference *m, const Function *caller, TypeId formal,
+                               const Expression *node) {
+    if (node->kind != EXPR_ARRAY) return true;
+    const ArrayType *axis = array_for(&m->c->types, formal);
+    if (!axis) return true;
+    TypeId symbol = axis->symbolic, child = axis->element;
+    if (symbol && inference_slot(m->scope, symbol)) {
+        TypeId length;
+        if (!intern_value(m->c, TYPE_USIZE, node->tuple.count, &length) ||
+            !match_dimension(m, symbol, length, node->token))
+            return false;
+    }
+    if (array_for(&m->c->types, child))
+        for (size_t i = 0; i < node->tuple.count; i++)
+            if (!literal_dimensions(m, caller, child,
+                                    &caller->expressions.nodes[node->tuple.elements[i]]))
+                return false;
+    return true;
 }
 
 static bool match_type(CallInference *m, TypeId formal, TypeId actual, Token at) {
@@ -11468,11 +12307,32 @@ static bool match_type(CallInference *m, TypeId formal, TypeId actual, Token at)
 
     const TypeEntry *formal_entry = type_entry(&c->types, formal);
     const TypeEntry *actual_entry = type_entry(&c->types, actual);
+    if (formal_entry && actual_entry && formal_entry->kind == KIND_ARRAY &&
+        actual_entry->kind == KIND_ARRAY) {
+        ArrayType f = formal_entry->array, a = actual_entry->array;
+        TypeId value = a.symbolic;
+        if (!value && !intern_value(c, TYPE_USIZE, a.length, &value)) return false;
+        const TypeEntry *symbol = type_entry(&c->types, f.symbolic);
+        if (symbol && symbol->kind == KIND_FORMULA) {
+            if (m->pending_count == m->pending_capacity) {
+                PendingExtent *items = grow_type_array(m->pending, &m->pending_capacity, sizeof *items);
+                if (!items) return false;
+                m->pending = items;
+            }
+            m->pending[m->pending_count++] = (PendingExtent){f.symbolic, value, at};
+        } else if (f.symbolic && inference_slot(m->scope, f.symbolic)) {
+            if (!match_dimension(m, f.symbolic, value, at)) return false;
+        } else if (f.symbolic != a.symbolic || f.length != a.length)
+            return check_expected_type(c, at, formal, actual, "the declared type");
+        return match_type(m, f.element, a.element, at);
+    }
     if (formal_entry && actual_entry && formal_entry->kind == KIND_STRUCTURE &&
         actual_entry->kind == KIND_STRUCTURE && formal_entry->index == actual_entry->index &&
         formal_entry->argument_count == actual_entry->argument_count) {
-        for (size_t i = 0; i < formal_entry->argument_count; i++)
-            if (!match_type(m, formal_entry->arguments[i], actual_entry->arguments[i], at)) return false;
+        size_t count = formal_entry->argument_count;
+        const TypeId *f = formal_entry->arguments, *a = actual_entry->arguments;
+        for (size_t i = 0; i < count; i++)
+            if (!match_type(m, f[i], a[i], at)) return false;
         return true;
     }
     const AggregateType *tuple = tuple_for(&c->types, formal);
@@ -11505,7 +12365,12 @@ static bool type_ready(const CallInference *m, TypeId type) {
     if (inference_slot(m->scope, type))
         return m->scope.arguments && m->scope.arguments[type - m->scope.first] != 0;
     const TypeEntry *entry = type_entry(&m->c->types, type);
-    if (entry && entry->kind == KIND_ARRAY) return type_ready(m, entry->array.element);
+    if (entry && entry->kind == KIND_FORMULA)
+        return type_ready(m, entry->lhs) && (!entry->rhs || type_ready(m, entry->rhs)) &&
+               (!entry->alternative || type_ready(m, entry->alternative));
+    if (entry && entry->kind == KIND_ARRAY)
+        return (!entry->array.symbolic || type_ready(m, entry->array.symbolic)) &&
+               type_ready(m, entry->array.element);
     if (entry && entry->kind == KIND_STRUCTURE) {
         for (size_t i = 0; i < entry->argument_count; i++)
             if (!type_ready(m, entry->arguments[i])) return false;
@@ -11537,8 +12402,25 @@ static bool check_type_defaults(Compilation *c, Function *fn) {
     TypeScope scope = fn->type_scope;
     for (size_t i = 0; i < scope.count; i++) {
         TypeParameter *p = &fn->type_parameters[i];
-        if (p->default_type == NO_TYPE_SYNTAX) continue;
+        if (p->default_type == NO_TYPE_SYNTAX || p->fallback) continue;
+        if (p->checking_default)
+            return declaration_error(&c->sources.items[p->name.source_id], p->name,
+                                     "circular dependency in parameter default");
+        p->checking_default = true;
+        if (p->value_type) {
+            if (!bind_value((ValueContext){c, fn->module_id, scope, i, NULL}, p->default_type,
+                            p->value_type, &p->fallback))
+                return false;
+            if (!mentions_parameters(c, p->fallback, scope.first, scope.count)) {
+                TypeId value;
+                if (!evaluate_value_argument(c, scope, p->fallback, &value)) return false;
+                p->fallback = value;
+            }
+            p->checking_default = false;
+            continue;
+        }
         if (!resolve_type(c, fn->module_id, scope, p->default_type, &p->fallback)) return false;
+        p->checking_default = false;
         Token site = type_node(&c->program.types, p->default_type)->first;
         if (!field_bound(c, p, p->fallback, site)) return false;
         if (mentions_parameters(c, p->fallback, scope.first + (TypeId)i, scope.count - i)) {
@@ -11588,6 +12470,13 @@ static bool apply_type_default(CallInference *m, Function *caller, bool pending_
     if (!*changed) return true;
     TypeSyntaxIndex syntax = m->fn->type_parameters[slot].default_type;
     m->origins[slot] = type_node(&m->c->program.types, syntax)->first;
+    const TypeParameter *p = &m->fn->type_parameters[slot];
+    if (p->value_type) {
+        if (evaluate_value_argument(m->c, m->scope, p->fallback, &m->scope.arguments[slot])) return true;
+        if (m->request.length)
+            name_location(&m->c->sources, m->request, "note: default required by this application\n");
+        return false;
+    }
     return resolve_type(m->c, m->fn->module_id, m->scope, syntax, &m->scope.arguments[slot]);
 }
 
@@ -11620,6 +12509,7 @@ static bool callback_annotations(CallInference *m, const Function *caller,
 static bool plan_input(CallInference *m, Function *caller, size_t value,
                        TypeId formal, TypeSyntaxIndex syntax) {
     Expression *node = &caller->expressions.nodes[value];
+    if (!literal_dimensions(m, caller, formal, node)) return false;
     const AggregateType *tuple = tuple_for(&m->c->types, formal);
     const Signature *sig = signature_for(&m->c->types, formal);
     bool split = tuple && node->kind == EXPR_TUPLE;
@@ -11717,7 +12607,7 @@ static InputStage input_stage(const CallInference *m, Function *caller, const In
 static bool start_inference(CallInference *m, Compilation *c, const Function *caller,
                             Expression *name) {
     const Function *fn = &c->program.functions[name->function_index];
-    *m = (CallInference){.c = c, .fn = fn, .scope = fn->type_scope};
+    *m = (CallInference){.c = c, .fn = fn, .scope = fn->type_scope, .request = name->token};
     m->scope.arguments = calloc(m->scope.count, sizeof *m->scope.arguments);
     m->origins = calloc(m->scope.count, sizeof *m->origins);
     if (!m->scope.arguments || !m->origins) {
@@ -11751,6 +12641,7 @@ static void free_inference_inputs(CallInference *m) {
             free(ref);
         }
     }
+    free(m->pending);
     free(m->inputs);
     free(m->origins);
     free(m->scope.arguments);
@@ -11760,12 +12651,18 @@ static bool complete_arguments(const CallInference *m, Token at) {
     for (size_t i = 0; i < m->scope.count; i++) {
         if (m->scope.arguments[i]) continue;
         Token name = m->fn->type_parameters[i].name;
+        if (m->fn->type_parameters[i].value_type) {
+            call_error(&m->c->sources, at, "cannot infer value argument for", name);
+            name_location(&m->c->sources, name, "note: value parameter declared here\n");
+            fputs("help: supply the dimension explicitly or match a direct extent\n", stderr);
+            return false;
+        }
         call_error(&m->c->sources, at, "cannot infer type argument for", name);
         name_location(&m->c->sources, name, "note: type parameter declared here\n");
         fputs("help: supply type arguments or annotate the expected type\n", stderr);
         return false;
     }
-    return true;
+    return check_pending_extents(m);
 }
 
 static bool finish_inference(CallInference *m, const Function *caller, Expression *name) {
@@ -11889,7 +12786,7 @@ static bool connect_reference(CallInference *m, InferenceInput *in, Function *ca
     }
     for (size_t i = 0; i < ref->scope.count; i++)
         if (!ref->scope.arguments[i]) return true;
-    if (!finish_inference(ref, caller, node)) return false;
+    if (!complete_arguments(ref, node->token) || !finish_inference(ref, caller, node)) return false;
     in->checked = true;
     return match_type(m, in->formal, node->type, node->token);
 }
@@ -11999,6 +12896,7 @@ static bool infer_call(const Source *source, Function *caller, ActiveBindings *a
     Expression *name = &caller->expressions.nodes[call->callee_index];
     CallInference m;
     bool ok = start_inference(&m, c, caller, name);
+    if (call->array_hint && array_for(&c->types, fn->result_kind)) expected = call->array_hint;
     if (ok && call->has_receiver)
         ok = match_type(&m, fn->parameters[0].type_kind,
                         caller->expressions.nodes[call->base_index].type, call->token);
@@ -12042,7 +12940,7 @@ static bool infer_fields(const Source *source, Function *scope, ActiveBindings *
     Compilation *c = active->compilation;
     const Structure *decl = &c->program.structures[owner];
     Function head = structure_header(decl);
-    CallInference m = {.c = c, .fn = &head, .scope = head.type_scope};
+    CallInference m = {.c = c, .fn = &head, .scope = head.type_scope, .request = node->token};
     m.scope.arguments = calloc(m.scope.count, sizeof *m.scope.arguments);
     m.origins = calloc(m.scope.count, sizeof *m.origins);
     bool ok = m.scope.arguments && m.origins;
@@ -12093,6 +12991,7 @@ static bool infer_fields(const Source *source, Function *scope, ActiveBindings *
                  solve_inputs(&m, source, scope, active, node);
     for (size_t i = 0; ok && i < m.scope.count; i++)
         ok = check_bounds(c, &decl->type_parameters[i], m.scope.arguments[i], node->token);
+    if (ok) ok = validate_defaults(c, m.scope, node->token);
     if (ok) ok = intern_structure(&c->types, decl->representative, m.scope.arguments, m.scope.count, &node->type) &&
                  prepare_shape(c, node->type, 0);
     if (ok) record_application(&c->types, node->type, node->token);
@@ -12666,7 +13565,9 @@ static void write_type(FILE *out, const Source *source, const TypeNodes *types,
     const TypeSyntax *node = type_node(types, index);
     switch (node->kind) {
     case TYPE_SYNTAX_NAME:
-        fwrite(source->bytes + node->first.start, 1, node->first.length, out);
+        fwrite(source->bytes + node->first.start, 1,
+               node->formula_op.length ? node->last.start + node->last.length - node->first.start
+                                       : node->first.length, out);
         return;
     case TYPE_SYNTAX_QUALIFIED:
         write_type(out, source, types, node->child);
@@ -12697,7 +13598,7 @@ static void write_type(FILE *out, const Source *source, const TypeNodes *types,
         return;
     case TYPE_SYNTAX_ARRAY:
         fputc('[', out);
-        fwrite(source->bytes + node->first.start, 1, node->first.length, out);
+        write_type(out, source, types, node->extent);
         fputc(']', out);
         write_type(out, source, types, node->child);
         return;
@@ -13165,11 +14066,12 @@ static bool valid_owner(Compilation *c, ImplBlock *block, const TypeSyntax *targ
             TypeParameter *param = &block->parameters[j];
             TypeArgument arg = applied->arguments[j];
             const TypeSyntax *node = type_node(&program->types, arg.type);
-            if (arg.label.length || node->kind != TYPE_SYNTAX_NAME ||
-                !same_name(source, node->first, param->name) ||
-                param->default_type != NO_TYPE_SYNTAX)
-                return declaration_error(source, node->first,
-                                         "expected impl parameters in declaration order");
+            if (param->value_type != decl->type_parameters[j].value_type || node->formula_op.length ||
+                arg.label.length || node->kind != TYPE_SYNTAX_NAME ||
+                !same_name(source, node->first, param->name) || param->default_type != NO_TYPE_SYNTAX)
+                return declaration_error(
+                    source, node->first,
+                    "expected impl parameters in declaration order with matching names and kinds");
             for (size_t k = 0; k < j; k++)
                 if (same_name(source, param->name, block->parameters[k].name))
                     return duplicate_name(source, "type parameter", param->name,
@@ -13768,8 +14670,14 @@ static bool same_query_type(const Compilation *c, TypeScope a, TypeId x, TypeSco
     if (x == y) return true;
     const TypeEntry *p = type_entry(&c->types, x), *q = type_entry(&c->types, y);
     if (!p || !q || p->kind != q->kind) return false;
+    if (p->kind == KIND_VALUE) return false; // Equal typed values already have the same ID.
+    if (p->kind == KIND_FORMULA)
+        return p->operation == q->operation && p->value_type == q->value_type && p->bits == q->bits &&
+               same_query_type(c, a, p->lhs, b, q->lhs) && same_query_type(c, a, p->rhs, b, q->rhs) &&
+               same_query_type(c, a, p->alternative, b, q->alternative);
     if (p->kind == KIND_ARRAY)
         return p->array.length == q->array.length &&
+               same_query_type(c, a, p->array.symbolic, b, q->array.symbolic) &&
                same_query_type(c, a, p->array.element, b, q->array.element);
     if (p->kind == KIND_PARAMETER) return x - a.first == y - b.first;
     if (p->kind == KIND_FUNCTION) {
@@ -14579,6 +15487,17 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
         putchar('\n');
         return;
     }
+    // Show the expression tree for numeric bracket operands even before
+    // name resolution decides between subscripting and specialisation.
+    if (!printer->checked && node->index_form) {
+        for (size_t i = 0; i < node->type_argument_count; i++) {
+            const TypeSyntax *arg = ungroup_type(&printer->program->types, node->type_arguments[i].type);
+            if (arg->formula_op.length || arg->first.kind == TOKEN_INTEGER) {
+                print_expression(printer, node->index_form - 1, depth);
+                return;
+            }
+        }
+    }
     const char *label;
     const Token *spelling = &node->token;
 
@@ -15063,6 +15982,7 @@ typedef struct {
     IrArgument *arguments; // Owned by a call, system call or aggregate constructor.
     size_t argument_count;
     size_t position; // Child position for a projection or a field default.
+    TypeId seed_type; // Resolved from the fill chosen in the template.
     size_t parameter_index;
     size_t constant_index;
     TypeId type;
@@ -15257,11 +16177,19 @@ static void print_type_parameters(const Source *source, const TypeNodes *types,
                                   size_t depth, const TypeParameter *parameters, size_t count) {
     for (size_t i = 0; i < count; i++) {
         const TypeParameter *parameter = &parameters[i];
-        print_named_token(source, depth + 1, "type parameter", parameter->name);
+        if (parameter->value_type) {
+            print_indent(depth + 1);
+            fputs("value parameter ", stdout);
+            print_spelling(source, parameter->name);
+            printf(": %s\n", type_names[parameter->value_type]);
+        } else
+            print_named_token(source, depth + 1, "type parameter", parameter->name);
         for (size_t j = 0; j < parameter->bound_count; j++)
             print_named_type(source, types, depth + 2, "bound", parameter->bounds[j].path);
         if (parameter->default_type != NO_TYPE_SYNTAX)
-            print_named_type(source, types, depth + 2, "default type", parameter->default_type);
+            print_named_type(source, types, depth + 2,
+                             parameter->value_type ? "default value" : "default type",
+                             parameter->default_type);
     }
 }
 
@@ -16485,7 +17413,15 @@ static bool verify_instructions(const IrFunction *program, const ControlFlow *fl
                 fprintf(stderr, "IR error at instruction %zu: invalid array construction\n", pc);
                 return false;
             }
-            TypeId element = op == IR_FILL ? array_leaf(types, type) : array->element;
+            TypeId element = op == IR_FILL ? instruction.seed_type : array->element;
+            if (op == IR_FILL) {
+                const ArrayType *axis = array;
+                while (axis && axis->element != element) axis = array_for(types, axis->element);
+                if (!axis) {
+                    fprintf(stderr, "IR error at instruction %zu: invalid fill seed\n", pc);
+                    return false;
+                }
+            }
             if (!verify_operands(&instruction, &element, flow, pc)) return false;
             continue;
         }
@@ -17237,7 +18173,7 @@ static void construct_bytes(Frame *f, const IrInstruction *op) {
     unsigned char *p = f->bytes + f->values[op->result].first;
     const ArrayType *a = array_for(types, op->type);
     if (op->opcode == IR_FILL) {
-        TypeId leaf = array_leaf(types, op->type);
+        TypeId leaf = op->seed_type;
         transfer_field(f, p, &f->values[op->arguments[0].index], leaf, false);
         size_t written = byte_size(types, leaf);
         while (written < size) {
@@ -17863,6 +18799,72 @@ static IrOpcode binary_opcode(TokenKind kind) {
     case TOKEN_GREATER_EQUAL:                              return IR_GE;
     default: return IR_UNSUPPORTED;
     }
+}
+
+// Share the interpreter's signed division, remainder, comparison and shift
+// rules. Extent arithmetic additionally rejects an overflowing usize.
+static bool early_operation(const Source *source, Token op, Value a, Value b, uint64_t *out) {
+    uint64_t u = a.bits, v = b.bits, max = value_mask(a.type);
+    bool overflow = false;
+    IrInstruction ins = {.type = a.type, .token = op, .opcode = binary_opcode(op.kind)};
+    switch (op.kind) {
+    case TOKEN_PLUS:
+        overflow = u > max - v;
+        *out = u + v;
+        break;
+    case TOKEN_MINUS:
+        overflow = b.type ? u < v : u != 0;
+        *out = b.type ? u - v : 0 - u;
+        break;
+    case TOKEN_STAR:
+        overflow = v && u > max / v;
+        *out = u * v;
+        break;
+    case TOKEN_SLASH:
+    case TOKEN_PERCENT: {
+        Value value;
+        if (!divide_values(source, ins, "compile-time", a, b, &value)) return false;
+        *out = value.bits;
+        break;
+    }
+    case TOKEN_SHIFT_LEFT:
+    case TOKEN_SHIFT_RIGHT:
+        if (!shift_value(source, ins, "compile-time", a, v, out)) return false;
+        overflow = op.kind == TOKEN_SHIFT_LEFT && u > (max >> v);
+        break;
+    case TOKEN_NOT:
+        *out = !u;
+        break;
+    case TOKEN_BIT_NOT:
+        *out = ~u;
+        break;
+    case TOKEN_BIT_AND:
+        *out = u & v;
+        break;
+    case TOKEN_BIT_OR:
+        *out = u | v;
+        break;
+    case TOKEN_BIT_XOR:
+        *out = u ^ v;
+        break;
+    case TOKEN_AND:
+    case TOKEN_OR:
+        *out = v;
+        break;
+    case TOKEN_EQUAL:
+    case TOKEN_NOT_EQUAL:
+    case TOKEN_LESS:
+    case TOKEN_GREATER:
+    case TOKEN_LESS_EQUAL:
+    case TOKEN_GREATER_EQUAL:
+        *out = compare_values(ins.opcode, a, b);
+        break;
+    default:
+        return declaration_error(source, op, "unsupported compile-time operation");
+    }
+    if (a.type == TYPE_USIZE && overflow)
+        return declaration_error(source, op, "size calculation overflows usize");
+    return true;
 }
 
 static bool emit_result(IrFunction *program, IrInstruction instruction, size_t *result) {
@@ -18876,8 +19878,11 @@ static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
     const Expression *node = &lowering->function->expressions.nodes[index];
     if (!lower_value(lowering, index, result)) return false;
     if (lowering->terminated || !node->fill_type) return true;
-    IrInstruction op = {.opcode = IR_FILL, .type = node->fill_type,
-                        .token = node->token, .argument_count = 1};
+    IrInstruction op = {.opcode = IR_FILL,
+                        .seed_type = node->type,
+                        .type = node->fill_type,
+                        .token = node->token,
+                        .argument_count = 1};
     op.arguments = malloc(sizeof *op.arguments);
     if (!op.arguments) { perror("malloc"); return false; }
     op.arguments[0] = lowered_argument(*result);
@@ -26415,6 +27420,9 @@ static bool include_description(Compilation *c, const Structure *decl) {
         for (size_t j = 0; j < p->bound_count; j++)
             if (p->bounds[j].trait != c->types.equal_trait)
                 return call_error(&c->sources, p->name, "cannot publish trait bound on", p->name);
+        if (p->value_type)
+            return declaration_error(&c->sources.items[p->name.source_id], p->name,
+                                     "value parameters in generated interfaces are not yet available");
         if (p->default_type != NO_TYPE_SYNTAX && !include_interface_type(c, p->fallback))
             return false;
     }

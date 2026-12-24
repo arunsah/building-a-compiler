@@ -1,0 +1,13 @@
+struct Buffer[T, const N: usize] {
+    data: [N]T,
+    used: usize = 0,
+}
+
+impl[T, const N: usize] Buffer[T, N] {
+    fn remaining(self) -> usize { N - self.used }
+}
+
+fn main() -> i32 {
+    let b = Buffer { data = [4, 0, 2, 0], used = 3 }
+    b.remaining() as i32
+}

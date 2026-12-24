@@ -1,0 +1,10 @@
+fn inspect[const N: usize = 3, R = i32](
+    read: fn([N]i32) -> R,
+) -> fn([N]i32) -> R {
+    read
+}
+
+fn main() -> i32 {
+    let positive = inspect(fn(row) { row[2] > 0 })
+    if positive([10, 20, 30]) { 42 } else { 0 }
+}

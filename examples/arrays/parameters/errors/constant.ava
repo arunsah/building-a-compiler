@@ -1,0 +1,4 @@
+fn width() -> usize { 4 }
+const A = width()
+const B = A
+fn main() -> i32 { let x: [B]i32 = 4; x[0] }

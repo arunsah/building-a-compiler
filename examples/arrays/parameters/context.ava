@@ -1,0 +1,9 @@
+fn capacity[T, const N: usize]() -> usize with (items: [N]T) {
+    N
+}
+
+fn main() -> i32 {
+    with (let items = [[10, 20, 30], [40, 50, 60]]) {
+        capacity() as i32
+    }
+}

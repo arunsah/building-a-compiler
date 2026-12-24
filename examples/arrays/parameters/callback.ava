@@ -1,0 +1,16 @@
+fn first[T, const N: usize](values: [N]T) -> T {
+    values[0]
+}
+
+fn apply[const N: usize](f: fn([N]i32) -> i32, xs: [N]i32) -> i32 {
+    f(xs)
+}
+
+fn main() -> i32 {
+    let saved: fn([3]i32) -> i32 = first
+    let row = [10, 12, 22]
+    let a = saved(row)
+    let b = apply(first, row)
+    let c = apply(fn(xs) { xs[2] }, row)
+    a + b + c
+}

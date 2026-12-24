@@ -1,0 +1,9 @@
+fn check[const N: usize](padded: [N + 1]i32, data: [N]i32) -> i32 {
+    padded[N] + data[0]
+}
+
+fn main() -> i32 {
+    let padded = [10, 11, 12, 32]
+    let data = [10, 11, 12]
+    check(padded, data)
+}

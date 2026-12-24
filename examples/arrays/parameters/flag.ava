@@ -1,0 +1,7 @@
+fn choose[const Right: bool](x: i32, y: i32) -> i32 {
+    if Right { y } else { x }
+}
+
+fn main() -> i32 {
+    choose[false](10, 99) + choose[true](99, 32)
+}

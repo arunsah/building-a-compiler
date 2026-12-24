@@ -1,0 +1,12 @@
+fn compare[const Rows: usize, const Cols: usize](
+    flat: [Rows * Cols]i32,
+    grid: [Rows, Cols]i32,
+) -> i32 {
+    flat[0] + grid[1, 2]
+}
+
+fn main() -> i32 {
+    let values = [10, 11, 12, 13, 14, 32]
+    let grid = [[10, 11, 12], [13, 14, 32]]
+    compare(values, grid)
+}

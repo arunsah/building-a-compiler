@@ -1,0 +1,11 @@
+fn step[const N: usize, const Step: usize = 64 / N]() -> usize {
+    Step
+}
+
+fn main() -> i32 {
+    let a = step[8, 4]()
+    let b = step[8]()
+    let c = step[16]()
+    let d = step[8]()
+    (a + b + c + d) as i32
+}

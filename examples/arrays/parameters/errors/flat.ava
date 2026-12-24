@@ -1,0 +1,8 @@
+fn cells[const Rows: usize, const Cols: usize](data: [Rows * Cols]i32) -> usize {
+    Rows * Cols
+}
+
+fn main() -> i32 {
+    let a = [1, 2, 3, 4, 5, 6]
+    cells(a) as i32
+}
