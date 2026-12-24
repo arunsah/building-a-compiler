@@ -1,0 +1,2 @@
+fn replace[T](x: &mut T, next: T = 42) -> void { x = next }
+fn main() -> i32 { var n = 1; replace(&mut n); n }

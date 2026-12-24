@@ -1,0 +1,12 @@
+struct Box[T] { value: T }
+
+fn keep[T](x: &mut T) -> Box[T] {
+    Box { value = x }
+}
+
+fn main() -> i32 {
+    var n = 21
+    let saved = keep(&mut n)
+    n = 42
+    saved.value * 2
+}

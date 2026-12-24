@@ -1,0 +1,15 @@
+fn identity[T](x: T) -> T { x }
+fn inspect[T](x: &T) -> T { x }
+fn replace[T](x: &mut T, next: T) -> void { x = next }
+
+fn calculate(x: &mut i32) -> i32 {
+    let a = identity(x)
+    let b = inspect(x)
+    replace(x, 42)
+    a + b + x
+}
+
+fn main() -> i32 {
+    var x = 10
+    calculate(&mut x)
+}

@@ -1,0 +1,7 @@
+struct Point { x: i32, y: i32 }
+fn add(a: &mut i32, b: i32) -> void { a += b }
+fn main() -> i32 {
+    var p = Point { x = 4, y = 0 }
+    add(&mut p.x, { p.y = 2; p.y })
+    p.x * 10 + p.y
+}

@@ -1,0 +1,5 @@
+fn product(a: &i32, b: &i32) -> i32 { a * b }
+fn main() -> i32 {
+    var values: [2]i32 = [6, 7]
+    product(&values[0], &values[1])
+}

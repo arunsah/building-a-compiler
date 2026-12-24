@@ -1,0 +1,16 @@
+struct Point { x: i32, y: i32 }
+
+fn transfer(a: &mut i32, b: &mut i32) -> void {
+    a -= 2
+    b += 2
+}
+
+fn move(points: &mut [3]Point, i: usize, j: usize) -> void {
+    transfer(&mut points[i].x, &mut points[j].y)
+}
+
+fn main() -> i32 {
+    var points: [3]Point = Point { x = 6, y = 0 }
+    move(&mut points, 1, 1)
+    points[1].x * 10 + points[1].y
+}

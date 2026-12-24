@@ -1,0 +1,2 @@
+fn add[T](x: &mut T, n: T) -> void { x += n }
+fn main() -> i32 { var n = 1; add(&mut n, 2); n }

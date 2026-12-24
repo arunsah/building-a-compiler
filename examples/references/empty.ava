@@ -1,0 +1,8 @@
+fn touch(a: &mut void, b: &mut void) -> i32 { 40 }
+
+fn main() -> i32 {
+    var marks: [2, 2]void = ()
+    var n = 0
+    let result = touch(&mut marks[{ n += 1; 0 }, 0], &mut marks[{ n += 1; 0 }, 1])
+    result + n
+}

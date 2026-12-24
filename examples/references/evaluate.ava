@@ -1,0 +1,16 @@
+fn transfer(a: &mut i32, b: &mut i32) -> void {
+    a -= 2
+    b += 2
+}
+
+fn move(m: &mut [3, 4]i32, i: usize, j: usize) -> void {
+    transfer(&mut m[i, 0], &mut m[j][1])
+}
+
+fn calculate() -> i32 {
+    var m: [3, 4]i32 = 0
+    m[1, 0] = 6
+    move(&mut m, 1, 2)
+    10 * m[1, 0] + m[2, 1]
+}
+fn main() -> i32 { const result = calculate(); result }

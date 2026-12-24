@@ -1,0 +1,9 @@
+fn add(a: &mut i32, b: &mut i32) -> void { a += 4; b += 2 }
+
+fn score(i: usize, j: usize) -> i32 {
+    var a: [2, 3, 4]i32 = 0
+    add(&mut a[0, i, 2], &mut a[0, j, 3])
+    10 * a[0, i, 2] + a[0, j, 3]
+}
+
+fn main() -> i32 { score(2, 2) }

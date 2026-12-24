@@ -1,0 +1,8 @@
+fn read(x: &i32) -> i32 { x }
+fn replace[T](x: &mut T, next: T) -> void { x = next }
+
+fn main() -> i32 {
+    var n = 42
+    replace(x = &mut n, next = read(n))
+    n
+}

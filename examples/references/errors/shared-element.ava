@@ -1,0 +1,11 @@
+fn increment(x: &mut i32) -> void { x += 1 }
+
+fn update(values: &mut [2]i32) -> void {
+    increment(&values[0])
+}
+
+fn main() -> i32 {
+    var values: [2]i32 = 41
+    update(&mut values)
+    values[0]
+}

@@ -1,0 +1,8 @@
+fn add(x: &mut i32, amount: i32) -> void { x += amount }
+
+fn main() -> i32 {
+    var m: [2, 2]i32 = [[1, 2], [3, 4]]
+    var i: usize = 0
+    add(&mut m[i, 1], { i = 1; m[i, 0] })
+    10 * m[0, 1] + m[1, 1]
+}

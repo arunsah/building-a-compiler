@@ -1,0 +1,2 @@
+fn edit[T](x: &mut T = 1) -> void {}
+fn main() -> i32 { 42 }

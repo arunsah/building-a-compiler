@@ -1,0 +1,9 @@
+fn set(x: &mut i32) -> void { x = 42 }
+fn write(m: &mut [3, 4]i32, i: usize, j: usize) -> void {
+    set(&mut m[i, 4 / j])
+}
+fn main() -> i32 {
+    var m: [3, 4]i32 = 0
+    write(&mut m, 3, 0)
+    m[0, 0]
+}

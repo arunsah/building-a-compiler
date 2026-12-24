@@ -1,0 +1,5 @@
+fn change(x: &mut i32) -> void {
+    let later = fn() -> void { x += 2 }
+    later()
+}
+fn main() -> i32 { var n = 40; change(&mut n); n }

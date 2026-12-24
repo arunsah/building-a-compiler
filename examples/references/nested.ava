@@ -1,0 +1,9 @@
+struct Point { x: i32, y: i32 }
+
+fn add(x: &mut i32, amount: i32) -> void { x += amount }
+fn adjust(p: &mut Point) -> void { add(&mut p.x, p.y) }
+fn main() -> i32 {
+    var points: [3]Point = Point { x = 40, y = 2 }
+    adjust(&mut points[1])
+    points[1].x
+}

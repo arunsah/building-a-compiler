@@ -1,0 +1,11 @@
+fn width[const N: usize, T](data: &[N]T) -> usize { N }
+
+fn scan(row: &mut [5]i32) -> usize { width(row) }
+
+fn main() -> i32 {
+    var row: [5]i32 = 0
+    var m: [2, 3]u8 = 0
+    let a = width(row) + width(&row) + scan(&mut row)
+    let b = width[3, [3]u8](m) + width(m[0])
+    (a + b) as i32
+}

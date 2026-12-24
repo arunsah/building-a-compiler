@@ -1,0 +1,7 @@
+struct Box[T] { value: T }
+
+fn keep[T](x: &mut T) -> Box[T] {
+    Box { value = &mut x }
+}
+
+fn main() -> i32 { var n = 1; keep(&mut n).value }

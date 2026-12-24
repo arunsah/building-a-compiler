@@ -1,0 +1,9 @@
+fn apply[T](x: &mut T, op: fn(&mut T) -> void) -> void {
+    op(x)
+}
+
+fn main() -> i32 {
+    var n = 40
+    apply(&mut n, fn(x: &i32) { x; })
+    n
+}
