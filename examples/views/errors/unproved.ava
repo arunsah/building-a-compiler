@@ -1,0 +1,7 @@
+fn pairs(a: &[n?]i32, b: &[n?]i32) -> usize { n }
+
+fn count(a: &[?]i32, b: &[?]i32) -> usize {
+    pairs(a, b)
+}
+
+fn main() -> i32 { 0 }

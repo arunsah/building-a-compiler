@@ -1,0 +1,48 @@
+import "std/testing" { assert_eq }
+
+fn describe[const C: usize, T](data: &[batch?, width?, C]T) -> usize {
+    batch * 100 + width * 10 + C
+}
+
+fn main() -> i32 {
+    let a: [2, 3, 4]u8 = 0
+    let b: [5, 3, 4]u8 = 0
+    let c: [2, 6, 4]u8 = 0
+    let d: [2, 3, 4]i32 = 0
+
+    let x = describe(a)
+    let y = describe(b)
+    let z = describe(c)
+    let w = describe(d)
+    (x + y + z + w) as i32
+}
+
+test "batch and width vary within one specialisation" {
+    assert_eq(main(), 1266)
+}
+
+fn first[T](data: &[batch?]T) -> Option[T] { data.get(0) }
+
+test "a fixed suffix can be an owned element of a strided view" {
+    var a = [[1, 2, 42, 4], [3, 4, 5, 6]]
+    let columns = &a[.., ..].step_by(2, axis = 1)
+    let row = first(columns) ?? [0, 0]
+    a[0, 2] = 0
+    assert_eq(row, [1, 42])
+}
+
+fn cells[const Rows: usize, T](a: &[Rows, cols?]T) -> usize { Rows * cols }
+
+test "a compile-time extent can precede a runtime extent" {
+    let m: [6, 7]i32 = 0
+    assert_eq(cells(m), 42usize)
+}
+
+fn forward[const N: usize, T](a: &[N, width?]T) -> usize {
+    cells(a)
+}
+
+test "forward a symbolic fixed dimension before specialisation" {
+    let m: [6, 7]u8 = 0
+    assert_eq(forward(m), 42usize)
+}

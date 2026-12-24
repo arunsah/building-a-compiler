@@ -1,0 +1,8 @@
+fn pairs(a: &[n?]i32, b: &[n?]i32) -> usize { n }
+
+fn main() -> i32 {
+    let a = [1, 2]
+    let b = [3, 4, 5]
+    let count = pairs.checked(a, b) catch _ { 0usize }
+    count as i32
+}

@@ -1046,6 +1046,8 @@ typedef enum {
 // Keep the original coordinates even when a scalar removes an axis.
 typedef struct {
     bool known, dropped, reversed, stride_known, unknown_direction;
+    TypeId symbolic; // A const parameter in a template body.
+    size_t length_binding, length_axis; // Stable source of an unknown length, if preserved.
     uint64_t first, length, step, pitch; // pitch in leaf elements
     size_t selector; // Expression index plus one
     TypeId result;
@@ -1101,6 +1103,9 @@ typedef struct {
     size_t index_form; // One plus the alternate parse of a name with bracketed paths.
     size_t callee_index;   // Expression to the left of the argument list.
     bool is_function_ref;  // A name that resolves to a function declaration.
+    bool *validate_axes; // Unresolved repeats, indexed by signature dimension use.
+    bool checked_invocation, prepared_base;
+    TypeId body_result;
     bool is_indirect;      // A call through a value in callee_index.
     TypeId array_hint;
     TypeId fill_type; // A declaration may copy this seed into a complete array.
@@ -1136,6 +1141,7 @@ typedef struct {
     bool address_taken;
     const Statement *constant_decl;
     size_t stable_value; // One-based initializer of a simple immutable binding.
+    size_t extent_of, extent_axis; // One-based parameter for a local dimension name.
     const ViewPlan *facts;
     size_t view_parent; // One-based binding of the loan a subview depends on.
     bool pattern_binding;
@@ -1724,6 +1730,12 @@ typedef struct {
     size_t count;
 } ObjectPaths;
 
+// One entry per runtime axis in parameter order. A repeat points back to
+// the first occurrence. The spelling belongs to the declaring syntax.
+typedef struct {
+    size_t parameter, axis, first;
+} DimensionUse;
+
 // Every entry describes a distinct fixed signature in this compilation.
 // The parameter array contains ordinary inputs followed by contextual inputs.
 typedef struct {
@@ -1731,6 +1743,8 @@ typedef struct {
     bool is_unsafe;
     TypeId result;
     TypeId *parameters;
+    DimensionUse *dimensions;
+    size_t dimension_count;
     Token *roles; // One token per contextual input, borrowed source text.
     size_t ordinary_count;
     size_t count;
@@ -1785,7 +1799,7 @@ typedef struct ValueMemo {
 
 typedef struct {
     TypeKind kind;
-    ArrayType array; // KIND_ARRAY only.
+    ArrayType array; // A view may also carry a symbolic fixed extent during inference.
     TypeId referent; // Borrowed type for a reference, element type for a view.
     bool exclusive;
     TokenKind operation;
@@ -1843,6 +1857,7 @@ typedef struct {
     size_t bound_count, bound_capacity;
     bool resolving_fields; // Signatures can mention a type without demanding its layout.
     size_t error_owner, traversal_owner;
+    TypeId shape_error, precondition_error;
     size_t range_owner; // One-based declaration in the selected core.
     unsigned range_forms[6]; // Indexed by variant, independent of declaration order.
     size_t structure_count;
@@ -1851,6 +1866,7 @@ typedef struct {
 static void free_signature(Signature *s) {
     free(s->parameters);
     free(s->roles);
+    free(s->dimensions);
 }
 
 static bool allocate_inputs(Signature *s, size_t ordinary, size_t count) {
@@ -1959,7 +1975,7 @@ static bool fixed_extent(const TypeTable *types, TypeId id, uint64_t *n) {
     const ArrayType *a = array_for(types, id);
     if (a && !a->symbolic) { *n = a->length; return true; }
     const TypeEntry *e = type_entry(types, id);
-    if (!e || e->kind != KIND_VIEW || !e->index) return false;
+    if (!e || e->kind != KIND_VIEW || !e->index || e->array.symbolic) return false;
     *n = e->bits;
     return true;
 }
@@ -2095,6 +2111,7 @@ static void free_function(Function *function) {
     for (size_t i = 0; i < function->expressions.count; i++) {
         Expression *node = &function->expressions.nodes[i];
         free(node->plan);
+        free(node->validate_axes);
         free(node->dependencies);
         free(node->required);
         free(node->label);
@@ -2180,6 +2197,8 @@ static bool make_checked_view(Function *fn, Function *syntax, TypeScope scope) {
         Expression *dst = &fn->expressions.nodes[i];
         *dst = *src;
         dst->plan = NULL;
+        dst->validate_axes = NULL;
+        dst->prepared_base = false;
         dst->required = dst->label = NULL;
         fn->expressions.count++; // Cleanup includes this record if allocation fails.
         if (src->kind == EXPR_BLOCK) {
@@ -2521,6 +2540,12 @@ static bool parse_array_axis(Parser *p, TypePosition position, TypeSyntaxIndex *
     if (p->current.kind == TOKEN_RIGHT_BRACKET || p->current.kind == TOKEN_COMMA)
         return !p->probing_types &&
                declaration_error(p->lexer.source, p->current, "expected an array length");
+    Lexer look = p->lexer;
+    Token next;
+    if (p->current.kind == TOKEN_IDENTIFIER && next_token(&look, &next) &&
+        next.kind == TOKEN_QUESTION) {
+        if (!advance_token(p)) return false;
+    }
     if (p->current.kind == TOKEN_QUESTION) {
         axis.kind = TYPE_SYNTAX_RUNTIME_AXIS;
         if (!advance_token(p)) return false;
@@ -6907,10 +6932,19 @@ static bool check_comparison_operands(const Source *source, Function *function,
 // Module tables are complete before checking any function body.
 
 // All child types already have IDs. Role tokens may come from different files.
+static bool same_dimensions(const Signature *a, const Signature *b) {
+    if (a->dimension_count != b->dimension_count) return false;
+    for (size_t i = 0; i < a->dimension_count; i++) {
+        DimensionUse x = a->dimensions[i], y = b->dimensions[i];
+        if (x.parameter != y.parameter || x.axis != y.axis || x.first != y.first) return false;
+    }
+    return true;
+}
+
 static bool same_signature(const Sources *sources, const Signature *a, const Signature *b) {
     if (a->abi != b->abi || a->is_unsafe != b->is_unsafe ||
         a->result != b->result || a->ordinary_count != b->ordinary_count ||
-        a->count != b->count) return false;
+        a->count != b->count || !same_dimensions(a, b)) return false;
 
     for (size_t i = 0; i < a->count; i++) {
         if (a->parameters[i] != b->parameters[i]) return false;
@@ -6947,18 +6981,25 @@ static bool reserve_type(TypeTable *table, TypeKind kind) {
     return true;
 }
 
-static bool intern_axis(TypeTable *table, TypeId element, bool fixed, uint64_t n, TypeId *id) {
+static bool intern_view_axis(TypeTable *table, TypeId element, bool fixed, uint64_t n,
+                             TypeId symbol, TypeId *id) {
     for (size_t i = 0; i < table->count; i++) {
         if (view_element(table, FIRST_DYNAMIC + (TypeId)i) == element &&
-            table->entries[i].index == fixed && table->entries[i].bits == n) {
+            table->entries[i].index == fixed && table->entries[i].bits == n &&
+            table->entries[i].array.symbolic == symbol) {
             *id = FIRST_DYNAMIC + (TypeId)i;
             return true;
         }
     }
     if (!reserve_type(table, KIND_VIEW)) return false;
     *id = FIRST_DYNAMIC + (TypeId)table->count;
-    table->entries[table->count++] = (TypeEntry){.kind = KIND_VIEW, .referent = element, .index = fixed, .bits = n};
+    table->entries[table->count++] = (TypeEntry){.kind = KIND_VIEW, .referent = element,
+        .index = fixed, .bits = n, .array.symbolic = symbol};
     return true;
+}
+
+static bool intern_axis(TypeTable *table, TypeId element, bool fixed, uint64_t n, TypeId *id) {
+    return intern_view_axis(table, element, fixed, n, 0, id);
 }
 
 // Storage identity is a property of a loan, not part of its type.
@@ -7262,6 +7303,48 @@ static bool core_type(const Compilation *c, const Structure *decl) {
 // function has a context, so the printed type can be read back unambiguously.
 static void write_resolved_type(FILE *out, const Compilation *c, TypeId id, const char *alias);
 
+static Token axis_name(const TypeNodes *, TypeSyntaxIndex, size_t);
+
+// A declaration owns its dimension names. A standalone function type has
+// only the equivalence classes, so print a stable label for each repeat.
+static void write_input_type(FILE *out, const Compilation *c, TypeId id, const char *alias,
+                             const Signature *sig, size_t slot, TypeSyntaxIndex syntax) {
+    if (!view_reference(&c->types, id)) {
+        write_resolved_type(out, c, id, alias);
+        return;
+    }
+    const TypeEntry *ref = reference_for(c, id);
+    fputs(ref->exclusive ? "&mut [" : "&[", out);
+    TypeId t = ref->referent;
+    for (size_t j = 0; axis_tail(&c->types, t); j++, t = axis_tail(&c->types, t)) {
+        if (j) fputs(", ", out);
+        uint64_t n;
+        TypeId symbol = type_entry(&c->types, t)->array.symbolic;
+        if (fixed_extent(&c->types, t, &n)) fprintf(out, "%" PRIu64, n);
+        else if (symbol) write_resolved_type(out, c, symbol, alias);
+        else {
+            Token name = axis_name(&c->program.types, syntax, j);
+            if (name.length) {
+                fwrite(c->sources.items[name.source_id].bytes + name.start, 1, name.length, out);
+            } else if (sig) {
+                for (size_t k = 0; k < sig->dimension_count; k++) {
+                    DimensionUse d = sig->dimensions[k];
+                    if (d.parameter != slot || d.axis != j) continue;
+                    for (size_t l = d.first + 1; l < sig->dimension_count; l++)
+                        if (sig->dimensions[l].first == d.first) {
+                            fprintf(out, "d%zu", d.first);
+                            break;
+                        }
+                    break;
+                }
+            }
+            fputc('?', out);
+        }
+    }
+    fputc(']', out);
+    write_resolved_type(out, c, t, alias);
+}
+
 static void write_result_type(FILE *out, const Compilation *c, TypeId id,
                               bool outer_context, const char *alias) {
     const Signature *result = signature_for(&c->types, id);
@@ -7398,7 +7481,7 @@ static void write_resolved_type(FILE *out, const Compilation *c, TypeId id, cons
     fputs("fn(", out);
     for (size_t i = 0; i < s->ordinary_count; i++) {
         if (i) fputs(", ", out);
-        write_resolved_type(out, c, s->parameters[i], alias);
+        write_input_type(out, c, s->parameters[i], alias, s, i, NO_TYPE_SYNTAX);
     }
     fputs(") -> ", out);
     write_result_type(out, c, s->result, s->ordinary_count < s->count, alias);
@@ -7411,7 +7494,7 @@ static void write_resolved_type(FILE *out, const Compilation *c, TypeId id, cons
         const Source *source = &c->sources.items[role.source_id];
         fwrite(source->bytes + role.start, 1, role.length, out);
         fputs(": ", out);
-        write_resolved_type(out, c, s->parameters[i], alias);
+        write_input_type(out, c, s->parameters[i], alias, s, i, NO_TYPE_SYNTAX);
     }
     fputc(')', out);
 }
@@ -7988,6 +8071,8 @@ static bool check_expected_type(const Compilation *, Token, TypeId, TypeId, cons
 
 static bool plan_view(const Source *, Function *, Compilation *, Expression *, bool, TypeId, TypeId *);
 
+static bool infer_view(Compilation *, const ViewPlan *, TypeId, TypeId, size_t, Token, TypeId *);
+
 static bool check_input(const Source *source, Function *fn, ActiveBindings *active,
                         Argument *arg, TypeId expected, bool infer) {
     Compilation *c = active->compilation;
@@ -8009,8 +8094,11 @@ static bool check_input(const Source *source, Function *fn, ActiveBindings *acti
     TypeId actual = place->type;
     if (place->slice || view_transform(place) || view_element(&c->types, referent) ||
         view_element(&c->types, actual)) {
-        if (infer && !view_element(&c->types, actual)) actual = TYPE_UNKNOWN;
+        bool generic_view = infer && view_element(&c->types, referent);
+        if (infer && (generic_view || !view_element(&c->types, actual))) actual = TYPE_UNKNOWN;
         if (!plan_view(source, fn, c, place, exclusive, infer ? TYPE_UNKNOWN : referent, &actual)) return false;
+        if (generic_view &&
+            !infer_view(c, place->plan, referent, actual, 0, place->token, &actual)) return false;
     }
     if (infer) {
         if (!intern_reference(&c->types, actual, exclusive, &expected)) return false;
@@ -8334,6 +8422,7 @@ static void transform_fact(AxisFact *a, bool reverse, uint64_t k) {
         a->stride_known = false;
         return;
     }
+    if (k != 1) { a->length_binding = 0; a->symbolic = 0; }
     if (!k) {
         a->known = a->stride_known = false;
         return;
@@ -8372,6 +8461,8 @@ static void select_fact(const Compilation *c, const Function *fn,
                 return;
             }
         }
+        axis->length_binding = 0;
+        axis->symbolic = 0;
         axis->known = axis->stride_known = false;
         return;
     }
@@ -8382,6 +8473,22 @@ static void select_fact(const Compilation *c, const Function *fn,
         return;
     }
     unsigned form = index->range_form;
+    if (form != RANGE_ALL) {
+        axis->length_binding = 0;
+        axis->symbolic = 0;
+    }
+    // Two successful half-open prefixes ending at the same immutable
+    // scalar have the same length, even if their owners are unrelated.
+    if (form == RANGE_TO) {
+        const Expression *end = &nodes[index->arguments[0].value_index];
+        if (end->kind == EXPR_LEAF && end->is_binding) {
+            const Binding *b = &fn->bindings.items[end->binding_index];
+            if (b->type == TYPE_USIZE && !b->is_mutable) {
+                axis->length_binding = b->extent_of ? b->extent_of : end->binding_index + 1;
+                axis->length_axis = b->extent_of ? b->extent_axis : SIZE_MAX;
+            }
+        }
+    }
     uint64_t hi = axis->length, lo = 0;
     bool known = axis->known;
     axis->known = false;
@@ -8419,7 +8526,7 @@ static bool transform_facts(const Source *source, Expression *nodes, Expression 
         if (a->dropped) continue;
         if (rank++ != dim && axis) continue;
         if (!axis || !fixed || !k) {
-            if (step) a->known = false;
+            if (step) { a->known = false; a->length_binding = 0; a->symbolic = 0; }
             else a->unknown_direction = true;
             a->stride_known = false;
             continue;
@@ -8439,6 +8546,29 @@ static TypeId known_array(Compilation *c, const ViewPlan *p, TypeId type, size_t
     TypeId child = known_array(c, p, tail, axis + 1, at), result;
     if (!child || !intern_array(c, child, length, at, &result)) return TYPE_UNKNOWN;
     return result;
+}
+
+// Match the declared view prefix before inferring T. Only the remaining
+// fixed-size suffix can become an owned element, including for strided reads.
+static bool infer_view(Compilation *c, const ViewPlan *p, TypeId formal, TypeId actual,
+                       size_t axis, Token at, TypeId *out) {
+    TypeId tail = axis_tail(&c->types, actual);
+    TypeId next = view_element(&c->types, formal);
+    const Source *src = &c->sources.items[at.source_id];
+    if (!tail) {
+        if (next) return declaration_error(src, at, "too few dimensions for view input");
+        *out = actual;
+        return true;
+    }
+    const AxisFact *fact = visible_axis(p, axis);
+    bool fixed = !next || type_entry(&c->types, formal)->index;
+    if (fixed && (!fact || (!fact->known && !fact->symbolic)))
+        return declaration_error(src, at, "cannot infer a fixed extent from a runtime-sized axis");
+    TypeId child;
+    if (!infer_view(c, p, next, tail, axis + 1, at, &child)) return false;
+    if (!next) return intern_extent(c, child, fact->length, fact->symbolic, at, out);
+    return intern_view_axis(&c->types, child, fixed, fixed ? fact->length : 0,
+                            fixed ? fact->symbolic : 0, out);
 }
 
 // Match a concrete target without relying on optimisation or an implicit copy.
@@ -8488,7 +8618,15 @@ static bool plan_view(const Source *source, Function *fn, Compilation *c, Expres
         const AxisFact *parent = !fixed ? visible_axis(b->facts, i) : NULL;
         a->step = 1;
         a->known = fixed_extent(types, tail, &a->length);
+        a->symbolic = type_entry(types, tail)->array.symbolic;
+        a->length_binding = base->binding_index + 1;
+        a->length_axis = i;
         if (parent) {
+            if (parent->length_binding) {
+                a->length_binding = parent->length_binding;
+                a->length_axis = parent->length_axis;
+            }
+            a->symbolic = parent->symbolic;
             a->known = parent->known;
             a->length = parent->length;
             a->stride_known = parent->stride_known;
@@ -9533,7 +9671,8 @@ static bool check_projection(const Source *source, Function *function,
     }
     if ((!call && !node->property_owner) || role)
         active->selection_base = &function->expressions.nodes[base];
-    bool ok = visit_expected_expression(source, function, active, base, TYPE_UNKNOWN,
+    bool ok = node->prepared_base ||
+              visit_expected_expression(source, function, active, base, TYPE_UNKNOWN,
                                         "the base of a field selection");
     active->selection_base = saved;
     if (!ok) return false;
@@ -10105,6 +10244,147 @@ static bool visit_expression(const Source *source, Function *function,
     return ok;
 }
 
+// Preserve normal member lookup, in particular an object's own checked method.
+// Only strip the suffix on a declaration path. The direct call checker still
+// owns the receiver, defaults, type arguments and contextual parameters.
+static bool invocation_mode(const Source *src, Function *fn, ActiveBindings *active,
+                            Expression *call) {
+    Expression *nodes = fn->expressions.nodes;
+    Expression *suffix = &nodes[call->callee_index];
+    if (suffix->kind != EXPR_MEMBER || suffix->inferred_variant ||
+        !spelling_equals(src, &suffix->token, "checked")) return true;
+    Expression *base = &nodes[suffix->base_index];
+    const ModuleName *entry = name_prefix(fn, active, base);
+    Compilation *c = active->compilation;
+    if (entry && entry->kind != NAME_FUNCTION) return true;
+    if (!entry && base->kind == EXPR_LEAF) {
+        size_t i;
+        if (find_binding(src, &fn->bindings, active, base->token, &i) &&
+            signature_for(&c->types, fn->bindings.items[i].type))
+            return declaration_error(src, suffix->token, "checked invocation requires a direct declaration");
+        return true;
+    }
+    if (!entry && (base->kind != EXPR_MEMBER || base->inferred_variant)) return true;
+    if (!entry && selects_from_value(fn, active, base)) {
+        // In box.field.checked(), field can itself have a method named
+        // checked. Resolve the receiver once before choosing the call form.
+        if (!visit_expected_expression(src, fn, active, base->base_index, TYPE_UNKNOWN,
+                                       "the receiver")) return false;
+        base->prepared_base = true;
+        TypeId receiver = nodes[base->base_index].type;
+        const Structure *owner = structure_for(c, receiver);
+        if (owner && field_index(&c->sources, owner, base->token) != SIZE_MAX)
+            return true;
+    }
+    if (suffix->type_argument_count) return reject_type_arguments(src, suffix);
+    call->callee_index = suffix->base_index;
+    call->token = base->token;
+    call->checked_invocation = true;
+    return true;
+}
+
+// A repeated dimension is a relation between logical lengths, independent
+// of the storage, byte strides and direction of the two arguments.
+typedef struct {
+    bool known;
+    uint64_t length;
+    size_t binding, axis;
+} LengthFact;
+
+static LengthFact argument_length(const Compilation *c, const Function *fn,
+                                  const Expression *call, DimensionUse use) {
+    LengthFact fact = {0};
+    for (size_t i = 0; i < call->argument_count; i++) {
+        const Argument *arg = &call->arguments[i];
+        if (arg->parameter_index != use.parameter) continue;
+        const Expression *v = &fn->expressions.nodes[arg->value_index];
+        if (v->kind == EXPR_UNARY) v = &fn->expressions.nodes[v->operand];
+        const AxisFact *a = visible_axis(v->plan, use.axis);
+        if (!a) return fact;
+        fact = (LengthFact){a->known, a->length, a->length_binding, a->length_axis};
+        break;
+    }
+    for (size_t i = 0; i < call->forwarded_count; i++) {
+        ForwardedArgument arg = call->forwarded[i];
+        if (arg.parameter_index != use.parameter) continue;
+        fact.binding = arg.binding_index + 1;
+        fact.axis = use.axis;
+    }
+    // Inside a constrained function its own signature already supplies proof.
+    const Signature *outer = signature_for(&c->types, fn->signature_id);
+    if (outer && fact.binding && !fact.known) {
+        for (size_t i = 0; i < outer->dimension_count; i++) {
+            DimensionUse d = outer->dimensions[i];
+            if (d.parameter + 1 == fact.binding && d.axis == fact.axis) {
+                DimensionUse first = outer->dimensions[d.first];
+                fact.binding = first.parameter + 1;
+                fact.axis = first.axis;
+                break;
+            }
+        }
+    }
+    return fact;
+}
+
+static bool check_dimensions(const Source *src, Function *fn, Compilation *c, Expression *call) {
+    if (call->is_indirect && call->checked_invocation)
+        return declaration_error(src, call->token, "checked invocation requires a direct declaration");
+    if (call->array_role || call->layout_type)
+        return !call->checked_invocation ||
+               declaration_error(src, call->token, "expected a direct function for checked invocation");
+    const Expression *name = &fn->expressions.nodes[call->callee_index];
+    const Function *target = call->is_indirect ? NULL : checked_callee(c, call);
+    TypeId type = target && !is_template(target) ? target->signature_id : name->type;
+    const Signature *sig = signature_for(&c->types, type);
+    if (!sig) return !call->checked_invocation ||
+        declaration_error(src, call->token, "checked invocation requires a fixed signature");
+    if (!call->checked_invocation && !sig->dimension_count) return true;
+    for (size_t i = 0; i < sig->dimension_count; i++) {
+        DimensionUse d = sig->dimensions[i];
+        if (d.first == i) continue;
+        DimensionUse first = sig->dimensions[d.first];
+        LengthFact a = argument_length(c, fn, call, first);
+        LengthFact b = argument_length(c, fn, call, d);
+        // Two later fixed arguments can contradict each other even when
+        // the first occurrence is dynamic. Reject that call before lowering.
+        if (!a.known && b.known) {
+            for (size_t k = d.first + 1; k < i; k++) {
+                DimensionUse prior = sig->dimensions[k];
+                if (prior.first != d.first) continue;
+                LengthFact earlier = argument_length(c, fn, call, prior);
+                if (earlier.known && earlier.length != b.length)
+                    return declaration_error(src, call->token, "incompatible fixed lengths for a repeated dimension");
+            }
+        }
+        if (a.known && b.known) {
+            if (a.length == b.length) continue;
+            fprintf(stderr, "%s:%zu:%zu: error: incompatible dimension at parameter %zu axis %zu:"
+                    " expected %" PRIu64 " from parameter %zu axis %zu, found %" PRIu64 "\n",
+                    src->path, call->token.line, call->token.column, d.parameter, d.axis,
+                    a.length, first.parameter, first.axis, b.length);
+            return false;
+        }
+        if (!a.known && !b.known && a.binding && a.binding == b.binding && a.axis == b.axis) continue;
+        if (!call->checked_invocation)
+            return declaration_error(src, call->token, call->is_indirect
+                ? "cannot prove equal dimensions for indirect call"
+                : "cannot prove equal dimensions, use .checked() to validate the call");
+        if (!call->validate_axes) {
+            call->validate_axes = calloc(sig->dimension_count, sizeof(bool));
+            if (!call->validate_axes) return false;
+        }
+        call->validate_axes[i] = true;
+    }
+    if (!call->checked_invocation) return true;
+    TypeTable *types = &c->types;
+    if (!types->precondition_error || !types->result.owner)
+        return declaration_error(src, call->token, "expected core PreconditionError and Result");
+    call->body_result = call->type;
+    TypeId args[] = {call->type, types->precondition_error};
+    return intern_structure(types, types->result.owner - 1, args, 2, &call->type) &&
+           prepare_shape(c, call->type, 0);
+}
+
 static bool visit_node(const Source *source, Function *function, ActiveBindings *active, size_t index,
                        TypeId expected) {
     Expression *node = &function->expressions.nodes[index];
@@ -10144,7 +10424,14 @@ static bool visit_node(const Source *source, Function *function, ActiveBindings 
 
     case EXPR_CALL: {
         Loan *saved = active->loans;
-        bool ok = check_call(source, function, active, node, expected);
+        if (!invocation_mode(source, function, active, node)) return false;
+        if (node->checked_invocation) {
+            const TypeTable *types = &active->compilation->types;
+            const TypeEntry *outer = type_entry(types, expected);
+            expected = has_role(outer, types->result, 2) ? outer->arguments[0] : TYPE_UNKNOWN;
+        }
+        bool ok = check_call(source, function, active, node, expected) &&
+                  check_dimensions(source, function, active->compilation, node);
         while (active->loans != saved) {
             Loan *loan = active->loans;
             active->loans = loan->previous;
@@ -10680,6 +10967,12 @@ static bool check_declaration(const Source *source, Function *function, ActiveBi
             visible.locals = bindings;
             visible.active = active;
             if (!resolve_input(c, function->module_id, visible, statement->type, &hint)) return false;
+            const TypeEntry *ref = reference_for(c, hint);
+            if (ref) for (size_t i = 0; i < view_rank(&c->types, ref->referent); i++) {
+                Token name = axis_name(&c->program.types, statement->type, i);
+                if (name.length) return declaration_error(source, name,
+                    "name a runtime dimension in a function signature");
+            }
         }
         if (!check_input(source, function, active, &arg, hint, !hint))
             return false;
@@ -11999,6 +12292,54 @@ static bool resolve_application(Compilation *c, size_t module_id, TypeScope scop
     return ok;
 }
 
+// Each signature has its own namespace, including nested callback types.
+static Token axis_name(const TypeNodes *types, TypeSyntaxIndex input, size_t axis) {
+    if (input == NO_TYPE_SYNTAX) return (Token){0};
+    const TypeSyntax *t = ungroup_type(types, input);
+    if (t->kind != TYPE_SYNTAX_REFERENCE) return (Token){0};
+    t = ungroup_type(types, t->child);
+    for (size_t i = 0; i < axis; i++) {
+        if (t->kind != TYPE_SYNTAX_ARRAY && t->kind != TYPE_SYNTAX_RUNTIME_AXIS) return (Token){0};
+        t = ungroup_type(types, t->child);
+    }
+    return t->kind == TYPE_SYNTAX_RUNTIME_AXIS && t->first.kind == TOKEN_IDENTIFIER
+        ? t->first : (Token){0};
+}
+
+static bool collect_dimensions(Compilation *c, Signature *sig, const Parameter *params,
+                               const TypeInput *inputs) {
+    size_t count = 0;
+    for (size_t i = 0; i < sig->count; i++) {
+        const TypeEntry *ref = reference_for(c, sig->parameters[i]);
+        for (TypeId t = ref ? ref->referent : 0; view_element(&c->types, t);
+             t = view_element(&c->types, t))
+            if (!type_entry(&c->types, t)->index) count++;
+    }
+    if (!count) return true;
+    sig->dimensions = calloc(count, sizeof *sig->dimensions);
+    if (!sig->dimensions) return false;
+    for (size_t i = 0; i < sig->count; i++) {
+        const TypeEntry *ref = reference_for(c, sig->parameters[i]);
+        TypeId t = ref ? ref->referent : 0;
+        for (size_t j = 0; view_element(&c->types, t); j++, t = view_element(&c->types, t)) {
+            if (type_entry(&c->types, t)->index) continue;
+            Token name = axis_name(&c->program.types, params ? params[i].type : inputs[i].type, j);
+            size_t first = sig->dimension_count;
+            for (size_t k = 0; name.length && k < sig->dimension_count; k++) {
+                DimensionUse d = sig->dimensions[k];
+                TypeSyntaxIndex syntax = params ? params[d.parameter].type : inputs[d.parameter].type;
+                Token previous = axis_name(&c->program.types, syntax, d.axis);
+                if (previous.length && same_spelling(&c->sources, name, previous)) {
+                    first = k;
+                    break;
+                }
+            }
+            sig->dimensions[sig->dimension_count++] = (DimensionUse){i, j, first};
+        }
+    }
+    return true;
+}
+
 // A direct input may be borrowed, including an input of a function type.
 static bool resolve_input(Compilation *c, size_t module_id, TypeScope scope,
                           TypeSyntaxIndex index, TypeId *id) {
@@ -12028,19 +12369,16 @@ static bool resolve_input(Compilation *c, size_t module_id, TypeScope scope,
             axis = axes[--prefix];
             bool fixed = axis->kind == TYPE_SYNTAX_ARRAY;
             uint64_t n = 0;
+            TypeId symbolic = 0;
             if (fixed) {
                 TypeId length;
                 ok = resolve_slot(c, module_id, scope, axis->extent, TYPE_USIZE, &length);
                 if (!ok) break;
                 const TypeEntry *v = type_entry(&c->types, length);
-                if (v->kind != KIND_VALUE) {
-                    ok = declaration_error(&c->sources.items[node->first.source_id], axis->first,
-                                           "expected a fixed extent before a runtime axis");
-                    break;
-                }
-                n = v->bits;
+                if (v->kind == KIND_VALUE) n = v->bits;
+                else symbolic = length;
             }
-            ok = intern_axis(&c->types, t, fixed, n, &t);
+            ok = intern_view_axis(&c->types, t, fixed, n, symbolic, &t);
         }
         free(axes);
         return ok && intern_reference(&c->types, t, node->mut_start != 0, id);
@@ -12160,6 +12498,10 @@ static bool resolve_type(Compilation *c, size_t module_id, TypeScope scope,
         free_signature(&s);
         return declaration_error(source, type_node(types, node->child)->first,
                                  "unsupported C result type");
+    }
+    if (!collect_dimensions(c, &s, NULL, node->inputs)) {
+        free_signature(&s);
+        return false;
     }
     return intern_signature(c, s, id);
 }
@@ -12719,6 +13061,10 @@ static bool record_signature(Compilation *c, Function *fn) {
         s.parameters[i] = fn->parameters[i].type_kind;
         if (i >= s.ordinary_count) s.roles[i - s.ordinary_count] = fn->parameters[i].name;
     }
+    if (!collect_dimensions(c, &s, fn->parameters, NULL)) {
+        free_signature(&s);
+        return false;
+    }
     return intern_signature(c, s, &fn->signature_id);
 }
 
@@ -12977,6 +13323,10 @@ static bool inspect_argument(const TypeTable *types, TypeId id, TypeScope caller
                (!entry->alternative ||
                 inspect_argument(types, entry->alternative, caller, depth + 1, remaining, dependency));
     if (!entry || entry->kind == KIND_VALUE) return true;
+    if (entry->kind == KIND_REFERENCE || entry->kind == KIND_VIEW)
+        return (!entry->array.symbolic ||
+                inspect_argument(types, entry->array.symbolic, caller, depth + 1, remaining, dependency)) &&
+               inspect_argument(types, entry->referent, caller, depth + 1, remaining, dependency);
     if (entry->kind == KIND_STRUCTURE) {
         for (size_t i = 0; i < entry->argument_count; i++)
             if (!inspect_argument(types, entry->arguments[i], caller,
@@ -13529,6 +13879,8 @@ static bool match_type(CallInference *m, TypeId formal, TypeId actual, Token at)
     Compilation *c = m->c;
     if (actual == TYPE_UNKNOWN) return true;
     if (inference_slot(m->scope, formal)) {
+        if (view_element(&c->types, actual))
+            return declaration_error(&c->sources.items[at.source_id], at, "a generic value needs a fixed-size element");
         size_t i = formal - m->scope.first;
         TypeId previous = m->scope.arguments[i];
         if (!previous) {
@@ -13545,8 +13897,18 @@ static bool match_type(CallInference *m, TypeId formal, TypeId actual, Token at)
 
     const TypeEntry *formal_entry = type_entry(&c->types, formal);
     const TypeEntry *actual_entry = type_entry(&c->types, actual);
-    if (view_element(&c->types, formal) && view_element(&c->types, actual))
-        return match_type(m, formal_entry->referent, actual_entry->referent, at);
+    if (view_element(&c->types, formal) && view_element(&c->types, actual)) {
+        TypeId f = formal_entry->referent, a = actual_entry->referent;
+        TypeId symbol = formal_entry->array.symbolic, value = actual_entry->array.symbolic;
+        if (formal_entry->index != actual_entry->index)
+            return check_expected_type(c, at, formal, actual, "the view axis");
+        if (symbol && inference_slot(m->scope, symbol)) {
+            if (!value && !intern_value(c, TYPE_USIZE, actual_entry->bits, &value)) return false;
+            if (!match_dimension(m, symbol, value, at)) return false;
+        } else if (symbol != value || formal_entry->bits != actual_entry->bits)
+            return check_expected_type(c, at, formal, actual, "the view extent");
+        return match_type(m, f, a, at);
+    }
     if (formal_entry && actual_entry && formal_entry->kind == KIND_REFERENCE &&
         actual_entry->kind == KIND_REFERENCE && formal_entry->exclusive == actual_entry->exclusive)
         return match_type(m, formal_entry->referent, actual_entry->referent, at);
@@ -13588,7 +13950,7 @@ static bool match_type(CallInference *m, TypeId formal, TypeId actual, Token at)
     const Signature *a = signature_for(&c->types, formal);
     const Signature *b = signature_for(&c->types, actual);
     if (a && b && a->abi == b->abi && a->is_unsafe == b->is_unsafe &&
-        a->count == b->count && a->ordinary_count == b->ordinary_count) {
+        a->count == b->count && a->ordinary_count == b->ordinary_count && same_dimensions(a, b)) {
         for (size_t i = 0; i < a->count; i++) {
             if (i >= a->ordinary_count) {
                 size_t role = i - a->ordinary_count;
@@ -13609,7 +13971,8 @@ static bool type_ready(const CallInference *m, TypeId type) {
         return m->scope.arguments && m->scope.arguments[type - m->scope.first] != 0;
     const TypeEntry *entry = type_entry(&m->c->types, type);
     if (entry && (entry->kind == KIND_REFERENCE || entry->kind == KIND_VIEW))
-        return type_ready(m, entry->referent);
+        return (!entry->array.symbolic || type_ready(m, entry->array.symbolic)) &&
+               type_ready(m, entry->referent);
     if (entry && entry->kind == KIND_FORMULA)
         return type_ready(m, entry->lhs) && (!entry->rhs || type_ready(m, entry->rhs)) &&
                (!entry->alternative || type_ready(m, entry->alternative));
@@ -14460,6 +14823,10 @@ static bool match_requirement(Compilation *c, Function *fn, Function *decl, Type
     }
     if (!check_expected_type(c, fn->name, header->result_kind, fn->result_kind,
                              "the implementation result")) return false;
+    const Signature *actual = signature_for(&c->types, fn->signature_id);
+    const Signature *required = signature_for(&c->types, decl->signature_id);
+    if (actual && required && !same_dimensions(actual, required))
+        return declaration_error(source, fn->name, "dimension relationships differ from the trait requirement");
     header->signature_id = fn->signature_id;
     return true;
 }
@@ -14889,7 +15256,10 @@ static void write_type(FILE *out, const Source *source, const TypeNodes *types,
         write_type(out, source, types, node->child);
         return;
     case TYPE_SYNTAX_RUNTIME_AXIS:
-        fputs("[?]", out);
+        fputc('[', out);
+        if (node->first.kind == TOKEN_IDENTIFIER)
+            fwrite(source->bytes + node->first.start, 1, node->first.length, out);
+        fputs("?]", out);
         write_type(out, source, types, node->child);
         return;
     case TYPE_SYNTAX_ARRAY:
@@ -15296,6 +15666,18 @@ static bool collect_outcome_roles(Compilation *c) {
         const Enumeration *e = decl->enumeration;
         if (core_type(c, decl)) {
             const Source *src = &c->sources.items[decl->name.source_id];
+            if (!e && spelling_equals(src, &decl->name, "ShapeError") &&
+                !decl->type_parameter_count && decl->field_count == 4) {
+                const char *labels[] = {"parameter", "axis", "expected", "actual"};
+                bool valid = true;
+                for (size_t j = 0; j < 4; j++)
+                    if (decl->fields[j].type_kind != TYPE_USIZE ||
+                        !spelling_equals(src, &decl->fields[j].name, labels[j])) valid = false;
+                if (valid) c->types.shape_error = decl->id;
+            }
+            if (e && spelling_equals(src, &decl->name, "PreconditionError") &&
+                !decl->type_parameter_count && e->length == 1)
+                c->types.precondition_error = decl->id;
             if (e && spelling_equals(src, &decl->name, "BorrowError") && e->length == 2 &&
                 spelling_equals(src, &e->variants[0].name, "Bounds") &&
                 spelling_equals(src, &e->variants[1].name, "Overlap") &&
@@ -15355,6 +15737,12 @@ static bool collect_outcome_roles(Compilation *c) {
         if (!outcome_case(source, decl, bad, failure, option ? TYPE_UNKNOWN : first + 1))
             return declaration_error(source, e->variants[bad].name, message);
         *slot = (OutcomeRole){.owner = i + 1, .success = good, .failure = bad};
+    }
+    if (c->types.precondition_error) {
+        const Structure *decl = structure_for(c, c->types.precondition_error);
+        const Source *src = &c->sources.items[decl->name.source_id];
+        if (!c->types.shape_error || !outcome_case(src, decl, 0, "Shape", c->types.shape_error))
+            c->types.precondition_error = TYPE_UNKNOWN;
     }
     return true;
 }
@@ -15748,6 +16136,11 @@ static bool select_ava_exports(Compilation *compilation) {
 // A constant block can declare locals just as a function body can.
 static bool prepare_bindings(Function *scope, ActiveBindings *active) {
     size_t capacity = count_bindings(scope);
+    const TypeTable *types = &active->compilation->types;
+    for (size_t i = 0; i < scope->parameter_count; i++) {
+        const TypeEntry *ref = reference_for(active->compilation, scope->parameters[i].type_kind);
+        if (ref && view_element(types, ref->referent)) capacity += view_rank(types, ref->referent);
+    }
     if (capacity == 0) return true;
 
     Bindings *bindings = &scope->bindings;
@@ -16486,7 +16879,7 @@ static bool same_query_type(const Compilation *c, TypeScope a, TypeId x, TypeSco
     if (p->kind == KIND_FUNCTION) {
         const Signature *s = signature_for(&c->types, x), *t = signature_for(&c->types, y);
         if (s->abi != t->abi || s->is_unsafe != t->is_unsafe || s->count != t->count ||
-            s->ordinary_count != t->ordinary_count ||
+            s->ordinary_count != t->ordinary_count || !same_dimensions(s, t) ||
             !same_query_type(c, a, s->result, b, t->result)) return false;
         for (size_t i = 0; i < s->count; i++)
             if (!same_query_type(c, a, s->parameters[i], b, t->parameters[i])) return false;
@@ -16606,6 +16999,29 @@ static bool check_defaults(const Source *source, Function *function,
     return true;
 }
 
+// Descriptor lengths are local immutable values. Keep them after all
+// ordinary and contextual parameters so parameter indices remain stable.
+static bool bind_dimensions(Compilation *c, Function *fn, ActiveBindings *active) {
+    const Source *src = &c->sources.items[fn->name.source_id];
+    for (size_t i = 0; i < fn->parameter_count; i++) {
+        const Parameter *p = &fn->parameters[i];
+        const TypeEntry *ref = reference_for(c, p->type_kind);
+        TypeId t = ref ? ref->referent : 0;
+        for (size_t j = 0; view_element(&c->types, t); j++, t = view_element(&c->types, t)) {
+            Token name = axis_name(&c->program.types, p->type, j);
+            if (!name.length) continue;
+            size_t b;
+            if (find_binding(src, &fn->bindings, active, name, &b)) {
+                if (fn->bindings.items[b].extent_of) continue;
+                return duplicate_name(src, "dimension", name, fn->bindings.items[b].name);
+            }
+            add_binding(&fn->bindings, active, (Binding){.name = name, .type = TYPE_USIZE,
+                        .extent_of = i + 1, .extent_axis = j});
+        }
+    }
+    return true;
+}
+
 // Parameter defaults belong to the declaration, even without a body.
 static bool check_function(Compilation *compilation, Function *function,
                            const ScopeLink *outer) {
@@ -16627,7 +17043,8 @@ static bool check_function(Compilation *compilation, Function *function,
         return ok;
     }
     if (ok && function->implementation == IMPL_SOURCE) {
-        ok = visit_block(source, function, &active, &function->body, function->result_kind, 0);
+        ok = bind_dimensions(compilation, function, &active) &&
+             visit_block(source, function, &active, &function->body, function->result_kind, 0);
         if (ok && function->result_kind == TYPE_UNKNOWN)
             ok = finish_result(source, function, &active);
         if (ok && flow) ok = check_borrow_flow(compilation, function, SIZE_MAX);
@@ -16903,7 +17320,7 @@ static void print_parameters(const Compilation *c, const Function *function,
         if (parameter->is_mutable) fputs("var ", stdout);
         print_spelling(source, parameter->name);
         fputs(": ", stdout);
-        write_checked_type(stdout, c, parameter->type_kind);
+        write_input_type(stdout, c, parameter->type_kind, NULL, NULL, j, parameter->type);
         if (call_header(function)->parameters[j].has_default) fputs(" = ...", stdout);
     }
     if (first == 0 && function->ellipsis.kind == TOKEN_ELLIPSIS) fputs(", ...", stdout);
@@ -17435,6 +17852,7 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
         print_spelling(printer->source, *spelling);
     }
     if (printer->checked) {
+        if (node->checked_invocation) fputs(".checked", stdout);
         if (node->array_role) {
             printf(" [array method %zu]", node->function_index);
         } else if (node->layout_type) {
@@ -18435,7 +18853,8 @@ static void print_ir(const Compilation *c, size_t index, const IrFunction *progr
     putchar('(');
     for (size_t i = 0; i < program->parameter_count; i++) {
         if (i != 0) fputs(", ", stdout);
-        write_checked_type(stdout, c, program->parameters[i].type_kind);
+        write_input_type(stdout, c, program->parameters[i].type_kind, NULL, NULL, i,
+                         program->parameters[i].type);
     }
     fputs(") -> ", stdout);
     write_checked_type(stdout, c, program->result_kind);
@@ -18573,6 +18992,8 @@ static void print_ir(const Compilation *c, size_t index, const IrFunction *progr
             const char *name = instruction.opcode == IR_VIEW_QUERY ? methods[instruction.method] :
                                names[instruction.opcode - IR_VIEW_SHARED];
             printf("    %%%zu = view.%s %%%zu", instruction.result, name, instruction.operand);
+            if (instruction.opcode == IR_VIEW_QUERY && instruction.method == ARRAY_LEN && instruction.position)
+                printf(", axis %zu", instruction.position);
             if (instruction.opcode >= IR_VIEW_SLICE && instruction.opcode <= IR_VIEW_REVERSE) {
                 if (instruction.dynamic_axis) printf(", axis %%%zu", instruction.left);
                 else printf(", axis %zu", instruction.position);
@@ -19414,7 +19835,7 @@ static bool verify_view(const IrFunction *fn, const ControlFlow *flow, size_t pc
     if (op->opcode == IR_VIEW_QUERY) {
         size_t n = op->argument_count;
         bool pair = op->method == VIEW_VALIDATE || op->method == VIEW_DISJOINT;
-        if (op->position || (n && !op->arguments)) return false;
+        if ((op->position && op->method != ARRAY_LEN) || (n && !op->arguments)) return false;
         for (size_t i = 0; i < n; i++) {
             size_t v = op->arguments[i].index;
             if (!value_available(flow, pc, v)) return false;
@@ -20606,7 +21027,7 @@ static bool query_view(Interpreter *vm, const IrInstruction *op) {
     TypeId type = op->type;
     uint64_t bits = v->length;
     switch (op->method) {
-    case ARRAY_LEN: break;
+    case ARRAY_LEN: bits = v[op->position].length; break;
     case ARRAY_RANK: bits = rank; break;
     case VIEW_EMPTY: bits = !v->length; break;
     case ARRAY_COUNT:
@@ -22113,6 +22534,94 @@ static bool lower_view(Lowering *l, const Expression *place, TypeId type, size_t
     return emit_result(ir, cast, result);
 }
 
+static bool emit_extent(IrFunction *ir, size_t descriptor, size_t axis, Token at, size_t *result) {
+    IrInstruction op = {.opcode = IR_VIEW_QUERY, .method = ARRAY_LEN, .type = TYPE_USIZE,
+                        .operand = descriptor, .position = axis, .token = at};
+    return emit_result(ir, op, result);
+}
+
+static bool wrap_variant(IrFunction *ir, Token at, TypeId type, size_t variant,
+                         size_t payload, size_t *out) {
+    IrInstruction op = {.opcode = IR_VARIANT, .type = type, .variant = variant,
+                        .token = at, .argument_count = 1, .arguments = malloc(sizeof(IrArgument))};
+    if (!op.arguments) return false;
+    op.arguments[0] = lowered_argument(payload);
+    if (emit_result(ir, op, out)) return true;
+    free(op.arguments);
+    return false;
+}
+
+static bool shape_failure(IrFunction *ir, const Expression *node, DimensionUse d,
+                          size_t expected, size_t actual, size_t *result) {
+    const TypeTable *types = ir->owner->types;
+    Token at = node->token;
+    IrInstruction number = {.opcode = IR_CONST, .type = TYPE_USIZE, .token = at,
+                            .literal = d.parameter};
+    size_t param, axis, detail, error;
+    if (!emit_result(ir, number, &param)) return false;
+    number.literal = d.axis;
+    if (!emit_result(ir, number, &axis)) return false;
+    IrInstruction op = {.opcode = IR_AGGREGATE, .type = types->shape_error, .token = at,
+                        .argument_count = 4, .arguments = calloc(4, sizeof(IrArgument))};
+    if (!op.arguments) return false;
+    op.arguments[0] = value_argument(param);
+    op.arguments[1] = value_argument(axis);
+    op.arguments[2] = value_argument(expected);
+    op.arguments[3] = value_argument(actual);
+    if (!emit_result(ir, op, &detail)) {
+        free(op.arguments);
+        return false;
+    }
+    return wrap_variant(ir, at, types->precondition_error, 0, detail, &error) &&
+           wrap_variant(ir, at, node->type, types->result.failure, error, result);
+}
+
+// Arguments are already evaluated and in parameter order. All failure edges
+// supply an Err to the same expression join. Only the final true edge calls.
+static bool lower_checked_call(Lowering *l, const Expression *node,
+                               IrInstruction call, size_t *result) {
+    IrFunction *ir = l->program;
+    const IrProgram *owner = ir->owner;
+    const Signature *s = ir_signature(owner, owner->functions[call.function_index].signature_id);
+    size_t count = node->validate_axes ? s->dimension_count : 0, failures = 0;
+    size_t *jumps = count ? calloc(count, sizeof *jumps) : NULL;
+    if (count && !jumps) goto fail;
+    for (size_t i = 0; i < count; i++) {
+        if (!node->validate_axes[i]) continue;
+        DimensionUse d = s->dimensions[i], first = s->dimensions[d.first];
+        IrInstruction eq = {.opcode = IR_EQ, .type = TYPE_USIZE, .token = node->token};
+        IrInstruction branch = {.opcode = IR_BRANCH, .token = node->token};
+        if (!emit_extent(ir, call.arguments[first.parameter].index, first.axis, node->token, &eq.left) ||
+            !emit_extent(ir, call.arguments[d.parameter].index, d.axis, node->token, &eq.right) ||
+            !emit_result(ir, eq, &branch.operand)) goto fail;
+        size_t pc = ir->count, error;
+        branch.otherwise = pc + 1;
+        if (!emit_ir(ir, branch) || !start_block(l, TYPE_UNKNOWN, NULL) ||
+            !shape_failure(ir, node, d, eq.left, eq.right, &error) ||
+            !jump_to_join(l, node->type, error, &jumps[failures++])) goto fail;
+        ir->instructions[pc].target = ir->count;
+        if (!start_block(l, TYPE_UNKNOWN, NULL)) goto fail;
+    }
+    size_t value, success;
+    call.type = node->body_result;
+    if (!emit_result(ir, call, &value)) goto fail;
+    call.arguments = NULL; // The instruction now owns the operands.
+    if (!wrap_variant(ir, node->token, node->type, owner->types->result.success,
+                      value, result)) goto fail;
+    if (failures) {
+        if (!jump_to_join(l, node->type, *result, &success)) goto fail;
+        ir->instructions[success].target = ir->count;
+        for (size_t i = 0; i < failures; i++) ir->instructions[jumps[i]].target = ir->count;
+        if (!start_block(l, node->type, result)) goto fail;
+    }
+    free(jumps);
+    return true;
+fail:
+    free(call.arguments);
+    free(jumps);
+    return false;
+}
+
 static bool lower_call(Lowering *lowering, const Expression *node, size_t *result) {
     IrFunction *caller = lowering->program;
     // A later const cannot force an earlier ordinary let call.
@@ -22295,6 +22804,7 @@ static bool lower_call(Lowering *lowering, const Expression *node, size_t *resul
         call.arguments[i] = lowered_argument(value);
     }
 
+    if (node->checked_invocation) return lower_checked_call(lowering, node, call, result);
     // Successful emission transfers the operand array to the caller's IR.
     if (emit_result(caller, call, result)) return true;
     free(call.arguments);
@@ -23371,6 +23881,15 @@ static bool lower_parameters(Lowering *lowering) {
     if (!emit_parameters(lowering)) return false;
     for (size_t i = 0; i < lowering->program->parameter_count; i++) {
         if (!lower_binding(lowering, i, lowering->locations[i])) return false;
+    }
+    const Bindings *bindings = &lowering->function->bindings;
+    for (size_t i = lowering->program->parameter_count; i < bindings->count; i++) {
+        const Binding *b = &bindings->items[i];
+        if (!b->extent_of) continue;
+        size_t length;
+        if (!emit_extent(lowering->program, lowering->locations[b->extent_of - 1],
+                         b->extent_axis, b->name, &length) ||
+            !lower_binding(lowering, i, length)) return false;
     }
     return true;
 }

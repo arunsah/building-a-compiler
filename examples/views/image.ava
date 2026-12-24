@@ -1,0 +1,65 @@
+import "std/testing" { assert_eq }
+
+pub fn brighten(input: &[rows?, cols?]i32,
+                output: &mut [rows?, cols?]i32) -> i32 {
+    var total = 0
+    var i: usize = 0
+    while i < rows {
+        var j: usize = 0
+        while j < cols {
+            let value = input[i, j] + 1
+            output[i, j] = value
+            total += value
+            j += 1
+        }
+        i += 1
+    }
+    total
+}
+
+fn render(frame: &mut [3, 6]i32, height: usize) -> Result[i32, PreconditionError] {
+    let input = &frame[.., 0..4].step_by(2, axis = 1).reversed(axis = 0)
+    let output = &mut frame[..height, 4..]
+    brighten.checked(input, output)
+}
+
+fn example() -> i32 {
+    var frame = [
+        [1,  2,  3,  4, 0, 0],
+        [5,  6,  7,  8, 0, 0],
+        [9, 10, 11, 12, 0, 0],
+    ]
+
+    let before = frame
+    if render(&mut frame, 2).is_ok() or frame != before { return -1 }
+
+    let total = render(&mut frame, 3) catch _ { return -2 }
+    let result = &frame[.., 4..]
+    if result.copy() != [[10, 12], [6, 8], [2, 4]] { return -3 }
+    if frame != [
+        [1,  2,  3,  4, 10, 12],
+        [5,  6,  7,  8,  6,  8],
+        [9, 10, 11, 12,  2,  4],
+    ] { return -5 }
+    total
+}
+
+fn main() -> i32 {
+    const expected = example()
+    let actual = example()
+    if actual != expected { return -4 }
+    actual
+}
+
+test "failure preserves the entire image and success changes only the destination" {
+    assert_eq(main(), 42)
+}
+
+test "the error identifies the first incompatible parameter and axis" {
+    var frame: [3, 6]i32 = 7
+    let before = frame
+    let result = render(&mut frame, 2)
+    let detail = ShapeError { parameter = 1, axis = 0, expected = 3, actual = 2 }
+    assert_eq(result, Result.Err(PreconditionError.Shape(detail)))
+    assert_eq(frame, before)
+}

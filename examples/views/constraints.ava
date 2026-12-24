@@ -1,0 +1,72 @@
+import "std/testing" { assert_eq }
+
+fn area(a: &[rows?, cols?]i32, b: &[cols?, rows?]i32) -> usize {
+    rows * cols
+}
+
+fn measure(a: &[m?, n?]i32, b: &[n?, m?]i32) -> usize {
+    let f: fn(&[x?, y?]i32, &[y?, x?]i32) -> usize = area
+    f(a, b)
+}
+
+fn transform(input: &[rows?, cols?]i32) -> void
+    with (output: &mut [rows?, cols?]i32) {
+    var i: usize = 0
+    while i < rows {
+        var j: usize = 0
+        while j < cols {
+            output[i, j] = input[i, j] * 2
+            j += 1
+        }
+        i += 1
+    }
+}
+
+fn process(input: &[h?, w?]i32) -> void with (output: &mut [h?, w?]i32) {
+    transform(input)
+}
+
+fn main() -> i32 {
+    let source = [[1, 2, 3], [4, 5, 21]]
+    var dest: [2, 3]i32 = 0
+    process(source) with (output = &mut dest)
+    dest[1, 2]
+}
+
+test "forward two dimension equalities through a contextual argument" {
+    assert_eq(main(), 42)
+}
+
+test "a function value preserves relationships across different axes" {
+    let a: [2, 3]i32 = 1
+    let b: [3, 2]i32 = 2
+    assert_eq(measure(a, b), 6usize)
+}
+
+fn pairs(a: &[n?]i32, b: &[n?]i32) -> usize { n }
+
+fn prefixes(a: &[?]i32, b: &[?]i32, stop: usize) -> usize {
+    pairs(a[..stop], b[..stop])
+}
+
+test "the same immutable endpoint establishes equal lengths after selection" {
+    let a = [1, 2, 3]
+    let b = [4, 5]
+    assert_eq(prefixes(a, b, 2), 2usize)
+}
+
+fn try_transform(a: &[?, ?]i32) -> Result[void, PreconditionError]
+    with (output: &mut [?, ?]i32) {
+    transform.checked(a)
+}
+
+test "check a forwarded output before the first write" {
+    let a = [[1, 2]]
+    var out = [[7, 7]]
+    let bad = try_transform(a) with (output = &mut out[.., ..1])
+    assert_eq(bad.is_ok(), false)
+    assert_eq(out, [[7, 7]])
+    let good = try_transform(a) with (output = &mut out)
+    assert_eq(good, Result.Ok(()))
+    assert_eq(out, [[2, 4]])
+}

@@ -67,4 +67,27 @@ Use `data.check_disjoint(a, b, axis = 1)?` to propagate a bounds or overlap fail
 
 Run `./ava check` on [overlapping walks](errors/overlap.ava), [a continuing failure handler](errors/recover.ava), [a column passed as a contiguous array](errors/layout.ava) and [a copy without known dimensions](errors/unknown-copy.ava) to see the diagnostics. Run `./ava run examples/views/errors/zero-step.ava` to see why even an empty selection requires a positive step.
 
+## Part B · Check dimensions before writing
+
+In [image.ava](image.ava), both parameters of `brighten` use `[rows?, cols?]`. Repeating a name requires equal lengths on the corresponding axes. The two views can still have different strides. Run the example and inspect the branch before the call.
+
+```sh
+./ava run examples/views/image.ava
+./ava show ir examples/views/image.ava
+./ava test examples/views
+```
+
+The first call to `render` gives the output two rows. The input has three. After evaluating both arguments, `brighten.checked(input, output)` reports a shape error and skips the body. Parameter 1, axis 0 identifies the output height. Both indices start at zero. The entire frame stays unchanged.
+
+The second call supplies three rows and returns 42. Remove `.reversed(axis = 0)` and run again. The sum is still 42, but the first row now contains 2 and 4 where we expected 10 and 12. The ordered comparison returns −3.
+
+| Program | Result | Experiment |
+|---|---:|---|
+| [batches.ava](batches.ava) | 1266 | Vary two runtime dimensions while retaining a fixed extent and element type. Count the specialisations in the IR. |
+| [constraints.ava](constraints.ava) | 42 | Follow the same dimensions through a contextual argument and rename them in a function type. |
+| [checked.ava](checked.ava) | 42 | Count argument evaluations and body entries. Distinguish a rejected call from a domain error returned by the body. |
+| [product.ava](product.ava) | 154 | Multiply two matrices and try a zero inner dimension. Check all four output cells. |
+
+Use `./ava check` on [unequal fixed lengths](errors/unequal.ava), [unproved equality](errors/unproved.ava), [an erased constraint](errors/erased.ava) and [an indirect checked invocation](errors/indirect.ava). A known mismatch fails even with `.checked()`. Run `./ava run examples/views/errors/height.ava` to see why selecting four rows from a three-row frame fails before the shape check.
+
 At this checkpoint, view operations execute in the interpreter and during compile-time evaluation. Native emission and published interfaces for views come later. Fixed arrays and ordinary ranges still support native code.

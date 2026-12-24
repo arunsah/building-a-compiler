@@ -35,3 +35,15 @@ impl[T] Traversal[T] {
 
 @derive(Equal)
 pub enum BorrowError { Bounds, Overlap }
+
+// Positions count from zero, with contextual parameters after ordinary ones.
+@derive(Equal)
+pub struct ShapeError {
+    pub parameter: usize,
+    pub axis: usize,
+    pub expected: usize,
+    pub actual: usize,
+}
+
+@derive(Equal)
+pub enum PreconditionError { Shape(ShapeError) }

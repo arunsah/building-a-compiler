@@ -1,0 +1,12 @@
+import "../image.ava" { brighten }
+
+fn render(frame: &mut [3, 6]i32, height: usize) -> Result[i32, PreconditionError] {
+    let input = &frame[.., 0..4].step_by(2, axis = 1).reversed(axis = 0)
+    let output = &mut frame[..height, 4..]
+    brighten.checked(input, output)
+}
+
+fn main() -> i32 {
+    var frame: [3, 6]i32 = 0
+    render(&mut frame, 4) catch _ { 0 }
+}
