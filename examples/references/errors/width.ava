@@ -1,0 +1,7 @@
+fn increment(x: &mut u8) -> void { x += 1 }
+
+fn main() -> i32 {
+    var x = 12i8
+    increment(&mut x)
+    x as i32
+}

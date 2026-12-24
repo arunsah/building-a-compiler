@@ -1,0 +1,11 @@
+fn advance(var index: usize) -> usize {
+    index += 1
+    index
+}
+
+fn main() -> i32 {
+    var index: usize = 4
+    let after = advance(index)
+
+    10 * (index as i32) + (after as i32)
+}

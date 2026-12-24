@@ -1,0 +1,6 @@
+fn read(x: &i32) -> i32 { x }
+fn main() -> i32 {
+    var x = 40
+    const answer = read(x)
+    answer
+}

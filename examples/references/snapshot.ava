@@ -1,0 +1,11 @@
+fn replace(x: &mut i32, next: i32) -> i32 {
+    let saved = x
+    x = next
+    saved
+}
+
+fn main() -> i32 {
+    var x = 10
+    let old = replace(&mut x, 99)
+    old + x
+}

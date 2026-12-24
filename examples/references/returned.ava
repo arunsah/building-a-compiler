@@ -1,0 +1,22 @@
+enum Token { Empty, Digit(i32), Plus }
+
+fn append(
+    var tokens: [4]Token,
+    used: usize,
+    token: Token,
+) -> ([4]Token, usize) {
+    tokens[used] = token
+    (tokens, used + 1)
+}
+
+fn main() -> i32 {
+    var tokens: [4]Token = Token.Empty
+
+    let (updated, used) = append(tokens, 0, Token.Digit(4))
+
+    match updated[used - 1] {
+        Token.Digit(n) -> n,
+        Token.Plus -> 0,
+        Token.Empty -> -3,
+    }
+}

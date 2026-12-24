@@ -1,0 +1,10 @@
+fn swap(a: &mut i32, b: &mut i32) -> void {
+    (a, b) = (b, a)
+}
+
+fn main() -> i32 {
+    var a = 2
+    var b = 4
+    swap(&mut a, &mut b)
+    10 * a + b
+}

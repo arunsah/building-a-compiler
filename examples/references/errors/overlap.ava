@@ -1,0 +1,7 @@
+fn ignore(a: &mut i32, b: &mut i32) -> void { () }
+
+fn main() -> i32 {
+    var x = 0
+    ignore(x, x)
+    x
+}

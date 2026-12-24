@@ -1,0 +1,3 @@
+fn read(x: &i32) -> i32 { x }
+
+fn main() -> i32 { read(40 + 2) }

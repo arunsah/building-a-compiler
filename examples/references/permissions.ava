@@ -1,0 +1,17 @@
+fn read(index: &usize) -> usize { index }
+
+fn advance(index: &mut usize) -> usize {
+    index += 1
+    index
+}
+
+fn apply(step: fn(&mut usize) -> usize, index: &mut usize) -> usize {
+    step(index)
+}
+
+fn main() -> i32 {
+    var index: usize = 4
+    let before = read(&index)
+    let after = apply(advance, &mut index)
+    10 * (before as i32) + (after as i32)
+}

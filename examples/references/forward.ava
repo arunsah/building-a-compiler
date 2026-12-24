@@ -1,0 +1,13 @@
+fn read(x: &i32) -> i32 { x }
+fn increment(x: &mut i32) -> void { x += 1 }
+
+fn step(x: &mut i32) -> i32 {
+    let before = read(x)
+    increment(x)
+    before + x
+}
+
+fn main() -> i32 {
+    var x = 20
+    step(&mut x) + 1
+}

@@ -1,0 +1,7 @@
+fn wrap(x: &mut u8) -> void { x += 10 }
+
+fn main() -> i32 {
+    var x = 250u8
+    wrap(&mut x)
+    x as i32
+}

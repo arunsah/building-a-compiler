@@ -1,0 +1,13 @@
+fn advance(x: &mut i32) -> i32 {
+    x += 1
+    x
+}
+
+fn apply(f: fn(&mut i32) -> i32, x: &mut i32) -> i32 {
+    f(x)
+}
+
+fn main() -> i32 {
+    var x = 41
+    apply(advance, &mut x)
+}

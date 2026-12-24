@@ -1,0 +1,7 @@
+fn advance(x: &mut i32) -> void { x += 1 }
+
+fn main() -> i32 {
+    var x = 41
+    advance(&x)
+    x
+}

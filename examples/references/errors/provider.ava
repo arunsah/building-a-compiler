@@ -1,0 +1,8 @@
+fn store(x: &mut i32) -> void with (scale: i32) { x = scale }
+
+fn main() -> i32 {
+    with (var scale = 4) {
+        store(&mut scale)
+        scale
+    }
+}

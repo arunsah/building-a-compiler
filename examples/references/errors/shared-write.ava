@@ -1,0 +1,5 @@
+fn update(a: &mut i32, b: &i32) -> void {
+    b += a
+}
+
+fn main() -> i32 { 0 }

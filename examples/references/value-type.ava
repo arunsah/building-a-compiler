@@ -1,0 +1,17 @@
+fn identity[T](value: T) -> T { value }
+fn inspect(x: &i32) -> i32 { x }
+
+fn replace(x: &mut i32) -> i32 {
+    let saved = identity(x)
+    var copy = x
+    copy += 1
+    let old = inspect(x)
+    x = 42
+    saved + copy + old + x
+}
+
+fn main() -> i32 {
+    var x = 10
+    let result = replace(&mut x)
+    result + x
+}

@@ -1,0 +1,15 @@
+fn relay(x: &mut i32, n: i32) -> void {
+    if n == 0 {
+        x += 2
+    } else {
+        relay(x, n - 1)
+    }
+}
+
+fn sample() -> i32 {
+    var x = 40
+    relay(&mut x, 40)
+    x
+}
+
+fn main() -> i32 { sample() }

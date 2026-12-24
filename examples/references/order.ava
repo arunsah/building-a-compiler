@@ -1,0 +1,9 @@
+fn add(a: &mut i32, amount: i32) -> void {
+    a += amount
+}
+
+fn main() -> i32 {
+    var x = 21
+    add(amount = x, a = &mut x)
+    x
+}

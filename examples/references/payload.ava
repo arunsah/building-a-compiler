@@ -1,0 +1,11 @@
+fn read(x: &i32) -> i32 { x }
+
+fn main() -> i32 {
+    let r: Result[i32, i32] = Result.Err(21)
+    let a = r catch e { read(e) }
+    let b = match r {
+        Result.Err(v) -> read(v),
+        Result.Ok(v) -> read(v),
+    }
+    a + b
+}

@@ -1,0 +1,17 @@
+fn relay(x: &mut i32, n: i32) -> void {
+    var other = 100
+    if n == 0 {
+        x += 2
+    } else {
+        relay(x, n - 1)
+    }
+}
+
+fn sample() -> i32 {
+    var x = 40
+    let before = x
+    relay(&mut x, 40)
+    before + x
+}
+
+fn main() -> i32 { const answer = sample(); answer }

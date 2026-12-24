@@ -1,0 +1,4 @@
+fn clear(x: &mut i32) -> void { x = 0 }
+fn forward(x: &i32) -> void { clear(x) }
+
+fn main() -> i32 { 0 }

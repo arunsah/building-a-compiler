@@ -1,0 +1,134 @@
+import "std/testing" { assert_eq }
+
+fn advance(x: &mut i32) -> i32 {
+    x += 1
+    x
+}
+
+fn read(x: &i32) -> i32 { x }
+fn sum(x: &i32, y: &i32) -> i32 { x + y }
+fn add(x: &mut i32, amount: i32) -> void { x += amount }
+fn identity[T](value: T) -> T { value }
+
+test "two calls use the same integer and preserve both results" {
+    var x = 4
+    let a = advance(x)
+    let b = advance(&mut x)
+    assert_eq(x * 100 + a * 10 + b, 656)
+}
+
+test "two shared arguments may designate one immutable local" {
+    let x = 21
+    assert_eq(sum(x, &x), 42)
+}
+
+test "a name called mut still works after grouping" {
+    let mut = 42
+    assert_eq(read(&(mut)), 42)
+    assert_eq(mut & 15, 10)
+}
+
+fn copied(var n: i32) -> i32 { advance(&mut n) }
+
+test "a writable parameter copy owns a separate local" {
+    var n = 41
+    assert_eq(copied(n), 42)
+    assert_eq(n, 41)
+}
+
+fn step(x: &mut i32) -> i32 {
+    let saved = identity(x)
+    let before = read(&x)
+    var local = x
+    local += 1
+    x = 42
+    saved + before + local + x
+}
+
+test "shared reborrowing preserves the exclusive parameter and value snapshots" {
+    var n = 10
+    assert_eq(step(&mut n), 73)
+    assert_eq(n, 42)
+}
+
+test "a nested call ends before the next argument" {
+    var x = 21
+    add(amount = read(x), x = x)
+    assert_eq(x, 42)
+}
+
+test "shadowing creates a different owner binding" {
+    var x = 40
+    add(&mut x, { let x = 2; read(x) })
+    assert_eq(x, 42)
+}
+
+fn twice(f: fn(&mut i32) -> i32, x: &mut i32) -> i32 {
+    let a = f(&mut x)
+    f(x) + a
+}
+
+test "an indirect call can reborrow the same parameter twice" {
+    var x = 20
+    assert_eq(twice(advance, x), 43)
+    assert_eq(x, 22)
+}
+
+fn swap(a: &mut i32, b: &mut i32) -> void { (a, b) = (b, a) }
+
+test "tuple assignment writes through both borrowed parameters" {
+    var a = 2
+    var b = 4
+    swap(a, b)
+    assert_eq(10 * a + b, 42)
+}
+
+fn flip(flag: &mut bool) -> void { flag = not flag }
+fn wrap(n: &mut u8) -> void { n += 10 }
+
+test "a borrow preserves width and Boolean type" {
+    var flag = false
+    var n = 250u8
+    flip(&mut flag)
+    wrap(&mut n)
+    assert_eq(flag, true)
+    assert_eq(n, 4u8)
+}
+
+fn relay(x: &mut i32, n: i32) -> void {
+    var other = 100
+    if n == 0 { x += 2 } else { relay(x, n - 1) }
+    if other != 100 { x = -1 }
+}
+
+test "each recursive frame has a local zero but only the owner changes" {
+    var x = 40
+    relay(&mut x, 40)
+    assert_eq(x, 42)
+}
+
+fn evaluate() -> i32 {
+    var x = 41
+    advance(&mut x)
+}
+
+test "only the result survives required evaluation" {
+    const answer = evaluate()
+    assert_eq(answer, 42)
+}
+
+test "an untaken branch needs no access to runtime storage" {
+    var x = 40
+    const answer = if false { read(x) } else { 42 }
+    assert_eq(answer, 42)
+}
+
+test "match and catch bindings can lend scalar payloads" {
+    let r: Result[i32, i32] = Result.Err(21)
+    let a = r catch e { read(e) }
+    let b = match r {
+        Result.Err(v) -> read(v),
+        Result.Ok(v) -> read(v),
+    }
+    assert_eq(a + b, 42)
+}

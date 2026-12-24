@@ -1,0 +1,14 @@
+fn inspect(a: &i32, b: &i32) -> i32 {
+    a + b
+}
+
+fn update(a: &mut i32, b: &i32) -> void {
+    a += b
+}
+
+fn main() -> i32 {
+    var x = 10
+    let y = 2
+    update(&mut x, y)
+    inspect(x, x)
+}
