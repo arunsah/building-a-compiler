@@ -1,0 +1,47 @@
+import "std/testing" { assert_eq }
+
+fn walk(v: &[?, ?, ?]i32) -> i32 {
+    var digits = 0
+    for p in v.coordinates() {
+        digits = 10 * digits + v[p]
+    }
+    digits
+}
+
+fn main() -> i32 {
+    let data = [
+        [[1, 2, 3], [4, 5, 6]],
+        [[7, 8, 9], [0, 1, 2]],
+    ]
+    let v = &data[.., .., ..].reversed(axis = 0).step_by(2, axis = 2)
+    if v.shape() != [2, 2, 2] or v[0, 0, 1] != 9 { return -1 }
+    var digits = 0
+    for value in v.elements() { digits = 10 * digits + value }
+    if digits != walk(v) { return -2 }
+    digits
+}
+
+test "coordinates follow the transformed view" {
+    const answer = main()
+    assert_eq(answer, 79021346)
+    assert_eq(main(), answer)
+    let slab = [[[1, 2, 3]], [[4, 5, 6]]]
+    assert_eq(walk(slab), 123456)
+}
+
+test "an empty axis prevents the first read" {
+    let a: [0, 2, 3]i32 = 0
+    let b: [2, 0, 3]i32 = 0
+    let c: [2, 3, 0]i32 = 0
+    assert_eq(walk(a), 0)
+    assert_eq(walk(b), 0)
+    assert_eq(walk(c), 0)
+}
+
+test "zero bytes and six positions" {
+    let units: [2, 3]void = [[(), (), ()], [(), (), ()]]
+    var count = 0
+    for item in units.elements() { count += 1 }
+    for p in units.coordinates() { count += 1 }
+    assert_eq(count, 12)
+}

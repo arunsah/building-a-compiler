@@ -945,6 +945,15 @@ typedef enum {
     STMT_CONTINUE
 } StatementKind;
 
+typedef enum { WALK_RANGE, WALK_AXIS, WALK_ELEMENTS, WALK_COORDINATES } WalkKind;
+
+typedef struct {
+    WalkKind kind;
+    size_t source, rank, axis, axis_expr; // One-based expression for a runtime axis.
+    TypeId input, storage, descriptor, item, shape;
+    bool writable, temporary;
+} IterationPlan;
+
 typedef struct {
     StatementKind kind;
     bool is_contextual;
@@ -965,6 +974,7 @@ typedef struct {
     size_t update;      // One-based index of an optional update block.
     size_t loop_body;   // Resolved destination of a break or continue.
     bool iterates, has_value;
+    IterationPlan walk;
 } Statement;
 
 typedef struct {
@@ -1044,7 +1054,7 @@ typedef enum {
     ARRAY_RANK,
     ARRAY_SHAPE,
     ARRAY_COUNT,
-    ARRAY_GET,
+    ARRAY_GET, ARRAY_INDICES, ARRAY_WALK,
     VIEW_STEP, VIEW_REVERSE, VIEW_STRIDES, VIEW_COPY, VIEW_EMPTY,
     VIEW_DISJOINT, VIEW_VALIDATE,
     INTRINSIC_EQUAL // Internal callable form of an existing comparison.
@@ -1093,6 +1103,8 @@ typedef struct {
     bool inferred_variant; // Dot without an owner, resolved from context.
     unsigned range_form; // Range syntax retains omitted endpoints until checking.
     bool slice, dynamic_index;
+    TypeId shape_type; // Shape used for indices or dynamic iteration.
+    size_t vector_width; // A sole [K]usize selector consumes K leading axes.
     ViewPlan *plan;
     TypeId view_source; // Fixed loan for a conversion to a full view.
     size_t alternative; // One-based index for a checked payload enum constructor.
@@ -1162,7 +1174,7 @@ typedef struct {
     // Borrowed from the completed syntax tree, in checking order.
     const Statement **initialisers;
     size_t initialiser_count;
-    size_t range_slots; // Two shared destinations per dynamic range dispatch.
+    size_t iteration_slots; // Range dispatch, temporary owners and coordinate counters.
 } Bindings;
 
 typedef struct {
@@ -6227,7 +6239,8 @@ static size_t path_depth(const Expression *nodes, const Expression *node,
     while (node->kind == EXPR_PROJECT || node->kind == EXPR_BRACKETS || view_transform(node)) {
         if (view_transform(node)) { node = &nodes[node->base_index]; continue; }
         if (node->property_owner) break;
-        depth += node->kind == EXPR_PROJECT ? 1 : node->tuple.count;
+        depth += node->kind == EXPR_PROJECT ? 1 :
+                 node->vector_width ? node->vector_width : node->tuple.count;
         node = &nodes[node->base_index];
     }
     *root = node;
@@ -6240,6 +6253,11 @@ static void collect_steps(const Expression *nodes, const Expression *node,
         if (view_transform(x)) continue;
         if (x->kind == EXPR_PROJECT) {
             steps[--end] = (IrStep){PATH_FIELD, x->position};
+            continue;
+        }
+        if (x->vector_width) {
+            for (size_t i = 0; i < x->vector_width; i++)
+                steps[--end] = (IrStep){PATH_CHECKED, x->tuple.elements[0]};
             continue;
         }
         end -= x->tuple.count;
@@ -8700,14 +8718,35 @@ static void select_fact(const Compilation *c, const Function *fn,
     axis->known = true;
 }
 
+// Only axis positions count from the end. Subscripts and steps still use usize.
+static bool visit_expression(const Source *, Function *, ActiveBindings *, size_t, TypeId);
+static bool check_axis(const Source *src, Function *fn, ActiveBindings *a, size_t i) {
+    Expression *x = &fn->expressions.nodes[i];
+    if (needs_integer_type(fn, i))
+        supply_integer_type(fn, i, x->kind == EXPR_UNARY ? TYPE_ISIZE : TYPE_USIZE);
+    if (!visit_expression(src, fn, a, i, TYPE_UNKNOWN)) return false;
+    return x->type == TYPE_USIZE || x->type == TYPE_ISIZE ||
+           declaration_error(src, x->token, "expected usize or isize for an axis");
+}
+
+static bool axis_literal(const Expression *nodes, const Expression *x, size_t rank, uint64_t *dim) {
+    if (literal_index(x, dim)) return true;
+    if (x->kind != EXPR_UNARY || x->token.kind != TOKEN_MINUS ||
+        !literal_index(&nodes[x->operand], dim)) return false;
+    if (*dim) *dim = *dim <= rank ? rank - *dim : rank;
+    return true;
+}
+
 static bool transform_facts(const Source *source, Expression *nodes, Expression *x, ViewPlan *p) {
     if (!view_transform(x)) return true;
     if (!transform_facts(source, nodes, &nodes[x->base_index], p)) return false;
     size_t step = x->array_role == VIEW_STEP;
     uint64_t k = 1, dim = 0;
     bool fixed = !step || literal_index(&nodes[x->arguments[0].value_index], &k);
+    size_t width = 0;
+    for (size_t i = 0; i < p->rank; i++) width += !p->axes[i].dropped;
     bool axis = x->argument_count == step ||
-                literal_index(&nodes[x->arguments[step].value_index], &dim);
+                axis_literal(nodes, &nodes[x->arguments[step].value_index], width, &dim);
     size_t rank = 0;
     for (size_t i = 0; i < p->rank; i++) {
         AxisFact *a = &p->axes[i];
@@ -8841,10 +8880,14 @@ static bool plan_view(const Source *source, Function *fn, Compilation *c, Expres
     for (size_t i = 0; i < rank; i++)
         if (!intern_axis(types, dyn, false, 0, &dyn)) return false;
     if (!intern_reference(types, dyn, exclusive, &p->root)) return false;
-    if (x->slice) for (size_t i = 0; i < x->tuple.count; i++) {
+    size_t selectors = x->vector_width ? x->vector_width : x->tuple.count;
+    if (x->slice) for (size_t i = 0; i < selectors; i++) {
         AxisFact *a = &p->axes[i];
-        a->selector = x->tuple.elements[i] + 1;
-        select_fact(c, fn, &nodes[x->tuple.elements[i]], a);
+        a->selector = x->tuple.elements[x->vector_width ? 0 : i] + 1;
+        if (x->vector_width) {
+            a->known = false;
+            a->dropped = true;
+        } else select_fact(c, fn, &nodes[x->tuple.elements[i]], a);
         if (a->dropped) { remaining--; dyn = axis_tail(types, dyn); }
         if (!intern_reference(types, dyn, exclusive, &a->result)) return false;
     }
@@ -8857,6 +8900,34 @@ static bool plan_view(const Source *source, Function *fn, Compilation *c, Expres
         return declaration_error(source, place->token, "cannot prove matching shape and contiguous layout for this borrow");
     *actual = target;
     return intern_reference(types, target, exclusive, &p->result);
+}
+
+// The receiver has already consumed the first axis. Keep one source
+// expression for the whole coordinate, even when it contains a call.
+static bool coordinate_width(const Source *src, Function *fn, ActiveBindings *active,
+                             Expression *node, size_t child, size_t count, TypeId *tail) {
+    Compilation *c = active->compilation;
+    Expression *x = &fn->expressions.nodes[child];
+    const ArrayType *a = array_for(&c->types, x->type);
+    if (!a) return check_expected_type(c, x->token, TYPE_USIZE, x->type, "an array index") &&
+                   nonnegative_index(src, fn, child);
+    if (count != 1)
+        return declaration_error(src, x->token, "a coordinate vector must be the only selector");
+    if (a->element != TYPE_USIZE || a->symbolic || !a->length ||
+        a->length > 1 + view_rank(&c->types, *tail))
+        return declaration_error(src, x->token, "expected [K]usize with 1 <= K <= rank");
+    node->vector_width = a->length;
+    for (size_t i = 1; i < node->vector_width; i++) *tail = axis_tail(&c->types, *tail);
+    return true;
+}
+
+static bool visit_index(const Source *src, Function *fn, ActiveBindings *a, size_t child) {
+    Expression *x = &fn->expressions.nodes[child];
+    TypeId hint = TYPE_USIZE;
+    if (x->kind == EXPR_ARRAY &&
+        !intern_array(a->compilation, TYPE_USIZE, x->tuple.count, x->token, &hint)) return false;
+    if (needs_integer_type(fn, child)) supply_integer_type(fn, child, TYPE_USIZE);
+    return visit_expression(src, fn, a, child, hint);
 }
 
 static bool check_indices(const Source *source, Function *fn, ActiveBindings *active,
@@ -8877,20 +8948,18 @@ static bool check_indices(const Source *source, Function *fn, ActiveBindings *ac
         if (element) node->dynamic_index = true; // Even literal indices require a proof.
         bool symbolic = !a || a->symbolic != 0;
         type = a ? a->element : element;
-        if (borrowing || index->range_form) {
+        if ((borrowing && index->kind != EXPR_ARRAY) || index->range_form) {
             if (needs_integer_type(fn, child)) supply_integer_type(fn, child, TYPE_USIZE);
             if (!visit_expected_expression(source, fn, active, child, TYPE_UNKNOWN, "an index"))
                 return false;
-            if (selector_type(types, index->type)) {
-                if (!borrowing)
-                    return declaration_error(source, node->token, "borrow a range selection with '&'");
-                node->slice = true;
-                continue;
-            }
-            if (index->type != TYPE_USIZE)
-                return declaration_error(source, index->token, "expected usize or Range[usize] for selection");
-            if (!nonnegative_index(source, fn, child)) return false;
-        } else if (!check_coordinate(source, fn, active, child)) return false;
+        } else if (!visit_index(source, fn, active, child)) return false;
+        if (selector_type(types, index->type)) {
+            if (!borrowing)
+                return declaration_error(source, node->token, "borrow a range selection with '&'");
+            node->slice = true;
+            continue;
+        }
+        if (!coordinate_width(source, fn, active, node, child, node->tuple.count, &type)) return false;
         if (!symbolic && index->kind == EXPR_LEAF && index->token.kind == TOKEN_INTEGER &&
             index->magnitude >= length)
             return index_error(source, index->token, "", index->magnitude, length);
@@ -8943,7 +9012,9 @@ static bool check_array_call(const Source *source, Function *caller, ActiveBindi
                     return call_error(&c->sources, arg->label, "unknown parameter", arg->label);
             }
             type = axis->element;
-            if (!check_coordinate(source, caller, active, arg->value_index)) return false;
+            if (!visit_index(source, caller, active, arg->value_index) ||
+                !coordinate_width(source, caller, active, call, arg->value_index,
+                                  call->argument_count, &type)) return false;
         }
         return intern_structure(&c->types, c->types.option.owner - 1, &type, 1, &call->type) &&
                prepare_shape(c, call->type, 0);
@@ -9779,6 +9850,22 @@ static bool check_view_call(const Source *src, Function *fn, ActiveBindings *act
     call->array_role = role;
     call->base_index = base;
     call->has_receiver = true;
+    if (role == ARRAY_INDICES) {
+        if (n > 1 || (n && call->arguments[0].named &&
+                       !spelling_equals(src, &call->arguments[0].label, "axis")))
+            return declaration_error(src, call->token, "indices expects an optional axis");
+        if (n) {
+            size_t i = call->arguments[0].value_index;
+            uint64_t dim;
+            if (!check_axis(src, fn, active, i)) return false;
+            if (axis_literal(fn->expressions.nodes, &fn->expressions.nodes[i], rank, &dim) && dim >= rank)
+                return declaration_error(src, call->token, "view axis out of bounds");
+        }
+        TypeId endpoint = TYPE_USIZE;
+        return types->range_owner && intern_array(c, TYPE_USIZE, rank, call->token, &call->shape_type) &&
+               intern_structure(types, types->range_owner - 1, &endpoint, 1, &call->type) &&
+               prepare_shape(c, call->type, 0);
+    }
     if (role == VIEW_DISJOINT || role == VIEW_VALIDATE) {
         if (!v->is_binding || n < 2 || n > 3)
             return declaration_error(src, call->token, "expected two selectors and an optional axis");
@@ -9787,7 +9874,7 @@ static bool check_view_call(const Source *src, Function *fn, ActiveBindings *act
             if (arg.named && (i != 2 || !spelling_equals(src, &arg.label, "axis")))
                 return declaration_error(src, arg.label, "expected positional ranges and optional axis");
             if (i == 2) {
-                if (!check_coordinate(src, fn, active, arg.value_index)) return false;
+                if (!check_axis(src, fn, active, arg.value_index)) return false;
             } else {
                 if (!visit_expected_expression(src, fn, active, arg.value_index, TYPE_UNKNOWN, "a selector"))
                     return false;
@@ -9818,11 +9905,12 @@ static bool check_view_call(const Source *src, Function *fn, ActiveBindings *act
             Argument arg = call->arguments[i];
             if (arg.named && (n != 1 || !spelling_equals(src, &arg.label, "index")))
                 return declaration_error(src, arg.label, "expected positional coordinates");
-            if (!check_coordinate(src, fn, active, arg.value_index)) return false;
             t = axis_tail(types, t);
+            if (!visit_index(src, fn, active, arg.value_index) ||
+                !coordinate_width(src, fn, active, call, arg.value_index, n, &t)) return false;
         }
         if (view_element(types, t))
-            t = known_array(c, fn->bindings.items[v->binding_index].facts, t, n, call->token);
+            t = known_array(c, fn->bindings.items[v->binding_index].facts, t, call->vector_width ? call->vector_width : n, call->token);
         if (!t) return declaration_error(src, call->token, "runtime-sized row requires a guarded borrow");
         return intern_structure(types, types->option.owner - 1, &t, 1, &call->type) &&
                prepare_shape(c, call->type, 0);
@@ -9851,6 +9939,7 @@ static bool check_projection(const Source *source, Function *function,
     IntrinsicKind role = query && query->kind == NAME_FUNCTION
         ? c->program.functions[query->target].intrinsic_kind : INTRINSIC_NONE;
     if (call && node->kind == EXPR_MEMBER) {
+        if (spelling_equals(source, &node->token, "indices")) role = ARRAY_INDICES;
         if (spelling_equals(source, &node->token, "copy")) role = VIEW_COPY;
         if (spelling_equals(source, &node->token, "byte_strides")) role = VIEW_STRIDES;
         if (spelling_equals(source, &node->token, "is_empty")) role = VIEW_EMPTY;
@@ -9870,7 +9959,7 @@ static bool check_projection(const Source *source, Function *function,
     if (role && !check_selection(function, active, &function->expressions.nodes[base], false))
         return false;
     if (role && (view_element(&c->types, type) ||
-                 (array_for(&c->types, type) && role >= VIEW_STRIDES))) {
+                 (array_for(&c->types, type) && (role >= VIEW_STRIDES || role == ARRAY_INDICES)))) {
         const Expression *receiver = &function->expressions.nodes[base];
         if (view_element(&c->types, type) && !receiver->is_binding)
             return declaration_error(source, node->token, "bind the view before querying it");
@@ -9974,15 +10063,18 @@ static bool check_place(const Source *source, Function *function, ActiveBindings
             target->argument_count < (size_t)step || target->argument_count > (size_t)step + 1)
             return declaration_error(source, target->token, "expected a step and optional axis, or reversal axis");
         target->base_index = member->base_index;
-        if (!check_place(source, function, active, target->base_index, true)) return false;
+        if (!member->prepared_base &&
+            !check_place(source, function, active, target->base_index, true)) return false;
         const Expression *base = &function->expressions.nodes[target->base_index];
-        if (!view_element(&active->compilation->types, base->type))
-            return declaration_error(source, member->token, "select a view before transforming it");
+        if (!view_rank(&active->compilation->types, base->type))
+            return declaration_error(source, member->token, "expected an array or view");
         for (size_t i = 0; i < target->argument_count; i++) {
             Argument arg = target->arguments[i];
             if (arg.named && !spelling_equals(source, &arg.label, step && !i ? "step" : "axis"))
                 return declaration_error(source, arg.label, "unknown view argument");
-            if (!check_coordinate(source, function, active, arg.value_index)) return false;
+            if (step && !i) {
+                if (!check_coordinate(source, function, active, arg.value_index)) return false;
+            } else if (!check_axis(source, function, active, arg.value_index)) return false;
         }
         target->array_role = step ? VIEW_STEP : VIEW_REVERSE;
         target->has_receiver = true;
@@ -10607,7 +10699,7 @@ static bool visit_node(const Source *source, Function *function, ActiveBindings 
         active->selection_base = saved;
         if (!ok) return false;
         if (expression_flow(function, node->base_index) == FLOW_EXITS) return true;
-        return check_indices(source, function, active, node, false);
+        return check_indices(source, function, active, node, saved == node);
     }
     case EXPR_TUPLE:
         return check_tuple(source, function, active, node, expected);
@@ -11654,23 +11746,177 @@ static bool known_open_range(const Compilation *c, const Function *fn, const Exp
     }
 }
 
+// A traversal can lend a strided plane. Preserve exactly the surviving
+// extents known after selection. A runtime axis guarantees only the rank.
+static TypeId axis_leaf(const TypeTable *, TypeId);
+static bool iteration_plane(TypeTable *t, const IterationPlan *p, const ViewPlan *facts,
+                            TypeId type, size_t i, TypeId *out) {
+    TypeId tail = axis_tail(t, type);
+    if (!tail) { *out = type; return true; }
+    TypeId child;
+    if (!iteration_plane(t, p, facts, tail, i + 1, &child)) return false;
+    if (i == p->axis) { *out = child; return true; }
+    uint64_t length = 0;
+    const AxisFact *f = visible_axis(facts, i);
+    bool fixed = !p->axis_expr && (f ? f->known : fixed_extent(t, type, &length));
+    return intern_axis(t, child, fixed, fixed ? (f ? f->length : length) : 0, out);
+}
+
+static bool walk_method(const Source *src, const Expression *nodes, const Expression *x,
+                        const char *name) {
+    if (x->kind != EXPR_CALL) return false;
+    const Expression *member = &nodes[x->callee_index];
+    return member->kind == EXPR_MEMBER && !member->inferred_variant &&
+           spelling_equals(src, &member->token, name);
+}
+
+// Resolve the receiver first. Names such as reversed() and iter() may
+// also denote ordinary methods. Never visit their receiver twice.
+static bool check_walk_source(const Source *src, Function *fn, ActiveBindings *a, size_t index) {
+    Expression *nodes = fn->expressions.nodes, *x = &nodes[index];
+    if ((walk_method(src, nodes, x, "step_by") || walk_method(src, nodes, x, "reversed")) &&
+        selects_from_value(fn, a, &nodes[x->callee_index])) {
+        Expression *member = &nodes[x->callee_index];
+        if (!check_walk_source(src, fn, a, member->base_index)) return false;
+        member->prepared_base = true;
+        if (view_rank(&a->compilation->types, nodes[member->base_index].type))
+            return check_place(src, fn, a, index, true);
+    }
+    const Expression *saved = a->selection_base;
+    a->selection_base = x;
+    bool ok = visit_expression(src, fn, a, index, TYPE_UNKNOWN);
+    a->selection_base = saved;
+    return ok;
+}
+
+// Resolve the source before introducing the item, so a shadowed name on
+// the right still identifies the previous binding.
+static bool check_walk(const Source *src, Function *fn, ActiveBindings *a, Statement *s) {
+    Compilation *c = a->compilation;
+    TypeTable *t = &c->types;
+    Expression *nodes = fn->expressions.nodes, *start = &nodes[s->condition_index];
+    bool marked = start->kind == EXPR_UNARY && start->token.kind == TOKEN_BIT_AND;
+    IterationPlan *p = &s->walk;
+    p->source = marked ? start->operand : s->condition_index;
+    p->writable = marked && start->mut_start;
+    Expression *call = &nodes[p->source];
+    bool iter = walk_method(src, nodes, call, "iter");
+    bool flat = walk_method(src, nodes, call, "elements");
+    bool coords = walk_method(src, nodes, call, "coordinates");
+    if (iter || flat || coords) {
+        Expression *member = &nodes[call->callee_index];
+        if (selects_from_value(fn, a, member)) p->source = member->base_index;
+        else iter = flat = coords = false;
+    }
+    Expression *x = &nodes[p->source];
+    if (marked) {
+        if (!check_place(src, fn, a, p->source, true)) return false;
+    } else {
+        if (!check_walk_source(src, fn, a, p->source)) return false;
+        if ((iter || flat || coords) && !view_rank(t, x->type)) {
+            nodes[call->callee_index].prepared_base = true;
+            iter = flat = coords = false;
+            p->source = s->condition_index;
+            x = call;
+            if (!visit_expression(src, fn, a, p->source, TYPE_UNKNOWN)) return false;
+        }
+    }
+    const Expression *root;
+    p->input = x->type;
+    p->rank = view_rank(t, p->input);
+    if (!p->rank) {
+        if (marked || iter || flat || coords)
+            return declaration_error(src, x->token, "expected an array or view for traversal");
+        p->item = range_endpoint(t, x->type);
+        if (!is_integer(p->item))
+            return declaration_error(src, x->token, "expected an integer range, array or view after 'in'");
+        if (known_open_range(c, fn, x))
+            return declaration_error(src, x->token, "range iteration requires an upper endpoint");
+        if (!x->range_form) fn->bindings.iteration_slots += 2;
+        return true;
+    }
+    p->kind = coords ? WALK_COORDINATES : flat ? WALK_ELEMENTS : WALK_AXIS;
+    if (coords && p->writable)
+        return declaration_error(src, start->token, "coordinates are independent immutable values");
+    if (iter || flat || coords) {
+        if (nodes[call->callee_index].type_argument_count ||
+            call->argument_count != call->ordinary_argument_count || call->argument_count > (size_t)iter)
+            return declaration_error(src, call->token, "unexpected traversal arguments");
+        call->array_role = ARRAY_WALK;
+        call->has_receiver = true;
+        call->base_index = p->source;
+        call->type = x->type;
+        if (call->argument_count) {
+            Argument arg = call->arguments[0];
+            if (arg.named && !spelling_equals(src, &arg.label, "axis"))
+                return declaration_error(src, arg.label, "expected axis");
+            if (!check_axis(src, fn, a, arg.value_index)) return false;
+            uint64_t dim;
+            if (!axis_literal(nodes, &nodes[arg.value_index], p->rank, &dim))
+                p->axis_expr = arg.value_index + 1;
+            else if (dim >= p->rank)
+                return declaration_error(src, call->token, "view axis out of bounds");
+            else p->axis = dim;
+        }
+    }
+    path_depth(nodes, x, &root);
+    p->temporary = !root->is_binding || fn->bindings.items[root->binding_index].constant_decl;
+    if (p->temporary) {
+        if (marked || !array_for(t, x->type) || x->slice || view_transform(x))
+            return declaration_error(src, x->token, "expected addressable storage for this traversal");
+        fn->bindings.iteration_slots++;
+    } else {
+        Binding *b = &fn->bindings.items[root->binding_index];
+        const TypeEntry *parent = reference_for(c, b->type);
+        if (p->writable && !(parent ? parent->exclusive : b->is_mutable))
+            return declaration_error(src, x->token, "writable traversal requires mutable storage");
+        if (!check_selection(fn, a, x, p->writable)) return false;
+        if (!parent) b->address_taken = true;
+        if (a->needs_flow) *a->needs_flow = true;
+    }
+    if (x->slice || view_transform(x) || view_element(t, x->type)) {
+        TypeId actual = TYPE_UNKNOWN;
+        if (!plan_view(src, fn, c, x, p->writable, 0, &actual)) return false;
+        p->descriptor = x->plan->result;
+        p->input = actual;
+    } else {
+        if (!intern_reference(t, x->type, p->writable, &p->storage)) return false;
+        if (p->axis || p->axis_expr) {
+            TypeId dyn = axis_leaf(t, x->type);
+            for (size_t i = 0; i < p->rank; i++)
+                if (!intern_axis(t, dyn, false, 0, &dyn)) return false;
+            if (!intern_reference(t, dyn, p->writable, &p->descriptor)) return false;
+            p->input = dyn;
+        }
+    }
+    if (marked) start->type = p->descriptor ? p->descriptor : p->storage;
+    if ((coords || p->axis_expr) && !intern_array(c, TYPE_USIZE, p->rank, s->name, &p->shape))
+        return false;
+    fn->bindings.iteration_slots += flat || coords ? p->rank : 1;
+    if (coords) { p->item = p->shape; return true; }
+    TypeId item = flat ? axis_leaf(t, p->input) : axis_tail(t, p->input);
+    if (!flat && p->descriptor && p->rank > 1 &&
+        !iteration_plane(t, p, x->plan, x->type, 0, &item)) return false;
+    return intern_reference(t, item, p->writable, &p->item);
+}
+
 static bool check_loop_statement(const Source *src, Function *fn, ActiveBindings *a, Statement *s) {
     size_t saved = a->count;
     if (s->iterates) {
-        if (!visit_expression(src, fn, a, s->condition_index, TYPE_UNKNOWN)) return false;
-        Expression *x = &fn->expressions.nodes[s->condition_index];
-        TypeId type = range_endpoint(&a->compilation->types, x->type);
-        if (!is_integer(type))
-            return declaration_error(src, x->token, "expected an integer range after 'in'");
-        if (known_open_range(a->compilation, fn, x))
-            return declaration_error(src, x->token, "range iteration requires an upper endpoint");
-        if (!x->range_form) fn->bindings.range_slots += 2;
+        if (!check_walk(src, fn, a, s)) return false;
+        TypeId type = s->walk.item;
         s->binding_index = SIZE_MAX;
         if (!spelling_equals(src, &s->name, "_")) {
             Statement let = {.keyword = s->keyword, .has_pattern = true};
             let.keyword.kind = TOKEN_LET;
             s->binding_index = record_binding(&fn->bindings, a, &let, s->name, type, 0);
-            fn->bindings.items[s->binding_index].pattern_binding = true;
+            Binding *item = &fn->bindings.items[s->binding_index];
+            item->pattern_binding = true;
+            if (s->walk.kind != WALK_RANGE && s->walk.kind != WALK_COORDINATES && !s->walk.temporary) {
+                const Expression *root;
+                path_depth(fn->expressions.nodes, &fn->expressions.nodes[s->walk.source], &root);
+                item->view_parent = root->binding_index + 1;
+            }
         }
     } else {
         if (!visit_expected_expression(src, fn, a, s->condition_index, TYPE_BOOL,
@@ -16709,7 +16955,7 @@ static size_t access_block(BorrowFlow *g, const Block *block, size_t next) {
         switch (s->kind) {
         case STMT_FOR:
         case STMT_WHILE: {
-            size_t head = add_access(g, (Access){0});
+            size_t head = add_access(g, (Access){.at = s->keyword});
             size_t resume = s->update ? access_expr(g, s->update - 1, head) : head;
             AccessLoop loop = {g->loop, s->body_index, next, resume};
             g->loop = &loop;
@@ -16720,7 +16966,22 @@ static size_t access_block(BorrowFlow *g, const Block *block, size_t next) {
                     g->events[head].next = body;
                     g->events[head].other = next;
                 }
-                next = access_expr(g, s->condition_index, head);
+                const IterationPlan *p = &s->walk;
+                if (p->kind == WALK_RANGE) {
+                    next = access_expr(g, s->condition_index, head);
+                } else {
+                    const Expression *source = &g->nodes[p->source];
+                    next = head;
+                    if (p->axis_expr) next = access_expr(g, p->axis_expr - 1, next);
+                    if (p->temporary) next = access_expr(g, p->source, next);
+                    else {
+                        bool lend = p->kind != WALK_COORDINATES;
+                        next = access_place(g, source, (Access){.at = s->keyword, .write = p->writable,
+                            .local = lend ? s->binding_index + 1 : 0, .until = lend ? head : 0,
+                            .next = next});
+                        next = coordinates(g, source, next);
+                    }
+                }
             } else {
                 size_t test = access_test(g, s->condition_index, body, next);
                 if (!g->failed) g->events[head].next = test;
@@ -20227,8 +20488,16 @@ static bool verify_view(const IrFunction *fn, const ControlFlow *flow, size_t pc
     if (!target || (target->exclusive && !source->exclusive) ||
         view_rank(types, target->referent) != rank - (op->opcode == IR_VIEW_SELECT) ||
         axis_leaf(types, target->referent) != axis_leaf(types, t)) return false;
-    if (op->dynamic_axis && ((op->opcode != IR_VIEW_STEP && op->opcode != IR_VIEW_REVERSE) ||
-        !verify_operand(flow, pc, op->left, TYPE_USIZE))) return false;
+    if (op->dynamic_axis) {
+        if (!verify_operand(flow, pc, op->left, TYPE_USIZE)) return false;
+        if (op->opcode == IR_VIEW_SELECT) {
+            // The traversal checks this axis before entering the loop, even
+            // when there are no planes. Native code relies on that check.
+            const IrInstruction *check = &fn->instructions[flow->definitions[op->left].pc];
+            if (check->opcode != IR_CHECK_INDEX || check->dynamic_bound || check->literal != rank)
+                return false;
+        } else if (op->opcode != IR_VIEW_STEP && op->opcode != IR_VIEW_REVERSE) return false;
+    }
     switch (op->opcode) {
     case IR_VIEW_SLICE:
         return value_available(flow, pc, op->right) &&
@@ -22829,6 +23098,25 @@ static bool lower_linux_syscall(Lowering *lowering, const Expression *node, size
 
 static bool prepare_path(Lowering *, const Expression *, const Expression *, IrLocation *);
 
+static bool emit_literal(Lowering *, TypeId, uint64_t, size_t *);
+static bool emit_binary(Lowering *, IrOpcode, TypeId, size_t, size_t, size_t *);
+static bool emit_cast(Lowering *, size_t, TypeId, size_t *);
+
+// Add the rank only when the sign bit is set. An axis below -rank stays
+// outside the unsigned bounds check, even at the signed minimum.
+static bool lower_axis(Lowering *l, size_t index, size_t rank, size_t *value) {
+    const Expression *x = &l->function->expressions.nodes[index];
+    if (!lower_expression(l, index, value)) return false;
+    if (l->terminated || x->type == TYPE_USIZE) return true;
+    size_t raw, shift, sign, width, offset;
+    return emit_cast(l, *value, TYPE_USIZE, &raw) &&
+           emit_literal(l, TYPE_USIZE, value_width(TYPE_USIZE) - 1, &shift) &&
+           emit_binary(l, IR_SHR, TYPE_USIZE, raw, shift, &sign) &&
+           emit_literal(l, TYPE_USIZE, rank, &width) &&
+           emit_binary(l, IR_MUL, TYPE_USIZE, sign, width, &offset) &&
+           emit_binary(l, IR_ADD, TYPE_USIZE, raw, offset, value);
+}
+
 // Apply transformations in source order. A dynamic axis is checked against
 // the rank after all preceding selections.
 static bool lower_transforms(Lowering *l, const Expression *x, TypeId type, size_t *value) {
@@ -22842,8 +23130,13 @@ static bool lower_transforms(Lowering *l, const Expression *x, TypeId type, size
                         .dynamic_axis = x->argument_count > step};
     if (step && !lower_expression(l, x->arguments[0].value_index, &op.right)) return false;
     if (!l->terminated && op.dynamic_axis &&
-        !lower_expression(l, x->arguments[step].value_index, &op.left)) return false;
+        !lower_axis(l, x->arguments[step].value_index,
+                    view_rank(l->program->owner->types, x->type), &op.left)) return false;
     return l->terminated || emit_result(l->program, op, value);
+}
+
+static bool vector_part(IrFunction *ir, Token at, size_t vector, size_t i, size_t *out) {
+    return emit_projection(ir, vector, i, TYPE_USIZE, at, out);
 }
 
 static bool lower_view(Lowering *l, const Expression *place, TypeId type, size_t *result) {
@@ -22874,14 +23167,18 @@ static bool lower_view(Lowering *l, const Expression *place, TypeId type, size_t
         if (!emit_result(ir, root, &parent)) return false;
     }
     TypeId current = place->view_source ? p->root : l->function->bindings.items[base->binding_index].type;
-    size_t axis = 0;
+    size_t axis = 0, vector = 0;
     for (size_t i = 0; i < p->rank && p->axes[i].selector; i++) {
         const AxisFact *a = &p->axes[i];
         size_t child = a->selector - 1;
         IrInstruction op = {.opcode = a->dropped ? IR_VIEW_SELECT : IR_VIEW_SLICE,
                             .type = a->result, .operand = parent, .position = axis,
                             .token = nodes[child].token};
-        if (!lower_expression(l, child, &op.right)) return false;
+        if (selection->vector_width) {
+            if (!i && !lower_expression(l, child, &vector)) return false;
+            if (l->terminated) return true;
+            if (!vector_part(ir, op.token, vector, i, &op.right)) return false;
+        } else if (!lower_expression(l, child, &op.right)) return false;
         if (l->terminated) return true;
         if (!emit_result(ir, op, &parent)) return false;
         if (!a->dropped) axis++;
@@ -23491,6 +23788,7 @@ static bool prepare_path(Lowering *l, const Expression *node, const Expression *
     loc.steps = calloc(loc.depth, sizeof *loc.steps);
     if (!loc.steps) { perror("calloc"); return false; }
     collect_steps(nodes, node, base, loc.steps, loc.depth);
+    size_t vector = 0, component = 0, remaining = 0;
     TypeId type = base->type;
     IrFunction *body = l->program;
     for (size_t i = 0; i < loc.depth; i++) {
@@ -23508,7 +23806,17 @@ static bool prepare_path(Lowering *l, const Expression *node, const Expression *
                                .dynamic_bound = !a, .right = loc.slot, .position = a ? 0 : i,
                                .literal = a ? a->length : 0, .token = x->token};
         size_t start = body->count;
-        if (!lower_expression(l, child, &check.operand)) goto fail;
+        const ArrayType *coord = array_for(body->owner->types, x->type);
+        if (coord) {
+            if (!remaining) {
+                remaining = coord->length;
+                component = 0;
+                if (!lower_expression(l, child, &vector)) goto fail;
+            }
+            if (!l->terminated && !vector_part(body, x->token, vector, component++, &check.operand))
+                goto fail;
+            remaining--;
+        } else if (!lower_expression(l, child, &check.operand)) goto fail;
         if (l->terminated) {
             free(loc.steps);
             return true;
@@ -23568,7 +23876,7 @@ static bool lower_get(Lowering *l, const Expression *node, TypeId type, IrLocati
     bool stored = loc.slot != SIZE_MAX;
     IrInstruction op = {
         .opcode = stored ? IR_LOAD : IR_PROJECT, .token = node->token, .operand = receiver};
-    size_t count = node->argument_count;
+    size_t count = node->vector_width ? node->vector_width : node->argument_count;
     size_t *indices = calloc(count, sizeof *indices);
     IrStep *steps = realloc(loc.steps, (loc.depth + count) * sizeof *steps);
     if (!steps) {
@@ -23578,8 +23886,12 @@ static bool lower_get(Lowering *l, const Expression *node, TypeId type, IrLocati
     }
     loc.steps = steps;
     if (!indices) goto fail;
+    size_t vector = 0;
     for (size_t i = 0; i < count; i++) {
-        if (!lower_expression(l, node->arguments[i].value_index, &indices[i])) goto fail;
+        if (node->vector_width) {
+            if (!i && !lower_expression(l, node->arguments[0].value_index, &vector)) goto fail;
+            if (!l->terminated && !vector_part(ir, node->token, vector, i, &indices[i])) goto fail;
+        } else if (!lower_expression(l, node->arguments[i].value_index, &indices[i])) goto fail;
         if (l->terminated) {
             free(indices);
             free(steps);
@@ -23631,12 +23943,56 @@ fail:
     return false;
 }
 
+// Both indices(axis) and iter(axis) select a length from a saved shape.
+// The checked axis also identifies which stride to use for each plane.
+static bool select_length(IrFunction *ir, Token at, size_t shape, size_t rank,
+                          size_t raw, size_t *axis, size_t *length) {
+    IrInstruction check = {.opcode = IR_CHECK_INDEX, .type = TYPE_USIZE, .operand = raw,
+                           .token = at, .literal = rank};
+    if (!emit_result(ir, check, axis)) return false;
+    IrStep *step = malloc(sizeof *step);
+    if (!step) return false;
+    *step = (IrStep){PATH_CHECKED, *axis};
+    IrInstruction read = {.opcode = IR_PROJECT, .type = TYPE_USIZE, .operand = shape,
+                          .location = {.depth = 1, .steps = step, .slot = SIZE_MAX}};
+    if (emit_result(ir, read, length)) return true;
+    free(step);
+    return false;
+}
+
 // Resolve a stored receiver's path once. A query needs only its effects
 // and checks. A lookup reads the selected element after its arguments run.
 static bool lower_array_call(Lowering *l, const Expression *node, size_t *result) {
     const Expression *receiver = &l->function->expressions.nodes[node->base_index], *base;
     IrLocation loc = {0};
     loc.slot = stored_root(l, receiver, &base, &loc);
+    if (node->array_role == ARRAY_INDICES) {
+        Expression query = *node;
+        query.type = node->shape_type;
+        query.array_role = ARRAY_SHAPE;
+        query.argument_count = 0;
+        size_t shape, raw, checked, high, low;
+        if (!lower_array_call(l, &query, &shape)) return false;
+        if (l->terminated) return true;
+        IrFunction *ir = l->program;
+        const TypeTable *types = ir->owner->types;
+        size_t rank = view_rank(types, receiver->type);
+        if (node->argument_count) {
+            if (!lower_axis(l, node->arguments[0].value_index, rank, &raw)) return false;
+            if (l->terminated) return true;
+        } else if (!emit_literal(l, TYPE_USIZE, 0, &raw)) return false;
+        if (!select_length(ir, node->token, shape, rank, raw, &checked, &high)) return false;
+        if (!emit_literal(l, TYPE_USIZE, 0, &low)) return false;
+        IrInstruction make = {.opcode = IR_VARIANT, .type = node->type, .token = node->token,
+                              .argument_count = 2, .arguments = calloc(2, sizeof(IrArgument))};
+        if (!make.arguments) return false;
+        while (make.variant < 6 && types->range_forms[make.variant] != RANGE_UNTIL) make.variant++;
+        make.arguments[0] = lowered_argument(low);
+        make.arguments[1] = lowered_argument(high);
+        if (emit_result(ir, make, result)) return true;
+        free(make.arguments);
+        return false;
+    }
     if (node->array_role == VIEW_COPY && array_for(l->program->owner->types, receiver->type))
         return lower_expression(l, node->base_index, result);
     if (view_element(l->program->owner->types, receiver->type) || receiver->plan) {
@@ -23648,14 +24004,22 @@ static bool lower_array_call(Lowering *l, const Expression *node, size_t *result
         }
         if (receiver->plan && !lower_view(l, receiver, receiver->plan->result, &op.operand)) return false;
         if (l->terminated) return true;
-        op.argument_count = node->argument_count;
+        size_t vector = 0;
+        op.argument_count = node->vector_width ? node->vector_width : node->argument_count;
+        if (node->vector_width && !lower_expression(l, node->arguments[0].value_index, &vector)) return false;
+        if (l->terminated) return true;
         if (op.argument_count) {
             op.arguments = calloc(op.argument_count, sizeof *op.arguments);
             if (!op.arguments) return false;
         }
         for (size_t i = 0; i < op.argument_count; i++) {
             size_t v;
-            if (!lower_expression(l, node->arguments[i].value_index, &v)) { free(op.arguments); return false; }
+            bool ok = i == 2 && (node->array_role == VIEW_DISJOINT || node->array_role == VIEW_VALIDATE)
+                ? lower_axis(l, node->arguments[i].value_index,
+                             view_rank(l->program->owner->types, receiver->type), &v)
+                : node->vector_width ? vector_part(l->program, node->token, vector, i, &v)
+                : lower_expression(l, node->arguments[i].value_index, &v);
+            if (!ok) { free(op.arguments); return false; }
             if (l->terminated) { free(op.arguments); return true; }
             op.arguments[i] = lowered_argument(v);
         }
@@ -23733,7 +24097,7 @@ static bool lower_selection(Lowering *l, size_t index, size_t *result) {
         loc.depth = 0;
         if (node->kind == EXPR_PROJECT) root = node->base_index;
         else while (nodes[root].kind == EXPR_BRACKETS) {
-            loc.depth += nodes[root].tuple.count;
+            loc.depth += nodes[root].vector_width ? nodes[root].vector_width : nodes[root].tuple.count;
             root = nodes[root].base_index;
         }
         base = &nodes[root];
@@ -24212,6 +24576,180 @@ static bool lower_conditional_loop(Lowering *l, const Statement *s) {
     return start_block(l, TYPE_UNKNOWN, NULL);
 }
 
+// Anchor a temporary once. A named source lends its existing storage,
+// including any preceding field and subscript selections.
+static bool lower_owner(Lowering *l, const Statement *s, size_t *owner) {
+    IrFunction *ir = l->program;
+    const IterationPlan *p = &s->walk;
+    const Expression *nodes = l->function->expressions.nodes;
+    const Expression *x = &nodes[p->source], *root;
+    if (x->plan) return lower_view(l, x, p->descriptor, owner);
+    IrInstruction loan = {.opcode = IR_BORROW, .type = p->storage, .token = x->token};
+    if (p->temporary) {
+        size_t value;
+        if (!lower_expression(l, p->source, &value)) return false;
+        if (l->terminated) return true;
+        size_t slot = ir->local_count++;
+        ir->local_types[slot] = x->type;
+        ir->local_readonly[slot] = true;
+        if (!emit_store(ir, slot, value, x->token)) return false;
+        loan.location.slot = slot;
+    } else {
+        loan.location.depth = path_depth(nodes, x, &root);
+        loan.location.slot = l->locations[root->binding_index];
+        if (loan.location.slot == SIZE_MAX) {
+            IrInstruction missing = {.opcode = IR_UNAVAILABLE, .type = p->storage, .token = root->token};
+            return emit_result(ir, missing, owner);
+        }
+        loan.location.root_type = root->type;
+        loan.location.through_reference =
+            ir_ref(ir->owner, l->function->bindings.items[root->binding_index].type) != NULL;
+        if (loan.location.depth && !prepare_path(l, x, root, &loan.location)) return false;
+        if (l->terminated) return true;
+    }
+    if (!emit_result(ir, loan, owner)) { free(loan.location.steps); return false; }
+    if (!p->descriptor) return true;
+    IrInstruction view = {.opcode = IR_VIEW_SHARED, .operand = *owner,
+                          .type = p->descriptor, .token = x->token};
+    return emit_result(ir, view, owner);
+}
+
+static bool iteration_length(Lowering *l, const Statement *s, size_t owner, size_t axis,
+                             size_t *runtime, size_t *length) {
+    const IterationPlan *p = &s->walk;
+    IrFunction *ir = l->program;
+    if (p->axis_expr) {
+        size_t raw, shape;
+        if (!lower_axis(l, p->axis_expr - 1, p->rank, &raw)) return false;
+        if (l->terminated) return true;
+        IrInstruction query = {.opcode = IR_VIEW_QUERY, .method = ARRAY_SHAPE,
+                               .type = p->shape, .operand = owner, .token = s->keyword};
+        Token at = l->function->expressions.nodes[p->axis_expr - 1].token;
+        return emit_result(ir, query, &shape) &&
+               select_length(ir, at, shape, p->rank, raw, runtime, length);
+    }
+    if (p->descriptor) return emit_extent(ir, owner, axis, s->keyword, length);
+    TypeId type = p->input;
+    for (size_t i = 0; i < axis; i++) type = axis_tail(ir->owner->types, type);
+    return emit_literal(l, TYPE_USIZE, array_for(ir->owner->types, type)->length, length);
+}
+
+static bool lower_walk_item(Lowering *l, const Statement *s, size_t owner, size_t runtime,
+                            size_t n, const size_t *position, size_t *item) {
+    const IterationPlan *p = &s->walk;
+    IrFunction *ir = l->program;
+    IrInstruction op = {.type = p->item, .token = s->name};
+    if (p->kind == WALK_COORDINATES) {
+        op.opcode = IR_ARRAY;
+        op.argument_count = n;
+        op.arguments = calloc(n, sizeof *op.arguments);
+        if (!op.arguments) return false;
+        for (size_t i = 0; i < n; i++) op.arguments[i] = value_argument(position[i]);
+        if (emit_result(ir, op, item)) return true;
+        free(op.arguments);
+        return false;
+    }
+    if (p->kind == WALK_AXIS && p->descriptor && p->rank > 1) {
+        op.opcode = IR_VIEW_SELECT;
+        op.operand = owner;
+        op.position = p->axis;
+        op.dynamic_axis = p->axis_expr != 0;
+        op.left = runtime;
+        op.right = position[0];
+        return emit_result(ir, op, item);
+    }
+    // A contiguous row or a single scalar has an ordinary reference.
+    TypeId t = p->input;
+    op.opcode = IR_BORROW;
+    op.location = (IrLocation){.through_reference = true, .slot = owner, .root_type = t,
+                               .depth = n, .steps = calloc(n, sizeof(IrStep))};
+    if (!op.location.steps) return false;
+    for (size_t i = 0; i < n; i++) {
+        const ArrayType *array = array_for(ir->owner->types, t);
+        IrInstruction check = {.opcode = IR_CHECK_INDEX, .type = TYPE_USIZE, .token = s->name,
+            .operand = position[i], .literal = array ? array->length : 0,
+            .dynamic_bound = !array, .right = owner, .position = array ? 0 : i};
+        op.location.steps[i].kind = PATH_CHECKED;
+        if (!emit_result(ir, check, &op.location.steps[i].index)) {
+            free(op.location.steps);
+            return false;
+        }
+        t = axis_tail(ir->owner->types, t);
+    }
+    if (emit_result(ir, op, item)) return true;
+    free(op.location.steps);
+    return false;
+}
+
+// Use one counter for a plane walk and one per dimension for a scalar
+// walk. Test every extent before the first access. Carry from the last
+// dimension without ever computing the product of the lengths.
+static bool lower_walk(Lowering *l, const Statement *s) {
+    IrFunction *ir = l->program;
+    const IterationPlan *p = &s->walk;
+    size_t owner, runtime = 0, zero, one, empty = SIZE_MAX;
+    if (!lower_owner(l, s, &owner)) return false;
+    if (l->terminated) return true;
+    size_t n = p->kind == WALK_AXIS ? 1 : p->rank;
+    size_t *length = calloc(n, 2 * sizeof *length);
+    if (!length) return false;
+    size_t *position = length + n;
+    bool ok = false;
+    if (!emit_literal(l, TYPE_USIZE, 0, &zero) || !emit_literal(l, TYPE_USIZE, 1, &one)) goto done;
+    size_t slots = ir->local_count;
+    for (size_t i = 0; i < n; i++) {
+        size_t axis = p->kind == WALK_AXIS ? p->axis : i, nonempty;
+        if (!iteration_length(l, s, owner, axis, &runtime, &length[i])) goto done;
+        if (l->terminated) { ok = true; goto done; }
+        ir->local_types[ir->local_count++] = TYPE_USIZE;
+        if (!emit_store(ir, slots + i, zero, s->keyword) ||
+            !emit_binary(l, IR_LT, TYPE_USIZE, zero, length[i], &nonempty)) goto done;
+        IrInstruction test = {.opcode = IR_BRANCH, .operand = nonempty,
+                              .target = ir->count + 1, .otherwise = empty};
+        empty = ir->count;
+        if (!emit_ir(ir, test) || !start_block(l, TYPE_UNKNOWN, NULL)) goto done;
+    }
+    size_t head = ir->count - 1, unused;
+    for (size_t i = 0; i < n; i++) {
+        IrInstruction read = {.opcode = IR_LOAD, .type = TYPE_USIZE,
+                              .location.slot = slots + i, .token = s->keyword};
+        if (!emit_result(ir, read, &position[i])) goto done;
+    }
+    if (s->binding_index != SIZE_MAX) {
+        size_t item;
+        if (!lower_walk_item(l, s, owner, runtime, n, position, &item) ||
+            !lower_binding(l, s->binding_index, item)) goto done;
+    }
+    Loop loop = {.body = s->body_index, .outer = l->loop, .last_break = SIZE_MAX,
+                 .last_continue = SIZE_MAX};
+    l->loop = &loop;
+    bool body = lower_expression(l, s->body_index, &unused);
+    l->loop = loop.outer;
+    if (!body) goto done;
+    if (!l->terminated || loop.last_continue != SIZE_MAX) {
+        if (!l->terminated && !emit_jump(ir, ir->count + 1)) goto done;
+        patch_edges(ir, loop.last_continue, ir->count);
+        for (size_t i = n; i-- > 0;) {
+            size_t next, more;
+            if (!start_block(l, TYPE_UNKNOWN, NULL)) goto done;
+            if (i + 1 < n && !emit_store(ir, slots + i + 1, zero, s->keyword)) goto done;
+            if (!emit_binary(l, IR_ADD, TYPE_USIZE, position[i], one, &next) ||
+                !emit_store(ir, slots + i, next, s->keyword) ||
+                !emit_binary(l, IR_LT, TYPE_USIZE, next, length[i], &more)) goto done;
+            IrInstruction test = {.opcode = IR_BRANCH, .operand = more, .target = head,
+                                  .otherwise = i ? ir->count + 1 : empty};
+            if (!i) empty = ir->count;
+            if (!emit_ir(ir, test)) goto done;
+        }
+    }
+    patch_misses(ir, &empty);
+    patch_edges(ir, loop.last_break, ir->count);
+    ok = start_block(l, TYPE_UNKNOWN, NULL);
+done:
+    free(length);
+    return ok;
+}
+
 static bool lower_range(Lowering *, const Statement *);
 
 static bool lower_block(Lowering *lowering, const Block *block, size_t *result) {
@@ -24228,7 +24766,9 @@ static bool lower_block(Lowering *lowering, const Block *block, size_t *result) 
         case STMT_FOR:
         case STMT_WHILE:
             if (statement->iterates) {
-                if (!lower_range(lowering, statement)) return false;
+                if (statement->walk.kind == WALK_RANGE) {
+                    if (!lower_range(lowering, statement)) return false;
+                } else if (!lower_walk(lowering, statement)) return false;
             } else if (!lower_conditional_loop(lowering, statement)) return false;
             break;
         case STMT_BREAK:
@@ -24791,7 +25331,7 @@ static bool lower_function(const Source *source, const Function *function,
     if (function->implementation == IMPL_INTRINSIC) return lower_intrinsic(&lowering);
 
     size_t count = function->bindings.count;
-    size_t slots = count + function->bindings.range_slots;
+    size_t slots = count + function->bindings.iteration_slots;
     if (slots < count) return false;
     if (slots > 0) {
         lowering.locations = calloc(count ? count : 1, sizeof *lowering.locations);
@@ -26523,7 +27063,28 @@ static bool emit_view_descriptor(MachineProgram *m, const IrInstruction *op) {
         VIEW_EMIT(element_word(m, 0, 8, true));
         VMOV(axis.base, acc64);
         bool select = op->opcode == IR_VIEW_SELECT;
-        if (select || !op->dynamic_axis) {
+        if (select && op->dynamic_axis) {
+            // For output axis j use input j until the removed axis, then j+1.
+            for (size_t j = 0; j + 1 < rank; j++) {
+                MachineOperand keep = view_label(m);
+                VMOV(dst64, input);
+                VMOV(acc64, value_slot(fn, op->left));
+                VCMP(acc64, imm(j + 1));
+                VBR(X64_JAE, keep);
+                VMOV(count64, imm(16));
+                VIEW_EMIT(emit2(m, X64_ADD, dst64, count64));
+                VBR(MACHINE_LABEL, keep);
+                VIEW_EMIT(element_word(m, extent_offset(j), 8, true));
+                VMOV(view_word(home, extent_offset(j)), acc64);
+                VIEW_EMIT(element_word(m, stride_offset(j), 8, true));
+                VMOV(view_word(home, stride_offset(j)), acc64);
+            }
+            VMOV(dst64, input);
+            VMOV(acc64, value_slot(fn, op->left));
+            VMOV(count64, imm(16));
+            VIEW_EMIT(emit2(m, X64_IMUL, acc64, count64));
+            VIEW_EMIT(emit2(m, X64_ADD, dst64, acc64));
+        } else if (!op->dynamic_axis) {
             for (size_t j = 0; j < rank; j++) {
                 if (j == op->position) continue;
                 size_t dest = j - (select && j > op->position);

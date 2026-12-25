@@ -1,0 +1,12 @@
+fn position(calls: &mut i32) -> [2]usize {
+    calls += 1
+    if calls == 1 { [0, 1] } else { [1, 0] }
+}
+
+fn main() -> i32 {
+    let data = [[1, 2], [3, 4]]
+    var calls = 0
+
+    let n = data[position(&mut calls)]
+    10 * calls + n
+}

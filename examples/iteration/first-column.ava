@@ -1,0 +1,19 @@
+fn first_column(rows: &[?, ?]i32) -> i32 {
+    var digits = 0
+    for row in rows {
+        if row.len() == 0 { continue }
+        digits = 10 * digits + row[0]
+    }
+    digits
+}
+
+fn main() -> i32 {
+    var a = [[1, 2, 3], [4, 5, 6]]
+    let saved = a[0]
+    let rows = &mut a[.., ..].reversed(axis = 1)
+    let before = first_column(rows)
+    rows[0, 0] = 9
+    let after = first_column(rows)
+    if a != [[1, 2, 9], [4, 5, 6]] { return -1 }
+    1000 * before + 10 * after + saved[2]
+}

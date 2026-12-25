@@ -43,3 +43,45 @@ The tests above leave the [errors](errors) folder out of discovery. Check indivi
 ```
 
 The first three reject incompatible break values, a label outside an anonymous function and a write while the update still needs a shared borrow. The last two pass checking. Execution discovers a missing endpoint in a returned range and an invalid step on an empty range.
+
+## Part B · Which storage does the item name?
+
+### Sections 7–10
+
+Run the examples from the checkout. The two IR listings show where each subscript is evaluated and where its result is reused.
+
+```sh
+./ava test examples/iteration
+./ava run examples/iteration/coordinates.ava
+./ava show ir examples/iteration/coordinate-once.ava
+./ava show ir examples/iteration/coordinate-write.ava
+```
+
+| Section | Program | Result | What to inspect |
+|---|---|---:|---|
+| 7 | [occupied.ava](occupied.ava) | 6 | A shared traversal visits the occupied prefix. The spare digit stays out of the sum. |
+| 7 | [reading.ava](reading.ava) | 142 | One call creates the temporary array. The tests also cover empty rows and a writable view lent for reading. |
+| 7 | [first-column.ava](first-column.ava) | 36963 | Compare the first column of the reversed view before and after a write. The saved row keeps its old value. |
+| 8 | [buffer.ava](buffer.ava) | 6 | Change the suffix in place. The tests inspect every slot, including those outside the sum. |
+| 8 | [columns.ava](columns.ava) | 42 | Read one column while writing to the other. |
+| 8 | [strided-items.ava](strided-items.ava) | 3175 | The digits give the visit order. Check which cells changed in the owner. |
+| 8 | [row-transfers.ava](row-transfers.ava) | 127 | Follow a labelled continue and break. The test also returns early through `?`. |
+| 9 | [axes.ava](axes.ava) | 42 | One consumer accepts all three runtime choices. Inspect the remaining lengths and strides. |
+| 9 | [empty-planes.ava](empty-planes.ava) | 203 | Count two, zero and three planes. Each contains zero elements. |
+| 9 | [axis-exercise.ava](axis-exercise.ava) | 36 | Select the middle axis after reversing the last one. |
+| 10 | [coordinates.ava](coordinates.ava) | 79021346 | Compare element order with coordinate lookup on a reversed, stepped view. |
+| 10 | [prefix.ava](prefix.ava) | 79 | Select a fixed row by value and borrow a strided row through the same prefix. |
+| 10 | [coordinate-once.ava](coordinate-once.ava) | 12 | Both coordinate projections read the result of one call. |
+| 10 | [coordinate-write.ava](coordinate-write.ava) | 73 | The load and store use the same checked indices even when the coordinate changes. |
+| 10 | [coordinate-exercise.ava](coordinate-exercise.ava) | 272 | Follow a write through a two-axis prefix back to the owner. Try changing the prefix to `[1, 1]`. |
+
+### Failures to try
+
+```sh
+./ava check examples/iteration/errors/shared-item.ava
+./ava check examples/iteration/errors/overlap.ava
+./ava check examples/iteration/errors/mixed.ava
+./ava run examples/iteration/errors/axis.ava
+```
+
+The checker rejects a write through a shared item, an overlapping owner access and a coordinate mixed with another selector. In the last example the runtime axis is outside the rank-three interval `-3..=2`. Validation must run even when the array has no scalar elements.

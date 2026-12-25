@@ -1,0 +1,17 @@
+fn inspect(v: &[?, ?, ?]i32, p: [2]usize) -> i32 {
+    let row = &v[p]
+    if v.get(p[0], p[1], row.len()).is_some() { return -1 }
+    10 * row[0] + row[1]
+}
+
+fn main() -> i32 {
+    let data = [
+        [[1, 2, 3], [4, 5, 6]],
+        [[7, 8, 9], [0, 1, 2]],
+    ]
+    let p: [2]usize = [0, 0]
+    let saved = data.get(p) ?? [0, 0, 0]
+    if saved != [1, 2, 3] { return -2 }
+    let v = &data[.., .., ..].reversed(axis = 0).step_by(2, axis = 2)
+    inspect(v, p)
+}

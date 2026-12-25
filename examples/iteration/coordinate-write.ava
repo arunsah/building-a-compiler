@@ -1,0 +1,9 @@
+fn main() -> i32 {
+    var data = [[1, 2], [3, 4]]
+    var p: [2]usize = [0, 1]
+    data[p] += {
+        p = [1, 0]
+        5
+    }
+    10 * data[0, 1] + data[1, 0]
+}

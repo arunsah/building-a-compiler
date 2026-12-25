@@ -1,0 +1,8 @@
+fn count(axis: isize) -> i32 {
+    let empty: [2, 0, 3]i32 = 0
+    var n = 0
+    for plane in empty.iter(axis = axis) { n += 1 }
+    n
+}
+
+fn main() -> i32 { count(-4) }

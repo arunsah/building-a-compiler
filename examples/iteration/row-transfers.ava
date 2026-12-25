@@ -1,0 +1,42 @@
+import "std/testing" { assert_eq }
+
+fn mark(rows: &mut [?, ?]i32) -> i32 {
+    var complete = 0
+    outer: for row in &mut rows {
+        for cell in &mut row {
+            if cell == 0 { continue :outer }
+            if cell == 8 { break :outer }
+            if cell == 2 { continue }
+            cell += 10
+        }
+        complete += 1
+    }
+    complete
+}
+
+fn main() -> i32 {
+    var a = [[1, 0, 9], [2, 3, 4], [5, 8, 6]]
+    let complete = mark(&mut a)
+    a[0, 0] += 1
+    if a != [[12, 0, 9], [2, 13, 14], [15, 8, 6]] { return -1 }
+    100 * complete + a[0, 0] + a[2, 0]
+}
+
+fn valid(x: i32) -> Option[i32] {
+    if x == 0 { return Option.None }
+    Option.Some(x + 1)
+}
+
+fn adjust(a: &mut [3]i32) -> Option[i32] {
+    for cell in &mut a {
+        cell = valid(cell)?
+    }
+    Option.Some(a[2])
+}
+
+test "failure releases access and preserves earlier writes" {
+    var a = [4, 0, 2]
+    assert_eq(adjust(&mut a), Option[i32].None)
+    a[1] = 7
+    assert_eq(a, [5, 7, 2])
+}

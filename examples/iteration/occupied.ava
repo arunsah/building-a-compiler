@@ -1,0 +1,25 @@
+import "std/testing" { assert_eq }
+
+enum Token { Empty, Digit(i32), Plus }
+
+fn scan(used: usize) -> i32 {
+    let tokens = [Token.Digit(4), Token.Plus, Token.Digit(2), Token.Digit(9)]
+    let occupied = &tokens[..used]
+    var total = 0
+
+    for token in occupied {
+        match token {
+            Token.Digit(n) -> { total += n },
+            Token.Plus -> { continue },
+            Token.Empty -> { return -1 },
+        }
+    }
+    total
+}
+
+fn main() -> i32 { scan(3) }
+
+test "only occupied slots" {
+    let totals = [0, 4, 4, 6, 15]
+    for i in ..totals.len() { assert_eq(scan(i), totals[i]) }
+}

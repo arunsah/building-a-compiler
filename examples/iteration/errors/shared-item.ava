@@ -1,0 +1,5 @@
+fn main() -> i32 {
+    var a = [1, 2, 3]
+    for x in a { x += 1 }
+    a[0]
+}

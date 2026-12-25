@@ -1,0 +1,77 @@
+import "std/testing" { assert_eq }
+
+@derive(Equal)
+enum Token { Empty, Digit(i32), Plus }
+
+struct Scanner {
+    tokens: [4]Token,
+    used: usize,
+}
+
+fn clear_unused(s: &mut Scanner) -> void {
+    let start = s.used
+    for slot in &mut s.tokens[start..] {
+        slot = Token.Empty
+    }
+}
+
+fn total(s: &Scanner) -> i32 {
+    let occupied = &s.tokens[..s.used]
+    var sum = 0
+    for token in occupied {
+        match token {
+            Token.Digit(n) -> { sum += n },
+            Token.Plus -> { continue },
+            Token.Empty -> { return -1 },
+        }
+    }
+    sum
+}
+
+fn sample(used: usize) -> Scanner {
+    Scanner {
+        tokens = [Token.Digit(4), Token.Plus, Token.Digit(2), Token.Digit(9)],
+        used,
+    }
+}
+
+fn main() -> i32 {
+    var s = sample(3)
+    clear_unused(&mut s)
+    total(s)
+}
+
+test "clearing changes the spare slot" {
+    var s = sample(3)
+    let before = s.tokens
+    clear_unused(&mut s)
+    assert_eq(total(s), 6)
+    assert_eq(before[3], Token.Digit(9))
+    assert_eq(s.tokens[3], Token.Empty)
+}
+
+test "all suffixes" {
+    for used in ..=4 {
+        var s = sample(used)
+        let before = s.tokens
+        clear_unused(&mut s)
+        for i in ..4 {
+            if i < used { assert_eq(s.tokens[i], before[i]) }
+            else { assert_eq(s.tokens[i], Token.Empty) }
+        }
+    }
+}
+
+struct Student { marks: i32 }
+
+fn bonus(student: &mut Student) -> void { student.marks += 1 }
+
+test "a short reborrow changes the field" {
+    var students = [Student { marks = 39 }, Student { marks = 12 }]
+    for student in &mut students {
+        bonus(student)
+        student.marks += 2
+    }
+    assert_eq(students[0].marks, 42)
+    assert_eq(students[1].marks, 15)
+}
