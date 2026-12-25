@@ -22,7 +22,18 @@ The scanner prints 6. In [scanner.ava](scanner.ava), change `scan(3)` in `main` 
 | [validation.ava](validation.ava) | 842856 | Count 84 half-open intervals, including 28 empty ones, and 56 inclusive intervals |
 | [frames.ava](frames.ava) | 100 | Add the last elements of two views borrowed from the caller |
 
-## Which length does the check use?
+### What remains after the last token?
+
+```sh
+./ava run examples/views/native/remaining.ava
+./ava run examples/views/native/prefix-check.ava
+```
+
+Both programs print 42. In [remaining.ava](native/remaining.ava), the scanner joins the digits in `4+2`. At cursor 3, `&occupied[cursor..]` has length zero. Replace it with `&tokens[cursor..]` and the first check returns −1 because the spare 9 is visible.
+
+In [prefix-check.ava](native/prefix-check.ava), a request for four elements succeeds on the full array. Try the same request on its first three elements. The helper checks the view length before slicing, so `?` propagates the error and `catch` supplies 2. The result is `10 * 4 + 2`.
+
+### Which length does the check use?
 
 In [logical-bound.ava](errors/logical-bound.ava), the view starts at index 2 and has length 3. Reading its index 3 would reach a real element of the original array. Run the example to see why that read still fails.
 
@@ -34,7 +45,7 @@ In [logical-bound.ava](errors/logical-bound.ava), the view starts at index 2 and
 
 An [inclusive endpoint at the length](errors/inclusive.ava) fails during selection. An [empty suffix](errors/empty.ava) succeeds until the reader attempts to read its last element. Check the length before subtracting one.
 
-## How long does the borrow last?
+### How long does the borrow last?
 
 The [conflict example](errors/conflict.ava) keeps a child view alive across a write. Save the value of `child[0]` before the assignment and return the saved integer. The checker can now release both borrows before the write.
 
@@ -67,7 +78,7 @@ Use `data.check_disjoint(a, b, axis = 1)?` to propagate a bounds or overlap fail
 
 Run `./ava check` on [overlapping walks](errors/overlap.ava), [a continuing failure handler](errors/recover.ava), [a column passed as a contiguous array](errors/layout.ava) and [a copy without known dimensions](errors/unknown-copy.ava) to see the diagnostics. Run `./ava run examples/views/errors/zero-step.ava` to see why even an empty selection requires a positive step.
 
-## Part B · Check dimensions before writing
+### Check dimensions before writing
 
 In [image.ava](image.ava), both parameters of `brighten` use `[rows?, cols?]`. Repeating a name requires equal lengths on the corresponding axes. The two views can still have different strides. Run the example and inspect the branch before the call.
 
@@ -101,7 +112,16 @@ out=$(mktemp -d)
 ./ava build examples/views/image.ava "$out/image"
 ```
 
-On Linux x86-64, run `chmod +x "$out/image"` followed by `"$out/image" ; echo "$?"`. Expect exit status 42. The input starts at byte 48 of the frame. Its row stride is −24 bytes and its column stride is 8 bytes. The output starts at byte 16 and advances by 24 and 4 bytes. Try reversing the wrong axis. The total alone can miss the error, so the program checks the output in order.
+On Linux x86-64, capture the expected nonzero exit status even if your shell stops on errors.
+
+```sh
+chmod +x "$out/image"
+result=0
+"$out/image" || result=$?
+echo "$result"
+```
+
+Expect 42. The input starts at byte 48 of the frame. Its row stride is −24 bytes and its column stride is 8 bytes. The output starts at byte 16 and advances by 24 and 4 bytes. Try reversing the wrong axis. The total alone can miss the error, so the program checks the output in order.
 
 Each program below returns 42. Try `./ava run` first, then inspect the assembly.
 

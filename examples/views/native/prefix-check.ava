@@ -1,0 +1,19 @@
+enum RequestError { Outside }
+
+fn prefix_length(data: &[?]i32, used: usize) -> Result[usize, RequestError] {
+    if used > data.len() { return Result.Err(RequestError.Outside) }
+    let occupied = &data[..used]
+    Result.Ok(occupied.len())
+}
+
+fn accepted(data: &[?]i32, used: usize) -> Result[i32, RequestError] {
+    let count = prefix_length(data, used)?
+    Result.Ok(count as i32)
+}
+
+fn main() -> i32 {
+    let a = [10, 20, 30, 40]
+    let x = accepted(a, 4) catch _ { return -1 }
+    let y = accepted(a[..3], 4) catch _ { 2 }
+    10 * x + y
+}

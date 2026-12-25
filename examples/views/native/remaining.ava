@@ -1,0 +1,29 @@
+enum Token { Digit(i32), Plus }
+
+fn peek(tokens: &[?]Token, used: usize, cursor: usize) -> Option[Token] {
+    let occupied = &tokens[..used]
+    let remaining = &occupied[cursor..]
+    remaining.get(0)
+}
+
+fn main() -> i32 {
+    let tokens = [Token.Digit(4), Token.Plus, Token.Digit(2), Token.Digit(9)]
+    if peek(tokens, 3, 3).is_some() { return -1 }
+    if peek(tokens, 0, 0).is_some() { return -2 }
+    if peek(tokens, 4, 3).is_none() { return -3 }
+    var digits = 0
+    var cursor: usize = 0
+    while true {
+        match peek(tokens, 3, cursor) {
+            Option.Some(token) -> {
+                digits = match token {
+                    Token.Digit(n) -> 10 * digits + n,
+                    Token.Plus -> digits,
+                }
+                cursor += 1
+            },
+            Option.None -> { break },
+        }
+    }
+    digits
+}

@@ -24,8 +24,9 @@ The [client](client/main.ava) imports the original interface once. Format 9 reco
 for name in image renamed bonus
 do
     chmod +x "$out/run-$name"
-    "$out/run-$name"
-    echo "$name returned $?"
+    result=0
+    "$out/run-$name" || result=$?
+    echo "$name returned $result"
 done
 ```
 
@@ -47,7 +48,7 @@ The [square client](client/square.ava) checks a total of 14, then returns the pi
 ```sh
 ./ava emit obj "$out/square.ava" "$out/square.o"
 ./ava link "$out/square.o" "$out/image.o" "$out/normal"
-sed 's/image.ava/swapped.ava/' "$out/square.ava" > "$out/transpose.ava"
+sed 's/image\.ava/swapped.ava/' "$out/square.ava" > "$out/transpose.ava"
 ./ava emit obj "$out/transpose.ava" "$out/transpose.o"
 ./ava link "$out/transpose.o" "$out/swapped.o" "$out/transposed"
 ```
@@ -63,6 +64,17 @@ On Linux x86-64, give both files execute permission. Expect exit status 3 from `
 
 The [short frame](client/rejected.ava) returns 42. Shape validation rejects the call before it reaches the external function. The second program also tries a valid frame, so the interpreter reports that the external call requires native execution.
 
+Does the short frame still need a provider when linked? Inspect the object with GNU `readelf` or LLVM’s `llvm-readelf`.
+
+```sh
+./ava emit obj "$out/rejected.ava" "$out/rejected.o"
+reader=$(command -v llvm-readelf || command -v readelf)
+"$reader" -rW "$out/rejected.o" | grep brighten
+./ava link "$out/rejected.o" "$out/image.o" "$out/run-rejected"
+```
+
+The constant evaluation of `probe(2)` finishes without entering `brighten`. The runtime version of `render` still contains a call for matching shapes. Its relocation requires a definition even though this input skips the call.
+
 ## A callback with its own dimensions
 
 ```sh
@@ -71,3 +83,15 @@ The [short frame](client/rejected.ava) returns 42. Shape validation rejects the 
 ```
 
 [visit](provider/visit.ava) shares its row count with a contextual parameter. The [callback](client/callback.ava) has its own dimension name and checks the same relationship. Expect exit status 42 from the Linux executable.
+
+On Linux x86-64, run both clients. Each should return 42.
+
+```sh
+for name in rejected callback
+do
+    chmod +x "$out/run-$name"
+    result=0
+    "$out/run-$name" || result=$?
+    echo "$name returned $result"
+done
+```

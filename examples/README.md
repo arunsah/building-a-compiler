@@ -914,4 +914,8 @@ Start with [one decoder](benchmarks/digits.ava). Run it as an application, selec
 
 ## Slices and views · Lesson 34
 
-[Limit a scanner to the occupied prefix](views/scanner.ava), [borrow overlapping intervals](views/selection.ava) and [follow the descriptors through calls](views/frames.ava). [Select alternate columns](views/axes.ava), [check two bands before writing](views/bands.ava) and [copy a strided tile](views/tile.ava). [Name the dimensions of a matrix product](views/product.ava) and [use `.checked()` before writing an image](views/image.ava). Inspect a [seven-argument call](views/native/wide.ava) and [relink a client against a replacement library](views/libraries/README.md). The [guide to all three parts](views/README.md) includes examples, expected results and rejected programs.
+Start with the [guide to all three parts](views/README.md) for commands, expected results and rejected programs.
+
+* **Part A** — [Limit a scanner to the occupied prefix](views/scanner.ava), [peek at the remaining tokens](views/native/remaining.ava) and [handle an oversized request](views/native/prefix-check.ava). [Borrow overlapping intervals](views/selection.ava) and [follow the descriptors through calls](views/frames.ava).
+* **Part B** — [Select alternate columns](views/axes.ava), [check two bands before writing](views/bands.ava) and [copy a strided tile](views/tile.ava). [Name the dimensions of a matrix product](views/product.ava) and [use `.checked()` before writing an image](views/image.ava).
+* **Part C** — Inspect a [seven-argument call](views/native/wide.ava) and [relink a client against a replacement library](views/libraries/README.md).
