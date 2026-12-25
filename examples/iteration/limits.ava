@@ -1,0 +1,47 @@
+import "std/testing" { assert_eq }
+
+fn count(first: i8, last: i8, step: usize) -> i32 {
+    var visits = 0
+    for _ in (first..=last).step_by(step) {
+        visits += 1
+    }
+    visits
+}
+
+fn sum() -> i32 {
+    var total = 0
+    for i in 0u8..=255u8 { total += i as i32 }
+    total
+}
+
+fn main() -> i32 {
+    const expected = sum()
+    if expected != 32640 or sum() != expected { return -1 }
+    if count(-128, 127, 255) != 2 { return -2 }
+    if count(-128, 127, 256) != 1 { return -3 }
+    42
+}
+
+test "distance across zero fits the unsigned width" {
+    assert_eq(main(), 42)
+    assert_eq(count(-128, 127, 1), 256)
+    assert_eq(count(-128, 127, 128), 2)
+    assert_eq(count(-2, 2, 2), 3)
+    assert_eq(count(127, 127, 1), 1)
+    assert_eq(count(5, 2, 1), 0)
+}
+
+test "a complete domain need not have a representable length" {
+    let last = 18446744073709551615u64
+    var visits = 0
+    for i in (0u64..=last).step_by(0usize - 1).reversed() {
+        assert_eq(i, if visits == 0 { last } else { 0u64 })
+        visits += 1
+    }
+    assert_eq(visits, 2)
+    for _ in 0u64..=last {
+        visits += 1
+        if visits == 5 { break }
+    }
+    assert_eq(visits, 5)
+}

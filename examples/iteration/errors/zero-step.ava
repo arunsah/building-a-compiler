@@ -1,0 +1,4 @@
+fn main() -> i32 {
+    for _ in (4..4).step_by(0) { return 1 }
+    0
+}

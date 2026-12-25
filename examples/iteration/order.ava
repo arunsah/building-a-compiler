@@ -1,0 +1,48 @@
+import "std/testing" { assert_eq }
+
+fn main() -> i32 {
+    let r = (1..=6).step_by(2).reversed()
+    var a = 0
+    var b = 0
+    for i in r {
+        a = 10 * a + (i as i32)
+    }
+    for i in (1..=6).reversed().step_by(2) {
+        b = 10 * b + (i as i32)
+    }
+    a * 1000 + b
+}
+
+fn mark(log: &mut i32, n: usize) -> usize {
+    log = 10 * log + (n as i32)
+    n
+}
+
+test "endpoints and step run once before two walks" {
+    let data = (1..=6).reversed().step_by(2)
+    var log = 0
+    let r = (mark(&mut log, 1)..=mark(&mut log, 6)).step_by(mark(&mut log, 2)).reversed()
+    var a = 0
+    var b = 0
+    for i in r { a = 10 * a + (i as i32) }
+    for i in r { b = 10 * b + (i as i32) }
+    assert_eq(a, 531)
+    assert_eq(b, 531)
+    assert_eq(log, 162)
+    var c = 0
+    for i in data { c = 10 * c + (i as i32) }
+    assert_eq(c, 642)
+}
+
+test "repeated steps and a singleton" {
+    var n = 0
+    for i in (1..=20).step_by(2).step_by(3) {
+        n += i as i32
+    }
+    assert_eq(n, 40)
+    var x = 0
+    for i in (1u8..=6u8).step_by(256).step_by(0usize - 1).reversed() {
+        x += i as i32
+    }
+    assert_eq(x, 1)
+}

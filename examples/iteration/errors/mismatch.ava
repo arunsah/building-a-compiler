@@ -1,0 +1,7 @@
+fn main() -> i32 {
+    let value = loop {
+        if true { break 42 }
+        break false
+    }
+    value
+}

@@ -1,0 +1,16 @@
+fn main() -> i32 {
+    let rows = [[1, 0, 9], [2, 3, 0], [4, 8, 6]]
+    var i: usize = 0
+    var digits = 0
+    outer: for ; i < rows.len(); i += 1 {
+        var j: usize = 0
+        while j < 3 {
+            let x = rows[i, j]
+            j += 1
+            if x == 0 { continue :outer }
+            if x == 8 { break :outer }
+            digits = digits * 10 + x
+        }
+    }
+    digits * 10 + (i as i32)
+}

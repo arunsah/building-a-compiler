@@ -1,0 +1,26 @@
+import "std/testing" { assert_eq }
+
+fn find(values: &[4]i32) -> Option[usize] {
+    var i: usize = 0
+    loop {
+        if i == values.len() { break Option.None }
+        if values[i] == 42 { break Option.Some(i) }
+        i += 1
+    }
+}
+
+fn main() -> i32 {
+    let values = [7, 42, 8, 42]
+    (find(values) ?? 4) as i32
+}
+
+test "break returns a value or exits through the function" {
+    let missing = [3, 4, 5, 6]
+    let first = [42, 4, 5, 42]
+    assert_eq(find(missing) ?? 4, 4usize)
+    assert_eq(find(first) ?? 4, 0usize)
+    const position = main()
+    assert_eq(position, 1)
+    let narrowed: u8 = loop { break 42 }
+    assert_eq(narrowed, 42u8)
+}

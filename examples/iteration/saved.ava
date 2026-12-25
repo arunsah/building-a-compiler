@@ -1,0 +1,29 @@
+import "std/testing" { assert_eq }
+
+fn upper(calls: &mut i32) -> u8 {
+    calls += 1
+    255u8
+}
+
+fn sum(request: Range[u8]) -> i32 {
+    var total = 0
+    for i in request { total += i as i32 }
+    total
+}
+
+fn main() -> i32 {
+    var calls = 0
+    let r = 253u8..=upper(&mut calls)
+    let a = sum(r)
+    let b = sum(r)
+    if calls != 1 { return -1 }
+    a + b
+}
+
+test "a saved range starts fresh" {
+    assert_eq(main(), 1524)
+    assert_eq(sum(253u8..255u8), 507)
+    assert_eq(sum(..3u8), 3)
+    assert_eq(sum(..=3u8), 6)
+    assert_eq(sum(5u8..2u8), 0)
+}

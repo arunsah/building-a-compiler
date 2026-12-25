@@ -1,0 +1,6 @@
+fn main() -> i32 {
+    outer: loop {
+        let f = fn() -> i32 { break :outer 42 }
+        break f()
+    }
+}

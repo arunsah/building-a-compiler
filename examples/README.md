@@ -919,3 +919,7 @@ Start with the [guide to all three parts](views/README.md) for commands, expecte
 * **Part A** — [Limit a scanner to the occupied prefix](views/scanner.ava), [peek at the remaining tokens](views/native/remaining.ava) and [handle an oversized request](views/native/prefix-check.ava). [Borrow overlapping intervals](views/selection.ava) and [follow the descriptors through calls](views/frames.ava).
 * **Part B** — [Select alternate columns](views/axes.ava), [check two bands before writing](views/bands.ava) and [copy a strided tile](views/tile.ava). [Name the dimensions of a matrix product](views/product.ava) and [use `.checked()` before writing an image](views/image.ava).
 * **Part C** — Inspect a [seven-argument call](views/native/wide.ava) and [relink a client against a replacement library](views/libraries/README.md).
+
+## Iteration and `for` loops · Lesson 35
+
+[Follow the Part A examples](iteration/README.md) from a [shared update](iteration/doubling.ava) to a [labelled search](iteration/control.ava). Compare [two traversal orders](iteration/order.ava) and [multiply matrices using nested ranges](iteration/product.ava).

@@ -1,0 +1,10 @@
+fn main() -> i32 {
+    var visits = 0
+    var total = 0
+    for i in 253u8..=255u8 {
+        visits += 1
+        if i == 255u8 { continue }
+        total += i as i32
+    }
+    visits * 1000 + total
+}

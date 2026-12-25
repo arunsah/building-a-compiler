@@ -939,6 +939,7 @@ typedef enum {
     STMT_DISCARD,
     STMT_RESULT,
     STMT_WHILE,
+    STMT_FOR,
     STMT_EXPRESSION,
     STMT_BREAK,
     STMT_CONTINUE
@@ -960,6 +961,10 @@ typedef struct {
     size_t condition_index;
     size_t body_index;
     size_t binding_index;
+    Token label;
+    size_t update;      // One-based index of an optional update block.
+    size_t loop_body;   // Resolved destination of a break or continue.
+    bool iterates, has_value;
 } Statement;
 
 typedef struct {
@@ -968,6 +973,8 @@ typedef struct {
     size_t provider_count;
     size_t capacity;
     bool is_unsafe;
+    bool repeats, checked_loop, has_exit;
+    Token label;
 } Block;
 
 typedef enum {
@@ -1155,6 +1162,7 @@ typedef struct {
     // Borrowed from the completed syntax tree, in checking order.
     const Statement **initialisers;
     size_t initialiser_count;
+    size_t range_slots; // Two shared destinations per dynamic range dispatch.
 } Bindings;
 
 typedef struct {
@@ -3460,9 +3468,39 @@ fail:
     return false;
 }
 
-static bool parse_primary(Parser *parser, size_t *index, const char *expected) {
+static bool word(const Parser *p, Token t, const char *name) {
+    return t.kind == TOKEN_IDENTIFIER && spelling_equals(p->lexer.source, &t, name);
+}
+
+// Recognise loop only before its body. Keep loop(), loop + 1 and
+// ordinary identifiers usable. A label can occur in expression position.
+static bool starts_loop(Parser *p, bool *labelled, bool before_body) {
+    *labelled = false;
+    if (p->current.kind != TOKEN_IDENTIFIER || before_body) return false;
+    Lexer scan = p->lexer;
+    Token t = p->current, next;
+    if (!next_token(&scan, &next)) return false;
+    if (next.kind == TOKEN_COLON) {
+        *labelled = true;
+        if (!next_token(&scan, &t) || !next_token(&scan, &next)) return false;
+    }
+    return word(p, t, "loop") && next.kind == TOKEN_LEFT_BRACE;
+}
+
+static bool parse_primary(Parser *parser, size_t *index, const char *expected, bool before_body) {
     const Source *source = parser->lexer.source;
     Token token = parser->current;
+    bool labelled;
+    if (starts_loop(parser, &labelled, before_body)) {
+        if (labelled && (!advance_token(parser) || !advance_token(parser))) return false;
+        Token loop = parser->current;
+        if (!advance_token(parser) || !parse_block_expression(parser, index)) return false;
+        Expression *body = &parser->expressions->nodes[*index];
+        body->token = loop;
+        body->block.repeats = true;
+        if (labelled) body->block.label = token;
+        return true;
+    }
     if (token.kind == TOKEN_LEFT_BRACKET && !parser->in_condition) {
         bool saved = parser->ignore_line_breaks;
         parser->ignore_line_breaks = true;
@@ -3650,7 +3688,7 @@ static bool parse_postfix_chain(Parser *parser, size_t *index, const char *expec
             !take_token(parser, TOKEN_IDENTIFIER, "expected a name after '.'", &name.token) ||
             !append_expression(parser->expressions, name, index)) return false;
         path = true;
-    } else if (!parse_primary(parser, index, expected)) return false;
+    } else if (!parse_primary(parser, index, expected, before_body)) return false;
     path = path && parser->expressions->nodes[*index].kind == EXPR_LEAF;
 
     // A leading dot continues a chain. A new line starting with '(' does not.
@@ -4019,6 +4057,11 @@ static bool parse_expression_entry(Parser *parser, Statement *statement) {
 
     Token next = parser->current;
 
+    if (parser->before_body && next.kind == TOKEN_LEFT_BRACE) {
+        statement->kind = STMT_EXPRESSION;
+        statement->value_index = expression_index;
+        return true;
+    }
     if (next.kind == TOKEN_SEMICOLON || next.kind == TOKEN_RIGHT_BRACE) {
         if (next.kind == TOKEN_SEMICOLON) {
             statement->kind = STMT_DISCARD;
@@ -4108,8 +4151,143 @@ static bool parse_while(Parser *parser, Statement *statement) {
     return parse_block_expression(parser, &statement->body_index);
 }
 
+// A header initialiser and its loop share a nested lexical scope. Store
+// the update separately so it cannot see declarations in the body.
+static bool parse_for(Parser *p, Statement *out, Token label) {
+    Statement loop = {.kind = STMT_FOR, .keyword = p->current, .label = label};
+    if (!advance_token(p)) return false;
+    const Source *src = p->lexer.source;
+    if (p->current.kind == TOKEN_IDENTIFIER) {
+        Token next;
+        Lexer scan = p->lexer;
+        if (!next_token(&scan, &next)) return false;
+        if (word(p, next, "in")) {
+            loop.iterates = true;
+            loop.name = p->current;
+            *out = loop;
+            return advance_token(p) && advance_token(p) &&
+                   parse_condition(p, &out->condition_index, "expected a range after 'in'") &&
+                   parse_block_expression(p, &out->body_index);
+        }
+    }
+
+    Statement init = {0};
+    bool initial = p->current.kind != TOKEN_SEMICOLON;
+    if (initial) {
+        if (p->current.kind == TOKEN_VAR || p->current.kind == TOKEN_LET ||
+            p->current.kind == TOKEN_CONST) {
+            if (!parse_declaration(p, &init, true)) return false;
+        } else {
+            if (!parse_expression_entry(p, &init)) return false;
+            if (init.kind != STMT_ASSIGNMENT)
+                return declaration_error(src, loop.keyword, "expected a declaration or assignment in for initialiser");
+        }
+    }
+    if (!expect_token(p, TOKEN_SEMICOLON, "expected ';' before for condition") ||
+        !parse_condition(p, &loop.condition_index, "expected a Boolean for condition") ||
+        !expect_token(p, TOKEN_SEMICOLON, "expected ';' after for condition")) return false;
+    if (p->current.kind != TOKEN_LEFT_BRACE) {
+        Expression update = {.kind = EXPR_BLOCK, .token = p->current};
+        Statement item = {0};
+        bool saved = p->before_body;
+        p->before_body = true;
+        bool ok = parse_expression_entry(p, &item);
+        p->before_body = saved;
+        if (!ok) return false;
+        if (item.kind != STMT_ASSIGNMENT && item.kind != STMT_EXPRESSION)
+            return declaration_error(src, update.token, "expected a for update");
+        size_t index;
+        if (!append_statement(&update.block, item) ||
+            !append_expression(p->expressions, update, &index)) {
+            free(update.block.statements);
+            return false;
+        }
+        loop.update = index + 1;
+    }
+    if (!parse_block_expression(p, &loop.body_index)) return false;
+    if (!initial) { *out = loop; return true; }
+    Expression scope = {.kind = EXPR_BLOCK, .token = loop.keyword};
+    out->kind = STMT_EXPRESSION;
+    if (append_statement(&scope.block, init) && append_statement(&scope.block, loop) &&
+        append_expression(p->expressions, scope, &out->value_index)) return true;
+    free(scope.block.statements);
+    return false;
+}
+
+static bool parse_transfer(Parser *p, Statement *s) {
+    bool leave = p->current.kind == TOKEN_BREAK;
+    s->kind = leave ? STMT_BREAK : STMT_CONTINUE;
+    s->keyword = p->current;
+    if (!advance_token(p)) return false;
+    if (p->line_break_before) return true;
+    if (p->current.kind == TOKEN_COLON) {
+        if (!advance_token(p) ||
+            !take_token(p, TOKEN_IDENTIFIER, "expected a loop label", &s->label)) return false;
+    } else if (!leave && p->current.kind == TOKEN_IDENTIFIER) {
+        fprintf(stderr, "%s:%zu:%zu: expected ':' before a continue label\n",
+                p->lexer.source->path, p->current.line, p->current.column);
+        return false;
+    }
+    if (!leave) return true;
+    if (p->line_break_before || p->current.kind == TOKEN_SEMICOLON ||
+        p->current.kind == TOKEN_RIGHT_BRACE || p->current.kind == TOKEN_EOF) return true;
+    s->has_value = true;
+    return parse_expression(p, PREC_LOWEST, &s->value_index, "expected a break value");
+}
+
 static bool parse_statement(Parser *parser, Statement *statement) {
     Token token = parser->current;
+    if (token.kind == TOKEN_IDENTIFIER) {
+        Lexer scan = parser->lexer;
+        Token next, label = {0};
+        if (!next_token(&scan, &next)) return false;
+        if (next.kind == TOKEN_COLON) {
+            Token head;
+            if (!next_token(&scan, &head)) return false;
+            if (head.kind == TOKEN_WHILE || word(parser, head, "for")) {
+                label = token;
+                if (!advance_token(parser) || !advance_token(parser)) return false;
+                token = parser->current;
+                if (token.kind == TOKEN_WHILE) {
+                    statement->label = label;
+                    return parse_while(parser, statement);
+                }
+                if (!next_token(&scan, &next)) return false;
+            }
+        }
+        if (word(parser, token, "for") && (label.length || (next.line == token.line &&
+            (next.kind == TOKEN_VAR || next.kind == TOKEN_LET || next.kind == TOKEN_CONST ||
+             next.kind == TOKEN_IDENTIFIER || next.kind == TOKEN_SEMICOLON ||
+             next.kind == TOKEN_LEFT_PAREN)))) {
+            if (!label.length && next.kind == TOKEN_SEMICOLON) {
+                // Preserve a discarded identifier named for when there
+                // is no second separator before the current block ends.
+                Lexer condition = scan;
+                Token t;
+                size_t depth = 0;
+                do {
+                    if (!next_token(&condition, &t)) return false;
+                    if (t.kind == TOKEN_EOF || (!depth && t.kind == TOKEN_RIGHT_BRACE))
+                        return parse_expression_entry(parser, statement);
+                    if (t.kind == TOKEN_LEFT_BRACE) depth++;
+                    if (t.kind == TOKEN_RIGHT_BRACE) depth--;
+                } while (depth || t.kind != TOKEN_SEMICOLON);
+            }
+            if (!label.length && next.kind == TOKEN_LEFT_PAREN) {
+                // Preserve ordinary calls named for. A tuple assignment is
+                // followed by '=' after its matching right parenthesis.
+                size_t depth = 1;
+                while (depth) {
+                    if (!next_token(&scan, &next) || next.kind == TOKEN_EOF) break;
+                    if (next.kind == TOKEN_LEFT_PAREN) depth++;
+                    if (next.kind == TOKEN_RIGHT_PAREN) depth--;
+                }
+                if (depth || !next_token(&scan, &next) || next.kind != TOKEN_ASSIGN)
+                    return parse_expression_entry(parser, statement);
+            }
+            return parse_for(parser, statement, label);
+        }
+    }
 
     switch (token.kind) {
     case TOKEN_CONST: {
@@ -4129,14 +4307,8 @@ static bool parse_statement(Parser *parser, Statement *statement) {
     case TOKEN_WHILE:
         return parse_while(parser, statement);
     case TOKEN_BREAK:
-        statement->kind = STMT_BREAK;
-        statement->keyword = token;
-        return advance_token(parser);
-
     case TOKEN_CONTINUE:
-        statement->kind = STMT_CONTINUE;
-        statement->keyword = token;
-        return advance_token(parser);
+        return parse_transfer(parser, statement);
     case TOKEN_RETURN:
         statement->kind = STMT_RETURN;
         statement->keyword = token;
@@ -6106,13 +6278,24 @@ typedef struct Loan {
     IrStep steps[];
 } Loan;
 
+// Indices remain valid when the compiler checks another specialisation.
+// Each pass maps the same body index to its own control-flow destinations.
+typedef struct LoopScope {
+    struct LoopScope *outer;
+    Token label;
+    size_t body;
+    bool expression, exits;
+    TypeId result;
+} LoopScope;
+
 typedef struct ActiveBindings {
     bool *needs_flow; // Shared by nested scopes of this checked body.
     Loan *loans;
     const Expression *selection_base;
     size_t *indices;
     size_t count;
-    size_t loop_depth;
+    LoopScope *loop;
+    bool unreachable;
     size_t constant_depth;
     const Statement *constant;
     bool allow_unsafe;
@@ -6148,6 +6331,7 @@ static size_t count_declarations(const Expressions *expressions, const Block *bl
     size_t count = 0;
     for (size_t i = 0; i < block->count; i++) {
         const Statement *s = &block->statements[i];
+        if (s->iterates) count++;
         if (s->kind != STMT_DECLARATION) continue;
         count += s->has_pattern ? pattern_capacity(expressions, s->target_index) : 1;
     }
@@ -6636,7 +6820,7 @@ static Expression *unsuffixed_integer(Function *function, size_t index) {
 }
 
 static const Statement *block_result(const Block *block) {
-    if (block->count == 0) {
+    if (block->repeats || block->count == 0) {
         return NULL;
     }
 
@@ -6671,6 +6855,7 @@ static ValueFlow block_flow(const Function *function, const Block *block) {
         case STMT_RESULT:
             return expression_flow(function, statement->value_index);
 
+        case STMT_FOR:
         case STMT_WHILE:
             // The condition runs even when the body runs zero times.
             if (expression_flow(function, statement->condition_index) == FLOW_EXITS) {
@@ -6762,6 +6947,8 @@ static ValueFlow expression_flow(const Function *function, size_t index) {
     }
 
     case EXPR_BLOCK:
+        if (node->block.repeats)
+            return node->block.checked_loop && !node->block.has_exit ? FLOW_EXITS : FLOW_VALUE;
         return block_flow(function, &node->block);
 
     case EXPR_CONST:
@@ -10386,6 +10573,16 @@ static bool check_dimensions(const Source *src, Function *fn, Compilation *c, Ex
            prepare_shape(c, call->type, 0);
 }
 
+static bool push_loop(const Source *src, ActiveBindings *active, LoopScope *loop) {
+    loop->outer = active->loop;
+    if (loop->label.length)
+        for (LoopScope *p = loop->outer; p; p = p->outer)
+            if (p->label.length && same_name(src, loop->label, p->label))
+                return declaration_error(src, loop->label, "duplicate active loop label");
+    active->loop = loop;
+    return true;
+}
+
 static bool visit_node(const Source *source, Function *function, ActiveBindings *active, size_t index,
                        TypeId expected) {
     Expression *node = &function->expressions.nodes[index];
@@ -10638,6 +10835,24 @@ static bool visit_node(const Source *source, Function *function, ActiveBindings 
         return true;
     }
     case EXPR_BLOCK: {
+        if (node->block.repeats) {
+            LoopScope loop = {.label = node->block.label, .body = index,
+                              .expression = true, .result = expected};
+            if (!push_loop(source, active, &loop)) return false;
+            bool ok = visit_block(source, function, active, &node->block, TYPE_UNIT, 0);
+            active->loop = loop.outer;
+            if (!ok) return false;
+            const Statement *tail = node->block.count
+                ? &node->block.statements[node->block.count - 1] : NULL;
+            if (tail && tail->kind == STMT_RESULT && block_flow(function, &node->block) == FLOW_VALUE &&
+                !check_expected_type(active->compilation, node->token, TYPE_UNIT,
+                                     function->expressions.nodes[tail->value_index].type,
+                                     "the loop body")) return false;
+            node->block.checked_loop = true;
+            node->block.has_exit = loop.exits;
+            node->type = loop.exits ? loop.result : TYPE_UNKNOWN;
+            return true;
+        }
         if (!visit_block(source, function, active, &node->block, expected, 0)) {
             return false;
         }
@@ -10834,6 +11049,8 @@ static bool check_initial_value(const Source *source, Function *fn, ActiveBindin
         return visit_expected_expression(source, fn, active, index, expected, role);
     TypeId leaf = array_leaf(&c->types, expected);
     Expression *value = &fn->expressions.nodes[index];
+    if (value->kind == EXPR_BLOCK && value->block.repeats)
+        return visit_expected_expression(source, fn, active, index, expected, role);
 
     // A conditional may select two existing arrays. Let the branches establish
     // the result when neither supplies a list or needs a literal width.
@@ -10877,10 +11094,12 @@ static bool check_initialiser(const Source *source, Function *function, ActiveBi
                               const Statement *statement, TypeId *type) {
     // Names remain visible, but a required calculation starts with no enclosing loops.
     const Statement *outer = active->constant;
-    size_t depth = active->loop_depth;
+    LoopScope *loop = active->loop;
+    bool dead = active->unreachable;
     if (statement->keyword.kind == TOKEN_CONST) {
         active->constant = statement;
-        active->loop_depth = 0;
+        active->loop = NULL;
+        active->unreachable = false;
     }
     bool ok = statement->has_type
         ? check_initial_value(source, function, active, statement->value_index,
@@ -10888,7 +11107,8 @@ static bool check_initialiser(const Source *source, Function *function, ActiveBi
         : visit_expected_expression(source, function, active, statement->value_index,
                                     *type, "the initialiser");
     active->constant = outer;
-    active->loop_depth = depth;
+    active->loop = loop;
+    active->unreachable = dead;
 
     if (ok && *type == TYPE_UNKNOWN) {
         *type = function->expressions.nodes[statement->value_index].type;
@@ -11199,7 +11419,7 @@ static bool collect_result(const Source *source, Function *function, ActiveBindi
 
     if (node->kind == EXPR_MATCH) {
         if (!check_match(source, function, active, node, TYPE_UNKNOWN, position)) return false;
-    } else if (node->kind == EXPR_BLOCK) {
+    } else if (node->kind == EXPR_BLOCK && !node->block.repeats) {
         if (!visit_block(source, function, active, &node->block, TYPE_UNKNOWN, position))
             return false;
         if (!block_result(&node->block) &&
@@ -11234,6 +11454,7 @@ static bool collect_result(const Source *source, Function *function, ActiveBindi
     } else {
         // Check names, calls and function bodies while their scopes are live.
         if (!visit_expression(source, function, active, index, TYPE_UNKNOWN)) return false;
+        if (expression_flow(function, index) == FLOW_EXITS) return true;
         return observe_type(active, position, node->token, node->type);
     }
     return remember_result(function, r, position, node, negated);
@@ -11402,10 +11623,105 @@ static bool check_discard(const Source *source, const Compilation *c, const Expr
     return false;
 }
 
+// Resolve by core declaration identity. A stored traversal can have
+// arbitrarily many layers, even when the operation order is dynamic.
+static TypeId range_endpoint(const TypeTable *types, TypeId type) {
+    const TypeEntry *e = type_entry(types, type);
+    while (e && e->kind == KIND_STRUCTURE && e->argument_count == 1 &&
+           e->index + 1 == types->traversal_owner)
+        e = type_entry(types, e->arguments[0]);
+    return e && e->kind == KIND_STRUCTURE && e->index + 1 == types->range_owner &&
+           e->argument_count == 1 ? e->arguments[0] : TYPE_UNKNOWN;
+}
+
+static bool known_open_range(const Compilation *c, const Function *fn, const Expression *x) {
+    const Expression *nodes = fn->expressions.nodes;
+    for (;;) {
+        if (x->is_binding) {
+            const Binding *binding = &fn->bindings.items[x->binding_index];
+            if (!binding->stable_value || binding->pattern_binding) return false;
+            x = &nodes[binding->stable_value - 1];
+            continue;
+        }
+        const TypeEntry *e = type_entry(&c->types, x->type);
+        if (!e || e->kind != KIND_STRUCTURE) return false;
+        if (e->index + 1 == c->types.range_owner)
+            return x->alternative && c->types.range_forms[x->alternative - 1] <= RANGE_FROM;
+        if (e->index + 1 != c->types.traversal_owner || x->kind != EXPR_CALL ||
+            !x->has_receiver || x->bound_trait || x->array_role ||
+            !is_core_source(c, checked_callee(c, x)->module_id)) return false;
+        x = &nodes[x->base_index];
+    }
+}
+
+static bool check_loop_statement(const Source *src, Function *fn, ActiveBindings *a, Statement *s) {
+    size_t saved = a->count;
+    if (s->iterates) {
+        if (!visit_expression(src, fn, a, s->condition_index, TYPE_UNKNOWN)) return false;
+        Expression *x = &fn->expressions.nodes[s->condition_index];
+        TypeId type = range_endpoint(&a->compilation->types, x->type);
+        if (!is_integer(type))
+            return declaration_error(src, x->token, "expected an integer range after 'in'");
+        if (known_open_range(a->compilation, fn, x))
+            return declaration_error(src, x->token, "range iteration requires an upper endpoint");
+        if (!x->range_form) fn->bindings.range_slots += 2;
+        s->binding_index = SIZE_MAX;
+        if (!spelling_equals(src, &s->name, "_")) {
+            Statement let = {.keyword = s->keyword, .has_pattern = true};
+            let.keyword.kind = TOKEN_LET;
+            s->binding_index = record_binding(&fn->bindings, a, &let, s->name, type, 0);
+            fn->bindings.items[s->binding_index].pattern_binding = true;
+        }
+    } else {
+        if (!visit_expected_expression(src, fn, a, s->condition_index, TYPE_BOOL,
+            s->kind == STMT_FOR ? "the for condition" : "the while condition")) return false;
+        if (s->update && !visit_expected_expression(src, fn, a, s->update - 1,
+                                                     TYPE_UNIT, "the for update")) return false;
+    }
+    LoopScope loop = {.label = s->label, .body = s->body_index};
+    if (!push_loop(src, a, &loop)) return false;
+    bool ok = visit_expected_expression(src, fn, a, s->body_index, TYPE_UNIT,
+                                         s->kind == STMT_FOR ? "the for body" : "the while body");
+    a->loop = loop.outer;
+    a->count = saved;
+    return ok;
+}
+
+static bool check_transfer(const Source *src, Function *fn, ActiveBindings *a, Statement *s) {
+    LoopScope *loop = a->loop;
+    if (s->label.length) {
+        while (loop && (!loop->label.length || !same_name(src, s->label, loop->label)))
+            loop = loop->outer;
+        if (!loop) return declaration_error(src, s->label, "unknown enclosing loop label");
+    }
+    if (!loop)
+        return declaration_error(src, s->keyword, s->kind == STMT_BREAK
+            ? "'break' requires an enclosing loop body" : "'continue' requires an enclosing loop body");
+    s->loop_body = loop->body;
+    if (s->kind == STMT_CONTINUE) return true;
+    if (!loop->expression)
+        return !s->has_value || declaration_error(src, s->keyword,
+                                                  "only 'loop' accepts a break value");
+    TypeId type = TYPE_UNIT;
+    if (s->has_value) {
+        if (!visit_expected_expression(src, fn, a, s->value_index,
+                a->unreachable ? TYPE_UNKNOWN : loop->result, "the break value")) return false;
+        if (expression_flow(fn, s->value_index) == FLOW_EXITS) return true;
+        type = fn->expressions.nodes[s->value_index].type;
+    }
+    if (a->unreachable) return true;
+    if (!check_expected_type(a->compilation, s->keyword, loop->result, type,
+                             "the break value")) return false;
+    loop->result = type;
+    loop->exits = true;
+    return true;
+}
+
 static bool visit_block(const Source *source, Function *function,
                         ActiveBindings *active, Block *block, TypeId expected,
                         size_t position) {
     size_t saved_count = active->count;
+    bool saved_dead = active->unreachable;
     bool saved_permission = active->allow_unsafe;
     active->allow_unsafe = saved_permission || block->is_unsafe;
 
@@ -11417,7 +11733,7 @@ static bool visit_block(const Source *source, Function *function,
         Statement *statement = &block->statements[i];
         bool loop_exit = statement->kind == STMT_BREAK || statement->kind == STMT_CONTINUE;
         bool leaves_initialiser = statement->kind == STMT_RETURN
-                                || (loop_exit && active->loop_depth == 0);
+                                || (loop_exit && !active->loop);
         if (in_required_initialiser(active) && leaves_initialiser) {
             initialiser_exit(source, active, statement->keyword);
             ok = false;
@@ -11480,29 +11796,21 @@ static bool visit_block(const Source *source, Function *function,
             ok = visit_expected_expression(source, function, active, statement->value_index,
                                            TYPE_UNIT, "a standalone expression");
             break;
+        case STMT_FOR:
         case STMT_WHILE:
-            ok = visit_expected_expression(source, function, active, statement->condition_index,
-                                           TYPE_BOOL, "the while condition");
-            if (ok) {
-                active->loop_depth++;
-                ok = visit_expected_expression(source, function, active, statement->body_index,
-                                               TYPE_UNIT, "the while body");
-                active->loop_depth--;
-            }
+            ok = check_loop_statement(source, function, active, statement);
             break;
         case STMT_BREAK:
         case STMT_CONTINUE:
-            if (active->loop_depth == 0) {
-                Token keyword = statement->keyword;
-                const char *name = statement->kind == STMT_BREAK ? "break" : "continue";
-                fprintf(stderr, "%s:%zu:%zu: error: '%s' requires an enclosing loop body\n",
-                        source->path, keyword.line, keyword.column, name);
-                ok = false;
-            }
+            ok = check_transfer(source, function, active, statement);
             break;
         }
+        Block single = {.statements = statement, .count = 1};
+        if (ok && active->loop && !active->unreachable &&
+            block_flow(function, &single) == FLOW_EXITS) active->unreachable = true;
     }
 
+    active->unreachable = saved_dead;
     active->count = saved_count;
     active->allow_unsafe = saved_permission;
     return ok;
@@ -16212,7 +16520,8 @@ typedef struct {
     const Function *fn;
     const Expression *nodes;
     Access *events;
-    size_t count, capacity, leave, repeat;
+    size_t count, capacity;
+    struct AccessLoop *loop;
     bool failed;
 } BorrowFlow;
 
@@ -16322,10 +16631,24 @@ static size_t access_call(BorrowFlow *g, const Expression *x, size_t next) {
     return x->is_indirect ? access_expr(g, x->callee_index, next) : next;
 }
 
+typedef struct AccessLoop {
+    struct AccessLoop *outer;
+    size_t body, leave, repeat;
+} AccessLoop;
+
 static size_t access_expr(BorrowFlow *g, size_t index, size_t next) {
     const Expression *x = &g->nodes[index];
     switch (x->kind) {
-    case EXPR_BLOCK: return access_block(g, &x->block, next);
+    case EXPR_BLOCK: {
+        if (!x->block.repeats) return access_block(g, &x->block, next);
+        size_t head = add_access(g, (Access){0});
+        AccessLoop loop = {g->loop, index, next, head};
+        g->loop = &loop;
+        size_t body = access_block(g, &x->block, head);
+        g->loop = loop.outer;
+        if (!g->failed) g->events[head].next = body;
+        return head;
+    }
     case EXPR_IF: {
         size_t yes = access_expr(g, x->then_index, next);
         size_t no = x->has_else ? access_expr(g, x->else_index, next) : next;
@@ -16384,21 +16707,36 @@ static size_t access_block(BorrowFlow *g, const Block *block, size_t next) {
     for (size_t i = block->count; i-- > 0;) {
         const Statement *s = &block->statements[i];
         switch (s->kind) {
+        case STMT_FOR:
         case STMT_WHILE: {
-            size_t leave = g->leave, repeat = g->repeat;
             size_t head = add_access(g, (Access){0});
-            g->leave = next;
-            g->repeat = head;
-            size_t body = access_expr(g, s->body_index, head);
-            g->leave = leave;
-            g->repeat = repeat;
-            size_t test = access_test(g, s->condition_index, body, next);
-            if (!g->failed) g->events[head].next = test;
-            next = head;
+            size_t resume = s->update ? access_expr(g, s->update - 1, head) : head;
+            AccessLoop loop = {g->loop, s->body_index, next, resume};
+            g->loop = &loop;
+            size_t body = access_expr(g, s->body_index, resume);
+            g->loop = loop.outer;
+            if (s->iterates) {
+                if (!g->failed) {
+                    g->events[head].next = body;
+                    g->events[head].other = next;
+                }
+                next = access_expr(g, s->condition_index, head);
+            } else {
+                size_t test = access_test(g, s->condition_index, body, next);
+                if (!g->failed) g->events[head].next = test;
+                next = head;
+            }
             break;
         }
-        case STMT_CONTINUE: next = g->repeat; break;
-        case STMT_BREAK: next = g->leave; break;
+        case STMT_CONTINUE:
+        case STMT_BREAK: {
+            AccessLoop *loop = g->loop;
+            while (loop && loop->body != s->loop_body) loop = loop->outer;
+            if (!loop) { g->failed = true; return 0; }
+            next = s->kind == STMT_BREAK ? loop->leave : loop->repeat;
+            if (s->has_value) next = access_expr(g, s->value_index, next);
+            break;
+        }
         case STMT_ASSIGNMENT: {
             const Expression *p = &g->nodes[s->target_index];
             next = access_pattern(g, p, next);
@@ -17800,7 +18138,8 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
         spelling = NULL;
         break;
     case EXPR_BLOCK:
-        if (node->block.is_unsafe) label = "unsafe block";
+        if (node->block.repeats) label = "loop";
+        else if (node->block.is_unsafe) label = "unsafe block";
         else if (node->block.provider_count) label = "with block";
         else label = "block";
         spelling = NULL;
@@ -18015,6 +18354,8 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
         }
         break;
     case EXPR_BLOCK:
+        if (node->block.label.length)
+            print_named_token(printer->source, depth + 1, "label", node->block.label);
         print_statements(printer, &node->block, depth + 1);
         break;
     case EXPR_UNARY:
@@ -18098,15 +18439,21 @@ static void print_statement(const TreePrinter *printer, const Statement *stateme
         print_indent(depth);
         print_spelling(source, statement->keyword);
         putchar('\n');
+        if (statement->label.length) print_named_token(source, depth + 1, "target", statement->label);
+        if (statement->has_value) print_expression(printer, statement->value_index, depth + 1);
         return;
     case STMT_EXPRESSION:
         print_indent(depth);
         puts("expression");
         break;
+    case STMT_FOR:
     case STMT_WHILE:
         print_indent(depth);
-        puts("while");
+        puts(statement->iterates ? "for in" : statement->kind == STMT_FOR ? "for" : "while");
+        if (statement->label.length) print_named_token(source, depth + 1, "label", statement->label);
+        if (statement->iterates) print_named_token(source, depth + 1, "item", statement->name);
         print_expression(printer, statement->condition_index, depth + 1);
+        if (statement->update) print_expression(printer, statement->update - 1, depth + 1);
         print_expression(printer, statement->body_index, depth + 1);
         return;
     case STMT_ASSIGNMENT:
@@ -18175,6 +18522,7 @@ typedef enum {
     IR_VARIANT,
     IR_IS_VARIANT,
     IR_PAYLOAD,
+    IR_RANGE_FAIL, // Missing endpoint or invalid step at traversal entry.
     IR_INVALID_VARIANT, // No remaining variant of a well-formed value.
     IR_AGGREGATE,
     IR_ARRAY,
@@ -18940,6 +19288,9 @@ static void print_ir(const Compilation *c, size_t index, const IrFunction *progr
             putchar('\n');
             break;
         }
+        case IR_RANGE_FAIL:
+            puts(instruction.literal ? "    invalid_step" : "    missing_endpoint");
+            break;
         case IR_INVALID_VARIANT:
             puts("    invalid_variant");
             break;
@@ -19253,14 +19604,15 @@ static bool build_flow(const IrFunction *program, ControlFlow *flow) {
         }
         flow->block_at[pc] = block;
         terminated = op == IR_BRANCH || op == IR_JUMP || op == IR_RETURN ||
-                     op == IR_MATCH_FAIL || op == IR_INVALID_VARIANT;
+                     op == IR_MATCH_FAIL || op == IR_RANGE_FAIL || op == IR_INVALID_VARIANT;
         if (terminated) flow->blocks[block].end = pc;
 
         if (instruction.type == TYPE_UNIT) {
             if (!verify_unit_form(&instruction, pc)) return false;
             continue;
         }
-        if (op == IR_INVALID_VARIANT) {
+        if (op == IR_RANGE_FAIL || op == IR_INVALID_VARIANT) {
+            if (op == IR_RANGE_FAIL && instruction.literal > 1) return false;
             if (instruction.type != TYPE_UNKNOWN || instruction.result != IR_NO_VALUE) return false;
             continue;
         }
@@ -19902,7 +20254,7 @@ static bool verify_instructions(const IrFunction *program, const ControlFlow *fl
             memcpy(initialised, block->initialised, program->local_count * sizeof *initialised);
         }
         if (op == IR_BLOCK || op == IR_PARAM) continue;
-        if (op == IR_INVALID_VARIANT) continue;
+        if (op == IR_RANGE_FAIL || op == IR_INVALID_VARIANT) continue;
         if (op == IR_VARIANT || op == IR_IS_VARIANT || op == IR_PAYLOAD) {
             if (!verify_variant(program, flow, pc)) return false;
             continue;
@@ -21277,6 +21629,11 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
             values[instruction.result] = make_value(TYPE_BOOL, tag == instruction.variant);
             continue;
         }
+        case IR_RANGE_FAIL:
+            if (phase) fprintf(stderr, "%s:%zu:%zu: %s error: %s\n", source->path,
+                    instruction.token.line, instruction.token.column, phase,
+                    instruction.literal ? "invalid step or stride" : "range iteration requires an upper endpoint");
+            return false;
         case IR_INVALID_VARIANT:
             if (phase) fputs("IR error: invalid variant in exhaustive match\n", stderr);
             return false;
@@ -21724,9 +22081,10 @@ static bool emit_ir(IrFunction *program, IrInstruction instruction) {
     return true;
 }
 
-typedef struct {
-    size_t condition;
-    size_t last_break;
+typedef struct Loop {
+    struct Loop *outer;
+    size_t body, last_break, last_continue;
+    TypeId type;
 } Loop;
 
 typedef enum {
@@ -23104,6 +23462,7 @@ done:
     return ok;
 }
 
+static bool lower_loop_expression(Lowering *, size_t, size_t *);
 static bool lower_value(Lowering *lowering, size_t index, size_t *result);
 
 static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
@@ -23472,6 +23831,7 @@ static bool lower_value(Lowering *lowering, size_t index, size_t *result) {
     }
 
     if (node->kind == EXPR_BLOCK) {
+        if (node->block.repeats) return lower_loop_expression(lowering, index, result);
         return lower_block(lowering, &node->block, result);
     }
 
@@ -23772,43 +24132,87 @@ static bool emit_jump(IrFunction *program, size_t target) {
     return emit_ir(program, jump);
 }
 
-// The condition is the target of continue. Patch breaks once we know the
-// first instruction after the loop.
-static bool lower_while(Lowering *lowering, const Statement *statement) {
-    IrFunction *program = lowering->program;
-    if (!emit_jump(program, program->count + 1)) return false;
-    size_t condition_block = program->count;
-    if (!start_block(lowering, TYPE_UNKNOWN, NULL)) return false;
-
-    size_t condition;
-    if (!lower_expression(lowering, statement->condition_index, &condition)) return false;
-    if (lowering->terminated) return true;
-
-    size_t branch = program->count;
-    IrInstruction test = {.opcode = IR_BRANCH, .operand = condition, .target = branch + 1};
-    if (!emit_ir(program, test)) return false;
-    if (!start_block(lowering, TYPE_UNKNOWN, NULL)) return false;
-
-    Loop loop = {.condition = condition_block, .last_break = SIZE_MAX};
-    Loop *outer = lowering->loop;
-    lowering->loop = &loop;
-    size_t discarded;
-    bool ok = lower_expression(lowering, statement->body_index, &discarded);
-    lowering->loop = outer;
-    if (!ok) return false;
-    if (!lowering->terminated && !emit_jump(program, condition_block)) return false;
-
-    size_t exit_block = program->count;
-    program->instructions[branch].otherwise = exit_block;
-    // Until the exit is known, each break points to the previous break.
-    size_t jump = loop.last_break;
-    while (jump != SIZE_MAX) {
-        size_t previous = program->instructions[jump].target;
-        program->instructions[jump].target = exit_block;
-        jump = previous;
+// A pending edge links to the previous instruction index. Never retain
+// instruction pointers across emission, which can grow the array.
+static void patch_edges(IrFunction *ir, size_t edge, size_t destination) {
+    while (edge != SIZE_MAX) {
+        size_t previous = ir->instructions[edge].target;
+        ir->instructions[edge].target = destination;
+        edge = previous;
     }
-    return start_block(lowering, TYPE_UNKNOWN, NULL);
 }
+
+static bool lower_transfer(Lowering *l, const Statement *s) {
+    Loop *loop = l->loop;
+    while (loop && loop->body != s->loop_body) loop = loop->outer;
+    if (!loop) return probe_exit(l, s->keyword);
+    size_t value = LOWERED_UNIT;
+    if (s->has_value && !lower_expression(l, s->value_index, &value)) return false;
+    if (l->terminated) return true; // The operand itself left the loop or function.
+    bool leave = s->kind == STMT_BREAK;
+    size_t *chain = leave ? &loop->last_break : &loop->last_continue;
+    size_t jump;
+    if (!jump_to_join(l, leave ? loop->type : TYPE_UNKNOWN, value, &jump)) return false;
+    l->program->instructions[jump].target = *chain;
+    *chain = jump;
+    l->terminated = true;
+    return true;
+}
+
+static bool lower_loop_expression(Lowering *l, size_t index, size_t *result) {
+    IrFunction *ir = l->program;
+    const Expression *x = &l->function->expressions.nodes[index];
+    Loop loop = {.body = index, .outer = l->loop, .last_break = SIZE_MAX,
+                 .last_continue = SIZE_MAX, .type = x->type == TYPE_UNIT ? TYPE_UNKNOWN : x->type};
+    if (!emit_jump(ir, ir->count + 1)) return false;
+    size_t head = ir->count, unused;
+    if (!start_block(l, TYPE_UNKNOWN, NULL)) return false;
+    l->loop = &loop;
+    bool ok = lower_block(l, &x->block, &unused);
+    l->loop = loop.outer;
+    if (!ok) return false;
+    if (!l->terminated && !emit_jump(ir, head)) return false;
+    patch_edges(ir, loop.last_continue, head);
+    if (loop.last_break == SIZE_MAX) {
+        l->terminated = true;
+        return true;
+    }
+    patch_edges(ir, loop.last_break, ir->count);
+    return start_block(l, loop.type, result);
+}
+
+static bool lower_conditional_loop(Lowering *l, const Statement *s) {
+    IrFunction *ir = l->program;
+    if (!emit_jump(ir, ir->count + 1)) return false;
+    size_t head = ir->count, condition, unused;
+    if (!start_block(l, TYPE_UNKNOWN, NULL) ||
+        !lower_expression(l, s->condition_index, &condition)) return false;
+    if (l->terminated) return true;
+    size_t branch = ir->count;
+    IrInstruction test = {.opcode = IR_BRANCH, .operand = condition, .target = branch + 1};
+    if (!emit_ir(ir, test) || !start_block(l, TYPE_UNKNOWN, NULL)) return false;
+
+    Loop loop = {.body = s->body_index, .outer = l->loop, .last_break = SIZE_MAX,
+                 .last_continue = SIZE_MAX};
+    l->loop = &loop;
+    bool ok = lower_expression(l, s->body_index, &unused);
+    l->loop = loop.outer;
+    if (!ok) return false;
+    if (s->update && (!l->terminated || loop.last_continue != SIZE_MAX)) {
+        if (!l->terminated && !emit_jump(ir, ir->count + 1)) return false;
+        patch_edges(ir, loop.last_continue, ir->count);
+        if (!start_block(l, TYPE_UNKNOWN, NULL) ||
+            !lower_expression(l, s->update - 1, &unused)) return false;
+    } else {
+        patch_edges(ir, loop.last_continue, head);
+    }
+    if (!l->terminated && !emit_jump(ir, head)) return false;
+    ir->instructions[branch].otherwise = ir->count;
+    patch_edges(ir, loop.last_break, ir->count);
+    return start_block(l, TYPE_UNKNOWN, NULL);
+}
+
+static bool lower_range(Lowering *, const Statement *);
 
 static bool lower_block(Lowering *lowering, const Block *block, size_t *result) {
     for (size_t i = 0; i < block->count; i++) {
@@ -23821,21 +24225,15 @@ static bool lower_block(Lowering *lowering, const Block *block, size_t *result) 
         case STMT_ASSIGNMENT:
             if (!lower_assignment(lowering, statement)) return false;
             break;
+        case STMT_FOR:
         case STMT_WHILE:
-            if (!lower_while(lowering, statement)) return false;
+            if (statement->iterates) {
+                if (!lower_range(lowering, statement)) return false;
+            } else if (!lower_conditional_loop(lowering, statement)) return false;
             break;
-        case STMT_BREAK: {
-            if (!lowering->loop) return probe_exit(lowering, statement->keyword);
-            size_t jump = lowering->program->count;
-            if (!emit_jump(lowering->program, lowering->loop->last_break)) return false;
-            lowering->loop->last_break = jump;
-            lowering->terminated = true;
-            return true;
-        }
+        case STMT_BREAK:
         case STMT_CONTINUE:
-            if (!lowering->loop) return probe_exit(lowering, statement->keyword);
-            lowering->terminated = true;
-            return emit_jump(lowering->program, lowering->loop->condition);
+            return lower_transfer(lowering, statement);
         case STMT_EXPRESSION:
         case STMT_DISCARD:
             if (!lower_expression(lowering, statement->value_index, &value)) return false;
@@ -23952,6 +24350,211 @@ static bool emit_cast(Lowering *lowering, size_t value, TypeId type, size_t *res
         .token = lowering->function->intrinsic_name
     };
     return emit_result(lowering->program, cast, result);
+}
+
+// Distances count advances, never elements. Even the complete u64 domain
+// takes only UINT64_MAX advances. Negative offsets use u64 modular arithmetic.
+typedef struct {
+    Token at;
+    TypeId element;
+    size_t first, advances, stride, empty;
+} RangePlan;
+
+typedef struct {
+    size_t step, reverse;
+} RangeLayer;
+
+static bool range_failure(Lowering *l, Token at, bool step) {
+    IrInstruction fail = {.opcode = IR_RANGE_FAIL, .result = IR_NO_VALUE,
+                          .token = at, .literal = step};
+    return emit_ir(l->program, fail);
+}
+
+// A failed nonempty test leaves the entire traversal. Chain its false
+// edge with the empty cases of the other possible Range variants.
+static bool range_bounds(Lowering *l, RangePlan *p, size_t lo, size_t hi, bool inclusive) {
+    IrFunction *ir = l->program;
+    size_t valid, end;
+    if (!emit_binary(l, inclusive ? IR_LE : IR_LT, p->element, lo, hi, &valid)) return false;
+    IrInstruction branch = {.opcode = IR_BRANCH, .operand = valid, .target = ir->count + 1,
+                            .otherwise = p->empty, .token = p->at};
+    p->empty = ir->count;
+    if (!emit_ir(ir, branch) || !start_block(l, TYPE_UNKNOWN, NULL) ||
+        !emit_cast(l, lo, TYPE_U64, &p->first) || !emit_cast(l, hi, TYPE_U64, &end) ||
+        !emit_binary(l, IR_SUB, TYPE_U64, end, p->first, &p->advances)) return false;
+    return inclusive || emit_binary(l, IR_SUB, TYPE_U64, p->advances, p->stride, &p->advances);
+}
+
+// Match the core enum once. Both payload reads stay in the successful
+// arm, where the existing variant verifier can establish their safety.
+static bool stored_range(Lowering *l, RangePlan *p, TypeId owner, size_t value) {
+    IrFunction *ir = l->program;
+    size_t first = ir->local_count++, advances = ir->local_count++;
+    ir->local_types[first] = ir->local_types[advances] = TYPE_U64;
+    size_t done = SIZE_MAX;
+    for (size_t k = 0; k < 6; k++) {
+        unsigned form = ir->owner->types->range_forms[k];
+        if (form == RANGE_ALL || form == RANGE_FROM) continue;
+        size_t branch, lo, hi;
+        if (!enter_payload(l, p->at, owner, value, k, p->element, &branch, &hi)) return false;
+        if (form == RANGE_UNTIL || form == RANGE_THROUGH) {
+            lo = hi;
+            IrInstruction field = {.opcode = IR_PAYLOAD, .type = p->element, .token = p->at,
+                                   .operand = value, .enum_type = owner, .variant = k, .position = 1};
+            if (!emit_result(ir, field, &hi)) return false;
+        } else if (!emit_literal(l, p->element, 0, &lo)) return false;
+        if (!range_bounds(l, p, lo, hi, form == RANGE_THROUGH || form == RANGE_INCLUSIVE) ||
+            !emit_store(ir, first, p->first, p->at) || !emit_store(ir, advances, p->advances, p->at) ||
+            !emit_jump(ir, done)) return false;
+        done = ir->count - 1;
+        ir->instructions[branch].otherwise = ir->count;
+        if (!start_block(l, TYPE_UNKNOWN, NULL)) return false;
+    }
+    if (!range_failure(l, p->at, false)) return false;
+    patch_edges(ir, done, ir->count);
+    IrInstruction read = {.opcode = IR_LOAD, .location.slot = first, .type = TYPE_U64, .token = p->at};
+    if (!start_block(l, TYPE_UNKNOWN, NULL) || !emit_result(ir, read, &p->first)) return false;
+    read.location.slot = advances;
+    return emit_result(ir, read, &p->advances);
+}
+
+// Both candidates are pure SSA values. Select using an ordinary typed join.
+static bool choose_word(Lowering *l, size_t condition, size_t yes, size_t no, size_t *out) {
+    IrFunction *ir = l->program;
+    size_t test = ir->count, left, right;
+    IrInstruction branch = {.opcode = IR_BRANCH, .operand = condition, .target = test + 1};
+    if (!emit_ir(ir, branch) || !start_block(l, TYPE_UNKNOWN, NULL) ||
+        !jump_to_join(l, TYPE_U64, yes, &left)) return false;
+    ir->instructions[test].otherwise = ir->count;
+    if (!start_block(l, TYPE_UNKNOWN, NULL) || !jump_to_join(l, TYPE_U64, no, &right)) return false;
+    ir->instructions[left].target = ir->instructions[right].target = ir->count;
+    return start_block(l, TYPE_U64, out);
+}
+
+static bool range_offset(Lowering *l, const RangePlan *p, size_t *last) {
+    size_t span;
+    return emit_binary(l, IR_MUL, TYPE_U64, p->advances, p->stride, &span) &&
+           emit_binary(l, IR_ADD, TYPE_U64, p->first, span, last);
+}
+
+// Sample the current sequence, then reverse the surviving points if
+// requested. The product is needed only when two or more points survive.
+static bool transform_range(Lowering *l, RangePlan *p, RangeLayer layer, size_t zero) {
+    size_t single, factor, last, backward;
+    return emit_binary(l, IR_DIV, TYPE_U64, p->advances, layer.step, &p->advances) &&
+           emit_binary(l, IR_EQ, TYPE_U64, p->advances, zero, &single) &&
+           choose_word(l, single, zero, layer.step, &factor) &&
+           emit_binary(l, IR_MUL, TYPE_U64, p->stride, factor, &p->stride) &&
+           range_offset(l, p, &last) &&
+           emit_binary(l, IR_SUB, TYPE_U64, zero, p->stride, &backward) &&
+           choose_word(l, layer.reverse, last, p->first, &p->first) &&
+           choose_word(l, layer.reverse, backward, p->stride, &p->stride);
+}
+
+static bool prepare_range(Lowering *l, size_t index, RangePlan *p) {
+    const Expression *x = &l->function->expressions.nodes[index];
+    IrFunction *ir = l->program;
+    const TypeTable *types = ir->owner->types;
+    if (!emit_literal(l, TYPE_U64, 1, &p->stride)) return false;
+
+    // The common literal form needs neither an enum nor a variant dispatch.
+    if (x->range_form) {
+        if (x->range_form == RANGE_ALL || x->range_form == RANGE_FROM) return false;
+        size_t lo, hi;
+        bool pair = x->argument_count == 2;
+        if (pair) {
+            if (!lower_expression(l, x->arguments[0].value_index, &lo)) return false;
+            if (l->terminated) return true;
+        } else if (!emit_literal(l, p->element, 0, &lo)) return false;
+        if (!lower_expression(l, x->arguments[pair].value_index, &hi)) return false;
+        if (l->terminated) return true;
+        return range_bounds(l, p, lo, hi,
+                            x->range_form == RANGE_THROUGH || x->range_form == RANGE_INCLUSIVE);
+    }
+
+    size_t value;
+    if (!lower_expression(l, index, &value)) return false;
+    if (l->terminated) return true;
+    const TypeEntry *entry = type_entry(types, x->type);
+    size_t depth = 0;
+    while (entry->index + 1 == types->traversal_owner) {
+        depth++;
+        entry = type_entry(types, entry->arguments[0]);
+    }
+    RangeLayer *layers = depth ? calloc(depth, sizeof *layers) : NULL;
+    if (depth && !layers) return false;
+    size_t zero;
+    TypeId owner = x->type;
+    bool ok = emit_literal(l, TYPE_U64, 0, &zero);
+    for (size_t i = depth; ok && i-- > 0;) {
+        TypeId source = type_entry(types, owner)->arguments[0];
+        size_t step;
+        ok = emit_projection(ir, value, 1, TYPE_USIZE, p->at, &step) &&
+             emit_cast(l, step, TYPE_U64, &layers[i].step) &&
+             emit_projection(ir, value, 2, TYPE_BOOL, p->at, &layers[i].reverse) &&
+             emit_projection(ir, value, 0, source, p->at, &value);
+        owner = source;
+    }
+    // Validate in written order, even when the base range is empty.
+    for (size_t i = 0; ok && i < depth; i++) {
+        size_t invalid;
+        if (!emit_binary(l, IR_EQ, TYPE_U64, layers[i].step, zero, &invalid)) {
+            ok = false;
+            break;
+        }
+        IrInstruction guard = {.opcode = IR_BRANCH, .operand = invalid, .token = p->at,
+                               .target = ir->count + 1, .otherwise = ir->count + 3};
+        ok = emit_ir(ir, guard) && start_block(l, TYPE_UNKNOWN, NULL) &&
+             range_failure(l, p->at, true) && start_block(l, TYPE_UNKNOWN, NULL);
+    }
+    if (ok) ok = stored_range(l, p, owner, value);
+    for (size_t i = 0; ok && i < depth; i++) ok = transform_range(l, p, layers[i], zero);
+    free(layers);
+    return ok;
+}
+
+static bool lower_range(Lowering *l, const Statement *s) {
+    IrFunction *ir = l->program;
+    const Expression *x = &l->function->expressions.nodes[s->condition_index];
+    RangePlan plan = {.at = x->token, .element = range_endpoint(ir->owner->types, x->type),
+                      .empty = SIZE_MAX};
+    if (!prepare_range(l, s->condition_index, &plan)) return false;
+    if (l->terminated) return true;
+
+    // Compare with the last *reachable* element. A continue goes to this
+    // comparison too. Only the unequal edge can execute the increment.
+    size_t last, enter, current, item, unused;
+    if (!range_offset(l, &plan, &last) ||
+        !jump_to_join(l, TYPE_U64, plan.first, &enter)) return false;
+    size_t head = ir->count;
+    ir->instructions[enter].target = head;
+    if (!start_block(l, TYPE_U64, &current)) return false;
+    if (s->binding_index != SIZE_MAX &&
+        (!emit_cast(l, current, plan.element, &item) ||
+         !lower_binding(l, s->binding_index, item))) return false;
+    Loop loop = {.body = s->body_index, .outer = l->loop, .last_break = SIZE_MAX,
+                 .last_continue = SIZE_MAX};
+    l->loop = &loop;
+    bool ok = lower_expression(l, s->body_index, &unused);
+    l->loop = loop.outer;
+    if (!ok) return false;
+    if (!l->terminated || loop.last_continue != SIZE_MAX) {
+        if (!l->terminated && !emit_jump(ir, ir->count + 1)) return false;
+        patch_edges(ir, loop.last_continue, ir->count);
+        size_t more, next, back;
+        if (!start_block(l, TYPE_UNKNOWN, NULL) ||
+            !emit_binary(l, IR_NE, TYPE_U64, current, last, &more)) return false;
+        IrInstruction test = {.opcode = IR_BRANCH, .operand = more, .target = ir->count + 1,
+                              .otherwise = plan.empty};
+        plan.empty = ir->count;
+        if (!emit_ir(ir, test) || !start_block(l, TYPE_UNKNOWN, NULL) ||
+            !emit_binary(l, IR_ADD, TYPE_U64, current, plan.stride, &next) ||
+            !jump_to_join(l, TYPE_U64, next, &back)) return false;
+        ir->instructions[back].target = head;
+    }
+    patch_misses(ir, &plan.empty);
+    patch_edges(ir, loop.last_break, ir->count);
+    return start_block(l, TYPE_UNKNOWN, NULL);
 }
 
 static bool emit_pop_count64(Lowering *lowering, size_t bits, size_t *result) {
@@ -24188,11 +24791,12 @@ static bool lower_function(const Source *source, const Function *function,
     if (function->implementation == IMPL_INTRINSIC) return lower_intrinsic(&lowering);
 
     size_t count = function->bindings.count;
-    if (count > 0) {
-        lowering.locations = calloc(count, sizeof *lowering.locations);
-        // At most one slot per binding.
-        program->local_types = calloc(count, sizeof *program->local_types);
-        program->local_readonly = calloc(count, sizeof *program->local_readonly);
+    size_t slots = count + function->bindings.range_slots;
+    if (slots < count) return false;
+    if (slots > 0) {
+        lowering.locations = calloc(count ? count : 1, sizeof *lowering.locations);
+        program->local_types = calloc(slots, sizeof *program->local_types);
+        program->local_readonly = calloc(slots, sizeof *program->local_readonly);
         if (!lowering.locations || !program->local_types || !program->local_readonly) {
             perror("calloc");
             free(lowering.locations);
@@ -24398,11 +25002,12 @@ typedef enum {
     QUOTIENT_OVERFLOW,
     NULL_CALLBACK_ARGUMENT,
     NULL_CALLBACK_RESULT,
-    INDEX_OUT_OF_BOUNDS, INVALID_RANGE, INVALID_STEP,
+    INDEX_OUT_OF_BOUNDS, INVALID_RANGE, INVALID_STEP, MISSING_ENDPOINT,
     FAULT_COUNT
 } RuntimeFault;
 
 static const char *const fault_text[FAULT_COUNT] = {
+    [MISSING_ENDPOINT] = "range iteration requires an upper endpoint",
     [INVALID_RANGE] = "invalid range",
     [INVALID_STEP] = "invalid step or stride",
     [INDEX_OUT_OF_BOUNDS] = "index out of bounds",
@@ -26384,6 +26989,10 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
             continue;
         }
         switch (instruction.opcode) {
+        case IR_RANGE_FAIL:
+            if (!emit_fault_branch(machine, X64_JMP, instruction.literal ? INVALID_STEP : MISSING_ENDPOINT,
+                                   instruction.token)) return false;
+            continue;
         case IR_INVALID_VARIANT:
             // An exhaustive dispatch cannot reach this block with a valid tag.
             if (!emit_machine(machine, (MachineInstruction){

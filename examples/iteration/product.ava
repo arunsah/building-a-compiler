@@ -1,0 +1,56 @@
+import "std/testing" { assert_eq }
+
+fn matmul(a: &[m?, n?]i32, b: &[n?, p?]i32, out: &mut [m?, p?]i32) -> void {
+    for i in ..m {
+        for j in ..p {
+            var total = 0
+            for k in ..n {
+                total += a[i, k] * b[k, j]
+            }
+            out[i, j] = total
+        }
+    }
+}
+
+fn multiply(a: &[?, ?]i32, b: &[?, ?]i32,
+            out: &mut [?, ?]i32) -> Result[void, PreconditionError] {
+    matmul.checked(a, b, out)
+}
+
+fn main() -> i32 {
+    let a = [[1, 2, 3], [4, 5, 6]]
+    let b = [[7, 8], [9, 10], [11, 12]]
+    var out: [2, 2]i32 = 7
+    matmul(a, b, &mut out)
+    if out != [[58, 64], [139, 154]] { return -1 }
+    out[1, 1]
+}
+
+test "fixed shapes establish the three equalities" {
+    assert_eq(main(), 154)
+}
+
+test "zero inner dimension still writes four zeroes" {
+    let a: [2, 0]i32 = 0
+    let b: [0, 2]i32 = 0
+    var out: [2, 2]i32 = 7
+    assert_eq(multiply(a, b, &mut out), Result.Ok(()))
+    assert_eq(out, [[0, 0], [0, 0]])
+}
+
+test "shape validation follows the signature before any writes" {
+    let a: [2, 3]i32 = 1
+    let b: [3, 2]i32 = 2
+    var out: [2, 2]i32 = 7
+    let before = out
+    let inner = multiply(a, b[..2, ..], &mut out[..1, ..1])
+    let rows = multiply(a, b, &mut out[..1, ..1])
+    let cols = multiply(a, b, &mut out[.., ..1])
+    assert_eq(inner, Result.Err(PreconditionError.Shape(
+        ShapeError { parameter = 1, axis = 0, expected = 3, actual = 2 })))
+    assert_eq(rows, Result.Err(PreconditionError.Shape(
+        ShapeError { parameter = 2, axis = 0, expected = 2, actual = 1 })))
+    assert_eq(cols, Result.Err(PreconditionError.Shape(
+        ShapeError { parameter = 2, axis = 1, expected = 2, actual = 1 })))
+    assert_eq(out, before)
+}

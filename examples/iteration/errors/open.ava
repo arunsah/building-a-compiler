@@ -1,0 +1,8 @@
+fn request(open: bool) -> Range[u8] {
+    if open { 253u8.. } else { 253u8..255u8 }
+}
+
+fn main() -> i32 {
+    for _ in request(true) { return 1 }
+    0
+}
