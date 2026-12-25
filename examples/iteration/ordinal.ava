@@ -1,0 +1,51 @@
+import "std/testing" { assert_eq }
+
+fn main() -> i32 {
+    var a = [1, 2, 3, 4, 5, 6]
+    let selected = &mut a[..].reversed().step_by(2)
+    for (i, cell) in &mut selected.enumerate() {
+        if cell == 4 { continue }
+        cell = 10 * cell + (i as i32)
+    }
+    if a != [1, 22, 3, 4, 5, 60] { return -1 }
+    a[1]
+}
+
+test "continue consumes a position" {
+    const answer = main()
+    assert_eq(answer, 22)
+    assert_eq(main(), answer)
+}
+
+test "counting writes instead gives 21" {
+    var a = [1, 2, 3, 4, 5, 6]
+    var written: usize = 0
+    for cell in &mut a[..].reversed().step_by(2) {
+        if cell == 4 { continue }
+        cell = 10 * cell + (written as i32)
+        written += 1
+    }
+    assert_eq(a, [1, 21, 3, 4, 5, 60])
+}
+
+test "number the resulting sequence" {
+    var a = [1, 2, 3, 4, 5, 6]
+    var b = a
+    for (i, x) in &mut a[..].reversed().step_by(2).enumerate() {
+        x = 10 * x + (i as i32)
+    }
+    for (i, x) in &mut b[..].step_by(2).reversed().enumerate() {
+        x = 10 * x + (i as i32)
+    }
+    assert_eq(a, [1, 22, 3, 41, 5, 60])
+    assert_eq(b, [12, 2, 31, 4, 50, 6])
+}
+
+test "reversed integer values have increasing ordinals" {
+    var total = 0
+    for (i, n) in (10..16).step_by(2).reversed().enumerate() {
+        if i == 1 { continue }
+        total += ((i as i32) + 1) * (n as i32)
+    }
+    assert_eq(total, 44)
+}

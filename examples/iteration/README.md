@@ -85,3 +85,38 @@ Run the examples from the checkout. The two IR listings show where each subscrip
 ```
 
 The checker rejects a write through a shared item, an overlapping owner access and a coordinate mixed with another selector. In the last example the runtime axis is outside the rank-three interval `-3..=2`. Validation must run even when the array has no scalar elements.
+
+### Sections 11–12
+
+`enumerate()` numbers visits from zero. An ordinal stays immutable when the item is writable. Apply the transformations in the desired order, then put `enumerate()` last. The following commands show the ordinal, a borrowed tuple field and two different ways of checking a subscript.
+
+```sh
+./ava show typed examples/iteration/ordinal-pairs.ava
+./ava show ir examples/iteration/ordinal-pairs.ava
+./ava show ir examples/iteration/guard-control.ava
+./ava show ir examples/iteration/guard-walk.ava
+./ava show asm examples/iteration/guard-walk.ava
+```
+
+| Section | Program | Result | What to inspect |
+|---|---|---:|---|
+| 11 | [ordinal.ava](ordinal.ava) | 22 | Skipping the write for 4 still consumes ordinal 1. Compare with the counter that records only writes. |
+| 11 | [ordinal-pairs.ava](ordinal-pairs.ava) | 14 | Compare the key, the ordinal and the value. The tests also modify nested fields in place. |
+| 11 | [ordinal-rows.ava](ordinal-rows.ava) | 752 | Each row starts again at zero. Contrast that with numbering a single scalar walk across all rows. |
+| 12 | [guard-equal.ava](guard-equal.ava) | 42 | The generated equality function uses one proven index for both fixed arrays. |
+| 12 | [guard-control.ava](guard-control.ava) | 531 | The ordinary subscript keeps its runtime check. Try changing `v[i]` to `other[i]` or `v[pos]`. |
+| 12 | [guard-walk.ava](guard-walk.ava) | 531 | The common header passes its index to the comparison and the body. Find `proven_index` before the borrow. |
+| 12 | [guard-exercise.ava](guard-exercise.ava) | 51 | The middle visit continues without adding a digit. The same header parameter supplies the ordinal. |
+
+A proof for a view requires the same index, descriptor and logical axis on the successful edge. Offset multiplication and addition retain their overflow checks. A runtime-selected plane still validates its axis and position separately.
+
+### Failures to try
+
+```sh
+./ava check examples/iteration/errors/ordinal.ava
+./ava check examples/iteration/errors/refutable.ava
+./ava check examples/iteration/errors/terminal.ava
+./ava run examples/iteration/errors/shifted.ava
+```
+
+The first three attempt to write an ordinal, bind only one enum variant and reverse an already enumerated sequence. The final program passes checking. Its last access tries to read index 3 of a three-element view.

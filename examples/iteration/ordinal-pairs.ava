@@ -1,0 +1,35 @@
+import "std/testing" { assert_eq }
+
+fn main() -> i32 {
+    let entries = [(71, 5), (23, 8), (90, 3)]
+    var total = 0
+    for (position, (key, value)) in entries.enumerate() {
+        if key == 23 { continue }
+        total += ((position as i32) + 1) * value
+    }
+    total
+}
+
+test "the ordinal and the key are independent" {
+    assert_eq(main(), 14)
+}
+
+test "nested bindings write through to separate fields" {
+    var entries = [(71, (5, 9)), (23, (8, 7))]
+    for (i, (_, (value, count))) in &mut entries.enumerate() {
+        value += i as i32
+        count += value
+    }
+    assert_eq(entries, [(71, (5, 14)), (23, (9, 16))])
+    var total = 0
+    for (_, (value, _)) in entries { total += value }
+    assert_eq(total, 14)
+}
+
+test "discard either component" {
+    let a = [(1, 2), (3, 4)]
+    var sum = 0
+    for (i, _) in a.enumerate() { sum += i as i32 }
+    for (_, (x, _)) in a.enumerate() { sum += x }
+    assert_eq(sum, 5)
+}

@@ -1,0 +1,6 @@
+fn main() -> i32 {
+    let results: [2]Option[i32] = [Option.Some(42), Option.None]
+    var total = 0
+    for Option.Some(value) in results { total += value }
+    total
+}

@@ -1,0 +1,7 @@
+fn main() -> i32 {
+    let values = [10, 20, 30]
+    for (i, value) in values.enumerate().reversed() {
+        if i == 0 { return value }
+    }
+    0
+}

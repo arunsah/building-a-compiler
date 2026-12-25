@@ -1,0 +1,28 @@
+import "std/testing" { assert_eq }
+
+fn digits(v: &[?]i32) -> i32 {
+    var n = 0
+    for (i, digit) in v.enumerate() {
+        if i == 1 { continue }
+        n = 10 * n + digit
+    }
+    n
+}
+
+fn main() -> i32 {
+    let a = [1, 2, 3, 4, 5, 6]
+    let v = &a[..].step_by(2).reversed()
+    digits(v)
+}
+
+test "enumeration and a checked traversal agree at compile time" {
+    const answer = main()
+    assert_eq(answer, 51)
+    assert_eq(main(), answer)
+}
+
+test "the empty path forms no element reference" {
+    let a = [1, 2, 3]
+    let empty = &a[..0]
+    assert_eq(digits(empty), 0)
+}

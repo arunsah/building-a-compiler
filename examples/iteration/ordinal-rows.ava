@@ -1,0 +1,48 @@
+import "std/testing" { assert_eq }
+
+fn main() -> i32 {
+    var a = [[1, 2, 3, 4], [5, 6, 7, 8]]
+    let v = &mut a[.., ..].step_by(2, axis = 1).reversed(axis = 1)
+
+    for (i, row) in &mut v.enumerate() {
+        for (j, cell) in &mut row.enumerate() {
+            if cell == 7 { continue }
+            cell = 10 * cell + ((i + j) as i32)
+        }
+    }
+
+    if a != [[11, 2, 30, 4], [52, 6, 7, 8]] { return -1 }
+    100 * a[1, 2] + a[1, 0]
+}
+
+test "each row starts again at zero" {
+    assert_eq(main(), 752)
+}
+
+test "scalar ordinals cross row boundaries" {
+    var a = [[1, 2, 3, 4], [5, 6, 7, 8]]
+    let v = &mut a[.., ..].step_by(2, axis = 1).reversed(axis = 1)
+    var digits = 0
+    for (i, cell) in &mut v.elements().enumerate() {
+        digits = 10 * digits + cell
+        cell += (i as i32) + 1
+    }
+    assert_eq(digits, 3175)
+    assert_eq(a, [[3, 2, 4, 4], [9, 6, 10, 8]])
+}
+
+test "one ordinal per coordinate even across two carries" {
+    var a: [2, 2, 2]usize = 0
+    for (i, p) in a.coordinates().enumerate() {
+        if i == 3 { continue }
+        a[p] = i
+    }
+    assert_eq(a, [[[0, 1], [2, 0]], [[4, 5], [6, 7]]])
+}
+
+test "changing the selected axis changes the item" {
+    let matrix = [[10, 20, 30], [40, 50, 60]]
+    for (i, column) in matrix.iter(axis = 1).enumerate() {
+        assert_eq(column[1], matrix[1, i])
+    }
+}

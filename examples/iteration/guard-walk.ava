@@ -1,0 +1,13 @@
+fn digits(v: &[?]i32) -> i32 {
+    var n = 0
+    for digit in v {
+        n = 10 * n + digit
+    }
+    n
+}
+
+fn main() -> i32 {
+    let a = [1, 2, 3, 4, 5, 6]
+    let v = &a[..].step_by(2).reversed()
+    digits(v)
+}
