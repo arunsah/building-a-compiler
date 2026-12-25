@@ -1,0 +1,19 @@
+struct Counter { position: i32, stop: i32, calls: i32 = 0 }
+
+impl Counter {
+    fn next(self: &mut Self) -> Option[i32] {
+        self.calls += 1
+        if self.position >= self.stop { return Option.None }
+        let value = self.position
+        self.position += 1
+        Option.Some(value)
+    }
+}
+
+fn main() -> i32 {
+    var c = Counter { position = 1, stop = 5 }
+    for n in c {
+        return c.next() ?? n
+    }
+    0
+}

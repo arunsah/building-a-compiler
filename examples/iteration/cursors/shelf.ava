@@ -1,0 +1,27 @@
+struct Shelf { start: i32, stop: i32 }
+struct Cursor { position: i32, stop: i32 }
+
+impl Shelf {
+    fn iter(self: &Self) -> Cursor {
+        Cursor { position = self.start, stop = self.stop }
+    }
+}
+
+impl Cursor {
+    fn next(self: &mut Self) -> Option[i32] {
+        if self.position >= self.stop { return Option.None }
+        let n = self.position
+        self.position += 1
+        Option.Some(n)
+    }
+}
+
+fn make() -> Shelf { Shelf { start = 2, stop = 5 } }
+
+pub fn digits() -> i32 {
+    var n = 0
+    for x in make() {
+        n = n * 10 + x
+    }
+    n
+}

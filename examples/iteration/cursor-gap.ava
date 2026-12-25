@@ -1,0 +1,34 @@
+import "std/testing" { assert_eq }
+
+struct Pulse { requests: i32 = 0 }
+
+impl Pulse {
+    fn next(self: &mut Self) -> Option[i32] {
+        self.requests += 1
+        match self.requests {
+            1 -> Option.Some(4),
+            2 -> Option.None,
+            3 -> Option.Some(7),
+            _ -> Option.None,
+        }
+    }
+}
+
+fn collect(p: &mut Pulse) -> i32 {
+    var total = 0
+    for (i, x) in p.enumerate() {
+        total += 10 * (i as i32) + x
+    }
+    total
+}
+
+fn main() -> i32 {
+    var pulse = Pulse {}
+    let a = collect(&mut pulse)
+    let b = collect(&mut pulse)
+    100 * a + 10 * b + pulse.requests
+}
+
+test "the first None ends only the current traversal" {
+    assert_eq(main(), 474)
+}

@@ -1,0 +1,43 @@
+import "std/testing" { assert_eq }
+
+struct Shelf { start: i32, stop: i32 }
+struct Cursor { position: i32, stop: i32 }
+
+impl Shelf {
+    fn iter(self: &Self) -> Cursor {
+        Cursor { position = self.start, stop = self.stop }
+    }
+}
+
+impl Cursor {
+    fn next(self: &mut Self) -> Option[i32] {
+        if self.position >= self.stop { return Option.None }
+        let n = self.position
+        self.position += 1
+        Option.Some(n)
+    }
+}
+
+fn make() -> Shelf { Shelf { start = 2, stop = 5 } }
+
+fn main() -> i32 {
+    var n = 0
+    for x in make() {
+        n = n * 10 + x
+    }
+    n
+}
+
+test "an implicit factory receives a temporary" {
+    assert_eq(main(), 234)
+}
+
+test "a shared collection starts afresh" {
+    let shelf = make()
+    var n = 0
+    for x in shelf { n += x }
+    for (i, x) in shelf.enumerate() {
+        n += x + (i as i32)
+    }
+    assert_eq(n, 21)
+}

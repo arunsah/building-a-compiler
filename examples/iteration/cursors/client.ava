@@ -1,0 +1,5 @@
+import "./shelf.ava" as shelf
+
+fn main() -> i32 {
+    shelf.digits()
+}

@@ -1,0 +1,32 @@
+struct Digits { position: i32 = 1 }
+
+impl Digits {
+    fn iter(self: &Self) -> Self { Self {} }
+
+    fn next(self: &mut Self) -> Option[i32] {
+        if self.position > 3 { return Option.None }
+        let n = self.position
+        self.position += 1
+        Option.Some(n)
+    }
+}
+
+fn collect(cursor: &mut Digits) -> i32 {
+    var digits = 0
+    for n in cursor { digits = 10 * digits + n }
+    digits
+}
+
+fn main() -> i32 {
+    var source = Digits {}
+    let first = source.next() ?? 0
+    var a = 0
+    for (i, x) in source.enumerate() {
+        a = 10 * a + x
+        if i == 0 { break }
+    }
+    var fresh = source.iter()
+    let b = collect(&mut fresh)
+    let c = collect(&mut source)
+    100000 * first + 10000 * a + 100 * b + c
+}

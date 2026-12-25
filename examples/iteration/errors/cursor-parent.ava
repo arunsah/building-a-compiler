@@ -1,0 +1,20 @@
+struct Digits { position: i32 = 1 }
+
+impl Digits {
+    fn next(self: &mut Self) -> Option[i32] {
+        if self.position > 3 { return Option.None }
+        let digit = self.position
+        self.position += 1
+        Option.Some(digit)
+    }
+}
+
+fn main() -> i32 {
+    var source = Digits {}
+    let cursor = &mut source
+    for digit in cursor {
+        // Even the return expression is inside the exclusive traversal.
+        return source.position + digit
+    }
+    0
+}

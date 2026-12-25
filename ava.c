@@ -945,7 +945,7 @@ typedef enum {
     STMT_CONTINUE
 } StatementKind;
 
-typedef enum { WALK_RANGE, WALK_AXIS, WALK_ELEMENTS, WALK_COORDINATES } WalkKind;
+typedef enum { WALK_RANGE, WALK_AXIS, WALK_ELEMENTS, WALK_COORDINATES, WALK_CURSOR } WalkKind;
 
 typedef struct {
     WalkKind kind;
@@ -954,7 +954,9 @@ typedef struct {
     bool writable, temporary, enumerated;
     size_t pattern;         // Syntax index of the item pattern.
     size_t ordinal;         // One-based binding, zero when the ordinal is discarded.
-    size_t item_count;       // Consecutive names borrowing from this traversal.
+    size_t item_count;       // Consecutive names in the item pattern.
+    size_t factory, successor; // Optional factory is one-based. Successor is a function index.
+    TypeId cursor, receiver, outcome;
 } IterationPlan;
 
 typedef struct {
@@ -11819,6 +11821,20 @@ static bool check_walk_source(const Source *src, Function *fn, ActiveBindings *a
     return ok;
 }
 
+// Only inherent members on the actual receiver can opt into implicit calls.
+static const ModuleName *walk_member(const Compilation *c, TypeId type, const char *name) {
+    const Structure *decl = structure_for(c, type);
+    if (!decl) return NULL;
+    for (size_t i = 0; i < decl->members.count; i++) {
+        const ModuleName *m = &decl->members.items[i];
+        if (m->exact_owner && m->exact_owner != type) continue;
+        if (spelling_equals(&c->sources.items[m->name.source_id], &m->name, name)) return m;
+    }
+    return NULL;
+}
+
+static bool check_cursor(const Source *, Function *, ActiveBindings *, Statement *);
+
 // Resolve the source before introducing the item, so a shadowed name on
 // the right still identifies the previous binding.
 static bool check_walk(const Source *src, Function *fn, ActiveBindings *a, Statement *s) {
@@ -11860,7 +11876,9 @@ static bool check_walk(const Source *src, Function *fn, ActiveBindings *a, State
     }
     if (p->enumerated) {
         Expression *member = &nodes[outer->callee_index];
-        if (!view_rank(t, x->type) && !is_integer(range_endpoint(t, x->type))) {
+        if (!view_rank(t, x->type) && !is_integer(range_endpoint(t, x->type)) &&
+            (walk_member(c, x->type, "enumerate") ||
+             (!walk_member(c, x->type, "next") && !walk_member(c, x->type, "iter")))) {
             // An unrelated method may itself return a range or array.
             if (marked) return declaration_error(src, outer->token, "expected mutable storage");
             member->prepared_base = true;
@@ -11885,7 +11903,7 @@ static bool check_walk(const Source *src, Function *fn, ActiveBindings *a, State
             return declaration_error(src, x->token, "expected an array or view for traversal");
         p->item = range_endpoint(t, x->type);
         if (!is_integer(p->item))
-            return declaration_error(src, x->token, "expected an integer range, array or view after 'in'");
+            return check_cursor(src, fn, a, s);
         if (known_open_range(c, fn, x))
             return declaration_error(src, x->token, "range iteration requires an upper endpoint");
         if (!x->range_form) fn->bindings.iteration_slots += 2;
@@ -11972,7 +11990,8 @@ static bool check_loop_statement(const Source *src, Function *fn, ActiveBindings
             if (!is_discard(src, &nodes[ordinal])) {
                 p->ordinal = nodes[ordinal].binding_index + 1;
                 fn->bindings.items[p->ordinal - 1].pattern_binding = true;
-                if (p->kind == WALK_RANGE || (p->kind != WALK_AXIS && p->rank > 1))
+                if (p->kind == WALK_RANGE || p->kind == WALK_CURSOR ||
+                    (p->kind != WALK_AXIS && p->rank > 1))
                     fn->bindings.iteration_slots++;
             }
             p->pattern = pattern->tuple.elements[1];
@@ -11982,7 +12001,7 @@ static bool check_loop_statement(const Source *src, Function *fn, ActiveBindings
         p->item_count = fn->bindings.count - first;
         s->binding_index = p->item_count ? first : SIZE_MAX;
         size_t parent = 0;
-        if (p->kind != WALK_RANGE && p->kind != WALK_COORDINATES && !p->temporary) {
+        if ((p->kind == WALK_AXIS || p->kind == WALK_ELEMENTS) && !p->temporary) {
             const Expression *root;
             path_depth(nodes, &nodes[p->source], &root);
             parent = root->binding_index + 1;
@@ -14291,12 +14310,11 @@ static bool check_bounds(const Compilation *c, const TypeParameter *p, TypeId ty
 
 // Both written and inferred arguments arrive in declaration order.
 // This function consumes the array on every path.
-static bool specialise(Compilation *c, const Function *caller, Expression *name,
-                       size_t declaration, size_t *index, TypeId *arguments) {
+static bool specialise_at(Compilation *c, const Function *caller, Expression *site, Token at,
+                          TypeId *signature, size_t declaration, size_t *index, TypeId *arguments) {
     Program *p = &c->program;
     const Function *fn = &p->functions[declaration];
     size_t count = fn->type_parameter_count;
-    Token at = name->token;
     const Source *source = &c->sources.items[at.source_id];
     for (size_t i = 0; i < count; i++) {
         if (!check_bounds(c, &fn->type_parameters[i], arguments[i], at)) {
@@ -14319,14 +14337,14 @@ static bool specialise(Compilation *c, const Function *caller, Expression *name,
             if (prior.count == count &&
                 memcmp(prior.arguments, arguments, count * sizeof *arguments) == 0) {
                 free(arguments);
-                name->type = item->body->signature_id;
+                *signature = item->body->signature_id;
                 *index = p->count + i;
                 return true;
             }
         }
     } else {
-        name->dependencies = calloc(count, sizeof *name->dependencies);
-        if (!name->dependencies) {
+        site->dependencies = calloc(count, sizeof *site->dependencies);
+        if (!site->dependencies) {
             perror("calloc");
             free(arguments);
             return false;
@@ -14334,14 +14352,14 @@ static bool specialise(Compilation *c, const Function *caller, Expression *name,
     }
     size_t remaining = MAX_ARGUMENT_NODES;
     for (size_t i = 0; i < count; i++) {
-        TypeDependency *dep = name->dependencies ? &name->dependencies[i] : NULL;
+        TypeDependency *dep = site->dependencies ? &site->dependencies[i] : NULL;
         if (!inspect_argument(&c->types, arguments[i], caller->type_scope, 0, &remaining, dep)) {
             free(arguments);
             return declaration_error(source, at, "compiler type argument complexity limit reached");
         }
     }
     if (is_template(caller)) {
-        bool ok = abstract_signature(c, fn, arguments, &name->type);
+        bool ok = abstract_signature(c, fn, arguments, signature);
         free(arguments);
         return ok;
     }
@@ -14350,7 +14368,7 @@ static bool specialise(Compilation *c, const Function *caller, Expression *name,
     if (caller->type_scope.arguments && !caller->is_requirement) {
         const Function *pattern = caller->field_template ? caller->field_template
                                                          : &p->functions[caller->template_index];
-        size_t position = (size_t)(name - caller->expressions.nodes);
+        size_t position = (size_t)(site - caller->expressions.nodes);
         edge = pattern->expressions.nodes[position].dependencies;
     }
     if (expanding_request(p, declaration, edge, count)) {
@@ -14371,11 +14389,108 @@ static bool specialise(Compilation *c, const Function *caller, Expression *name,
     if (!body) return false;
     p->instances[*index - p->count].dependencies = edge;
     if (check_signature(c, body, NULL) && record_signature(c, body)) {
-        name->type = body->signature_id;
+        *signature = body->signature_id;
         return true;
     }
     name_location(&c->sources, at, "note: specialisation requested here\n");
     return false;
+}
+
+static bool specialise(Compilation *c, const Function *caller, Expression *name,
+                       size_t declaration, size_t *index, TypeId *arguments) {
+    return specialise_at(c, caller, name, name->token, &name->type, declaration, index, arguments);
+}
+
+static const Function *walk_method_header(const Compilation *c, const ModuleName *m, bool advance) {
+    const Function *method = m->kind == NAME_FUNCTION ? &c->program.functions[m->target] : NULL;
+    const TypeEntry *ref = method && method->is_method
+        ? reference_for(c, method->parameters[0].type_kind) : NULL;
+    if (!ref || ref->exclusive != advance || method->is_unsafe || method->parameter_count != 1 ||
+        method->ordinary_parameter_count != 1 || method->type_parameter_count != method->owner_count)
+        return NULL;
+    return method;
+}
+
+// An unrelated method with the same spelling must not hide a collection's
+// factory. Check eligibility before testing the binding's write permission.
+static bool cursor_candidate(const Compilation *c, Token at, const ModuleName *m) {
+    if (!m || (!m->is_public && m->site.source_id != at.source_id)) return false;
+    const Function *fn = walk_method_header(c, m, true);
+    if (!fn) return false;
+    const TypeEntry *entry = type_entry(&c->types, fn->result_kind);
+    return has_role(entry, c->types.option, 1) || (entry && entry->kind == KIND_PARAMETER);
+}
+
+// A loop has two implicit call sites. Use its pattern and body as stable
+// indices for generic dependencies without changing either expression's type.
+static bool walk_call(Compilation *c, Function *fn, Expression *site, Token at, TypeId owner,
+                      const ModuleName *m, bool advance, size_t *index, TypeId *result) {
+    const Source *src = &c->sources.items[at.source_id];
+    if (!m->is_public && m->site.source_id != at.source_id)
+        return call_error(&c->sources, at, "private associated name", m->name);
+    const Function *method = walk_method_header(c, m, advance);
+    if (!method)
+        return declaration_error(src, at, advance
+            ? "expected a safe next(self: &mut Self) -> Option[T]"
+            : "expected a safe iter(self: &Self) returning a cursor");
+    *index = m->target;
+    *result = method->result_kind;
+    if (!is_template(method)) return true;
+    const TypeEntry *entry = type_entry(&c->types, owner);
+    if (!entry || entry->argument_count != method->owner_count) return false;
+    TypeId *args = checked_records(entry->arguments, entry->argument_count, sizeof *args);
+    TypeId signature;
+    if (!args || !specialise_at(c, fn, site, at, &signature, m->target, index, args)) return false;
+    *result = signature_for(&c->types, signature)->result;
+    return true;
+}
+
+static bool check_cursor(const Source *src, Function *fn, ActiveBindings *a, Statement *s) {
+    Compilation *c = a->compilation;
+    IterationPlan *p = &s->walk;
+    Expression *nodes = fn->expressions.nodes, *x = &nodes[p->source];
+    p->kind = WALK_CURSOR;
+    p->cursor = p->input;
+    const ModuleName *next = walk_member(c, p->input, "next");
+    const ModuleName *factory = walk_member(c, p->input, "iter");
+    if (!next || (factory && !cursor_candidate(c, x->token, next))) {
+        if (!factory)
+            return declaration_error(src, x->token,
+                "expected an integer range, array, view, cursor or collection after 'in'");
+        size_t index;
+        if (!walk_call(c, fn, &nodes[s->target_index], x->token, p->input, factory,
+                       false, &index, &p->cursor)) return false;
+        p->factory = index + 1;
+        fn->bindings.iteration_slots++;
+        next = walk_member(c, p->cursor, "next");
+        if (!next) return declaration_error(src, x->token, "iter() must return a cursor with next()");
+    }
+    if (!walk_call(c, fn, &nodes[s->body_index], x->token, p->cursor, next,
+                   true, &p->successor, &p->outcome)) return false;
+    const TypeEntry *result = type_entry(&c->types, p->outcome);
+    if (!has_role(result, c->types.option, 1))
+        return declaration_error(src, x->token, "next() must return a core Option");
+    p->item = result->arguments[0];
+    p->writable = !p->factory;
+    // Only a fresh expression may become a writable temporary. Never
+    // restart or advance a copy just because the original is immutable.
+    const Expression *root;
+    path_depth(nodes, x, &root);
+    p->temporary = !root->is_binding || fn->bindings.items[root->binding_index].constant_decl;
+    if (p->writable && (root->is_module_constant || (root->is_binding && p->temporary)))
+        return declaration_error(src, x->token, "cannot advance a constant cursor");
+    if (p->temporary) fn->bindings.iteration_slots++;
+    else {
+        Binding *b = &fn->bindings.items[root->binding_index];
+        const TypeEntry *parent = reference_for(c, b->type);
+        if (p->writable && !(parent ? parent->exclusive : b->is_mutable))
+            return declaration_error(src, x->token, "advancing a cursor requires write access");
+        if (!check_selection(fn, a, x, p->writable)) return false;
+        if (!parent) b->address_taken = true;
+        if (a->needs_flow) *a->needs_flow = true;
+    }
+    return intern_reference(&c->types, p->input, p->writable, &p->storage) &&
+           intern_reference(&c->types, p->cursor, true, &p->receiver);
 }
 
 static bool request_instance(Compilation *c, const Function *caller,
@@ -16828,6 +16943,7 @@ typedef struct {
     size_t local;       // First binding of a loan, plus one.
     size_t siblings;    // Additional names in the same iteration pattern.
     size_t until;       // A temporary argument lasts through its call.
+    bool cursor;        // Exclusive through every path in the loop body.
     size_t guard;       // Comparison expression plus one on a separating edge.
     const Expression *validation; // Only on successful validation edges.
     const Expression *place;
@@ -17049,10 +17165,12 @@ static size_t access_block(BorrowFlow *g, const Block *block, size_t next) {
                     if (p->axis_expr) next = access_expr(g, p->axis_expr - 1, next);
                     if (p->temporary) next = access_expr(g, p->source, next);
                     else {
-                        bool lend = p->kind != WALK_COORDINATES;
+                        bool cursor = p->kind == WALK_CURSOR && !p->factory;
+                        bool lend = p->kind == WALK_AXIS || p->kind == WALK_ELEMENTS;
                         next = access_place(g, source, (Access){.at = s->keyword, .write = p->writable,
                             .local = lend && p->item_count ? s->binding_index + 1 : 0,
-                            .siblings = p->item_count ? p->item_count - 1 : 0, .until = lend ? head : 0,
+                            .siblings = p->item_count ? p->item_count - 1 : 0,
+                            .cursor = cursor, .until = (lend || cursor) ? head : 0,
                             .next = next});
                         next = coordinates(g, source, next);
                     }
@@ -17218,12 +17336,21 @@ static bool prove_axis(const BorrowFlow *g, size_t entry, size_t id, const Acces
     return false;
 }
 
+// The graph is built backwards. A cursor's body occupies the events
+// between its header and the source loan, including early exits. Keep
+// every parent reborrow alive for that same interval.
+static void mark_loan_extent(const Access *loan, size_t def, size_t *use) {
+    if (loan->until) use[loan->until] = def;
+    if (loan->cursor)
+        for (size_t i = loan->until + 1; i < def; i++) use[i] = def;
+}
+
 // Solve one loan at a time. Keep a witness use for every live entry,
 // including the invocation that still needs an earlier written argument.
 static void live_uses(const BorrowFlow *g, size_t def, size_t *use) {
     const Access *loan = &g->events[def];
     memset(use, 0, g->count * sizeof *use);
-    if (loan->until) use[loan->until] = def;
+    mark_loan_extent(loan, def, use);
     if (loan->local) {
         // A subview keeps the parent loan live through its own final use.
         for (size_t i = 1; i < g->count; i++) {
@@ -17233,7 +17360,7 @@ static void live_uses(const BorrowFlow *g, size_t def, size_t *use) {
                 root = g->fn->bindings.items[root - 1].view_parent;
             if (!root) continue;
             use[i] = i;
-            if (e->until) use[e->until] = i;
+            mark_loan_extent(e, i, use);
         }
     }
     bool changed;
@@ -17275,7 +17402,10 @@ static bool check_access_graph(const BorrowFlow *g, size_t entry) {
             Relation relation = compare_paths(left, n, right, m);
             if (relation == SEPARATE || (relation == UNPROVED &&
                 prove_axis(g, entry, i, loan, left, n, right, m, seen, work))) continue;
-            if (loan->local) {
+            if (loan->cursor) {
+                name_location(sources, event->at, "error: access conflicts with cursor traversal\n");
+                name_location(sources, loan->at, "note: cursor borrowed here for the loop body\n");
+            } else if (loan->local) {
                 name_location(sources, event->at, "error: owner access conflicts with a live borrow\n");
                 name_location(sources, loan->at, "note: borrow begins here\n");
                 name_location(sources, g->events[use[i]].at, "note: borrow still needed here\n");
@@ -24690,7 +24820,7 @@ static bool lower_owner(Lowering *l, const Statement *s, size_t *owner) {
         if (l->terminated) return true;
         size_t slot = ir->local_count++;
         ir->local_types[slot] = x->type;
-        ir->local_readonly[slot] = true;
+        ir->local_readonly[slot] = !p->writable;
         if (!emit_store(ir, slot, value, x->token)) return false;
         loan.location.slot = slot;
     } else {
@@ -24794,12 +24924,70 @@ static bool lower_walk_item(Lowering *l, const Statement *s, size_t owner, size_
 
 // Each header accepts zero or the next position. Only its true edge
 // reaches the proof. Outer proofs dominate all visits on the inner axes.
+static bool emit_cursor_call(IrFunction *ir, Token at, size_t method, TypeId type,
+                             size_t receiver, size_t *result) {
+    IrInstruction call = {.opcode = IR_CALL, .token = at, .function_index = method,
+                          .type = type, .argument_count = 1};
+    call.arguments = malloc(sizeof *call.arguments);
+    if (!call.arguments) return false;
+    call.arguments[0] = lowered_argument(receiver);
+    if (emit_result(ir, call, result)) return true;
+    free(call.arguments);
+    return false;
+}
+
+static bool lower_cursor(Lowering *l, const Statement *s, size_t receiver) {
+    IrFunction *ir = l->program;
+    const IterationPlan *p = &s->walk;
+    Token at = s->keyword;
+    if (p->factory) {
+        size_t cursor, slot = ir->local_count++;
+        ir->local_types[slot] = p->cursor;
+        IrInstruction loan = {.opcode = IR_BORROW, .token = at, .type = p->receiver,
+                              .location.slot = slot};
+        if (!emit_cursor_call(ir, at, p->factory - 1, p->cursor, receiver, &cursor) ||
+            !emit_store(ir, slot, cursor, at) || !emit_result(ir, loan, &receiver)) return false;
+    }
+    size_t zero, one = 0, slot = 0, ordinal = 0;
+    if (p->ordinal && (!emit_literal(l, TYPE_USIZE, 0, &zero) ||
+                       !emit_literal(l, TYPE_USIZE, 1, &one) ||
+                       !start_ordinal(l, s, zero, &slot))) return false;
+
+    // Only the request repeats. Extract from the exact value tested by
+    // the successful edge, including when the payload itself is unit.
+    size_t header = ir->count + 1, outcome, branch, item, unused;
+    if (!emit_jump(ir, header) || !start_block(l, TYPE_UNKNOWN, NULL) ||
+        !emit_cursor_call(ir, at, p->successor, p->outcome, receiver, &outcome) ||
+        !enter_payload(l, at, p->outcome, outcome, ir->owner->types->option.success,
+                       p->item, &branch, &item) ||
+        (p->ordinal && !read_ordinal(l, s, slot, &ordinal)) ||
+        !lower_pattern(l, p->pattern, item, false)) return false;
+
+    Loop loop = {.body = s->body_index, .outer = l->loop, .last_break = SIZE_MAX,
+                 .last_continue = SIZE_MAX};
+    l->loop = &loop;
+    bool ok = lower_expression(l, s->body_index, &unused);
+    l->loop = loop.outer;
+    if (!ok) return false;
+    if (p->ordinal && (!l->terminated || loop.last_continue != SIZE_MAX)) {
+        if (!l->terminated && !emit_jump(ir, ir->count + 1)) return false;
+        patch_edges(ir, loop.last_continue, ir->count);
+        if (!start_block(l, TYPE_UNKNOWN, NULL) ||
+            !advance_ordinal(l, s, slot, ordinal, one)) return false;
+    } else patch_edges(ir, loop.last_continue, header);
+    if (!l->terminated && !emit_jump(ir, header)) return false;
+    ir->instructions[branch].otherwise = ir->count;
+    patch_edges(ir, loop.last_break, ir->count);
+    return start_block(l, TYPE_UNKNOWN, NULL);
+}
+
 static bool lower_walk(Lowering *l, const Statement *s) {
     IrFunction *ir = l->program;
     const IterationPlan *p = &s->walk;
     size_t owner, runtime = 0, zero, one, empty = SIZE_MAX;
     if (!lower_owner(l, s, &owner)) return false;
     if (l->terminated) return true;
+    if (p->kind == WALK_CURSOR) return lower_cursor(l, s, owner);
     size_t n = p->kind == WALK_AXIS ? 1 : p->rank;
     WalkAxis *axes = calloc(n, sizeof *axes);
     if (!axes) return false;

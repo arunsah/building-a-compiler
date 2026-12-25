@@ -1,0 +1,49 @@
+import "std/testing" { assert_eq }
+
+struct Digits { position: i32 = 1 }
+
+impl Digits {
+    fn iter(self: &Self) -> Self { Self {} }
+
+    fn next(self: &mut Self) -> Option[i32] {
+        if self.position > 3 { return Option.None }
+        let n = self.position
+        self.position += 1
+        Option.Some(n)
+    }
+}
+
+fn collect(cursor: &mut Digits) -> i32 {
+    var digits = 0
+    for n in cursor {
+        digits = 10 * digits + n
+    }
+    digits
+}
+
+fn main() -> i32 {
+    var source = Digits {}
+    let first = source.next() ?? 0
+    if first != 1 { return -1 }
+    var fresh = source.iter()
+    let restarted = collect(&mut fresh)
+    let resumed = collect(&mut source)
+    100 * restarted + resumed
+}
+
+test "explicit iter restarts and the direct loop resumes" {
+    var source = Digits {}
+    let first = source.next() ?? 0
+    var restarted = 0
+    for x in source.iter() {
+        restarted = 10 * restarted + x
+    }
+    var resumed = 0
+    for x in source {
+        resumed = 10 * resumed + x
+    }
+    assert_eq(first, 1)
+    assert_eq(restarted, 123)
+    assert_eq(resumed, 23)
+    assert_eq(main(), 12323)
+}

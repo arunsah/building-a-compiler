@@ -1,0 +1,132 @@
+import "std/testing" { assert_eq }
+
+@derive(Equal)
+enum Token { Empty, Digit(i32), Plus }
+
+struct Scanner {
+    tokens: [4]Token,
+    used: usize,
+    position: usize = 0,
+}
+
+impl Scanner {
+    fn next(self: &mut Self) -> Option[Token] {
+        if self.position >= self.used { return Option.None }
+        let token = self.tokens[self.position]
+        self.position += 1
+        Option.Some(token)
+    }
+}
+
+fn sample(used: usize) -> Scanner {
+    Scanner {
+        tokens = [Token.Digit(4), Token.Plus, Token.Digit(2), Token.Digit(9)],
+        used,
+    }
+}
+
+fn total(s: &mut Scanner) -> i32 {
+    var sum = 0
+    for token in s {
+        match token {
+            Token.Digit(n) -> { sum += n },
+            Token.Plus -> { continue },
+            Token.Empty -> { return -1 },
+        }
+    }
+    sum
+}
+
+fn clear_unused(s: &mut Scanner) -> void {
+    let start = s.used
+    for slot in &mut s.tokens[start..] {
+        slot = Token.Empty
+    }
+}
+
+fn main() -> i32 {
+    var s = sample(3)
+    let sum = total(s)
+    clear_unused(s)
+    sum
+}
+
+test "every prefix" {
+    let expected = [0, 4, 4, 6, 15]
+    for used in 0..expected.len() {
+        var s = sample(used)
+        assert_eq(total(s), expected[used])
+        assert_eq(s.position, used)
+        assert_eq(total(s), 0)
+    }
+}
+
+test "clearing the spare leaves the input intact" {
+    var s = sample(3)
+    let before = s.tokens
+    clear_unused(s)
+    assert_eq(s.tokens[3], Token.Empty)
+    assert_eq(before[3], Token.Digit(9))
+    assert_eq(total(s), 6)
+}
+
+test "resume after the first digit" {
+    var s = sample(3)
+    for token in s {
+        assert_eq(token, Token.Digit(4))
+        break
+    }
+    assert_eq(s.position, 1usize)
+    assert_eq(total(s), 2)
+}
+
+fn prefix_sum(tokens: &[?]Token) -> i32 {
+    var sum = 0
+    for token in tokens {
+        match token {
+            Token.Digit(n) -> { sum += n },
+            Token.Plus -> { continue },
+            Token.Empty -> { return -1 },
+        }
+    }
+    sum
+}
+
+test "the view restarts and the cursor resumes" {
+    var s = sample(3)
+    let first = s.next()
+    assert_eq(first, Option.Some(Token.Digit(4)))
+    let prefix = &s.tokens[..s.used]
+    assert_eq(prefix_sum(prefix), 6)
+    assert_eq(prefix_sum(prefix), 6)
+    assert_eq(s.position, 1usize)
+    assert_eq(total(s), 2)
+    assert_eq(s.position, 3usize)
+    assert_eq(total(s), 0)
+    assert_eq(s.position, 3usize)
+}
+
+test "a wrong but in-bounds count admits the spare" {
+    var s = sample(4)
+    assert_eq(total(s), 15)
+    assert_eq(s.position, 4usize)
+}
+
+test "every tail leaves its prefix unchanged" {
+    for used in 0..5usize {
+        var s = sample(used)
+        let before = s.tokens
+        clear_unused(s)
+        for (i, token) in s.tokens.enumerate() {
+            if i < used { assert_eq(token, before[i]) }
+            else { assert_eq(token, Token.Empty) }
+        }
+        assert_eq(s.position, 0usize)
+        assert_eq(before[3], Token.Digit(9))
+    }
+}
+
+test "the scanner also runs during compilation" {
+    const answer = main()
+    assert_eq(answer, 6)
+}

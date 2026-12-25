@@ -1,0 +1,18 @@
+struct Digits { position: i32 = 1 }
+
+impl Digits {
+    fn iter(self: &Self) -> Self { Self {} }
+
+    fn next(self: &mut Self) -> Option[i32] {
+        if self.position > 3 { return Option.None }
+        let n = self.position
+        self.position += 1
+        Option.Some(n)
+    }
+}
+
+fn main() -> i32 {
+    let source = Digits {}
+    for n in source { return n }
+    0
+}

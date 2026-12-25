@@ -1,5 +1,7 @@
 # Iteration and `for` loops · Lesson 35
 
+In the scanner, `total(s)` uses the declared `&mut Scanner` parameter. The loop still distinguishes value iteration from `for slot in &mut s.tokens[start..]`. The loop chooses its own item permission.
+
 ## Part A · Where does execution resume?
 
 Build the compiler, then run these commands from the checkout.
@@ -120,3 +122,53 @@ A proof for a view requires the same index, descriptor and logical axis on the s
 ```
 
 The first three attempt to write an ordinal, bind only one enum variant and reverse an already enumerated sequence. The final program passes checking. Its last access tries to read index 3 of a three-element view.
+
+## Part C · Who owns the next item?
+
+```sh
+./ava test examples/iteration
+./ava show ir examples/iteration/cursor.ava
+./ava show ir examples/iteration/factory.ava
+./ava run examples/iteration/scanner.ava
+./ava show asm examples/iteration/scanner.ava
+```
+
+| Section | Program | Result | What to inspect |
+|---|---|---:|---|
+| 13 | [cursor.ava](cursor.ava) | 134 | Compare the explicit [counter](counter.ava). One call site advances the same counter four times. |
+| 13 | [cursor-items.ava](cursor-items.ava) | 35 | Each successful request produces one whole pair. The tests also distinguish unit from exhaustion and resume after a propagated error. |
+| 14 | [dual.ava](dual.ava) | 12323 | After reading 1, a fresh cursor supplies 123 and the original supplies 23. |
+| 14 | [factory.ava](factory.ava) | 234 | Find one call each to `make` and `iter` before the request block. |
+| 14 | [cursor-once.ava](cursor-once.ava) | 110 | Look for the two concrete `next` methods. The third call to `count` sees the exhausted integer cursor. |
+| 14 | [cursor-gap.ava](cursor-gap.ava) | 474 | The first `None` ends this loop. A second loop obtains 7 at ordinal zero. |
+| 14 | [cursor-exercise.ava](cursor-exercise.ava) | 132303 | Change `source.enumerate()` to `source.iter().enumerate()` and compare what remains in the original. |
+| 15 | [scanner.ava](scanner.ava) | 6 | Check the occupied prefix, the position after a break, and the spare slot in both the owner and a saved copy. |
+
+A compatible inherent `next(self: &mut Self) -> Option[T]` takes priority. A named cursor needs write access even when its type also has an `iter` method. A collection may provide `iter(self: &Self)` to create a cursor once. The cursor supplies immutable owned items. Only the mutable view in `clear_unused` lends writable slots.
+
+### A separately compiled provider
+
+The client calls `digits`. The generated interface leaves the cursor, the collection and both methods private. The resulting executable targets Linux x86-64.
+
+```sh
+src=examples/iteration/cursors
+out=$(mktemp -d)
+./ava emit obj "$src/shelf.ava" "$out/shelf.o" --as-library --module acme.shelf
+cat "$out/shelf.ava"
+cp "$src/client.ava" "$out/"
+./ava check "$out/client.ava"
+./ava emit obj "$out/client.ava" "$out/client.o"
+./ava link "$out/client.o" "$out/shelf.o" "$out/app"
+```
+
+### Failures to try
+
+```sh
+./ava check examples/iteration/errors/cursor-result.ava
+./ava check examples/iteration/errors/factory-result.ava
+./ava check examples/iteration/errors/immutable-cursor.ava
+./ava check examples/iteration/errors/cursor-conflict.ava
+./ava check examples/iteration/errors/cursor-parent.ava
+```
+
+These check a lookalike `Option`, a factory returning a value without `next`, an immutable cursor, a competing request and access through the original owner during a reborrow. Moving the last example's read after the loop releases the exclusive traversal first.

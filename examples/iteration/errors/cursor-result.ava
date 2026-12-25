@@ -1,0 +1,12 @@
+enum Option[T] { None, Some(T) }
+struct Fake {}
+
+impl Fake {
+    fn next(self: &mut Self) -> Option[i32] { Option.None }
+}
+
+fn main() -> i32 {
+    var fake = Fake {}
+    for x in fake { return x }
+    0
+}

@@ -1,0 +1,11 @@
+struct Shelf { start: i32 }
+
+impl Shelf {
+    fn iter(self: &Self) -> Self { self }
+}
+
+fn main() -> i32 {
+    let shelf = Shelf { start = 1 }
+    for n in shelf { return n }
+    0
+}

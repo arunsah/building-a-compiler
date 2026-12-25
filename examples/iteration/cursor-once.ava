@@ -1,0 +1,53 @@
+import "std/testing" { assert_eq }
+
+struct Once[T] { value: T, ready: bool = true }
+
+impl[T] Once[T] {
+    fn next(self: &mut Self) -> Option[T] {
+        if not self.ready { return Option.None }
+        self.ready = false
+        Option.Some(self.value)
+    }
+}
+
+fn count[T](source: &mut Once[T]) -> i32 {
+    var n = 0
+    for item in source {
+        n += 1
+    }
+    n
+}
+
+fn main() -> i32 {
+    var a = Once { value = 42 }
+    var b = Once { value = true }
+    100 * count(&mut a) + 10 * count(&mut b) + count(&mut a)
+}
+
+struct Box[T] { item: T }
+
+impl[T] Box[T] {
+    fn iter(self: &Self) -> Once[T] {
+        Once { value = self.item }
+    }
+}
+
+fn copies[T](box: &Box[T]) -> i32 {
+    var n = 0
+    for item in box {
+        n += 1
+    }
+    n
+}
+
+test "the implementation is shared but cursor state is independent" {
+    assert_eq(main(), 110)
+}
+
+test "each factory produces a fresh concrete cursor" {
+    let a = Box { item = 7 }
+    let b = Box { item = true }
+    assert_eq(copies(&a), 1)
+    assert_eq(copies(&b), 1)
+    assert_eq(copies(&a), 1)
+}

@@ -1,0 +1,91 @@
+import "std/testing" { assert_eq }
+
+struct Pairs { index: i32 = 0 }
+
+impl Pairs {
+    fn next(self: &mut Self) -> Option[(i32, i32)] {
+        if self.index == 3 { return Option.None }
+        let key = self.index
+        self.index += 1
+        Option.Some((key, 10 + key))
+    }
+}
+
+fn main() -> i32 {
+    var pairs = Pairs {}
+    var total = 0
+    for (key, value) in pairs {
+        total += key * value
+    }
+    total
+}
+
+struct Bell { remaining: i32 = 2 }
+
+impl Bell {
+    fn next(self: &mut Self) -> Option[()] {
+        if self.remaining == 0 { return Option.None }
+        self.remaining -= 1
+        Option.Some(())
+    }
+}
+
+@derive(Equal)
+enum ReadError { Invalid }
+
+struct Reader { calls: i32 = 0 }
+
+impl Reader {
+    fn next(self: &mut Self) -> Option[Result[i32, ReadError]] {
+        self.calls += 1
+        match self.calls {
+            1 -> Option.Some(Result.Ok(0)),
+            2 -> Option.Some(Result.Err(ReadError.Invalid)),
+            3 -> Option.Some(Result.Ok(42)),
+            _ -> Option.None,
+        }
+    }
+}
+
+fn total(reader: &mut Reader) -> Result[i32, ReadError] {
+    var sum = 0
+    for item in reader {
+        sum += item?
+    }
+    Result.Ok(sum)
+}
+
+fn first(reader: &mut Reader) -> Result[i32, ReadError] {
+    for item in reader {
+        return item
+    }
+    Result.Ok(-1)
+}
+
+test "one pair per successful request" { assert_eq(main(), 35) }
+
+test "unit still counts as an item" {
+    var bell = Bell {}
+    var count = 0
+    for _ in bell {
+        count += 1
+    }
+    assert_eq(count, 2)
+}
+
+test "propagation leaves the third item unread" {
+    var reader = Reader {}
+    let failed: Result[i32, ReadError] = Result.Err(ReadError.Invalid)
+    let rest: Result[i32, ReadError] = Result.Ok(42)
+    assert_eq(total(&mut reader), failed)
+    assert_eq(reader.calls, 2)
+    assert_eq(total(&mut reader), rest)
+    assert_eq(reader.calls, 4)
+}
+
+test "return stops on zero" {
+    var reader = Reader {}
+    let zero: Result[i32, ReadError] = Result.Ok(0)
+    assert_eq(first(&mut reader), zero)
+    assert_eq(reader.calls, 1)
+}

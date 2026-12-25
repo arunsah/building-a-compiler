@@ -1,0 +1,59 @@
+import "std/testing" { assert_eq }
+
+struct Counter { position: i32, stop: i32, calls: i32 = 0 }
+
+impl Counter {
+    fn next(self: &mut Self) -> Option[i32] {
+        self.calls += 1
+        if self.position >= self.stop { return Option.None }
+        let value = self.position
+        self.position += 1
+        Option.Some(value)
+    }
+}
+
+fn main() -> i32 {
+    var counter = Counter { position = 1, stop = 5 }
+    var digits = 0
+    for n in counter {
+        if n == 2 { continue }
+        if n == 4 { break }
+        digits = 10 * digits + n
+    }
+    digits * 10 + counter.calls
+}
+
+test "a break makes no extra request" {
+    assert_eq(main(), 134)
+}
+
+test "exhaustion needs a fifth request" {
+    var c = Counter { position = 1, stop = 5 }
+    var digits = 0
+    for n in c {
+        if n == 2 or n == 4 { continue }
+        digits = 10 * digits + n
+    }
+    assert_eq(digits, 13)
+    assert_eq(c.calls, 5)
+}
+
+test "a selected cursor advances in place" {
+    var counters = [Counter { position = 1, stop = 5 }, Counter { position = 8, stop = 9 }]
+    var index: usize = 0
+    for n in counters[index] {
+        index = 1
+        if n == 2 { break }
+    }
+    assert_eq(counters[0].position, 3)
+    assert_eq(counters[1].position, 8)
+}
+
+test "a continue advances the ordinal" {
+    var digits = 0
+    for (i, n) in (Counter { position = 1, stop = 4 }).enumerate() {
+        if n == 2 { continue }
+        digits += 10 * (i as i32) + n
+    }
+    assert_eq(digits, 24)
+}
