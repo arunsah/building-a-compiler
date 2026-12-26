@@ -1,0 +1,15 @@
+import "std/io" { Handle, ErrorKind }
+
+fn main() -> i32 {
+    var buffer: [4]u8 = 57
+
+    Handle.STDIN.read_exact(buffer) catch e {
+        if e.kind == ErrorKind.UnexpectedEof {
+            return 10 + (e.transferred as i32)
+        }
+        return 1
+    }
+
+    Handle.STDOUT.write_all(buffer) catch _ { return 2 }
+    0
+}

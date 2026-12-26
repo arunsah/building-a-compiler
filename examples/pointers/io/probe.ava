@@ -1,0 +1,38 @@
+import "std/io" { Handle, ErrorKind, Error }
+import "std/testing" { assert_eq }
+
+test "empty requests succeed before a native operation" {
+    var b: [4]u8 = 57
+    assert_eq(Handle.STDIN.read(b[..0]), Result.Ok(0usize))
+    assert_eq(Handle.STDOUT.write(b[4..]), Result.Ok(0usize))
+    assert_eq(b, [57, 57, 57, 57])
+}
+
+test "a nonempty column cannot supply consecutive bytes" {
+    var m: [2, 3]u8 = [[1, 2, 3], [4, 5, 6]]
+    let err: Result[usize, Error] = Result.Err(Error { kind = ErrorKind.NotContiguous })
+    assert_eq(Handle.STDIN.read(m[.., 1]), err)
+    assert_eq(Handle.STDOUT.write(m[.., 1]), err)
+    assert_eq(m, [[1, 2, 3], [4, 5, 6]])
+}
+
+test "empty operations need no native address" {
+    var b: [4]u8 = 57
+    assert_eq(Handle.STDIN.read_exact(b[4..]), Result.Ok(()))
+    assert_eq(Handle.STDOUT.write_all(b[..0]), Result.Ok(()))
+    assert_eq(b, [57, 57, 57, 57])
+}
+
+test "reject a column before any progress" {
+    var m: [2, 3]u8 = [[1, 2, 3], [4, 5, 6]]
+    let err: Result[void, Error] = Result.Err(Error { kind = ErrorKind.NotContiguous })
+    assert_eq(Handle.STDIN.read_exact(m[.., 1]), err)
+    assert_eq(Handle.STDOUT.write_all(m[.., 1]), err)
+    assert_eq(m, [[1, 2, 3], [4, 5, 6]])
+}
+
+fn main() -> i32 {
+    var b: [4]u8 = 57
+    let n = Handle.STDIN.read(b[..0]) catch _ { return 1 }
+    if n == 0 and b[0] == 57 { 42 } else { 2 }
+}

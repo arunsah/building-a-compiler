@@ -1,0 +1,10 @@
+import "std/io" { Handle }
+
+fn main() -> i32 {
+    var buffer: [4]u8 = 57
+    let used = Handle.STDIN.read(buffer) catch _ { return 1 }
+    if used == 0 { return 0 }
+    let sent = Handle.STDOUT.write(buffer[..used]) catch _ { return 2 }
+    if sent != used { return 3 }
+    0
+}

@@ -1,0 +1,55 @@
+import "std/io" { Handle }
+import "std/ptr"
+import "std/testing" { assert_eq }
+
+// SAFETY: for count > 0 the caller lends count consecutive, initialised
+// bytes exclusively for this call. The address is never retained.
+unsafe fn compact(p: *mut u8, count: usize) -> usize {
+    var kept: usize = 0
+    for i in 0..count {
+        let byte = unsafe { p[i] }
+        if byte >= 48 and byte <= 57 {
+            unsafe { p[kept] = byte }
+            kept += 1
+        }
+    }
+    kept
+}
+
+fn keep_digits(bytes: &mut [?]u8) -> Result[usize, ptr.LayoutError] {
+    let (p, count) = ptr.data_mut(bytes)?
+    // SAFETY: the exclusive view remains live and supplies both arguments.
+    Result.Ok(unsafe { compact(p, count) })
+}
+
+fn main() -> i32 {
+    var buffer: [4]u8 = 57
+    loop {
+        let used = Handle.STDIN.read(buffer) catch _ { return 1 }
+        if used == 0 { break 0 }
+        let kept = keep_digits(buffer[..used]) catch _ { return 2 }
+        Handle.STDOUT.write_all(buffer[..kept]) catch _ { return 3 }
+    }
+}
+
+fn preview() -> (usize, [4]u8) {
+    var bytes: [4]u8 = [52, 43, 50, 57]
+    let kept = keep_digits(bytes[..3]) catch _ { return (0, bytes) }
+    (kept, bytes)
+}
+
+test "check all four cells at compile time and in the interpreter" {
+    const folded = preview()
+    assert_eq(folded, (2usize, [52u8, 50u8, 50u8, 57u8]))
+    assert_eq(preview(), folded)
+}
+
+test "reuse the same four cells for a shorter second read" {
+    var bytes: [4]u8 = [57, 43, 56, 45]
+    assert_eq(keep_digits(bytes), Result.Ok(2usize))
+    assert_eq(bytes, [57, 56, 56, 45])
+    bytes[0] = 43
+    bytes[1] = 55
+    assert_eq(keep_digits(bytes[..2]), Result.Ok(1usize))
+    assert_eq(bytes, [55, 55, 56, 45])
+}

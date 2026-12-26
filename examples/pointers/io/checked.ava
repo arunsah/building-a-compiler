@@ -1,0 +1,44 @@
+import "std/io" { Handle }
+import "std/ptr"
+import "std/testing" { assert_eq }
+
+fn keep_digits(bytes: &mut [?]u8) -> Result[usize, ptr.LayoutError] {
+    if not bytes.is_contiguous() {
+        return Result.Err(ptr.LayoutError.NotContiguous)
+    }
+    var kept: usize = 0
+    for i in 0..bytes.len() {
+        let byte = bytes[i]
+        if byte >= 48 and byte <= 57 {
+            bytes[kept] = byte
+            kept += 1
+        }
+    }
+    Result.Ok(kept)
+}
+
+fn main() -> i32 {
+    var buffer: [4]u8 = 57
+    loop {
+        let used = Handle.STDIN.read(buffer) catch _ { return 1 }
+        if used == 0 { break 0 }
+        let kept = keep_digits(buffer[..used]) catch _ { return 2 }
+        Handle.STDOUT.write_all(buffer[..kept]) catch _ { return 3 }
+    }
+}
+
+test "keep exactly the decimal digits in order" {
+    var i = 0usize
+    while i < 256 {
+        var b: [5]u8 = [99, 52, i as u8, 50, 57]
+        let n = keep_digits(b[1..4])
+        if i >= 48 and i <= 57 {
+            assert_eq(n, Result.Ok(3usize))
+            assert_eq(b, [99, 52, i as u8, 50, 57])
+        } else {
+            assert_eq(n, Result.Ok(2usize))
+            assert_eq(b, [99, 52, 50, 50, 57])
+        }
+        i += 1
+    }
+}

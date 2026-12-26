@@ -160,3 +160,58 @@ With `./ava` built, run both scripts from the repository root. On macOS they use
 sh examples/pointers/check-regions.sh
 sh examples/pointers/check-boundaries.sh
 ```
+
+## Section 14 · Does zero mean the input ended?
+
+[One transfer](io/once.ava) reads up to four bytes and attempts one write. Exit status 3 reports a short write. [Empty and strided requests](io/probe.ava) exercise the checks that run before a native operation. A zero count from an empty destination tells us nothing about the stream.
+
+```sh
+./ava test examples/pointers/io/probe.ava
+./ava show ir examples/pointers/io/once.ava
+./ava show layout examples/pointers/io/once.ava
+```
+
+[Handle](../../lib/std/io/io.ava) borrows a descriptor. It retries interruption and returns `WouldBlock` when the caller must arrange a wait. [The Linux adapter](../../lib/std/os/linux/x86_64/io.ava) decodes each signed result before converting a successful count to `usize`.
+
+## Section 15 · Which bytes should we try again?
+
+[Four bytes](io/four.ava) uses `read_exact` and `write_all`. After premature EOF the command returns 10 plus the number already read. A complete input with an embedded zero is copied in full. On Linux x86-64, try both cases in a fresh directory.
+
+```sh
+work=$(mktemp -d)
+./ava build examples/pointers/io/four.ava "$work/four"
+chmod +x "$work/four"
+printf '4+2' | "$work/four"
+echo "$?"
+printf '4+\000%s' '2' | "$work/four" | od -An -tx1
+```
+
+Expect status 13, then the bytes `34 2b 00 32`. A failed completion call reports progress for that invocation. Advance the caller's position once before supplying the remaining suffix.
+
+## Section 16 · Can we read again while output is pending?
+
+[The relay](io/relay.ava) can resume with the same `Pending` and streams. It waits to refill until `sent == used`. Its small blocking entry point returns status 2 if the caller would need to arrange a wait. Inspect `relay` in `./ava show ir examples/pointers/io/relay.ava`. Find the comparison before the read, the slice before the write and the addition on the error path.
+
+## Section 17 · How did three input bytes become two output bytes?
+
+Compare [checked indexing](io/checked.ava), [a local pointer loop](io/digits.ava) and [an external call](io/foreign.ava) to [the C implementation](c/compact.c). All three require consecutive bytes. The first two calculations can run in the interpreter. The commands perform real I/O in Linux x86-64 executables.
+
+```sh
+./ava test examples/pointers/io
+./ava run examples/pointers/io/scanner.ava
+work=$(mktemp -d)
+./ava build examples/pointers/io/digits.ava "$work/digits"
+chmod +x "$work/digits"
+printf '4+2' > "$work/input"
+"$work/digits" < "$work/input" | od -An -tx1
+```
+
+[The scanner](io/scanner.ava) sums two digits and returns 6. The filter writes `34 32` in hexadecimal. Compare the four available cells with the three received bytes and the two retained digits. Supplying the entire array to the filter produces `429`. Writing the received count after compaction produces `422`. Both mistakes can exit successfully.
+
+### Repeating the Part C checks
+
+```sh
+sh examples/pointers/check-io.sh
+```
+
+Run from the repository root with `./ava` built. The script gives temporary copies of the library methods scripted transfers through `with`. It tests interruptions, pauses, short transfers, failure after progress and the state retained across calls. It compares generated interfaces and links one client object with each filter. On macOS it uses Clang to produce the Linux C object. On Linux x86-64 it also checks the output bytes and status of the generated executables, including both wrong-length examples.

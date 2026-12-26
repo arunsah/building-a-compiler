@@ -1,3 +1,4 @@
+import "./errors.ava" as errors
 import "./numbers.ava" as numbers
 import "./raw.ava" as raw
 
@@ -11,4 +12,14 @@ pub unsafe fn read(fd: i32, p: *mut u8, count: usize) -> i64 {
 /// Keep count consecutive initialised bytes live and readable during the call.
 pub unsafe fn write(fd: i32, p: *u8, count: usize) -> i64 {
     unsafe { raw.syscall(numbers.WRITE, fd, p, count) }
+}
+
+pub enum Transfer { Count(usize), Interrupted, WouldBlock, Os(i32) }
+
+// The raw Linux read and write operations return a count or a negated errno.
+pub fn decode(n: i64) -> Transfer {
+    if n >= 0 { return Transfer.Count(n as usize) }
+    if n == -errors.EINTR { return Transfer.Interrupted }
+    if n == -errors.EAGAIN { return Transfer.WouldBlock }
+    Transfer.Os((-n) as i32)
 }

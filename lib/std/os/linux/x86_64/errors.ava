@@ -4,3 +4,6 @@ pub fn is_error(result: i64) -> bool {
     const MAX_ERRNO: i64 = 4095
     result >= -MAX_ERRNO and result < 0
 }
+
+pub const EINTR: i64 = 4
+pub const EAGAIN: i64 = 11

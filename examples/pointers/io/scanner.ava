@@ -1,0 +1,65 @@
+import "std/testing" { assert_eq }
+
+@derive(Equal)
+enum Token { Empty, Digit(i32), Plus }
+
+struct Scanner {
+    tokens: [4]Token,
+    used: usize,
+    position: usize = 0,
+}
+
+impl Scanner {
+    fn next(self: &mut Self) -> Option[Token] {
+        if self.position >= self.used { return Option.None }
+        let token = self.tokens[self.position]
+        self.position += 1
+        Option.Some(token)
+    }
+}
+
+fn total(s: &mut Scanner) -> i32 {
+    var sum = 0
+    for token in s {
+        match token {
+            Token.Digit(n) -> { sum += n },
+            Token.Plus -> { continue },
+            Token.Empty -> { return -1 },
+        }
+    }
+    sum
+}
+
+// Our caller supplies at most one four-byte group per scanner.
+fn decode(bytes: &[?]u8) -> Scanner {
+    let slots: [4]Token = Token.Empty
+    var s = Scanner { tokens = slots, used = 0 }
+    for byte in bytes {
+        let token = if byte == 43 {
+            Token.Plus
+        } else if byte >= 48 and byte <= 57 {
+            Token.Digit((byte as i32) - 48)
+        } else {
+            Token.Empty
+        }
+        s.tokens[s.used] = token
+        s.used += 1
+    }
+    s
+}
+
+fn main() -> i32 {
+    let buffer: [4]u8 = [52, 43, 50, 57]
+    var s = decode(buffer[..3])
+    total(s)
+}
+
+test "the spare digit is valid storage outside the occupied input" {
+    let buffer: [4]u8 = [52, 43, 50, 57]
+    var input = decode(buffer[..3])
+    var full = decode(buffer)
+    assert_eq(total(input), 6)
+    assert_eq(total(full), 15)
+    assert_eq(input.position, 3usize)
+    assert_eq(full.position, 4usize)
+}

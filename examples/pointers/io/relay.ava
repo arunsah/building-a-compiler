@@ -1,0 +1,43 @@
+import "std/io" { Handle, Error, ErrorKind }
+
+@derive(Equal)
+enum Next { Readable, Writable, End }
+
+struct Pending {
+    data: [4]u8 = 57,
+    used: usize = 0,
+    sent: usize = 0,
+}
+
+fn relay(input: Handle, output: Handle, p: &mut Pending) -> Result[Next, Error] {
+    loop {
+        if p.sent == p.used {
+            let n = input.read(p.data) catch e {
+                if e.kind == ErrorKind.WouldBlock {
+                    return Result.Ok(Next.Readable)
+                }
+                return Result.Err(e)
+            }
+
+            p.sent = 0
+            p.used = n
+            if n == 0 { return Result.Ok(Next.End) }
+        }
+
+        output.write_all(p.data[p.sent..p.used]) catch e {
+            p.sent += e.transferred
+            if e.kind == ErrorKind.WouldBlock {
+                return Result.Ok(Next.Writable)
+            }
+            return Result.Err(e)
+        }
+
+        p.sent = p.used
+    }
+}
+
+fn main() -> i32 {
+    var pending = Pending {}
+    let next = relay(Handle.STDIN, Handle.STDOUT, pending) catch _ { return 1 }
+    if next == Next.End { 0 } else { 2 }
+}
