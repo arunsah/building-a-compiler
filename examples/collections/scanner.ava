@@ -1,0 +1,70 @@
+import "std/collections" { InsertError }
+import "std/collections" { ArrayList }
+import "std/memory" { AllocError, Arena }
+import "std/testing" { assert_eq }
+
+enum Token { Invalid, Digit(i32), Plus }
+struct Entry { token: Token, offset: usize }
+struct Workspace { header: u64 = 0, bytes: [192]u8 = 0 }
+
+@derive(Equal)
+enum Problem { Storage(InsertError), WrongCount, Unexpected(usize) }
+
+fn classify(byte: u8) -> Token {
+    match byte {
+        48..=57 -> Token.Digit((byte as i32) - 48),
+        43 -> Token.Plus,
+        _ -> Token.Invalid,
+    }
+}
+
+fn feed(entries: &mut ArrayList[Entry], part: &[?]u8, base: usize)
+    -> Result[void, InsertError]
+{
+    for i in 0..part.len() {
+        if part[i] == 32 { continue }
+        entries.append(Entry { token = classify(part[i]), offset = base + i })?
+    }
+    Result.Ok(())
+}
+
+fn analyse(first: &[?]u8, second: &[?]u8, limit: usize) -> Result[i32, Problem] {
+    var workspace = Workspace {}
+    var source = Arena.new(workspace.bytes[..limit])
+    var entries = ArrayList[Entry].init() with (allocator = source)
+    feed(entries, first, 0).map_err(Problem.Storage)?
+    feed(entries, second, first.len()).map_err(Problem.Storage)?
+    if entries.len() != 5 { return Result.Err(Problem.WrongCount) }
+    var answer = 0
+    for i in 0usize..5 {
+        let e = entries.get(i) ?? { return Result.Err(Problem.WrongCount) }
+        match e.token {
+            Token.Digit(n) if i != 2 -> {
+                answer += if i == 0 or i == 3 { 10 * n } else { n }
+            },
+            Token.Plus if i == 2 -> {},
+            _ -> { return Result.Err(Problem.Unexpected(e.offset)) },
+        }
+    }
+    Result.Ok(answer)
+}
+
+fn main() -> i32 {
+    let text: [7]u8 = [49, 57, 32, 43, 32, 50, 51]
+    analyse(text[..6], text[6..], 192) catch _ { -1 }
+}
+
+test "the fifth token grows the same list across a chunk boundary" {
+    let text: [7]u8 = [49, 57, 32, 43, 32, 50, 51]
+    for split in 0usize..=7usize {
+        assert_eq(analyse(text[..split], text[split..], 192), Result[i32, Problem].Ok(42))
+    }
+    assert_eq(analyse(text[..6], text[6..], 191), Result[i32, Problem].Err(Problem.Storage(InsertError.Allocation(AllocError.Full))))
+    assert_eq(analyse(text[..6], text[6..6], 191), Result[i32, Problem].Err(Problem.WrongCount))
+}
+
+test "a growth failure can precede a grammar error" {
+    let text: [7]u8 = [49, 57, 32, 43, 32, 50, 120]
+    assert_eq(analyse(text[..6], text[6..], 191), Result[i32, Problem].Err(Problem.Storage(InsertError.Allocation(AllocError.Full))))
+    assert_eq(analyse(text[..6], text[6..], 192), Result[i32, Problem].Err(Problem.Unexpected(6)))
+}

@@ -1,0 +1,18 @@
+import "std/memory" { Box, Arena, Resettable }
+import "std/collections" { ArrayList }
+
+fn main() -> i32 {
+    var bytes: [128]u8 = 0
+    var objects: [64]u8 = 0
+    var more: [96]u8 = 0
+    var a = Arena.new(bytes)
+    var b = Arena.new(objects)
+    var c = Arena.new(more)
+    var list = ArrayList[Box[i32]].init() with (allocator = a)
+    let item = Box[i32].new(42) with (allocator = b) catch _ { return -1 }
+    list.append(item) catch _ { return -2 }
+    let package = Box[ArrayList[Box[i32]]].new(list) with (allocator = c) catch _ { return -3 }
+    b.reset()
+    drop(package)
+    0
+}

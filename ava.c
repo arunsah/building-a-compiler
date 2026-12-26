@@ -39927,7 +39927,8 @@ static bool check_providers(Compilation *c, const IrProgram *ir) {
         if (spelling_equals(src, &f->name, "reset")) s->effects.invalidates = origin_bit(0, false);
         // The trusted buffer exposes only a dense live prefix. Its
         // constructor retains the request source, never the vacant slots.
-        if (memory_type(&a, f->result_kind, "Buffer") && s->result.count == 2) {
+        if (memory_type(&a, f->result_kind, "Buffer") && s->result.count == 2 &&
+            spelling_equals(src, &f->name, "init")) {
             s->result.parts[0].roots = origin_bit(0, false);
             continue;
         }
@@ -39955,8 +39956,12 @@ static bool check_providers(Compilation *c, const IrProgram *ir) {
         for (size_t j = 0; s->result.count && j < f->parameter_count; j++) {
             OriginSet bit = origin_bit(j, false);
             TypeId input = f->instructions[j].type;
-            if (ir_ref(ir, input) || origin_width(&a, input))
+            // A box may own a composite with separate providers for the
+            // grant and its residents. Preserve every path of a moved item.
+            if (ir_ref(ir, input))
                 add_origins(s->result, (OriginPart){.roots = bit, .tails = scratch ? bit : 0});
+            else if (origin_width(&a, input))
+                add_origins(s->result, combined_origins(s->inputs[j].input));
             // A trusted constructor with an exclusive provider may consume
             // capacity or lend the tail, even through a contextual argument.
             const TypeEntry *ref = ir_ref(ir, f->instructions[j].type);

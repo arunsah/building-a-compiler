@@ -1,0 +1,60 @@
+import "std/collections" { InsertError }
+import "std/collections" { ArrayList }
+import "std/memory" { Arena, AllocError, Allocator, Layout, MemoryBlock }
+import "std/testing" { assert_eq }
+import "std/ptr"
+
+struct Ticket { id: i32, trace: *mut i32 }
+
+impl Drop for Ticket {
+    fn drop(self: &mut Self) -> void {
+        let p = self.trace
+        // SAFETY: trace is in the caller, alive until after the list is dropped.
+        unsafe { *p = 10 * *p + self.id }
+    }
+}
+
+fn order(trace: *mut i32, limit: usize) -> Result[i32, InsertError] {
+    var space: [200]u8 = 0
+    var provider = Arena.new(space[..limit])
+    var list = ArrayList[Ticket].init() with (allocator = provider)
+    for n in 1i32..=5i32 { list.append(Ticket { id = n, trace })? }
+    let before = unsafe { *trace }
+    list.clear()
+    list.clear()
+    list.append(Ticket { id = 6, trace })?
+    Result.Ok(before)
+}
+
+fn main() -> i32 {
+    var first = 0
+    var second = 0
+    if order(ptr.from_mut(first), 200) != Result[i32, InsertError].Ok(0) { return -1 }
+    if first != 543216 { return -2 }
+    if order(ptr.from_mut(second), 96).err() != Option.Some(InsertError.Allocation(AllocError.Full)) { return -3 }
+    if second != 54321 { return -4 }
+    42
+}
+
+test "reverse destruction on clear, return and propagation" { assert_eq(main(), 42) }
+
+struct Substitute { arena: Arena }
+
+impl Allocator for Substitute {
+    fn reserve(self: &mut Self, layout: Layout) -> Result[MemoryBlock, AllocError] {
+        let actual = if layout.size() > 16 { Layout.new(8, 4)? } else { layout }
+        self.arena.reserve(actual)
+    }
+}
+
+test "a wrong grant retires before any value is moved" -> Result[void, InsertError] {
+    var data: [64]u8 = 0
+    var provider = Substitute { arena = Arena.new(data) }
+    var list = ArrayList[i32].init() with (allocator = provider)
+    for n in 0i32..4 { list.append(n)? }
+    assert_eq(list.append(42).err(), Option.Some(InsertError.Allocation(AllocError.WrongLayout)))
+    assert_eq(provider.arena.retired(), 1usize)
+    assert_eq(list.get(3), Option.Some(3))
+    assert_eq(list.capacity(), 4usize)
+    Result.Ok(())
+}

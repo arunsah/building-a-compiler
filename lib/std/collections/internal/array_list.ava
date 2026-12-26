@@ -47,3 +47,45 @@ impl[T] ArrayList[T] {
 impl[T: Copy] ArrayList[T] {
     pub fn get(self: &Self, index: usize) -> Option[T] { self.buffer.get(index) }
 }
+
+impl[T] ArrayList[T] {
+    pub fn append_or_return(self: &mut Self, item: T) -> Result[void, (InsertError, T)] {
+        self.prepare() catch cause { return Result.Err((InsertError.Allocation(cause), item)) }
+        self.buffer.push(item)
+        Result.Ok(())
+    }
+
+    pub fn insert(self: &mut Self, index: usize, item: T) -> Result[void, InsertError] {
+        self.buffer.check_insert(index)
+        self.prepare().map_err(InsertError.Allocation)?
+        self.buffer.insert(index, item)
+        Result.Ok(())
+    }
+
+    pub fn pop(self: &mut Self) -> Option[T] { self.buffer.pop() }
+    pub fn remove(self: &mut Self, index: usize) -> Option[T] { self.buffer.remove(index, true) }
+    pub fn swap_remove(self: &mut Self, index: usize) -> Option[T] { self.buffer.remove(index, false) }
+    pub fn replace(self: &mut Self, index: usize, item: T) -> T { self.buffer.replace(index, item) }
+    pub fn clear(self: &mut Self) -> void { self.buffer.clear() }
+}
+
+
+impl[T: Copy + Storable] ArrayList[T] {
+    pub fn from_array[const N: usize, A: Allocator](items: [N]T)
+        -> Result[Self, InsertError] with (allocator: &mut A)
+    {
+        Self.from_slice(items)
+    }
+    pub fn from_slice[A: Allocator](items: &[?]T)
+        -> Result[Self, InsertError] with (allocator: &mut A)
+    {
+        var result = Self.with_capacity(items.len()).map_err(InsertError.Allocation)?
+        for i in 0usize..items.len() { result.append(items[i])? }
+        Result.Ok(result)
+    }
+    pub fn copy_into(self: &Self, out: &mut [?]T) -> Option[usize] {
+        if out.len() < self.len() { return Option.None }
+        for i in 0usize..self.len() { out[i] = self.get(i) ?? { return Option.None } }
+        Option.Some(self.len())
+    }
+}

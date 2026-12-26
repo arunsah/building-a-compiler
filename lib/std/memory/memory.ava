@@ -843,3 +843,42 @@ impl[T: Copy] Buffer[T] {
 impl[T] Drop for Buffer[T] {
     fn drop(self: &mut Self) -> void { self.clear() }
 }
+
+impl[T] Buffer[T] {
+    // Appending at the end is legal, even when the prefix is empty.
+    pub fn check_insert(self: &Self, index: usize) -> void {
+        if index > self.used { let _ = checked_index(index, self.used) }
+    }
+
+    pub fn insert(self: &mut Self, index: usize, item: T) -> void {
+        self.check_insert(index)
+        var hole = checked_index(self.used, self.storage.capacity)
+        while hole > index {
+            let previous = hole - 1
+            initialise[T](self.storage.address(hole), take[T](self.storage.address(previous)))
+            hole = previous
+        }
+        initialise[T](self.storage.address(index), item)
+        self.used += 1
+    }
+
+    pub fn replace(self: &mut Self, index: usize, item: T) -> T {
+        let p = self.storage.address(checked_index(index, self.used))
+        let old = take[T](p)
+        initialise[T](p, item)
+        old
+    }
+
+    pub fn remove(self: &mut Self, index: usize, ordered: bool) -> Option[T] {
+        if index >= self.used { return Option.None }
+        let old = take[T](self.storage.address(index))
+        self.used -= 1
+        var hole = index
+        while hole < self.used {
+            let source = if ordered { hole + 1 } else { self.used }
+            initialise[T](self.storage.address(hole), take[T](self.storage.address(source)))
+            hole = source
+        }
+        Option.Some(old)
+    }
+}

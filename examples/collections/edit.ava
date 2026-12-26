@@ -1,0 +1,95 @@
+import "std/collections" { InsertError }
+import "std/collections" { ArrayList }
+import "std/memory" { Arena, AllocError, Box, Resettable }
+import "std/testing" { assert_eq }
+
+struct Workspace { header: u64 = 0, bytes: [128]u8 = 0 }
+
+fn rejected(recover: bool) -> Result[(i32, usize, usize), InsertError] {
+    var w = Workspace {}
+    var bytes: [32]u8 = 0
+    var a = Arena.new(w.bytes[..32])
+    var objects = Arena.new(bytes)
+    var list = ArrayList[Box[i32]].with_capacity(2) with (allocator = a).map_err(InsertError.Allocation)?
+    list.append(Box[i32].new(19) with (allocator = objects).map_err(InsertError.Allocation)?)?
+    list.append(Box[i32].new(23) with (allocator = objects).map_err(InsertError.Allocation)?)?
+    let item = Box[i32].new(7) with (allocator = objects).map_err(InsertError.Allocation)?
+    var before = 0usize
+    if recover {
+        list.append_or_return(item) catch rejected {
+            let (cause, pending) = rejected
+            if cause != InsertError.Allocation(AllocError.Full) { return Result.Err(cause) }
+            before = objects.retired()
+            drop(list.pop())
+            list.append(pending)?
+        }
+    } else {
+        let refused = list.append(item)
+        if refused.err() != Option.Some(InsertError.Allocation(AllocError.Full)) { return Result.Err(InsertError.Allocation(AllocError.WrongLayout)) }
+        before = objects.retired()
+    }
+    let y = list.pop() ?? { return Result.Err(InsertError.Allocation(AllocError.WrongLayout)) }
+    let x = list.pop() ?? { return Result.Err(InsertError.Allocation(AllocError.WrongLayout)) }
+    let packed = 100 * x.value() + y.value()
+    drop(x)
+    drop(y)
+    Result.Ok((packed, before, objects.retired()))
+}
+
+fn main() -> i32 {
+    let a = rejected(false) catch _ { return -1 }
+    let b = rejected(true) catch _ { return -2 }
+    if a != (1923, 1usize, 3usize) or b != (1907, 0usize, 3usize) { return -3 }
+    a.0 / 100 + a.0 % 100
+}
+
+test "consume the rejected item or recover it" { assert_eq(main(), 42) }
+
+test "two ways to remove the same value" -> Result[void, InsertError] {
+    var w = Workspace {}
+    var a = Arena.new(w.bytes)
+    for pass in 0usize..2 {
+        var list = ArrayList[i32].init() with (allocator = a)
+        list.append(30)?
+        list.insert(0, 10)?
+        list.insert(1, 20)?
+        list.insert(3, 40)?
+        let old = if pass == 0 { list.remove(1) } else { list.swap_remove(1) }
+        assert_eq(old, Option.Some(20))
+        assert_eq(list.remove(3).is_none(), true)
+        assert_eq(list.swap_remove(10).is_none(), true)
+        let expected = if pass == 0 { 30 } else { 40 }
+        assert_eq(list.replace(1, 42), expected)
+        assert_eq(list.get(1), Option.Some(42))
+        assert_eq(list.get(2), Option.Some(70 - expected))
+        assert_eq(list.remove(2), Option.Some(70 - expected))
+        list.clear()
+        assert_eq(list.is_empty(), true)
+    }
+    Result.Ok(())
+}
+
+test "the previous owner belongs to the caller" -> Result[void, InsertError] {
+    var w = Workspace {}
+    var bytes: [64]u8 = 0
+    var a = Arena.new(w.bytes)
+    var b = Arena.new(bytes)
+    var list = ArrayList[Box[i32]].init() with (allocator = a)
+    for n in 0i32..4 { list.insert(0, Box[i32].new(n) with (allocator = b).map_err(InsertError.Allocation)?)? }
+    let old = list.replace(1, Box[i32].new(42) with (allocator = b).map_err(InsertError.Allocation)?)
+    let last = list.remove(2) ?? { return Result.Err(InsertError.Allocation(AllocError.WrongLayout)) }
+    let swapped = list.swap_remove(0) ?? { return Result.Err(InsertError.Allocation(AllocError.WrongLayout)) }
+    assert_eq(old.value(), 2)
+    assert_eq(last.value(), 1)
+    assert_eq(swapped.value(), 3)
+    assert_eq(b.retired(), 0usize)
+    list.clear()
+    assert_eq(b.retired(), 2usize)
+    drop(old)
+    drop(last)
+    drop(swapped)
+    assert_eq(b.retired(), 5usize)
+    b.reset()
+    drop(list)
+    Result.Ok(())
+}

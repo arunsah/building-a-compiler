@@ -1,0 +1,56 @@
+import "std/collections" { InsertError }
+import "std/collections" { ArrayList }
+import "std/memory" { Arena, AllocError }
+import "std/testing" { assert_eq }
+
+// Save the current state before changing it. A failed append leaves both stacks intact.
+fn step(past: &mut ArrayList[i32], future: &mut ArrayList[i32], current: i32)
+    -> Result[i32, InsertError]
+{
+    if past.is_empty() { return Result.Ok(current) }
+    future.append(current)?
+    Result.Ok(past.pop() ?? current)
+}
+
+fn edit(past: &mut ArrayList[i32], future: &mut ArrayList[i32], current: i32, next: i32)
+    -> Result[i32, InsertError]
+{
+    past.append(current)?
+    future.clear()
+    Result.Ok(next)
+}
+
+fn history() -> Result[(i32, i32, i32), InsertError] {
+    var bytes: [128]u8 = 0
+    var arena = Arena.new(bytes)
+    var undo = ArrayList[i32].init() with (allocator = arena)
+    var redo = ArrayList[i32].init() with (allocator = arena)
+    let first = edit(undo, redo, 0, 19)?
+    let second = edit(undo, redo, first, 23)?
+    let back = step(undo, redo, second)?
+    let forward = step(redo, undo, back)?
+    let previous = step(undo, redo, forward)?
+    let changed = edit(undo, redo, previous, 42)?
+    Result.Ok((back, forward, step(redo, undo, changed)?))
+}
+
+fn main() -> i32 {
+    let (_, _, final) = history() catch _ { return -1 }
+    final
+}
+
+test "a new edit after undo discards the old redo path" {
+    assert_eq(history(), Result[(i32, i32, i32), InsertError].Ok((19, 23, 42)))
+}
+
+test "a full arena cannot lose the state we wanted to undo" -> Result[void, InsertError] {
+    var bytes: [8]u8 = 0
+    var arena = Arena.new(bytes)
+    var undo = ArrayList[i32].with_capacity(1) with (allocator = arena).map_err(InsertError.Allocation)?
+    var redo = ArrayList[i32].init() with (allocator = arena)
+    undo.append(19)?
+    assert_eq(step(undo, redo, 42), Result[i32, InsertError].Err(InsertError.Allocation(AllocError.Full)))
+    assert_eq(undo.pop(), Option.Some(19))
+    assert_eq(redo.is_empty(), true)
+    Result.Ok(())
+}

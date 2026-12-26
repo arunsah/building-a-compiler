@@ -32,13 +32,14 @@ rejections=0
 for path in "$dir"/errors/*.ava; do
     case $(basename "$path" .ava) in
         claim) message="Storable is inferred" ;;
+        append-move) message="used after being moved" ;;
         need-copy) message="requires Copy" ;;
         need-storage) message="does not satisfy 'Storable'" ;;
         result-bound) message="does not satisfy 'Copy'" ;;
         raw-loan) message="cannot create a checked borrow" ;;
         handle-escape) message="returned value depends on a local allocator" ;;
         handle-call) message="call may invalidate" ;;
-        handle-*|grant-reset|element-reset|storage-reset) message="access would invalidate" ;;
+        handle-*|grant-reset|nested-owner|element-reset|storage-reset|clear-*) message="access would invalidate" ;;
         *) echo "Missing expected diagnostic for $path" >&2; exit 1 ;;
     esac
     status=0

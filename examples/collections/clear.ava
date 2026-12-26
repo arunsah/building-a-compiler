@@ -1,0 +1,73 @@
+import "std/collections" { InsertError }
+import "std/collections" { ArrayList }
+import "std/memory" { Box, Arena, AllocError, Resettable }
+import "std/testing" { assert_eq }
+
+struct Workspace { header: u64 = 0, bytes: [128]u8 = 0 }
+
+fn empty[T](values: &mut ArrayList[T]) -> void { values.clear() }
+
+fn dispose[T](slot: &mut Option[Box[T]]) -> void { slot = Option.None }
+
+fn clear_both(list: &mut ArrayList[Box[i32]], direct: bool) -> void {
+    if direct { list.clear() } else { empty(list) }
+}
+
+fn restart(direct: bool) -> Result[(i32, usize, usize, usize), InsertError] {
+    var w = Workspace {}
+    var b: [32]u8 = 0
+    var a = Arena.new(w.bytes)
+    var objects = Arena.new(b)
+    var list = ArrayList[Box[i32]].with_capacity(2) with (allocator = a).map_err(InsertError.Allocation)?
+    list.append(Box[i32].new(19) with (allocator = objects).map_err(InsertError.Allocation)?)?
+    list.append(Box[i32].new(23) with (allocator = objects).map_err(InsertError.Allocation)?)?
+    clear_both(list, direct)
+    let retired = objects.retired()
+    objects.reset()
+    list.clear()
+    list.append(Box[i32].new(42) with (allocator = objects).map_err(InsertError.Allocation)?)?
+    let result = list.pop() ?? { return Result.Err(InsertError.Allocation(AllocError.WrongLayout)) }
+    let n = result.value()
+    drop(result)
+    Result.Ok((n, retired, a.retired(), list.capacity()))
+}
+
+fn main() -> i32 {
+    let result = restart(true) catch _ { return -1 }
+    let other = restart(false) catch _ { return -2 }
+    if result != other or result != (42, 2usize, 0usize, 2usize) { return -3 }
+    result.0
+}
+
+test "clear through either branch keeps capacity and permits refill" { assert_eq(main(), 42) }
+
+test "replacement through a helper also ends an option's dependency" -> Result[void, InsertError] {
+    var data: [16]u8 = 0
+    var a = Arena.new(data)
+    var slot = Option.Some(Box[i32].new(42) with (allocator = a).map_err(InsertError.Allocation)?)
+    dispose(slot)
+    a.reset()
+    assert_eq(slot.is_none(), true)
+    assert_eq(a.retired(), 1usize)
+    Result.Ok(())
+}
+
+test "one popped owner survives clearing the list" -> Result[void, InsertError] {
+    var w = Workspace {}
+    var data: [16]u8 = 0
+    var a = Arena.new(w.bytes)
+    var b = Arena.new(data)
+    var list = ArrayList[Box[i32]].init() with (allocator = a)
+    list.append(Box[i32].new(19) with (allocator = b).map_err(InsertError.Allocation)?)?
+    list.append(Box[i32].new(23) with (allocator = b).map_err(InsertError.Allocation)?)?
+    let item = list.pop() ?? { return Result.Err(InsertError.Allocation(AllocError.WrongLayout)) }
+    list.clear()
+    drop(list)
+    a.reset()
+    assert_eq(b.retired(), 1usize)
+    assert_eq(item.value(), 23)
+    drop(item)
+    b.reset()
+    assert_eq(b.retired(), 2usize)
+    Result.Ok(())
+}
