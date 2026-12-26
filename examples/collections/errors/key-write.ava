@@ -1,0 +1,5 @@
+import "std/collections" { HashMap }
+fn break_lookup(map: &mut HashMap[i32, i32]) -> void {
+    for (key, value) in &mut map { key += value }
+}
+fn main() -> i32 { 0 }

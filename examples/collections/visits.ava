@@ -1,0 +1,152 @@
+import "std/collections" { InsertError }
+import "std/collections" { HashKey, HashMap, HashSet }
+import "std/memory" { Arena, AllocError, Box }
+import "std/testing" { assert_eq }
+
+fn visit(resume: bool) -> Result[(i32, i32, usize), InsertError] {
+    var data: [512]u8 = 0
+    var bytes: [32]u8 = 0
+    var a = Arena.new(data)
+    var objects = Arena.new(bytes)
+    var m = HashMap[i32, Box[i32]].init() with (allocator = a)
+    let _ = m.put(7, Box[i32].new(10) with (allocator = objects).map_err(InsertError.Allocation)?)?
+    let _ = m.put(15, Box[i32].new(19) with (allocator = objects).map_err(InsertError.Allocation)?)?
+    let _ = m.put(23, Box[i32].new(13) with (allocator = objects).map_err(InsertError.Allocation)?)?
+    var keys = 0
+    var values = 0
+    var cursor = m.into_iter()
+    for (k, v) in cursor {
+        keys += k
+        values += v.value()
+        break
+    }
+    if resume {
+        for (k, v) in cursor { keys += k; values += v.value() }
+    }
+    drop(cursor)
+    Result.Ok((keys, values, objects.retired()))
+}
+
+fn main() -> i32 {
+    let (keys, values, retired) = visit(true) catch _ { return -1 }
+    if keys != 45 or retired != 3 { return -2 }
+    let other = mixed() catch _ { return -3 }
+    if other != values { return -4 }
+    values
+}
+
+fn mixed() -> Result[i32, InsertError] {
+    var data: [512]u8 = 0
+    var a = Arena.new(data)
+    var m = HashMap[i32, i32].init() with (allocator = a)
+    let _ = m.put(7, 12)?
+    let _ = m.put(15, 8)?
+    for (k, v) in &mut m { v += k }
+    var set = HashSet[i32].init() with (allocator = a)
+    for (k, v) in m { let _ = set.insert(v)? }
+    var total = 0
+    for item in set.into_iter() { total += item }
+    Result.Ok(total)
+}
+test "all three owners are visited after resumption" { assert_eq(main(), 42) }
+test "abandonment retires remaining owners" {
+    // This particular placement is a regression fixture, not an order guarantee.
+    assert_eq(visit(false), Result[(i32, i32, usize), InsertError].Ok((15, 19, 3usize)))
+}
+
+test "keys stay shared when the values change" -> Result[void, InsertError] {
+    var bytes: [512]u8 = 0
+    var a = Arena.new(bytes)
+    var m = HashMap[i32, i32].init() with (allocator = a)
+    let _ = m.put(7, 12)?
+    let _ = m.put(15, 8)?
+    var sum = 0
+    for (k, v) in m { sum += k + v }
+    assert_eq(sum, 42)
+    for (k, v) in &mut m { v += k }
+    for x in m.values_mut() { x += 1 }
+    var keys = 0
+    for key in m.keys() { keys += key }
+    var values = 0
+    for value in m.values() { values += value }
+    assert_eq(keys, 22)
+    assert_eq(values, 44)
+    assert_eq(m[7], 20)
+    assert_eq(m[15], 24)
+    Result.Ok(())
+}
+
+struct Badge { id: i32, priority: Box[i32] }
+impl HashKey for Badge {
+    fn hash(self: &Self) -> usize { self.id as usize }
+    fn same_key(self: &Self, other: &Self) -> bool { self.id == other.id }
+}
+
+test "a duplicate retires the incoming badge and keeps the first" -> Result[void, InsertError] {
+    var data: [512]u8 = 0
+    var bytes: [32]u8 = 0
+    var a = Arena.new(data)
+    var b = Arena.new(bytes)
+    var set = HashSet[Badge].init() with (allocator = a)
+    let first = Badge { id = 7, priority = Box[i32].new(42) with (allocator = b).map_err(InsertError.Allocation)? }
+    let other = Badge { id = 7, priority = Box[i32].new(23) with (allocator = b).map_err(InsertError.Allocation)? }
+    assert_eq(set.insert(first)?, true)
+    assert_eq(set.insert(other)?, false)
+    assert_eq(b.retired(), 1usize)
+    for badge in set { assert_eq(badge.priority.value(), 42) }
+    for badge in set.into_iter() { assert_eq(badge.priority.value(), 42) }
+    assert_eq(b.retired(), 2usize)
+    Result.Ok(())
+}
+
+test "a set of eight positions needs no value column" -> Result[void, InsertError] {
+    var bytes: [512]u8 = 0
+    var a = Arena.new(bytes)
+    var set = HashSet[u32].init() with (allocator = a)
+    var present: [6]bool = false
+    for step in 0..36 {
+        let i = (step * 7) % 6
+        let key = i as u32
+        if step % 4 == 0 {
+            assert_eq(set.remove(key), present[i])
+            present[i] = false
+        } else {
+            assert_eq(set.insert(key)?, not present[i])
+            present[i] = true
+        }
+        for j in 0..6 {
+            let q = j as u32
+            assert_eq(set.contains(q), present[j])
+        }
+    }
+    let used = a.used()
+    set.clear()
+    assert_eq(set.capacity(), 6usize)
+    assert_eq(set.bucket_count(), 8usize)
+    assert_eq(set.len(), 0usize)
+    assert_eq(set.insert(42u32)?, true)
+    assert_eq(a.used(), used)
+    assert_eq(used, 104usize)
+    Result.Ok(())
+}
+
+test "abandoning a set drain retires each badge once" -> Result[void, InsertError] {
+    var table: [512]u8 = 0
+    var objects: [64]u8 = 0
+    var a = Arena.new(table)
+    var b = Arena.new(objects)
+    var set = HashSet[Badge].init() with (allocator = a)
+    for id in [7, 15, 23] {
+        let priority = Box[i32].new(id) with (allocator = b).map_err(InsertError.Allocation)?
+        let _ = set.insert(Badge { id, priority })?
+    }
+    var visited = 0
+    for badge in set.into_iter() {
+        assert_eq(badge.id, badge.priority.value())
+        visited += 1
+        break
+    }
+    assert_eq(visited, 1)
+    assert_eq(b.retired(), 3usize)
+    Result.Ok(())
+}

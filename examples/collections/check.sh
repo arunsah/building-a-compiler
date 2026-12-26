@@ -46,6 +46,7 @@ done
 rejections=0
 for path in "$dir"/errors/*.ava; do
     case $(basename "$path" .ava) in
+        key-write) message="cannot write through a shared reference" ;;
         ambiguous-result) message="ambiguous returned loan origin" ;;
         hidden-result|propagated-loan) message="cannot return a loan of local storage" ;;
         wrong-source) message="must come from the receiver" ;;

@@ -1,0 +1,61 @@
+import "std/memory" { Allocator, AllocError }
+import "./hash_key.ava" { HashKey }
+import "./hash_map.ava" { HashMap, MapKeys, drain_next }
+import "./iterator.ava" { Iterator, Iter }
+import "../traits" as traits
+import "./insertion.ava" { InsertError }
+
+// A set stores only keys. Optional unit still distinguishes replacement.
+pub struct HashSet[T: HashKey + Storable] { map: HashMap[T, void] }
+
+impl[T] HashSet[T] {
+    pub fn init[A: Allocator]() -> Self with (allocator: &mut A) {
+        Self { map = HashMap[T, void].init() }
+    }
+    pub fn len(self: &Self) -> usize { self.map.len() }
+    pub fn is_empty(self: &Self) -> bool { self.map.is_empty() }
+    pub fn capacity(self: &Self) -> usize { self.map.capacity() }
+    pub fn bucket_count(self: &Self) -> usize { self.map.bucket_count() }
+    pub fn insert_or_return(self: &mut Self, item: T) -> Result[bool, (InsertError, T)] {
+        let prior = self.map.put_or_return(item, ()) catch rejected {
+            let (cause, key, _) = rejected
+            return Result.Err((cause, key))
+        }
+        Result.Ok(prior.is_none())
+    }
+    pub fn insert(self: &mut Self, item: T) -> Result[bool, InsertError] {
+        let prior = self.map.put(item, ())?
+        Result.Ok(prior.is_none())
+    }
+    pub fn contains(self: &Self, item: &T) -> bool { self.map.contains_key(item) }
+    pub fn remove(self: &mut Self, item: &T) -> bool { self.map.remove(item).is_some() }
+    pub fn clear(self: &mut Self) -> void { self.map.clear() }
+}
+
+pub struct DrainSet[T: HashKey + Storable] { set: HashSet[T], pos: usize = 0 }
+
+impl[T: HashKey + Storable] Iterator[T] for DrainSet[T] {
+    fn next(self: &mut Self) -> Option[T] {
+        let (key, _) = drain_next(self.set.map, self.pos)?
+        Option.Some(key)
+    }
+}
+
+impl[T] HashSet[T] {
+    pub fn iter(self: &Self) -> Iter[MapKeys[T, void], &T] { self.map.keys() }
+    pub fn into_iter(self) -> Iter[DrainSet[T], T] {
+        Iter[DrainSet[T], T].new(DrainSet[T] { set = self })
+    }
+}
+
+
+impl[T] traits.Collection for HashSet[T] {
+    fn len(self: &Self) -> usize { self.len() }
+    fn is_empty(self: &Self) -> bool { self.is_empty() }
+}
+
+impl[T] traits.Set[T] for HashSet[T] {
+    fn insert(self: &mut Self, item: T) -> Result[bool, InsertError] { self.insert(item) }
+    fn contains(self: &Self, item: &T) -> bool { self.contains(item) }
+    fn remove(self: &mut Self, item: &T) -> bool { self.remove(item) }
+}

@@ -1,5 +1,6 @@
 import "std/memory" { Allocator, AllocError, ReservationSource, Slots }
 import "./hash_key.ava" { HashKey }
+import "./iterator.ava" { Iterator, Iter }
 import "../traits" as traits
 import "./insertion.ava" { InsertError }
 
@@ -153,6 +154,136 @@ impl[K, V] Index[K, V] for HashMap[K, V] {
 
 impl[K, V] IndexMut[K, V] for HashMap[K, V] {
     fn index_mut(self: &mut Self, key: &K) -> Option[&mut V] { self.get_mut(key) }
+}
+
+impl[K, V] HashMap[K, V] {
+    fn occupied_from(self: &Self, start: usize) -> Option[usize] {
+        for i in start..self.bucket_count() {
+            if self.slots.occupied(i) { return Option.Some(i) }
+        }
+        Option.None
+    }
+}
+
+pub struct ReadMap[K: HashKey + Storable, V: Storable] {
+    map: &HashMap[K, V], pos: usize = 0,
+}
+
+impl[K: HashKey + Storable, V: Storable] Iterator[(&K, &V)] for ReadMap[K, V] {
+    fn next(self: &mut Self) -> Option[(&K, &V)] {
+        let map = self.map
+        let i = map.occupied_from(self.pos) ?? { return Option.None }
+        self.pos = i + 1
+        Option.Some(map.slots.pair(i))
+    }
+}
+
+impl[K, V] HashMap[K, V] {
+    pub fn iter(self: &Self) -> Iter[ReadMap[K, V], (&K, &V)] {
+        Iter[ReadMap[K, V], (&K, &V)].new(ReadMap[K, V] { map = &self })
+    }
+}
+
+pub struct EditMap[K: HashKey + Storable, V: Storable] {
+    map: &mut HashMap[K, V], pos: usize = 0,
+}
+
+impl[K: HashKey + Storable, V: Storable] Iterator[(&K, &mut V)] for EditMap[K, V] {
+    fn next(self: &mut Self) -> Option[(&K, &mut V)] {
+        let map = self.map
+        let i = map.occupied_from(self.pos) ?? { return Option.None }
+        self.pos = i + 1
+        Option.Some(map.slots.pair_mut(i))
+    }
+}
+
+impl[K, V] HashMap[K, V] {
+    pub fn iter_mut(self: &mut Self) -> Iter[EditMap[K, V], (&K, &mut V)] {
+        Iter[EditMap[K, V], (&K, &mut V)].new(EditMap[K, V] { map = &mut self })
+    }
+}
+
+pub struct MapKeys[K: HashKey + Storable, V: Storable] {
+    map: &HashMap[K, V], pos: usize = 0,
+}
+
+impl[K: HashKey + Storable, V: Storable] Iterator[&K] for MapKeys[K, V] {
+    fn next(self: &mut Self) -> Option[&K] {
+        let map = self.map
+        let i = map.occupied_from(self.pos) ?? { return Option.None }
+        self.pos = i + 1
+        Option.Some(map.slots.first(i))
+    }
+}
+
+impl[K, V] HashMap[K, V] {
+    pub fn keys(self: &Self) -> Iter[MapKeys[K, V], &K] {
+        Iter[MapKeys[K, V], &K].new(MapKeys[K, V] { map = &self })
+    }
+}
+
+pub struct MapValues[K: HashKey + Storable, V: Storable] {
+    map: &HashMap[K, V], pos: usize = 0,
+}
+
+impl[K: HashKey + Storable, V: Storable] Iterator[&V] for MapValues[K, V] {
+    fn next(self: &mut Self) -> Option[&V] {
+        let map = self.map
+        let i = map.occupied_from(self.pos) ?? { return Option.None }
+        self.pos = i + 1
+        Option.Some(map.slots.second(i))
+    }
+}
+
+impl[K, V] HashMap[K, V] {
+    pub fn values(self: &Self) -> Iter[MapValues[K, V], &V] {
+        Iter[MapValues[K, V], &V].new(MapValues[K, V] { map = &self })
+    }
+}
+
+pub struct EditValues[K: HashKey + Storable, V: Storable] {
+    map: &mut HashMap[K, V], pos: usize = 0,
+}
+
+impl[K: HashKey + Storable, V: Storable] Iterator[&mut V] for EditValues[K, V] {
+    fn next(self: &mut Self) -> Option[&mut V] {
+        let map = self.map
+        let i = map.occupied_from(self.pos) ?? { return Option.None }
+        self.pos = i + 1
+        Option.Some(map.slots.second_mut(i))
+    }
+}
+
+impl[K, V] HashMap[K, V] {
+    pub fn values_mut(self: &mut Self) -> Iter[EditValues[K, V], &mut V] {
+        Iter[EditValues[K, V], &mut V].new(EditValues[K, V] { map = &mut self })
+    }
+}
+
+// Never use ordinary deletion while consuming. Repair could shift a live
+// resident behind pos. A consuming cursor no longer supports lookup.
+pub fn drain_next[K: HashKey + Storable, V: Storable](map: &mut HashMap[K, V], pos: &mut usize)
+    -> Option[(K, V)]
+{
+    let i = map.occupied_from(pos) ?? { return Option.None }
+    pos = i + 1
+    Option.Some(map.slots.withdraw(i))
+}
+
+pub struct DrainMap[K: HashKey + Storable, V: Storable] {
+    map: HashMap[K, V], pos: usize = 0,
+}
+
+impl[K: HashKey + Storable, V: Storable] Iterator[(K, V)] for DrainMap[K, V] {
+    fn next(self: &mut Self) -> Option[(K, V)] {
+        drain_next(self.map, self.pos)
+    }
+}
+
+impl[K, V] HashMap[K, V] {
+    pub fn into_iter(self) -> Iter[DrainMap[K, V], (K, V)] {
+        Iter[DrainMap[K, V], (K, V)].new(DrainMap[K, V] { map = self })
+    }
 }
 
 

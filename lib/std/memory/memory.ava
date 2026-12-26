@@ -1036,3 +1036,19 @@ impl[L, R] Slots[L, R] {
 impl[L, R] Drop for Slots[L, R] {
     fn drop(self: &mut Self) -> void { self.clear() }
 }
+
+impl[L, R] Slots[L, R] {
+    // The columns are disjoint even while a pair is lent as a unit.
+    pub fn pair(self: &Self, i: usize) -> (&L, &R) {
+        self.require(i)
+        let a = self.a(i)
+        let b = self.b(i)
+        unsafe { (& *a, & *b) }
+    }
+    pub fn pair_mut(self: &mut Self, i: usize) -> (&L, &mut R) {
+        self.require(i)
+        let a = self.a(i)
+        let b = self.b(i)
+        unsafe { (& *a, &mut *b) }
+    }
+}

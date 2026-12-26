@@ -1,0 +1,39 @@
+import "std/collections" { InsertError }
+import "std/collections" { HashSet }
+import "std/memory" { Arena, AllocError }
+import "std/testing" { assert_eq }
+
+// Only the first receipt of each transaction contributes to the total.
+fn settle() -> Result[i32, InsertError] {
+    var bytes: [256]u8 = 0
+    var arena = Arena.new(bytes)
+    var seen = HashSet[i32].init() with (allocator = arena)
+    var total = 0
+    for (id, amount) in [(7, 19), (15, 23), (7, 19), (15, 23)] {
+        if seen.insert(id)? { total += amount }
+    }
+    Result.Ok(total)
+}
+
+fn main() -> i32 { settle() catch _ { -1 } }
+
+test "duplicate receipts do not charge the customer twice" { assert_eq(main(), 42) }
+
+test "removing one transaction allows a later retry" -> Result[void, InsertError] {
+    var bytes: [256]u8 = 0
+    var arena = Arena.new(bytes)
+    var seen = HashSet[i32].init() with (allocator = arena)
+    let id = 7
+    let other = 15
+    assert_eq(seen.insert(id)?, true)
+    assert_eq(seen.insert(other)?, true)
+    assert_eq(seen.insert(id)?, false)
+    assert_eq(seen.len(), 2usize)
+    assert_eq(seen.remove(id), true)
+    assert_eq(seen.contains(id), false)
+    assert_eq(seen.contains(other), true)
+    assert_eq(seen.insert(id)?, true)
+    seen.clear()
+    assert_eq(seen.is_empty(), true)
+    Result.Ok(())
+}

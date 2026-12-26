@@ -18,3 +18,9 @@ pub trait Map[K, V] {
     fn get_ref(self: &Self, key: &K) -> Option[&V]
     fn remove(self: &mut Self, key: &K) -> Option[V]
 }
+
+pub trait Set[T] {
+    fn insert(self: &mut Self, item: T) -> Result[bool, InsertError]
+    fn contains(self: &Self, item: &T) -> bool
+    fn remove(self: &mut Self, item: &T) -> bool
+}

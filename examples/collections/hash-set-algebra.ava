@@ -1,0 +1,49 @@
+import "std/collections" { InsertError }
+import "std/collections" { HashSet }
+import "std/memory" { Arena, AllocError }
+import "std/testing" { assert_eq }
+
+// Compare two attendance lists. A person can sign in more than once.
+fn attendance(morning: &[?]i32, afternoon: &[?]i32)
+    -> Result[(usize, usize, usize), InsertError]
+{
+    var bytes: [1024]u8 = 0
+    var arena = Arena.new(bytes)
+    var first = HashSet[i32].init() with (allocator = arena)
+    var second = HashSet[i32].init() with (allocator = arena)
+    for id in morning { let _ = first.insert(id)? }
+    for id in afternoon { let _ = second.insert(id)? }
+
+    var both = 0usize
+    for id in first {
+        if second.contains(id) { both += 1 }
+    }
+    let only_morning = first.len() - both
+    let either = only_morning + second.len()
+    Result.Ok((either, both, only_morning))
+}
+
+fn main() -> i32 {
+    let morning = [7, 15, 23, 7]
+    let afternoon = [23, 15, 31, 31]
+    let (either, both, _) = attendance(morning, afternoon) catch _ { return -1 }
+    // Four distinct attendees, two present at both sessions.
+    (10 * either + both) as i32
+}
+
+test "union, intersection and difference ignore repeated sign-ins" -> Result[void, InsertError] {
+    let morning = [7, 15, 23, 7]
+    let afternoon = [23, 15, 31, 31]
+    assert_eq(attendance(morning, afternoon)?, (4usize, 2usize, 1usize))
+    Result.Ok(())
+}
+
+test "only the difference depends on which list comes first" -> Result[void, InsertError] {
+    let a = [7, 15, 23]
+    let b = [15]
+    assert_eq(attendance(a, b)?, (3usize, 1usize, 2usize))
+    assert_eq(attendance(b, a)?, (3usize, 1usize, 0usize))
+    assert_eq(attendance(a[..1], b)?, (2usize, 0usize, 1usize))
+    assert_eq(attendance(a[..0], b[..0])?, (0usize, 0usize, 0usize))
+    Result.Ok(())
+}
