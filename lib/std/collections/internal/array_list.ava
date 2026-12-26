@@ -1,4 +1,5 @@
 import "std/memory" { Allocator, AllocError, Buffer }
+import "./iterator.ava" { Iterator, Iter }
 import "../traits" as traits
 import "./insertion.ava" { InsertError }
 
@@ -81,6 +82,50 @@ impl[T] Index[usize, T] for ArrayList[T] {
 
 impl[T] IndexMut[usize, T] for ArrayList[T] {
     fn index_mut(self: &mut Self, key: &usize) -> Option[&mut T] { self.get_mut(key) }
+}
+
+pub struct ReadList[T: Storable] { list: &ArrayList[T], pos: usize = 0 }
+pub struct EditList[T: Storable] { list: &mut ArrayList[T], pos: usize = 0 }
+pub struct DrainList[T: Storable] { list: ArrayList[T] }
+
+impl[T: Storable] Iterator[&T] for ReadList[T] {
+    fn next(self: &mut Self) -> Option[&T] {
+        let list = self.list
+        if self.pos == list.len() { return Option.None }
+        let i = self.pos
+        self.pos += 1
+        list.get_ref(i)
+    }
+}
+
+impl[T: Storable] Iterator[&mut T] for EditList[T] {
+    fn next(self: &mut Self) -> Option[&mut T] {
+        let list = self.list
+        if self.pos == list.len() { return Option.None }
+        let i = self.pos
+        self.pos += 1
+        list.get_mut(i)
+    }
+}
+
+impl[T: Storable] Iterator[T] for DrainList[T] {
+    fn next(self: &mut Self) -> Option[T] { self.list.pop() }
+}
+
+impl[T] ArrayList[T] {
+    pub fn iter(self: &Self) -> Iter[ReadList[T], &T] {
+        Iter[ReadList[T], &T].new(ReadList[T] { list = &self })
+    }
+
+    pub fn iter_mut(self: &mut Self) -> Iter[EditList[T], &mut T] {
+        Iter[EditList[T], &mut T].new(EditList[T] { list = &mut self })
+    }
+
+    pub fn into_iter(self) -> Iter[DrainList[T], T] {
+        var drain = DrainList[T] { list = self }
+        drain.list.buffer.reverse()
+        Iter[DrainList[T], T].new(drain)
+    }
 }
 
 

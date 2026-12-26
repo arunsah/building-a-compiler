@@ -51,6 +51,8 @@ for path in "$dir"/errors/*.ava; do
         wrong-source) message="must come from the receiver" ;;
         grow-borrowed|same-place|window) message="owner access conflicts with a live borrow" ;;
         hole) message="taking an indexed element requires Copy" ;;
+        advance) message="owner access conflicts with a live borrow" ;;
+        walk-clear|temporary-walk) message="access conflicts with cursor traversal" ;;
         ambiguous) message="ambiguous trait method" ;;
         overlap) message="duplicate implementation" ;;
         claim) message="Storable is inferred" ;;

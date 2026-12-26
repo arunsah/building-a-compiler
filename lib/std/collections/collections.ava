@@ -1,5 +1,6 @@
 // The package exports the collection types and their public cursor types.
-pub import "./internal/array_list.ava" { ArrayList }
+pub import "./internal/array_list.ava" { ArrayList, ReadList, EditList, DrainList }
+pub import "./internal/iterator.ava" { Iterator, Iter }
 
 pub import "./internal/insertion.ava" { InsertError }
 pub import "./internal/array_list.ava" { ArrayList as List }

@@ -1,0 +1,60 @@
+import "std/collections" { InsertError }
+import "./packages/countdown.ava" { Countdown }
+import "std/collections" { Iterator, ArrayList }
+import "std/memory" { AllocError, Arena, Box, Resettable }
+import "std/testing" { assert_eq }
+
+fn sum[I: Iterator[i32]](var input: I) -> i32 {
+    var total = 0
+    for x in input { total += x }
+    total
+}
+
+fn run() -> Result[i32, InsertError] {
+    var data: [256]u8 = 0
+    var a = Arena.new(data)
+    var list = ArrayList[i32].init() with (allocator = a)
+    var clock = Countdown { remaining = 6 }
+    for n in clock { list.append(n)? }
+    var digits = 0
+    for n in list { digits = digits * 10 + n }
+    if digits != 654321 { return Result.Ok(-1) }
+    for n in &mut list { n *= 2 }
+    var cursor = list.iter()
+    for x in cursor { if x != 12 { return Result.Ok(-2) }; break }
+    let second = cursor.next() ?? { return Result.Ok(-3) }
+    if second != 10 { return Result.Ok(-4) }
+    Result.Ok(sum(list.into_iter()))
+}
+
+fn main() -> i32 { run() catch _ { return -5 } }
+
+test "ordinary and bound successors agree" {
+    assert_eq(sum(Countdown { remaining = 6 }), 21)
+    assert_eq(main(), 42)
+}
+
+test "a named cursor resumes after break" {
+    var clock = Countdown { remaining = 6 }
+    for n in clock { assert_eq(n, 6); break }
+    assert_eq(clock.next(), Option[i32].Some(5))
+    assert_eq(sum(clock), 10)
+}
+
+fn early_exit() -> Result[usize, InsertError] {
+    var data: [256]u8 = 0
+    var other: [64]u8 = 0
+    var space = Arena.new(data)
+    var objects = Arena.new(other)
+    var list = ArrayList[Box[i32]].init() with (allocator = space)
+    for i in 0..3 { list.append(Box[i32].new(i as i32) with (allocator = objects).map_err(InsertError.Allocation)?)? }
+    var n = 0
+    for b in list { n += b.value() }
+    if n != 3 or objects.retired() != 0 { return Result.Ok(99usize) }
+    for b in list.into_iter() { if b.value() != 0 { return Result.Ok(98usize) }; break }
+    Result.Ok(objects.retired())
+}
+
+test "break retires the yielded box and both unvisited boxes" {
+    assert_eq(early_exit(), Result[usize, InsertError].Ok(3usize))
+}

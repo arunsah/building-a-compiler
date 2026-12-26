@@ -897,3 +897,18 @@ impl[T] Buffer[T] {
         unsafe { Option.Some(&mut *p) }
     }
 }
+
+impl[T] Buffer[T] {
+    // Convert forward consumption to constant-time pop without changing
+    // which positions are live. No callback runs between take and initialise.
+    pub fn reverse(self: &mut Self) -> void {
+        for i in 0usize..(self.used / 2) {
+            let j = self.used - i - 1
+            let left = self.storage.address(i)
+            let right = self.storage.address(j)
+            let saved = take[T](left)
+            initialise[T](left, take[T](right))
+            initialise[T](right, saved)
+        }
+    }
+}

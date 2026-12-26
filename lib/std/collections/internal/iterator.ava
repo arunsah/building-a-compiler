@@ -1,0 +1,16 @@
+// Item includes the permission of the returned value. A cursor always
+// advances through an exclusive receiver, even on a shared traversal.
+pub trait Iterator[Item] {
+    fn next(self: &mut Self) -> Option[Item]
+}
+
+pub struct Iter[S, Item] { source: S }
+
+impl[S: Iterator[Item], Item] Iter[S, Item] {
+    pub fn new(source: S) -> Self { Self { source } }
+    pub fn next(self: &mut Self) -> Option[Item] { self.source.next() }
+}
+
+impl[S: Iterator[Item], Item] Iterator[Item] for Iter[S, Item] {
+    fn next(self: &mut Self) -> Option[Item] { self.source.next() }
+}

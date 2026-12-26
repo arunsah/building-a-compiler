@@ -1,0 +1,5 @@
+import "std/collections" { ArrayList }
+fn invalidate(list: &mut ArrayList[i32]) -> void {
+    for n in &mut list { list.clear() }
+}
+fn main() -> i32 { 0 }

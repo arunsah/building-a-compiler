@@ -1192,6 +1192,7 @@ typedef struct {
     size_t stable_value; // One-based initializer of a simple immutable binding.
     size_t extent_of, extent_axis; // One-based parameter for a local dimension name.
     const ViewPlan *facts;
+    bool yielded; // Lent by a particular loop advance.
     size_t view_parent; // One-based binding of the loan a subview depends on.
     bool pattern_binding;
     size_t calculation; // Several names may share a single saved result.
@@ -10436,7 +10437,7 @@ static bool require_copy(const Compilation *c, TypeId type, Token at, const char
 
 // No functions are queued here. During validation of a derive request,
 // a parameter can acquire a condition. A concrete use must discharge it.
-static bool prove(const Compilation *c, TypeId type, const Trait *trait, bool deriving,
+static bool prove(Compilation *c, TypeId type, const Trait *trait, bool deriving,
                   size_t depth, MissingBound *missing) {
     if (missing) *missing = (MissingBound){type, trait};
     if (!trait || depth > MAX_APPLICATION_DEPTH) return false;
@@ -10461,11 +10462,17 @@ static bool prove(const Compilation *c, TypeId type, const Trait *trait, bool de
         const ImplBlock *block = implementation_for(c, type, trait);
         if (!block) return false;
         if (!block->derive.length || !entry || !entry->argument_count) {
+            TypeScope scope = block->scope;
+            if (block->count) scope.arguments = entry->arguments;
             for (size_t i = 0; i < block->count; i++) {
                 const TypeParameter *p = &block->parameters[i];
-                for (size_t j = 0; j < p->bound_count; j++)
-                    if (!prove(c, entry->arguments[i], p->bounds[j].trait, deriving,
-                               depth + 1, missing)) return false;
+                for (size_t j = 0; j < p->bound_count; j++) {
+                    const Trait *required = p->bounds[j].trait;
+                    if (required && required->arity)
+                        required = resolve_trait(c, block->module_id, scope, p->bounds[j].path);
+                    if (!required || !prove(c, scope.arguments[i], required, deriving,
+                                            depth + 1, missing)) return false;
+                }
             }
             return true;
         }
@@ -10481,11 +10488,11 @@ static bool prove(const Compilation *c, TypeId type, const Trait *trait, bool de
     return true;
 }
 
-static bool satisfies(const Compilation *c, TypeId type, const Trait *trait) {
+static bool satisfies(Compilation *c, TypeId type, const Trait *trait) {
     return prove(c, type, trait, false, 0, NULL);
 }
 
-static void explain_bound(const Compilation *c, Token at, TypeId type, const Trait *trait) {
+static void explain_bound(Compilation *c, Token at, TypeId type, const Trait *trait) {
     MissingBound miss;
     if (prove(c, type, trait, false, 0, &miss) || miss.type == type) return;
     name_location(&c->sources, at, "note: this implementation requires '");
@@ -10495,7 +10502,7 @@ static void explain_bound(const Compilation *c, Token at, TypeId type, const Tra
             c->sources.items[name.source_id].bytes + name.start);
 }
 
-static size_t incomparable(const Compilation *c, const AggregateType *tuple, bool deriving) {
+static size_t incomparable(Compilation *c, const AggregateType *tuple, bool deriving) {
     for (size_t i = 0; i < tuple->count; i++) {
         TypeId item = tuple->elements[i];
         if (is_integer(item) || item == TYPE_BOOL || item == TYPE_UNIT) continue;
@@ -13051,7 +13058,7 @@ static bool check_walk(const Source *src, Function *fn, ActiveBindings *a, State
     p->input = x->type;
     p->rank = x->array_role == VIEW_FLAT ? 1 : view_rank(t, p->input);
     if (!p->rank) {
-        if (marked || iter || flat || coords)
+        if (iter || flat || coords || (marked && is_integer(range_endpoint(t, x->type))))
             return declaration_error(src, x->token, "expected an array or view for traversal");
         p->item = range_endpoint(t, x->type);
         if (!is_integer(p->item))
@@ -13161,6 +13168,7 @@ static bool check_loop_statement(const Source *src, Function *fn, ActiveBindings
         for (size_t j = first; j < fn->bindings.count; j++) {
             fn->bindings.items[j].pattern_binding = true;
             fn->bindings.items[j].view_parent = parent;
+            fn->bindings.items[j].yielded = true;
         }
     } else {
         if (!visit_expected_expression(src, fn, a, s->condition_index, TYPE_BOOL,
@@ -15805,33 +15813,95 @@ static bool walk_call(Compilation *c, Function *fn, Expression *site, Token at, 
     return true;
 }
 
+// Look up the same safe successor as an explicit call. A generic loop
+// remembers the selected requirement, even if a concrete type has an
+// unrelated inherent method or another application of the same trait.
+static const Function *next_requirement(const Compilation *c, const Trait *app) {
+    for (size_t i = 0; i < app->count; i++) {
+        const Function *f = &app->requirements[i];
+        if (!spelling_equals(&c->sources.items[f->name.source_id], &f->name, "next")) continue;
+        const TypeEntry *self = f->parameter_count == 1 ? reference_for(c, f->parameters[0].type_kind) : NULL;
+        if (self && self->exclusive && f->is_method && !f->is_unsafe &&
+            f->ordinary_parameter_count == 1 &&
+            has_role(type_entry(&c->types, f->result_kind), c->types.option, 1)) return f;
+    }
+    return NULL;
+}
+
+static bool cursor_bound(Compilation *c, Function *fn, TypeId type, Token at, const Trait **out) {
+    const TypeEntry *entry = type_entry(&c->types, type);
+    const TypeParameter *p = entry && entry->kind == KIND_PARAMETER ? entry->parameter : NULL;
+    *out = NULL;
+    for (size_t i = 0; i < (p ? p->bound_count : c->program.impl_count); i++) {
+        const Trait *t;
+        if (p) t = p->bounds[i].trait;
+        else {
+            const ImplBlock *b = &c->program.impls[i];
+            if (!matches_owner(c, b, type) || !active_trait(c, fn->module_id, b->trait) ||
+                !next_requirement(c, b->trait)) continue;
+            t = owner_trait(c, b, type);
+            if (!t) return false;
+            if (!satisfies(c, type, t)) continue;
+        }
+        if (!next_requirement(c, t)) continue;
+        if (*out && *out != t)
+            return declaration_error(&c->sources.items[at.source_id], at, "ambiguous cursor successor");
+        *out = t;
+    }
+    return true;
+}
+
 static bool check_cursor(const Source *src, Function *fn, ActiveBindings *a, Statement *s) {
     Compilation *c = a->compilation;
     IterationPlan *p = &s->walk;
     Expression *nodes = fn->expressions.nodes, *x = &nodes[p->source];
     p->kind = WALK_CURSOR;
     p->cursor = p->input;
+    bool write = p->writable;
+    Expression *site = &nodes[s->body_index];
+    const Trait *bound = selected_bound(c, fn, site);
     const ModuleName *next = walk_member(c, p->input, "next");
-    const ModuleName *factory = walk_member(c, p->input, "iter");
-    if (!next || (factory && !cursor_candidate(c, x->token, p->input, next))) {
-        if (!factory)
-            return declaration_error(src, x->token,
-                "expected an integer range, array, view, cursor or collection after 'in'");
-        size_t index;
-        if (!walk_call(c, fn, &nodes[s->target_index], x->token, p->input, factory,
-                       false, &index, &p->cursor)) return false;
-        p->factory = index + 1;
-        fn->bindings.iteration_slots++;
-        next = walk_member(c, p->cursor, "next");
-        if (!next) return declaration_error(src, x->token, "iter() must return a cursor with next()");
+    const ModuleName *factory = walk_member(c, p->input, write ? "iter_mut" : "iter");
+    if (!bound && (!next || (factory && !cursor_candidate(c, x->token, p->input, next)))) {
+        if (!cursor_bound(c, fn, p->input, x->token, &bound)) return false;
+        if (!bound) {
+            if (!factory)
+                return declaration_error(src, x->token,
+                    "expected an integer range, array, view, cursor or collection after 'in'");
+            size_t index;
+            if (!walk_call(c, fn, &nodes[s->target_index], x->token, p->input, factory,
+                           write, &index, &p->cursor)) return false;
+            p->factory = index + 1;
+            fn->bindings.iteration_slots++;
+            next = walk_member(c, p->cursor, "next");
+            if (!next && !cursor_bound(c, fn, p->cursor, x->token, &bound)) return false;
+            if (!next && !bound) return declaration_error(src, x->token, "iter() must return a cursor with next()");
+        }
     }
-    if (!walk_call(c, fn, &nodes[s->body_index], x->token, p->cursor, next,
-                   true, &p->successor, &p->outcome)) return false;
+    if (bound) {
+        const Function *decl = next_requirement(c, bound);
+        if (!decl) return false;
+        if (is_template(fn)) {
+            if (!p->factory) site->bound_trait = bound;
+            TypeId *args = malloc((bound->arity + 1) * sizeof *args), id;
+            if (!args) return false;
+            args[0] = p->cursor;
+            if (bound->arity) memcpy(args + 1, bound->arguments, bound->arity * sizeof *args);
+            bool ok = abstract_signature(c, decl, args, &id);
+            free(args);
+            if (!ok) return false;
+            p->outcome = signature_for(&c->types, id)->result;
+        } else {
+            if (!concrete_method(c, p->cursor, bound, decl->name, &p->successor)) return false;
+            p->outcome = checked_function(&c->program, p->successor)->result_kind;
+        }
+    } else if (!walk_call(c, fn, site, x->token, p->cursor, next,
+                          true, &p->successor, &p->outcome)) return false;
     const TypeEntry *result = type_entry(&c->types, p->outcome);
     if (!has_role(result, c->types.option, 1))
         return declaration_error(src, x->token, "next() must return a core Option");
     p->item = result->arguments[0];
-    p->writable = !p->factory;
+    p->writable = write || !p->factory;
     // Only a fresh expression may become a writable temporary. Never
     // restart or advance a copy just because the original is immutable.
     const Expression *root;
@@ -18045,7 +18115,14 @@ static bool bind_trait_impl(Compilation *c, size_t index) {
     const TypeSyntax *applied = target->kind == TYPE_SYNTAX_APPLY ? target : NULL;
     if (applied) target = type_node(&program->types, applied->child);
     const Source *source = &c->sources.items[path->first.source_id];
-    if (block->count && path->kind == TYPE_SYNTAX_APPLY) {
+    bool needs_scope = path->kind == TYPE_SYNTAX_APPLY;
+    for (size_t j = 0; j < block->count; j++) {
+        const TypeParameter *p = &block->parameters[j];
+        for (size_t k = 0; k < p->bound_count; k++)
+            if (type_node(&program->types, p->bounds[k].path)->kind == TYPE_SYNTAX_APPLY)
+                needs_scope = true;
+    }
+    if (block->count && needs_scope) {
         block->scope = (TypeScope){.first = FIRST_DYNAMIC + (TypeId)c->types.count,
                                   .count = block->count};
         for (size_t j = 0; j < block->count; j++) {
@@ -18776,7 +18853,9 @@ static bool check_retention(BorrowFlow *g) {
         if (!reaches[r.dest] || r.source == result) continue;
         const Binding *b = &g->fn->bindings.items[r.source - 1];
         const Source *src = &g->c->sources.items[r.at.source_id];
-        if (r.descriptor)
+        if (b->yielded)
+            ok = declaration_error(src, r.at, "a loop loan cannot escape its advance");
+        else if (r.descriptor)
             ok = declaration_error(src, r.at, "cannot return a local view descriptor");
         else if (r.address && !reference_for(g->c, b->type)) {
             ok = declaration_error(src, r.at, "cannot return a loan of local storage");
@@ -19094,9 +19173,21 @@ static size_t access_block(BorrowFlow *g, const Block *block, size_t next) {
                     const Expression *source = &g->nodes[p->source];
                     next = head;
                     if (p->axis_expr) next = access_expr(g, p->axis_expr - 1, next);
-                    if (p->temporary) next = access_expr(g, p->source, next);
-                    else {
-                        bool cursor = p->kind == WALK_CURSOR && !p->factory;
+                    if (p->temporary) {
+                        size_t begin = g->count;
+                        next = access_expr(g, p->source, next);
+                        if (p->kind == WALK_CURSOR && borrowed_parts(g->c, p->input)) {
+                            keep_result(g, p->source, 0, head);
+                            for (size_t j = begin; j < g->count; j++) {
+                                Access *event = &g->events[j];
+                                if (event->keep_until == head) {
+                                    event->until = head;
+                                    event->cursor = true;
+                                }
+                            }
+                        }
+                    } else {
+                        bool cursor = p->kind == WALK_CURSOR;
                         bool lend = p->kind == WALK_AXIS || p->kind == WALK_ELEMENTS;
                         next = access_place(g, source, (Access){.at = s->keyword, .write = p->writable,
                             .local = lend && p->item_count ? s->binding_index + 1 : 0,

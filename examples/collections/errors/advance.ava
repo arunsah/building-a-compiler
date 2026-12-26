@@ -1,0 +1,8 @@
+import "std/collections" { ArrayList }
+fn busy(list: &ArrayList[i32]) -> i32 {
+    var cursor = list.iter()
+    let first = cursor.next() ?? { return -1 }
+    let second = cursor.next() ?? { return -2 }
+    first + second
+}
+fn main() -> i32 { 0 }
