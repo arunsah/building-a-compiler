@@ -1,0 +1,56 @@
+// Equivalent keys must have equal, stable hashes. Equality may inspect
+// both owners but must leave them usable. A shared home is not equality.
+pub trait HashKey {
+    fn hash(self: &Self) -> usize
+    fn same_key(self: &Self, other: &Self) -> bool
+}
+
+impl HashKey for u8 {
+    fn hash(self: &Self) -> usize { self as usize }
+    fn same_key(self: &Self, other: &Self) -> bool { self == other }
+}
+
+impl HashKey for u16 {
+    fn hash(self: &Self) -> usize { self as usize }
+    fn same_key(self: &Self, other: &Self) -> bool { self == other }
+}
+
+impl HashKey for u32 {
+    fn hash(self: &Self) -> usize { self as usize }
+    fn same_key(self: &Self, other: &Self) -> bool { self == other }
+}
+
+impl HashKey for u64 {
+    fn hash(self: &Self) -> usize { self as usize }
+    fn same_key(self: &Self, other: &Self) -> bool { self == other }
+}
+
+impl HashKey for usize {
+    fn hash(self: &Self) -> usize { self as usize }
+    fn same_key(self: &Self, other: &Self) -> bool { self == other }
+}
+
+impl HashKey for i8 {
+    fn hash(self: &Self) -> usize { self as usize }
+    fn same_key(self: &Self, other: &Self) -> bool { self == other }
+}
+
+impl HashKey for i16 {
+    fn hash(self: &Self) -> usize { self as usize }
+    fn same_key(self: &Self, other: &Self) -> bool { self == other }
+}
+
+impl HashKey for i32 {
+    fn hash(self: &Self) -> usize { self as usize }
+    fn same_key(self: &Self, other: &Self) -> bool { self == other }
+}
+
+impl HashKey for i64 {
+    fn hash(self: &Self) -> usize { self as usize }
+    fn same_key(self: &Self, other: &Self) -> bool { self == other }
+}
+
+impl HashKey for isize {
+    fn hash(self: &Self) -> usize { self as usize }
+    fn same_key(self: &Self, other: &Self) -> bool { self == other }
+}

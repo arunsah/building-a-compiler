@@ -1,0 +1,39 @@
+import "std/collections" { InsertError }
+import "std/collections" { HashMap }
+import "std/memory" { Arena, AllocError }
+import "std/testing" { assert_eq }
+
+fn stock() -> Result[(i32, i32), InsertError] {
+    var bytes: [256]u8 = 0
+    var arena = Arena.new(bytes)
+    var units = HashMap[i32, i32].init() with (allocator = arena)
+    let _ = units.put(101, 19)?
+    let _ = units.put(102, 25)?
+    units[102] -= 2
+    Result.Ok((units[101], units[102]))
+}
+
+fn main() -> i32 {
+    let (a, b) = stock() catch _ { return -1 }
+    a + b
+}
+
+test "a sale changes only the selected product" {
+    assert_eq(stock(), Result[(i32, i32), InsertError].Ok((19, 23)))
+}
+
+test "zero stock and an unknown product give different answers" -> Result[void, InsertError] {
+    var bytes: [256]u8 = 0
+    var arena = Arena.new(bytes)
+    var units = HashMap[i32, i32].init() with (allocator = arena)
+    let product = 101
+    assert_eq(units.get(product), Option[i32].None)
+    assert_eq(units.put(product, 19)?, Option[i32].None)
+    assert_eq(units.put(product, 0)?, Option.Some(19))
+    assert_eq(units.len(), 1usize)
+    assert_eq(units.get(product), Option.Some(0))
+    assert_eq(units.remove(product), Option.Some(0))
+    assert_eq(units.remove(product), Option[i32].None)
+    assert_eq(units.is_empty(), true)
+    Result.Ok(())
+}

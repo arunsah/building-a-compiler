@@ -1,0 +1,58 @@
+import "std/collections" { InsertError }
+import "std/collections" { HashMap }
+import "std/memory" { Arena, AllocError }
+import "std/testing" { assert_eq }
+
+fn run() -> Result[i32, InsertError] {
+    var storage: [408]u8 = 0
+    var tables = Arena.new(storage)
+    var m = HashMap[u32, i32].init() with (allocator = tables)
+    let _ = m.put(7u32, 1)?
+    let _ = m.put(15u32, 19)?
+    let _ = m.put(23u32, 23)?
+    let query = 7u32
+    if m.remove(query) != Option.Some(1) { return Result.Ok(-1) }
+    Result.Ok(m[15u32] + m[23u32])
+}
+
+fn main() -> i32 { run() catch _ { -2 } }
+test "lookup crosses the end of the table after deletion" { assert_eq(main(), 42) }
+
+struct Work { align: u64 = 0, bytes: [408]u8 = 0 }
+fn threshold(limit: usize) -> Result[(usize, usize, usize, usize), InsertError] {
+    var w = Work {}
+    var arena = Arena.new(w.bytes[..limit])
+    var m = HashMap[u32, i32].init() with (allocator = arena)
+    for i in 0..6 { let _ = m.put(i as u32, i as i32)? }
+    let old = m.put(5u32, 42)?
+    if old != Option.Some(5) or m[5u32] != 42 { return Result.Err(InsertError.Allocation(AllocError.WrongLayout)) }
+    let pending = m.put(6u32, 99)
+    if pending.is_ok() != (limit == 408) { return Result.Err(InsertError.Allocation(AllocError.WrongLayout)) }
+    for i in 0..5 {
+        if m[i as u32] != i as i32 { return Result.Err(InsertError.Allocation(AllocError.WrongLayout)) }
+    }
+    Result.Ok((m.len(), m.bucket_count(), arena.used(), arena.retired()))
+}
+
+test "one byte determines the seventh distinct admission" {
+    assert_eq(threshold(407), Result[(usize, usize, usize, usize), InsertError].Ok((6usize, 8usize, 136usize, 0usize)))
+    assert_eq(threshold(408), Result[(usize, usize, usize, usize), InsertError].Ok((7usize, 16usize, 408usize, 1usize)))
+}
+
+test "a resident at home may precede another displaced resident" -> Result[void, InsertError] {
+    var bytes: [256]u8 = 0
+    var a = Arena.new(bytes)
+    var m = HashMap[i32, i32].init() with (allocator = a)
+    let missing = 7
+    assert_eq(m.get(missing), Option[i32].None)
+    let _ = m.put(7, 0)?
+    let _ = m.put(0, 11)?
+    let _ = m.put(15, 23)?
+    m[0] += 8
+    assert_eq(m.remove(missing), Option[i32].Some(0))
+    let query = 15
+    let x = m.get_ref(query) ?? { return Result.Err(InsertError.Allocation(AllocError.WrongLayout)) }
+    assert_eq(m[0] + x, 42)
+    assert_eq(m.remove(missing), Option[i32].None)
+    Result.Ok(())
+}

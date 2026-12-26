@@ -33296,7 +33296,9 @@ static bool verify_call_result(const MachineProgram *program, const MachineFunct
         cursor += 2;
     }
 
-    bool full_slot = callback || pointer_for(program->types, type) || type == TYPE_I64 ||
+    const TypeEntry *entry = type_entry(program->types, type);
+    bool full_slot = callback || pointer_for(program->types, type) ||
+                     (entry && entry->kind == KIND_REFERENCE) || type == TYPE_I64 ||
                      type == TYPE_U64 || type == TYPE_USIZE || type == TYPE_ISIZE ||
                      (type == TYPE_BOOL && abi == ABI_AVA);
     if (!full_slot) {
@@ -40049,7 +40051,7 @@ static size_t origin_width(ProviderAnalysis *a, TypeId t) {
     size_t n = 0;
     const ArrayType *arr = array_for(types, t);
     const AggregateType *shape = aggregate_for(types, t);
-    if (memory_type(a, t, "Buffer")) n = 2; // Retained source and residents.
+    if (memory_type(a, t, "Buffer") || memory_type(a, t, "Slots")) n = 2; // Storage and residents.
     else if (origin_leaf(a, t)) n = 1;
     else if (arr) n = origin_width(a, arr->element);
     else if (shape) {
@@ -40730,13 +40732,21 @@ static bool check_providers(Compilation *c, const IrProgram *ir) {
             continue;
         }
         const TypeEntry *receiver = s->count ? ir_ref(ir, f->parameters[0].type_kind) : NULL;
+        if (receiver && memory_type(&a, receiver->referent, "ReservationSource") &&
+            spelling_equals(src, &f->name, "fresh") && s->result.count == 2) {
+            // A fresh sparse block has no resident values.
+            s->result.parts[0] = s->inputs[0].input.parts[0];
+            s->effects.grows |= s->result.parts[0].roots;
+            continue;
+        }
         if (receiver && memory_type(&a, receiver->referent, "ReservationSource")) {
             OriginPart provider = s->inputs[0].input.parts[0];
             add_origins(s->result, provider);
             s->effects.grows |= provider.roots;
             continue;
         }
-        if (receiver && memory_type(&a, receiver->referent, "Buffer")) {
+        if (receiver && (memory_type(&a, receiver->referent, "Buffer") ||
+                         memory_type(&a, receiver->referent, "Slots"))) {
             ProviderInput buffer = s->inputs[0];
             if (spelling_equals(src, &f->name, "reserve"))
                 s->effects.grows |= buffer.input.parts[0].roots;

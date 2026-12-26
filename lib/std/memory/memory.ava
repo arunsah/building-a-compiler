@@ -912,3 +912,127 @@ impl[T] Buffer[T] {
         }
     }
 }
+
+// Sparse storage for two associated values and a word of metadata. A live
+// control byte owns exactly one complete pair. No address escapes this API.
+pub struct Slots[L: Storable, R: Storable] {
+    bytes: Storage[u8],
+    length: usize,
+    used: usize,
+    left: usize,
+    right: usize,
+    control: usize,
+}
+
+fn aligned_end(at: usize, alignment: usize, size: usize) -> Result[usize, AllocError] {
+    let limit = (0usize - 1) / 2
+    let pad = (0usize - at) & (alignment - 1)
+    if pad > limit - at or size > limit - at - pad { return Result.Err(AllocError.Overflow) }
+    Result.Ok(at + pad + size)
+}
+
+impl[L, R] Slots[L, R] {
+    pub fn empty() -> Self {
+        Self { bytes = Storage[u8] { data = null, capacity = 0, policy = null },
+               length = 0, used = 0, left = 0, right = 0, control = 0 }
+    }
+
+    pub fn fresh(source: &mut ReservationSource, n: usize) -> Result[Self, AllocError] {
+        if n == 0 { return Result.Ok(Self.empty()) }
+        let codes = repeated[usize](n)?
+        let a = repeated[L](n)?
+        let b = repeated[R](n)?
+        let start = aligned_end(0, codes.align(), codes.size())?
+        let end_a = aligned_end(start, a.align(), a.size())?
+        let end_b = aligned_end(end_a, b.align(), b.size())?
+        let size = aligned_end(end_b, 1, n)?
+        var alignment = codes.align()
+        if a.align() > alignment { alignment = a.align() }
+        if b.align() > alignment { alignment = b.align() }
+        let layout = Layout.new(size, alignment)?
+        var block = source.reserve(layout)?
+        if block.layout != layout { return Result.Err(AllocError.WrongLayout) }
+        let bytes = Storage[u8] { data = block.data, capacity = size, policy = block.policy }
+        block.policy = null
+        for i in 0usize..n { initialise[u8](bytes.address(end_b + i), 0u8) }
+        Result.Ok(Self { bytes, length = n, used = 0, left = end_a - a.size(),
+                         right = end_b - b.size(), control = end_b })
+    }
+
+    pub fn len(self: &Self) -> usize { self.used }
+    pub fn capacity(self: &Self) -> usize { self.length }
+
+    fn flag(self: &Self, i: usize) -> *mut u8 {
+        self.bytes.address(self.control + checked_index(i, self.length))
+    }
+    pub fn occupied(self: &Self, i: usize) -> bool {
+        let p = self.flag(i)
+        unsafe { *p != 0 }
+    }
+    fn require(self: &Self, i: usize) -> void {
+        if not self.occupied(i) { let _ = checked_index(i, 0) }
+    }
+
+    // All private callers check the slot before forming these addresses.
+    fn a(self: &Self, i: usize) -> *mut L {
+        unsafe { self.bytes.address(self.left + i * size_of[L]()) as *mut L }
+    }
+    fn b(self: &Self, i: usize) -> *mut R {
+        unsafe { self.bytes.address(self.right + i * size_of[R]()) as *mut R }
+    }
+    fn word(self: &Self, i: usize) -> *mut usize {
+        unsafe { self.bytes.address(i * size_of[usize]()) as *mut usize }
+    }
+    pub fn code(self: &Self, i: usize) -> usize {
+        self.require(i)
+        let p = self.word(i)
+        unsafe { *p }
+    }
+    pub fn first(self: &Self, i: usize) -> &L {
+        self.require(i)
+        let p = self.a(i)
+        unsafe { & *p }
+    }
+    pub fn second(self: &Self, i: usize) -> &R {
+        self.require(i)
+        let p = self.b(i)
+        unsafe { & *p }
+    }
+    pub fn second_mut(self: &mut Self, i: usize) -> &mut R {
+        self.require(i)
+        let p = self.b(i)
+        unsafe { &mut *p }
+    }
+    pub fn install(self: &mut Self, i: usize, code: usize, a: L, b: R) -> void {
+        if self.occupied(i) { let _ = checked_index(i, 0) }
+        initialise[usize](self.word(i), code)
+        initialise[L](self.a(i), a)
+        initialise[R](self.b(i), b)
+        let flag = self.flag(i)
+        unsafe { *flag = 1 }
+        self.used += 1
+    }
+    pub fn replace(self: &mut Self, i: usize, item: R) -> R {
+        self.require(i)
+        let p = self.b(i)
+        let old = take[R](p)
+        initialise[R](p, item)
+        old
+    }
+    pub fn withdraw(self: &mut Self, i: usize) -> (L, R) {
+        self.require(i)
+        let flag = self.flag(i)
+        unsafe { *flag = 0 }
+        self.used -= 1
+        (take[L](self.a(i)), take[R](self.b(i)))
+    }
+    pub fn clear(self: &mut Self) -> void {
+        for i in 0usize..self.length {
+            if self.occupied(i) { drop(self.withdraw(i)) }
+        }
+    }
+}
+
+impl[L, R] Drop for Slots[L, R] {
+    fn drop(self: &mut Self) -> void { self.clear() }
+}

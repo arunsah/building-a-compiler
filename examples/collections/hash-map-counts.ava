@@ -1,0 +1,39 @@
+import "std/collections" { InsertError }
+import "std/collections" { HashMap }
+import "std/memory" { Arena, AllocError }
+import "std/testing" { assert_eq }
+
+// Break ties by the smaller route number. Input order cannot change the answer.
+fn busiest(routes: &[?]i32) -> Result[Option[i32], InsertError] {
+    var bytes: [1024]u8 = 0
+    var arena = Arena.new(bytes)
+    var counts = HashMap[i32, usize].init() with (allocator = arena)
+    var winner: Option[i32] = Option.None
+    var best = 0usize
+    for route in routes {
+        let count = (counts.get(route) ?? 0usize) + 1
+        let _ = counts.put(route, count)?
+        if count > best or (count == best and route < (winner ?? route)) {
+            winner = Option.Some(route)
+            best = count
+        }
+    }
+    Result.Ok(winner)
+}
+
+fn main() -> i32 {
+    let routes = [19, 42, 23, 42, 19, 42]
+    let route = busiest(routes) catch _ { return -1 }
+    route ?? -2
+}
+
+test "a late arrival breaks a tie" { assert_eq(main(), 42) }
+
+test "the same tie in either order and an empty day" -> Result[void, InsertError] {
+    let a = [15, 7, 15, 7]
+    let b = [7, 15, 7, 15]
+    assert_eq(busiest(a)?, Option.Some(7))
+    assert_eq(busiest(b)?, Option.Some(7))
+    assert_eq(busiest(a[..0])?, Option[i32].None)
+    Result.Ok(())
+}

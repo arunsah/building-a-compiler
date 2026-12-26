@@ -1,0 +1,168 @@
+import "std/memory" { Allocator, AllocError, ReservationSource, Slots }
+import "./hash_key.ava" { HashKey }
+import "../traits" as traits
+import "./insertion.ava" { InsertError }
+
+pub struct HashMap[K: HashKey + Storable, V: Storable] {
+    source: ReservationSource,
+    slots: Slots[K, V],
+}
+
+// Both the map and the set start with a retained provider and no slots.
+pub fn empty_map[K: HashKey + Storable, V: Storable](source: ReservationSource) -> HashMap[K, V] {
+    HashMap[K, V] { source, slots = Slots[K, V].empty() }
+}
+
+fn distance(home: usize, i: usize, size: usize) -> usize {
+    if i >= home { i - home } else { size - home + i }
+}
+
+impl[K, V] HashMap[K, V] {
+    pub fn init[A: Allocator]() -> Self with (allocator: &mut A) {
+        empty_map[K, V](ReservationSource.capture(allocator))
+    }
+
+    pub fn len(self: &Self) -> usize { self.slots.len() }
+    pub fn bucket_count(self: &Self) -> usize { self.slots.capacity() }
+    pub fn capacity(self: &Self) -> usize {
+        let n = self.bucket_count()
+        n - n / 4
+    }
+    pub fn is_empty(self: &Self) -> bool { self.len() == 0 }
+
+    // A vacant position is valid only until the next structural change.
+    fn probe(self: &Self, key: &K, hash: usize) -> (usize, bool) {
+        let n = self.bucket_count()
+        if n == 0 { return (0usize, false) }
+        var i = hash % n
+        for step in 0usize..n {
+            if not self.slots.occupied(i) { return (i, false) }
+            if self.slots.code(i) == hash {
+                let stored = self.slots.first(i)
+                if stored.same_key(key) { return (i, true) }
+            }
+            i = (i + 1) % n
+        }
+        (n, false)
+    }
+
+    fn find(self: &Self, key: &K) -> Option[usize] {
+        let (i, found) = self.probe(key, key.hash())
+        if found { Option.Some(i) } else { Option.None }
+    }
+
+    pub fn contains_key(self: &Self, key: &K) -> bool { self.find(key).is_some() }
+
+    pub fn get_ref(self: &Self, key: &K) -> Option[&V] {
+        let i = self.find(key) ?? { return Option.None }
+        Option.Some(self.slots.second(i))
+    }
+
+    pub fn get_mut(self: &mut Self, key: &K) -> Option[&mut V] {
+        let i = self.find(key) ?? { return Option.None }
+        Option.Some(self.slots.second_mut(i))
+    }
+
+    fn vacant(slots: &Slots[K, V], hash: usize) -> usize {
+        let n = slots.capacity()
+        var i = hash % n
+        for step in 0usize..n {
+            if not slots.occupied(i) { return i }
+            i = (i + 1) % n
+        }
+        n
+    }
+
+    // Prepare the whole destination before taking any resident. Moving
+    // known distinct pairs cannot invoke hash, equality or allocation.
+    fn grow(self: &mut Self) -> Result[void, AllocError] {
+        let n = self.bucket_count()
+        if n > (0usize - 1) / 2 { return Result.Err(AllocError.Overflow) }
+        let size = if n == 0 { 8usize } else { n * 2 }
+        var fresh = Slots[K, V].fresh(self.source, size)?
+        for i in 0usize..n {
+            if self.slots.occupied(i) {
+                let hash = self.slots.code(i)
+                let at = Self.vacant(fresh, hash)
+                let (key, value) = self.slots.withdraw(i)
+                fresh.install(at, hash, key, value)
+            }
+        }
+        self.slots = fresh
+        Result.Ok(())
+    }
+
+    pub fn put_or_return(self: &mut Self, key: K, value: V)
+        -> Result[Option[V], (InsertError, K, V)]
+    {
+        let hash = key.hash()
+        let (i, found) = self.probe(key, hash)
+        if found { return Result.Ok(Option.Some(self.slots.replace(i, value))) }
+        var at = i
+        if self.len() >= self.capacity() {
+            self.grow() catch err { return Result.Err((InsertError.Allocation(err), key, value)) }
+            at = Self.vacant(self.slots, hash)
+        }
+        self.slots.install(at, hash, key, value)
+        Result.Ok(Option.None)
+    }
+
+    pub fn put(self: &mut Self, key: K, value: V) -> Result[Option[V], InsertError] {
+        let prior = self.put_or_return(key, value) catch rejected {
+            let (cause, _, _) = rejected
+            return Result.Err(cause)
+        }
+        Result.Ok(prior)
+    }
+
+    pub fn remove(self: &mut Self, key: &K) -> Option[V] {
+        let pos = self.find(key) ?? { return Option.None }
+        let (old, value) = self.slots.withdraw(pos)
+        var hole = pos
+        let n = self.bucket_count()
+        var j = (pos + 1) % n
+        for step in 0usize..n {
+            if not self.slots.occupied(j) { break }
+            let hash = self.slots.code(j)
+            let home = hash % n
+            if distance(home, hole, n) < distance(home, j, n) {
+                let (k, v) = self.slots.withdraw(j)
+                self.slots.install(hole, hash, k, v)
+                hole = j
+            }
+            j = (j + 1) % n
+        }
+        drop(old)
+        Option.Some(value)
+    }
+
+    pub fn clear(self: &mut Self) -> void { self.slots.clear() }
+}
+
+impl[K, V: Copy] HashMap[K, V] {
+    pub fn get(self: &Self, key: &K) -> Option[V] {
+        let i = self.find(key) ?? { return Option.None }
+        let v = self.slots.second(i)
+        Option.Some(v)
+    }
+}
+
+impl[K, V] Index[K, V] for HashMap[K, V] {
+    fn index(self: &Self, key: &K) -> Option[&V] { self.get_ref(key) }
+}
+
+impl[K, V] IndexMut[K, V] for HashMap[K, V] {
+    fn index_mut(self: &mut Self, key: &K) -> Option[&mut V] { self.get_mut(key) }
+}
+
+
+impl[K, V] traits.Collection for HashMap[K, V] {
+    fn len(self: &Self) -> usize { self.len() }
+    fn is_empty(self: &Self) -> bool { self.is_empty() }
+}
+
+impl[K, V] traits.Map[K, V] for HashMap[K, V] {
+    fn put(self: &mut Self, key: K, value: V) -> Result[Option[V], InsertError] { self.put(key, value) }
+    fn get_ref(self: &Self, key: &K) -> Option[&V] { self.get_ref(key) }
+    fn remove(self: &mut Self, key: &K) -> Option[V] { self.remove(key) }
+}

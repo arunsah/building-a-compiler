@@ -12,3 +12,9 @@ pub trait List[T] {
     fn insert(self: &mut Self, i: usize, item: T) -> Result[void, InsertError]
     fn remove(self: &mut Self, i: usize) -> Option[T]
 }
+
+pub trait Map[K, V] {
+    fn put(self: &mut Self, key: K, value: V) -> Result[Option[V], InsertError]
+    fn get_ref(self: &Self, key: &K) -> Option[&V]
+    fn remove(self: &mut Self, key: &K) -> Option[V]
+}

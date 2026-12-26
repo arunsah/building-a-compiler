@@ -1,0 +1,108 @@
+import "std/collections" { InsertError }
+import "std/collections" { HashMap, HashKey }
+import "std/memory" { AllocError, Arena, Box }
+import "std/testing" { assert_eq }
+
+@move_only
+struct Ticket { id: usize, priority: i32 }
+impl HashKey for Ticket {
+    fn hash(self: &Self) -> usize { 7usize }
+    fn same_key(self: &Self, other: &Self) -> bool { self.id == other.id }
+}
+
+fn lookup(m: &HashMap[Ticket, Box[i32]], id: usize) -> i32 {
+    let query = Ticket { id, priority = 0 }
+    let entry = m.get_ref(query) ?? { return -100 }
+    entry.value()
+}
+
+fn test_owners() -> Result[i32, InsertError] {
+    var data: [2048]u8 = 0
+    var other: [80]u8 = 0
+    var tables = Arena.new(data)
+    var objects = Arena.new(other)
+    var m = HashMap[Ticket, Box[i32]].init() with (allocator = tables)
+    for i in 0usize..12usize {
+        let key = Ticket { id = i, priority = i as i32 }
+        let _ = m.put(key, Box[i32].new(i as i32) with (allocator = objects).map_err(InsertError.Allocation)?)?
+    }
+    let duplicate = Ticket { id = 10, priority = 88 }
+    let old = m.put(duplicate, Box[i32].new(32) with (allocator = objects).map_err(InsertError.Allocation)?)? ?? {
+        return Result.Err(InsertError.Allocation(AllocError.WrongLayout))
+    }
+    if m.len() != 12 or objects.retired() != 0 { return Result.Ok(-1) }
+    for i in 0usize..10usize {
+        let key = Ticket { id = i, priority = 0 }
+        drop(m.remove(key))
+        if lookup(m, 11) != 11 { return Result.Ok(-2) }
+    }
+    if objects.retired() != 10 { return Result.Ok(-3) }
+    let sum = old.value() + lookup(m, 10)
+    drop(old)
+    m.clear()
+    if objects.retired() != 13 { return Result.Ok(-4) }
+    Result.Ok(sum)
+}
+fn main() -> i32 { test_owners() catch _ { -5 } }
+test "long cluster, duplicate key and unrelated owner lifetimes" { assert_eq(main(), 42) }
+
+test "model across insert, replace, lookup, removal and reuse" -> Result[void, InsertError] {
+    var data: [4096]u8 = 0
+    var tables = Arena.new(data)
+    var m = HashMap[Ticket, i32].init() with (allocator = tables)
+    var present: [13]bool = false
+    var values: [13]i32 = 0
+    var seed = 7u32
+    for step in 0..96 {
+        seed = seed * 1664525u32 + 1013904223u32
+        let i = (seed as usize) % 13
+        let key = Ticket { id = i, priority = step as i32 }
+        let was: Option[i32] = if present[i] { Option.Some(values[i]) } else { Option.None }
+        if step % 3 == 0 {
+            assert_eq(m.remove(key), was)
+            present[i] = false
+        } else {
+            assert_eq(m.put(key, step as i32)?, was)
+            present[i] = true
+            values[i] = step as i32
+        }
+        var count = 0usize
+        for j in 0usize..13usize {
+            let q = Ticket { id = j, priority = 0 }
+            let got = m.get(q)
+            if present[j] {
+                count += 1
+                assert_eq(got, Option[i32].Some(values[j]))
+            } else { assert_eq(got, Option[i32].None) }
+        }
+        assert_eq(m.len(), count)
+    }
+    Result.Ok(())
+}
+
+test "refusal preserves the incoming pair on request" -> Result[void, InsertError] {
+    var data: [8]u8 = 0
+    var bytes: [16]u8 = 0
+    var a = Arena.new(data)
+    var b = Arena.new(bytes)
+    var m = HashMap[Ticket, Box[i32]].init() with (allocator = a)
+    let key = Ticket { id = 7, priority = 19 }
+    let value = Box[i32].new(23) with (allocator = b).map_err(InsertError.Allocation)?
+    let refused = m.put_or_return(key, value)
+    match refused {
+        Result.Err(pair) -> {
+            let (cause, k, v) = pair
+            assert_eq(cause, InsertError.Allocation(AllocError.Full))
+            assert_eq(k.priority + v.value(), 42)
+            assert_eq(b.retired(), 0usize)
+        },
+        Result.Ok(_) -> { return Result.Err(InsertError.Allocation(AllocError.WrongLayout)) },
+    }
+    assert_eq(b.retired(), 1usize)
+    let pending = Box[i32].new(1) with (allocator = b).map_err(InsertError.Allocation)?
+    let failed = m.put(Ticket { id = 0, priority = 0 }, pending)
+    drop(failed)
+    assert_eq(b.retired(), 2usize)
+    assert_eq(m.len(), 0usize)
+    Result.Ok(())
+}
