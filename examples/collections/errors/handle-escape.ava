@@ -1,0 +1,7 @@
+import "std/memory" { ReservationSource, Arena }
+fn invalid() -> ReservationSource {
+    var bytes: [64]u8 = 0
+    var arena = Arena.new(bytes)
+    ReservationSource.capture(arena)
+}
+fn main() -> i32 { drop(invalid()); 0 }

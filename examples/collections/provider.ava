@@ -1,0 +1,40 @@
+import "std/memory" { MemoryBlock, ReservationSource, Arena, AllocError, repeated, Inspect }
+import "std/testing" { assert_eq }
+
+fn grow(var source: ReservationSource) -> Result[usize, AllocError] with (allocator: &mut Arena) {
+    let block = source.reserve(repeated[u8](23)?)?
+    Result.Ok(block.layout().size())
+}
+
+fn main() -> i32 {
+    var a: [42]u8 = 0
+    var b: [100]u8 = 0
+    var selected = Arena.new(a)
+    var other = Arena.new(b)
+    var first = ReservationSource.capture(selected)
+    let second = ReservationSource.capture(selected)
+    let block = first.reserve(repeated[u8](19) catch _ { return -1 }) catch _ { return -2 }
+    let n = grow(second) with (allocator = other) catch _ { return -3 }
+    let refused = first.reserve(repeated[u8](1) catch _ { return -4 })
+    if refused.err() != Option.Some(AllocError.Full) { return -5 }
+    if other.stats().reserved != Option.Some(0usize) { return -6 }
+    (block.layout().size() + n) as i32
+}
+
+test "two clients retain their original allocator" { assert_eq(main(), 42) }
+
+// Returning a grant consumes no authority from the caller's provider.
+// The temporary reservation source itself can end here.
+fn one(var source: ReservationSource) -> Result[MemoryBlock, AllocError] {
+    source.reserve(repeated[u8](42)?)
+}
+
+test "a grant can outlive the handle" -> Result[void, AllocError] {
+    var bytes: [42]u8 = 0
+    var provider = Arena.new(bytes)
+    let block = one(ReservationSource.capture(provider))?
+    assert_eq(block.layout().size(), 42usize)
+    drop(block)
+    assert_eq(provider.retired(), 1usize)
+    Result.Ok(())
+}

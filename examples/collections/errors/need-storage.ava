@@ -1,0 +1,5 @@
+import "std/memory" { Box, Arena }
+fn unused[T: Copy](value: T, provider: &mut Arena) -> void {
+    let _ = Box[T].new(value) with (allocator = provider)
+}
+fn main() -> i32 { 0 }

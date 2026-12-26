@@ -1,0 +1,3 @@
+struct Entry[T: Storable] { item: T }
+fn read[T](entry: &Entry[T]) -> T { entry.item }
+fn main() -> i32 { 0 }

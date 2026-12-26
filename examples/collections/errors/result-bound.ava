@@ -1,0 +1,4 @@
+struct Slot[T: Copy] { item: T }
+
+fn make[T](item: T) -> Slot[T] { Slot { item } }
+fn main() -> i32 { 42 }

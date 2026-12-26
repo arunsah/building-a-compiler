@@ -1,0 +1,18 @@
+import "std/memory" { Arena, Box, Resettable }
+import "std/testing" { assert_eq }
+
+fn main() -> i32 {
+    var a: [64]u8 = 0
+    var b: [64]u8 = 0
+    var inner = Arena.new(a)
+    var outer = Arena.new(b)
+    let x = Box[i32].new(42) with (allocator = inner) catch _ { return -1 }
+    let number = x.value()
+    let y = Box[Box[i32]].new(x) with (allocator = outer) catch _ { return -2 }
+    drop(y)
+    inner.reset()
+    outer.reset()
+    if inner.retired() != 1 or outer.retired() != 1 { return -3 }
+    number
+}
+test "the outer and inner boxes retire through different arenas" { assert_eq(main(), 42) }

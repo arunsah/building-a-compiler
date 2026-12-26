@@ -207,7 +207,7 @@ impl Allocator for Arena {
     }
 }
 
-pub struct Box[T] { data: *mut T, policy: *mut Route }
+pub struct Box[T: Storable] { data: *mut T, policy: *mut Route }
 
 impl[T] Box[T] {
     pub fn new[A](value: T) -> Result[Self, AllocError]
@@ -248,7 +248,7 @@ impl Drop for Arena {
 
 // The compiler spells this type [?]T, [?, ?]T, ... . A view borrows
 // the dense data and shape. Only the owner carries the release policy.
-pub struct OwnedArray[T, const R: usize] {
+pub struct OwnedArray[T: Storable, const R: usize] {
     data: *mut T,
     dimensions: [R]usize,
     policy: *mut Route,
@@ -275,7 +275,7 @@ fn element_count[T, const R: usize](shape: [R]usize) -> Result[usize, AllocError
     Result.Ok(count)
 }
 
-pub fn filled[T: Copy, const R: usize, A](shape: [R]usize, seed: T)
+pub fn filled[T: Copy + Storable, const R: usize, A](shape: [R]usize, seed: T)
     -> Result[OwnedArray[T, R], AllocError]
     with (allocator: &mut A)
     where A: Allocator
@@ -706,5 +706,32 @@ impl[const N: usize] Image[N] {
     pub fn new(bytes: [N]u8) -> Self { Self { bytes } }
     pub fn dump(self: &Self, writer: io.Handle, start: usize = 0) -> Result[void, io.Error] {
         writer.write_all(self.bytes[start..])
+    }
+}
+
+// Retain the authority to request another block. Each block still carries
+// its own release route. The originating provider stays in its original slot.
+@move_only
+pub struct ReservationSource {
+    state: *mut u8,
+    request: fn(*mut u8, Layout) -> Result[MemoryBlock, AllocError],
+}
+
+fn request_from[A: Allocator](address: *mut u8, layout: Layout) -> Result[MemoryBlock, AllocError] {
+    // SAFETY: capture pairs this callback with the address of the same A.
+    // The exclusive loan lasts for one call to the provider.
+    let provider = unsafe { address as *mut A }
+    unsafe { Allocator[Self = A].reserve(&mut *provider, layout) }
+}
+
+impl ReservationSource {
+    pub fn capture[A: Allocator](provider: &mut A) -> Self {
+        let address = ptr.from_mut(provider)
+        Self { state = unsafe { address as *mut u8 }, request = request_from[A] }
+    }
+
+    pub fn reserve(self: &mut Self, layout: Layout) -> Result[MemoryBlock, AllocError] {
+        let request = self.request
+        request(self.state, layout)
     }
 }

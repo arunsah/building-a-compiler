@@ -1,0 +1,9 @@
+import "std/memory" { ReservationSource, Arena, Resettable }
+fn main() -> i32 {
+    var bytes: [64]u8 = 0
+    var arena = Arena.new(bytes)
+    let source = ReservationSource.capture(arena)
+    arena.reset()
+    drop(source)
+    0
+}

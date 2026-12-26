@@ -1,0 +1,9 @@
+// Negative control. A raw state address alone cannot serve as a checked receiver.
+import "std/memory" { Arena, Allocator, AllocError, Layout, MemoryBlock }
+
+fn request[A: Allocator](context: *mut u8, layout: Layout) -> Result[MemoryBlock, AllocError] {
+    let p = unsafe { context as *mut A }
+    unsafe { Allocator[Self = A].reserve(&mut *p, layout) }
+}
+
+fn main() -> i32 { 0 }

@@ -1,0 +1,3 @@
+struct Label { value: i32 }
+impl Storable for Label {}
+fn main() -> i32 { 0 }

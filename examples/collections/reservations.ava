@@ -1,0 +1,62 @@
+import "std/memory" { Allocator, AllocError, Arena, Traced, Inspect, repeated }
+import "std/testing" { assert_eq }
+
+// Reuse Lesson 37's token. Join it to its source position for this experiment.
+enum Token { Invalid, Digit(i32), Plus }
+struct Entry { token: Token, offset: usize }
+struct Workspace { header: u64 = 0, bytes: [192]u8 = 0 }
+
+test "five exact entries fit the original workspace" -> Result[void, AllocError] {
+    var w = Workspace {}
+    var a = Traced[Arena].new(Arena.new(w.bytes[..96]))
+    assert_eq(size_of[Token](), 8usize)
+    assert_eq(size_of[Entry](), 16usize)
+    let exact = a.reserve(repeated[Entry](5)?)?
+    assert_eq(exact.offset(), 0usize)
+    assert_eq(a.live(), 80usize)
+    assert_eq(a.stats().available, Option.Some(16usize))
+    Result.Ok(())
+}
+
+test "a replacement request can fail even when five fit" -> Result[void, AllocError] {
+    var w = Workspace {}
+    var a = Traced[Arena].new(Arena.new(w.bytes[..96]))
+    let old = a.reserve(repeated[Entry](4)?)?
+    let replacement = a.reserve(repeated[Entry](8)?)
+    assert_eq(replacement.err(), Option.Some(AllocError.Full))
+    assert_eq(a.failures(), 1usize)
+    assert_eq(old.layout().size(), 64usize)
+    assert_eq(a.live(), 64usize)
+    assert_eq(a.stats().available, Option.Some(32usize))
+    Result.Ok(())
+}
+
+test "retiring the old block leaves its bytes reserved" -> Result[void, AllocError] {
+    var w = Workspace {}
+    var a = Traced[Arena].new(Arena.new(w.bytes))
+    let old = a.reserve(repeated[Entry](4)?)?
+    let replacement = a.reserve(repeated[Entry](8)?)?
+    assert_eq(replacement.offset(), 64usize)
+    assert_eq(a.live(), 192usize)
+    drop(old)
+    let s = a.stats()
+    assert_eq(s.live, 128usize)
+    assert_eq(s.retained, Option.Some(64usize))
+    assert_eq(s.reserved, Option.Some(192usize))
+    drop(replacement)
+    assert_eq(a.live(), 0usize)
+    assert_eq(a.stats().reserved, Option.Some(192usize))
+    Result.Ok(())
+}
+
+test "even growing by one needs both blocks during replacement" -> Result[void, AllocError] {
+    var w = Workspace {}
+    var a = Traced[Arena].new(Arena.new(w.bytes[..96]))
+    let old = a.reserve(repeated[Entry](4)?)?
+    let replacement = a.reserve(repeated[Entry](5)?)
+    assert_eq(replacement.err(), Option.Some(AllocError.Full))
+    assert_eq(old.layout().size(), 64usize)
+    assert_eq(a.stats().reserved, Option.Some(64usize))
+    assert_eq(a.live(), 64usize)
+    Result.Ok(())
+}

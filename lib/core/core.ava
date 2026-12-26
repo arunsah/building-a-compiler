@@ -7,6 +7,9 @@ pub builtin "ops.equal" trait Equal {
 // The checker derives this permission from the complete stored value.
 pub builtin "ops.copy" trait Copy {}
 
+// Dynamic storage owns its contents. It cannot keep a checked loan.
+pub builtin "ops.storable" trait Storable {}
+
 // Only the compiler invokes this hook, before destroying the fields.
 pub builtin "ops.drop" trait Drop {
     fn drop(self: &mut Self) -> void

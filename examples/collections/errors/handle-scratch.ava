@@ -1,0 +1,10 @@
+import "std/memory" { ReservationSource, Arena, repeated }
+fn main() -> i32 {
+    var bytes: [64]u8 = 0
+    var arena = Arena.new(bytes)
+    var source = ReservationSource.capture(arena)
+    let child = arena.scratch()
+    let block = source.reserve(repeated[u8](1) catch _ { return -1 }) catch _ { return -2 }
+    drop(child)
+    0
+}

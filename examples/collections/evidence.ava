@@ -1,0 +1,55 @@
+import "std/memory" { AllocError, Allocator, Arena, Box }
+import "std/testing" { assert_eq }
+
+@move_only
+struct Ticket { id: i32 }
+
+struct Entry[T: Copy] { item: T }
+struct Pair[T: Equal] { left: T, right: T }
+struct Predicate { check: fn(&Ticket) -> bool }
+
+impl[T: Copy] Pair[T] {
+    fn same(self: &Self) -> bool { self.left == self.right }
+}
+
+fn repeat[T](entry: &Entry[T]) -> (T, T) { (entry.item, entry.item) }
+fn lookup[T]() -> T with (current: &Entry[T]) { current.item }
+fn nested[T](maybe: Option[Entry[T]], fallback: T) -> T {
+    let entry = maybe ?? { return fallback }
+    entry.item
+}
+
+fn store[T: Storable, A: Allocator](item: T, provider: &mut A) -> Result[Box[T], AllocError] {
+    Box[T].new(item) with (allocator = provider)
+}
+
+fn valid(t: &Ticket) -> bool { t.id == 42 }
+
+fn main() -> i32 {
+    let entry = Entry { item = 21 }
+    let (a, b) = repeat(entry)
+    let c = lookup[i32]() with (current = entry)
+    let d = nested(Option.Some(entry), 0)
+    let pair = Pair { left = c, right = d }
+    if not pair.same() { return -1 }
+    a + b
+}
+
+test "ordinary, contextual and nested inputs provide declared evidence" {
+    assert_eq(main(), 42)
+}
+
+test "a stored callback accepts a loan and the ticket moves once" -> Result[void, AllocError] {
+    var bytes: [64]u8 = 0
+    var arena = Arena.new(bytes)
+    let p = store(Predicate { check = valid }, arena)?
+    let check = p.value().check
+    let ticket = Ticket { id = 42 }
+    assert_eq(check(ticket), true)
+    let item = store(ticket, arena)?
+    drop(item)
+    assert_eq(arena.retired(), 1usize)
+    drop(p)
+    assert_eq(arena.retired(), 2usize)
+    Result.Ok(())
+}

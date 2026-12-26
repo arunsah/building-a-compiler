@@ -1035,6 +1035,7 @@ typedef struct {
     size_t value_index;
     size_t parameter_index; // Destination parameter or structure field.
     TypeId borrow_type; // A checked reference argument, including an implicit borrow.
+    bool from_address; // Private storage code can reborrow a live exposed place.
     TypeId word_type; // Required only for a system call's additional arguments.
 } Argument;
 
@@ -1286,6 +1287,7 @@ typedef struct {
     TypeId first; // Consecutive abstract IDs belonging to one declaration.
     size_t count;
     TypeId *arguments; // Substitutions in declaration order. May still mention an outer type.
+    TypeParameter *inputs; // Only while resolving a declared input or impl target.
 } TypeScope;
 
 typedef struct Function {
@@ -1898,6 +1900,7 @@ typedef struct {
     StructureState planning;
     bool link_seen; // The symbol walk also follows callbacks and unused type arguments.
     enum { COPY_UNKNOWN, COPY_ALLOWED, COPY_FORBIDDEN } copy_status;
+    bool storable; // Cache a successful structural proof only.
     bool comparison_checked; // This applied type's equality can be regenerated.
     ObjectLayout layout;
 } TypeEntry;
@@ -1920,6 +1923,7 @@ typedef struct {
     const Trait *equal_trait; // Borrowed after all sources have been parsed.
     const Trait *drop_trait;
     const Trait *copy_trait;
+    const Trait *storable_trait;
     TypeEntry *entries;
     size_t count;
     size_t capacity;
@@ -1935,6 +1939,7 @@ typedef struct {
     size_t default_count, default_capacity;
     FieldBound *pending_bounds;
     size_t bound_count, bound_capacity;
+    size_t memory_module; // One-based index of the selected storage implementation.
     bool resolving_fields; // Signatures can mention a type without demanding its layout.
     size_t error_owner, layout_error_owner, traversal_owner, array_owner, alloc_error_owner;
     TypeId shape_error, precondition_error;
@@ -7613,6 +7618,7 @@ static bool reserve_structures(Compilation *c) {
         const Source *src = &c->sources.items[decl->name.source_id];
         if (standard_file(c, decl->module_id, "memory/memory.ava")) {
             decl->standard_memory = true;
+            table->memory_module = decl->module_id + 1;
             if (spelling_equals(src, &decl->name, "OwnedArray")) table->array_owner = i + 1;
             if (spelling_equals(src, &decl->name, "AllocError")) table->alloc_error_owner = i + 1;
         }
@@ -8648,6 +8654,8 @@ static bool infer_view(Compilation *, const ViewPlan *, TypeId, TypeId, size_t, 
 
 typedef enum { INPUT_EXACT, INPUT_INFER, INPUT_REGION } InputMode;
 
+static bool check_dereference(const Source *, Function *, ActiveBindings *, Expression *, bool);
+
 static bool check_input(const Source *source, Function *fn, ActiveBindings *active,
                         Argument *arg, TypeId expected, InputMode mode) {
     bool infer = mode != INPUT_EXACT;
@@ -8663,6 +8671,21 @@ static bool check_input(const Source *source, Function *fn, ActiveBindings *acti
     TypeId referent = ref ? ref->referent : TYPE_UNKNOWN;
     bool marked = value->kind == EXPR_UNARY && value->token.kind == TOKEN_BIT_AND;
     Expression *place = marked ? &fn->expressions.nodes[value->operand] : value;
+    // Only the storage implementation can turn its saved address back
+    // into a temporary argument. Other modules still need a checked place.
+    if (marked && place->kind == EXPR_UNARY && place->token.kind == TOKEN_STAR &&
+        c->types.memory_module == fn->module_id + 1) {
+        if (exclusive != (value->mut_start != 0))
+            return declaration_error(source, place->token, "storage permission does not match parameter");
+        if (!check_dereference(source, fn, active, place, exclusive)) return false;
+        if (infer) {
+            if (!intern_reference(&c->types, place->type, exclusive, &expected)) return false;
+        } else if (!check_expected_type(c, place->token, referent, place->type, "the borrowed value"))
+            return false;
+        arg->from_address = true;
+        value->type = arg->borrow_type = expected;
+        return true;
+    }
     if (!check_place(source, fn, active, marked ? value->operand : arg->value_index, true))
         return false;
     const Expression *root;
@@ -10192,6 +10215,32 @@ static bool can_copy(const Compilation *c, TypeId type) {
     return allowed;
 }
 
+// Dynamic storage cannot extend the life of a checked loan. Inspect the
+// stored fields, including hidden fields and inactive alternatives. A callback
+// stores just a code address. A destructor does not prevent storage.
+static bool can_store(const Compilation *c, TypeId type) {
+    const TypeTable *types = &c->types;
+    const TypeEntry *e = type_entry(types, type);
+    if (!e) return true;
+    if (e->kind == KIND_REFERENCE || e->kind == KIND_VIEW) return false;
+    if (e->kind == KIND_PARAMETER) {
+        const TypeParameter *p = e->parameter;
+        for (size_t i = 0; i < p->bound_count; i++)
+            if (types->storable_trait && p->bounds[i].trait == types->storable_trait) return true;
+        return false;
+    }
+    if (e->kind == KIND_ARRAY) return can_store(c, e->array.element);
+    if (e->kind != KIND_TUPLE && e->kind != KIND_STRUCTURE) return true;
+    if (e->storable) return true;
+    const AggregateType *fields = aggregate_for(types, type);
+    if (!fields || e->planning == STRUCT_VISITING) return false;
+    for (size_t i = 0; i < fields->count; i++)
+        if (!can_store(c, fields->elements[i])) return false;
+    if (e->planning == STRUCT_COMPLETE)
+        types->entries[type - FIRST_DYNAMIC].storable = true;
+    return true;
+}
+
 static void suggest_copy(const Compilation *c, TypeId type, Token site) {
     const TypeEntry *entry = type_entry(&c->types, type);
     if (entry && entry->kind == KIND_PARAMETER) {
@@ -10229,6 +10278,7 @@ static bool prove(const Compilation *c, TypeId type, const Trait *trait, bool de
     if (missing) *missing = (MissingBound){type, trait};
     if (!trait || depth > MAX_APPLICATION_DEPTH) return false;
     if (trait == c->types.copy_trait) return can_copy(c, type);
+    if (trait == c->types.storable_trait) return can_store(c, type);
     const TypeEntry *entry = type_entry(&c->types, type);
     if (entry && entry->kind == KIND_PARAMETER) {
         if (deriving) return true;
@@ -13371,11 +13421,38 @@ static bool field_bound(Compilation *c, const TypeParameter *param, TypeId type,
     return true;
 }
 
+// An input such as &Slot[T] supplies Slot's declared requirements on T.
+// Record them on this function's own rigid parameters. A substitution,
+// result, default or body expression must discharge its requirements.
+static bool application_bound(Compilation *c, TypeScope scope, const TypeParameter *p,
+                              TypeId arg, Token site) {
+    if (scope.inputs && arg >= scope.first && arg - scope.first < scope.count) {
+        TypeParameter *target = &scope.inputs[arg - scope.first];
+        for (size_t i = 0; i < p->bound_count; i++) {
+            Bound required = p->bounds[i];
+            size_t j = 0;
+            while (j < target->bound_count && target->bounds[j].trait != required.trait) j++;
+            if (j != target->bound_count) continue;
+            if (j == target->bound_capacity) {
+                Bound *items = grow_type_array(target->bounds, &target->bound_capacity, sizeof *items);
+                if (!items) return false;
+                target->bounds = items;
+            }
+            target->bounds[target->bound_count++] = required;
+        }
+    }
+    return field_bound(c, p, arg, site);
+}
+
 static bool check_field_bounds(Compilation *c) {
     TypeTable *table = &c->types;
     for (size_t i = 0; i < table->bound_count; i++) {
         FieldBound use = table->pending_bounds[i];
-        if (!check_bounds(c, use.parameter, use.argument, use.site)) return false;
+        // The enclosing type may store only a descriptor. Its argument
+        // can itself be a generic record whose fields have not been needed
+        // for layout yet. Structural bounds still need its checked shape.
+        if (!prepare_shape(c, use.argument, 0) ||
+            !check_bounds(c, use.parameter, use.argument, use.site)) return false;
     }
     table->bound_count = 0;
     return true;
@@ -13867,7 +13944,7 @@ static bool resolve_application_body(Compilation *c, size_t module_id, TypeScope
             else
                 ok = resolve_type(c, decl->module_id, parameters, p->default_type, &args[i]);
         }
-        if (ok) ok = field_bound(c, p, args[i], path->last);
+        if (ok) ok = application_bound(c, scope, p, args[i], path->last);
     }
     if (ok) ok = validate_defaults(c, parameters, path->last);
     if (ok) ok = intern_structure(&c->types, decl->representative, args, count, id);
@@ -14015,6 +14092,8 @@ static bool resolve_use(Compilation *c, size_t module_id, TypeScope scope,
         } while (node->kind == TYPE_SYNTAX_RUNTIME_AXIS);
         TypeId args[2];
         return resolve_type(c, module_id, scope, index, &args[0]) &&
+               application_bound(c, scope,
+                   &c->program.structures[c->types.array_owner - 1].type_parameters[0], args[0], node->first) &&
                intern_value(c, TYPE_USIZE, rank, &args[1]) &&
                intern_structure(&c->types, c->types.array_owner - 1, args, 2, id) &&
                (c->types.resolving_fields || prepare_shape(c, *id, 0));
@@ -14742,11 +14821,18 @@ static bool check_literal_shape(const Compilation *c, const Function *fn,
 }
 
 // A callback can have known inputs while its result still needs a body.
+static TypeScope input_scope(Function *fn) {
+    TypeScope scope = fn->type_scope;
+    if (!scope.arguments && fn->type_parameter_count == scope.count && !fn->is_requirement)
+        scope.inputs = fn->type_parameters;
+    return scope;
+}
+
 static bool check_signature(Compilation *c, Function *function, const Signature *sig) {
     if (function->impl_id) {
         const ImplBlock *block = &c->program.impls[function->impl_id - 1];
         if (block->count || block->closed) {
-            if (!resolve_type(c, block->module_id, function->type_scope, block->target,
+            if (!resolve_type(c, block->module_id, input_scope(function), block->target,
                               &function->receiver_type)) return false;
         } else function->receiver_type = owner_type(c, block->owner);
     }
@@ -14785,7 +14871,7 @@ static bool check_signature(Compilation *c, Function *function, const Signature 
             }
             parameter->type_kind = inputs[i];
         } else {
-            if (!resolve_input(c, function->module_id, function->type_scope,
+            if (!resolve_input(c, function->module_id, input_scope(function),
                                parameter->type, &parameter->type_kind))
                 return false;
             Token at = type_node(&c->program.types, parameter->type)->first;
@@ -17428,6 +17514,13 @@ static bool collect_trait_roles(Compilation *c) {
             c->types.drop_trait = trait;
             continue;
         }
+        if (spelling_equals(source, &role, "ops.storable")) {
+            if (!trait->is_public || !is_core_source(c, trait->module_id) ||
+                trait->count || c->types.storable_trait)
+                return declaration_error(source, trait->role, "expected one empty public ops.storable trait in core");
+            c->types.storable_trait = trait;
+            continue;
+        }
         if (spelling_equals(source, &role, "ops.copy")) {
             if (!trait->is_public || !is_core_source(c, trait->module_id))
                 return declaration_error(source, trait->role,
@@ -17645,6 +17738,8 @@ static bool bind_trait_impl(Compilation *c, size_t index) {
     if (entry->kind != NAME_TRAIT)
         return call_error(&c->sources, path->last, "expected a trait, found", path->last);
     block->trait = &program->traits[entry->target];
+    if (block->trait == c->types.storable_trait)
+        return declaration_error(source, path->last, "Storable is inferred and cannot be implemented explicitly");
     if (block->trait == c->types.copy_trait)
         return declaration_error(source, path->last, "Copy is inferred and cannot be implemented explicitly");
     if (block->derive.length && block->trait != c->types.equal_trait)
@@ -17741,6 +17836,7 @@ static bool inherit_owner(const ImplBlock *block, Function *fn) {
     if (!list) { perror("calloc"); return false; }
     for (size_t i = 0; i < block->count; i++) {
         list[i] = block->parameters[i];
+        list[i].bound_capacity = list[i].bound_count;
         list[i].bounds = checked_records(list[i].bounds, list[i].bound_count, sizeof(Bound));
         if (list[i].bound_count && !list[i].bounds) {
             for (size_t j = 0; j < i; j++) free(list[j].bounds);
@@ -18223,6 +18319,11 @@ static size_t access_call(BorrowFlow *g, const Expression *x, size_t next) {
     }
     for (size_t i = x->argument_count; i-- > 0;) {
         Argument arg = x->arguments[i];
+        if (arg.from_address) {
+            const Expression *place = &g->nodes[g->nodes[arg.value_index].operand];
+            next = access_expr(g, place->operand, next);
+            continue;
+        }
         const TypeEntry *ref = reference_for(g->c, arg.borrow_type);
         const Expression *v = &g->nodes[arg.value_index];
         if (!ref) {
@@ -18966,7 +19067,7 @@ static bool check_module_constants(Compilation *compilation) {
         if (fn->owner_count && !declare_type_parameters(compilation, fn)) return false;
         if (fn->impl_id) {
             const ImplBlock *block = &program->impls[fn->impl_id - 1];
-            if (!resolve_type(compilation, fn->module_id, fn->type_scope, block->target,
+            if (!resolve_type(compilation, fn->module_id, input_scope(fn), block->target,
                               &fn->receiver_type)) return false;
         }
         if (!decl->has_type) continue;
@@ -20599,7 +20700,7 @@ static IrArgument value_argument(size_t index) {
 
 typedef struct {
     size_t slot;
-    bool through_pointer;   // slot is a raw address. Only loads and stores may use it.
+    bool through_pointer;   // Raw load, store or private storage reborrow.
     bool through_reference; // slot is then a numbered reference value.
     TypeId root_type; // The referent before projecting through a reference.
     size_t depth; // The empty path selects the whole root.
@@ -20661,6 +20762,7 @@ typedef struct {
     TypeId signature_id;
     Token name;
     const Function *external_ava; // Borrowed declaration for provider diagnostics.
+    bool memory_body; // Allowed to reconstitute a loan to a checked place.
     ImplementationKind implementation;
     FunctionAbi abi;
     bool case_root; // Selected for execution after filtering.
@@ -21741,7 +21843,9 @@ static bool build_flow(const IrFunction *program, ControlFlow *flow) {
             if (loc.through_pointer) {
                 const TypeEntry *ptr = program->owner && loc.slot < flow->value_count
                     ? pointer_for(program->owner->types, flow->definitions[loc.slot].type) : NULL;
-                if (!ptr || ptr->referent != loc.root_type || op == IR_BORROW || loc.through_reference) {
+                if (!ptr || ptr->referent != loc.root_type || loc.through_reference ||
+                    (op == IR_BORROW && (!program->memory_body || loc.depth ||
+                                         (loan->exclusive && !ptr->writable)))) {
                     fprintf(stderr, "IR error at instruction %zu: invalid pointer root\n", pc);
                     return false;
                 }
@@ -24159,7 +24263,20 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
             const TypeEntry *requested = ir_ref(program->owner, type);
             if (!requested) return false;
             Value loan;
-            if (!resolve_location(vm, loc, requested->referent, requested->exclusive, &loan))
+            if (loc.through_pointer) {
+                uint64_t word = values[loc.slot].bits;
+                const PointerRegion *region = live_region(vm, word);
+                if (!region) return pointer_fault(vm, source, instruction.token, "expired storage loan");
+                loan = region->path;
+                const TypeEntry *original = ir_ref(program->owner, loan.type);
+                size_t offset = (uint32_t)word;
+                if (!original || (requested->exclusive && !original->exclusive) ||
+                    (!region->grant && (offset || original->referent != requested->referent)) ||
+                    byte_size(types, requested->referent) > region->extent - offset ||
+                    (region->origin + offset) % byte_alignment(types, requested->referent))
+                    return pointer_fault(vm, source, instruction.token, "invalid storage loan");
+                loan.ref.offset += offset;
+            } else if (!resolve_location(vm, loc, requested->referent, requested->exclusive, &loan))
                 return declaration_error(source, instruction.token, "invalid borrow");
             loan.type = type; // Only the new loan receives the requested permission.
             values[instruction.result] = loan;
@@ -24262,7 +24379,8 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
             Value base = values[instruction.operand];
             const TypeEntry *from = pointer_for(types, base.type), *to = pointer_for(types, type);
             const PointerRegion *region = live_region(vm, base.bits);
-            if (!from || !to || (from->referent != to->referent && (!region || !region->grant))) {
+            if (!from || !to || (from->referent != to->referent &&
+                (!region || (!region->grant && !program->memory_body)))) {
                 if (phase) fprintf(stderr, "%s:%zu:%zu: %s error: pointer representation requires native execution\n",
                                    source->path, instruction.token.line, instruction.token.column, phase);
                 vm->stop = TEST_UNSUPPORTED;
@@ -26017,7 +26135,15 @@ static bool lower_call(Lowering *lowering, const Expression *node, size_t *resul
         const Argument *argument = &node->arguments[i];
         size_t value;
         bool ok;
-        if (argument->borrow_type) {
+        if (argument->from_address) {
+            const Expression *nodes = lowering->function->expressions.nodes;
+            const Expression *arg = &nodes[argument->value_index];
+            const Expression *place = &nodes[arg->operand];
+            IrInstruction borrow = {.opcode = IR_BORROW, .type = argument->borrow_type, .token = arg->token,
+                                    .location = {.through_pointer = true, .root_type = place->type}};
+            ok = lower_expression(lowering, place->operand, &borrow.location.slot) &&
+                 (lowering->terminated || emit_result(caller, borrow, &value));
+        } else if (argument->borrow_type) {
             const Expression *arg = &lowering->function->expressions.nodes[argument->value_index];
             const Expression *nodes = lowering->function->expressions.nodes;
             const Expression *place = arg->kind == EXPR_UNARY ? &nodes[arg->operand] : arg;
@@ -29009,7 +29135,7 @@ static bool *mark_byte_locals(const IrFunction *body) {
         homes[i] = stores_array(body->owner->types, body->local_types[i]);
     for (size_t pc = 0; pc < body->count; pc++) {
         const IrInstruction *op = &body->instructions[pc];
-        if (op->opcode == IR_BORROW && !op->location.through_reference)
+        if (op->opcode == IR_BORROW && !op->location.through_reference && !op->location.through_pointer)
             homes[op->location.slot] = true;
     }
     return homes;
@@ -37544,7 +37670,8 @@ static bool include_description(Compilation *c, const Structure *decl) {
         const TypeParameter *p = &decl->type_parameters[i];
         for (size_t j = 0; j < p->bound_count; j++)
             if (p->bounds[j].trait != c->types.equal_trait &&
-                p->bounds[j].trait != c->types.copy_trait)
+                p->bounds[j].trait != c->types.copy_trait &&
+                p->bounds[j].trait != c->types.storable_trait)
                 return call_error(&c->sources, p->name, "cannot publish trait bound on", p->name);
         if (p->value_type && c->interface_format < INTERFACE_ARRAYS)
             c->interface_format = INTERFACE_ARRAYS;
@@ -37701,7 +37828,8 @@ static void write_type_parameters(FILE *out, const Compilation *c, const Structu
         if (p->value_type) fprintf(out, ": %s", type_names[p->value_type]);
         for (size_t j = 0; j < p->bound_count; j++) {
             fputs(j ? " + " : ": ", out);
-            fputs(p->bounds[j].trait == c->types.copy_trait ? "Copy" : "Equal", out);
+            fputs(p->bounds[j].trait == c->types.copy_trait ? "Copy" :
+                  p->bounds[j].trait == c->types.storable_trait ? "Storable" : "Equal", out);
         }
         if (p->default_type != NO_TYPE_SYNTAX) {
             fputs(" = ", out);
@@ -38268,6 +38396,7 @@ static bool prepare_signatures(const Program *program, IrProgram *ir) {
         if (is_external_ava(function)) target->external_ava = function;
         target->implementation = function->implementation;
         target->abi = function->abi;
+        target->memory_body = ir->types->memory_module == function->module_id + 1;
         target->case_root = function->case_root;
         target->is_c_export = function->is_c_export;
         target->is_ava_export = function->is_ava_export;
@@ -39045,6 +39174,7 @@ typedef struct { OriginSet invalidates, grows; } ProviderEffects;
 typedef struct {
     TypeId type;
     OriginSet place;        // Where a reference points, independently of its contents.
+    OriginPart retained;    // A request capability points on to the actual provider.
     size_t function;        // Known direct function value, one-based.
     size_t count;
     OriginPart *parts;       // Logical owner paths, including individual variant fields.
@@ -39073,6 +39203,7 @@ static bool memory_type(const ProviderAnalysis *a, TypeId t, const char *name) {
 // details. Both analysis and the interface codec use the same leaf rule.
 static bool origin_leaf(const ProviderAnalysis *a, TypeId t) {
     return owned_view(&a->c->types, t) || memory_type(a, t, "Box") ||
+           memory_type(a, t, "ReservationSource") ||
            memory_type(a, t, "MemoryBlock") || memory_type(a, t, "Arena") ||
            memory_type(a, t, "PageAllocator");
 }
@@ -39140,7 +39271,8 @@ static bool merge_origins(Origins dst, Origins src) {
 
 static bool conflicts_with_provider(Origins v, ProviderEffects effects) {
     OriginPart part = combined_origins(v);
-    return (part.roots & effects.invalidates) || (part.tails & effects.grows);
+    return ((part.roots | v.retained.roots) & effects.invalidates) ||
+           ((part.tails | v.retained.tails) & effects.grows);
 }
 
 static Origins origin_part(ProviderAnalysis *a, Origins v, size_t i) {
@@ -39169,7 +39301,7 @@ static bool provider_error(const IrFunction *f, const IrInstruction *op, const c
 
 // Replace each symbolic source by the actual place or by the dependencies
 // transferred in a by-value argument. Unknown targets require full authority.
-static bool provider_call(const IrFunction *f, const IrInstruction *op,
+static bool provider_call(ProviderAnalysis *a, const IrFunction *f, const IrInstruction *op,
                           const ProviderSummary *callee, Origins *slots, Origins out,
                           ProviderEffects *effects) {
     bool changed = false;
@@ -39178,6 +39310,10 @@ static bool provider_call(const IrFunction *f, const IrInstruction *op,
         Origins arg = slots[op->arguments[j].index];
         OriginSet bit = origin_bit(j, false);
         const TypeEntry *ref = ir_ref(f->owner, arg.type);
+        // A grant outlives the temporary handle which requested it. Growth
+        // also competes with any outstanding scratch loan of that provider.
+        bool retained = ref && memory_type(a, ref->referent, "ReservationSource");
+        OriginSet provider = retained ? arg.retained.roots : arg.place;
         // Reusing an existing byte view as a call argument can bypass the
         // instruction which originally took the loan.
         if (ref && (view_element(f->owner->types, ref->referent) ||
@@ -39185,8 +39321,9 @@ static bool provider_call(const IrFunction *f, const IrInstruction *op,
         if (ref && ref->exclusive && (!callee || (callee->effects.invalidates & bit)))
             effects->invalidates |= arg.place;
         if (ref && ref->exclusive && callee && (callee->effects.grows & bit))
-            effects->grows |= arg.place;
-        OriginPart actual = ref ? (OriginPart){.roots = arg.place} : combined_origins(arg);
+            effects->grows |= provider;
+        OriginPart actual = retained ? arg.retained :
+                            ref ? (OriginPart){.roots = arg.place} : combined_origins(arg);
         if (!actual.roots) continue;
         if (!callee) {
             // An unknown callee may return an exclusive suffix.
@@ -39360,7 +39497,11 @@ static bool analyse_provider(ProviderAnalysis *a, const IrFunction *f, ProviderS
             OriginSet harm = 0;
             switch (op->opcode) {
             case IR_PARAM:
-                if (ir_ref(ir, op->type)) out->place = origin_bit(op->parameter_index, false);
+                if (ir_ref(ir, op->type)) {
+                    out->place = origin_bit(op->parameter_index, false);
+                    if (memory_type(a, ir_ref(ir, op->type)->referent, "ReservationSource"))
+                        out->retained.roots = out->place;
+                }
                 else changed |= add_origins(*out, (OriginPart){.roots = origin_bit(op->parameter_index, false)});
                 break;
             case IR_FUNCTION_REF:
@@ -39374,6 +39515,11 @@ static bool analyse_provider(ProviderAnalysis *a, const IrFunction *f, ProviderS
                 TypeId t = loc.through_reference ? ir_ref(ir, v[loc.slot].type)->referent : f->local_types[loc.slot];
                 if (op->opcode == IR_BORROW) {
                     changed |= merge_place(out, root);
+                    if (memory_type(a, ir_ref(ir, op->type)->referent, "ReservationSource")) {
+                        OriginPart owner = loc.through_reference ? v[loc.slot].retained :
+                            combined_origins(origin_path(a, v[f->value_count + loc.slot], loc));
+                        changed |= merge_part(&out->retained, owner);
+                    }
                     // An ordinary borrow of bytes is incompatible with a live arena.
                     if (!origin_width(a, t)) harm |= root;
                 } else if (op->opcode == IR_STORE) {
@@ -39433,7 +39579,7 @@ static bool analyse_provider(ProviderAnalysis *a, const IrFunction *f, ProviderS
                 size_t target = op->opcode == IR_CALL ? op->function_index + 1 : v[op->operand].function;
                 if (target && (ir->functions[target - 1].count || a->summaries[target - 1].trusted))
                     callee = &a->summaries[target - 1];
-                changed |= provider_call(f, op, callee, v, *out, &effects[pc]);
+                changed |= provider_call(a, f, op, callee, v, *out, &effects[pc]);
                 break;
             }
             case IR_JUMP:

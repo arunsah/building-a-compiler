@@ -1,0 +1,12 @@
+import "std/memory" { ReservationSource, Arena, Resettable, repeated }
+fn grow(s: &mut ReservationSource, a: &mut Arena) -> i32 {
+    a.reset()
+    let block = s.reserve(repeated[u8](1) catch _ { return -1 }) catch _ { return -2 }
+    0
+}
+fn main() -> i32 {
+    var bytes: [64]u8 = 0
+    var arena = Arena.new(bytes)
+    var source = ReservationSource.capture(arena)
+    grow(source, arena)
+}
