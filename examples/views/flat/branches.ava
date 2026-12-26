@@ -1,0 +1,16 @@
+fn measure(tile: &[?, ?]u8, check: bool) -> usize {
+    if check {
+        tile.check_contiguous() catch _ { return 0 };
+    } else {
+        if not tile.is_contiguous() { return 0 }
+    }
+    let flat = &tile.flat()
+    flat.len()
+}
+
+fn main() -> i32 {
+    let m: [2, 3]u8 = 0
+    let n = measure(m, true) + measure(m, false)
+    let gap = measure(m[.., ..2], true) + measure(m[.., ..2], false)
+    (30 + n + gap) as i32
+}

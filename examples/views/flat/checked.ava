@@ -1,0 +1,42 @@
+import "std/ptr"
+import "std/testing" { assert_eq }
+
+fn prefix(m: &mut [2, 4]u8, width: usize) -> Result[usize, ptr.LayoutError] {
+    let tile = &mut m[.., ..width]
+    tile.check_contiguous()?;
+    if tile.element_count() > 0 {
+        tile[0, 0] = 7
+    }
+    let bytes = &mut tile.flat()
+    if bytes.len() > 0 { bytes[0] += 35 }
+    Result.Ok(bytes.len())
+}
+
+fn sum_tile(tile: &[?, ?]u8) -> i32 {
+    var total = 0
+    if tile.is_contiguous() {
+        let bytes = &tile.flat()
+        for byte in bytes { total += byte as i32 }
+    } else {
+        for byte in tile.elements() { total += byte as i32 }
+    }
+    total
+}
+
+fn main() -> i32 {
+    var m: [2, 4]u8 = 0
+    let empty = prefix(m, 0) catch _ { return 1 }
+    if empty != 0 { return 2 }
+    if prefix(m, 2) != Result.Err(ptr.LayoutError.NotContiguous) { return 3 }
+    if m[0, 0] != 0 { return 4 }
+    let count = prefix(m, 4) catch _ { return 5 }
+    if count != 8 or m[0, 0] != 42 { return 6 }
+    if sum_tile(m[.., ..2]) != 42 { return 7 }
+    sum_tile(m)
+}
+
+test "a successful check allows writes and preserves the original region" {
+    const saved = main()
+    assert_eq(saved, 42)
+    assert_eq(main(), saved)
+}

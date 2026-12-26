@@ -1,0 +1,8 @@
+import "std/ptr"
+
+fn update(bytes: &[?]u8) -> usize {
+    let (_, count) = ptr.data_mut(bytes) catch _ { return 0 }
+    count
+}
+
+fn main() -> i32 { 42 }

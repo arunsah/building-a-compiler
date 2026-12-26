@@ -1,0 +1,49 @@
+import "std/ptr"
+
+unsafe extern "c" fn compact(p: *mut u8, count: usize) -> usize
+
+fn keep_digits(bytes: &mut [?]u8) -> Result[usize, ptr.LayoutError] {
+    let (p, count) = ptr.data_mut(bytes)?
+    // SAFETY: the exclusive view remains live and supplies both arguments.
+    Result.Ok(unsafe { compact(p, count) })
+}
+
+unsafe fn compact_ava(p: *mut u8, count: usize) -> usize {
+    var kept: usize = 0
+    for i in 0..count {
+        let byte = unsafe { p[i] }
+        if byte >= 48 and byte <= 57 {
+            unsafe { p[kept] = byte }
+            kept += 1
+        }
+    }
+    kept
+}
+
+fn keep_ava(bytes: &mut [?]u8) -> Result[usize, ptr.LayoutError] {
+    let (p, count) = ptr.data_mut(bytes)?
+    // SAFETY: the exclusive view remains live and supplies both arguments.
+    Result.Ok(unsafe { compact_ava(p, count) })
+}
+
+fn main() -> i32 {
+    var v: [6]u8 = [99,65,52,66,50,57]
+    let saved = v
+    let empty = keep_digits(v[6..]) catch _ { return 1 }
+    if empty != 0 or v != saved { return 2 }
+    let jump = &mut v[..].step_by(2)
+    if keep_digits(jump).is_ok() { return 3 }
+    if v != saved { return 4 }
+
+    var i = 0usize
+    while i < 256 {
+        var a: [6]u8 = [99, 0, i as u8, 0, 55, 57]
+        var b = a
+        let n = keep_digits(a[1..5]) catch _ { return 5 }
+        let m = keep_ava(b[1..5]) catch _ { return 6 }
+        if n != m or a != b { return 7 }
+        if a[0] != 99 or a[5] != 57 { return 8 }
+        i += 1
+    }
+    42
+}

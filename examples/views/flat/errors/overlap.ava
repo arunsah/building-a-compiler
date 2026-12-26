@@ -1,0 +1,9 @@
+fn main() -> i32 {
+    var image: [2, 2, 3]u8 = 9
+    let bytes = &mut image[1, .., ..].flat()
+    image[1, 0, 0] = 7
+    bytes[4] = 5
+    image[1, 1, 2] = 3
+    (image[0, 0, 0] as i32) * 100 +
+        (image[1, 1, 1] as i32) * 10 + (image[1, 1, 2] as i32)
+}

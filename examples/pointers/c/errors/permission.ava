@@ -1,0 +1,5 @@
+unsafe extern "c" fn compact(p: *mut u8, count: usize) -> usize
+fn use(p: *u8) -> usize {
+    unsafe { compact(p, 1) }
+}
+fn main() -> i32 { 0 }

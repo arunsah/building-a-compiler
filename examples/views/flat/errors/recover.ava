@@ -1,0 +1,6 @@
+fn use(a: &[?, ?]u8) -> usize {
+    a.check_contiguous() catch _ { () };
+    let flat = &a.flat()
+    flat.len()
+}
+fn main() -> i32 { 42 }

@@ -1,0 +1,29 @@
+import "std/ptr"
+import "std/testing" { assert_eq }
+
+struct Pixel {
+    tag: u8,
+    value: u32,
+}
+
+fn main() -> i32 {
+    var grid: [2, 2, 3]Pixel = Pixel { tag = 7, value = 0 }
+    let (pixels, n) = ptr.data_mut(grid[1, .., ..]) catch _ { return 1 }
+    if n != 6 { return 2 }
+    // SAFETY: grid is live, the plane is contiguous and n is six.
+    // The address advances in units of Pixel, including its padding.
+    unsafe { pixels[4].value = 42 }
+    if grid[1, 1, 1].tag != 7 or grid[0, 1, 1].value != 0 { return 3 }
+    let cut = &grid[.., 1, ..]
+    if cut.is_contiguous() or ptr.data(cut).is_ok() { return 4 }
+    let (p, count) = ptr.data(grid) catch _ { return 5 }
+    if count != 12 { return 6 }
+    // SAFETY: p points to the first of twelve live pixels.
+    unsafe { p[10].value as i32 }
+}
+
+test "record widths, leaf counts and a shifted origin" {
+    const answer = main()
+    assert_eq(answer, 42)
+    assert_eq(main(), answer)
+}

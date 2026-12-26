@@ -79,4 +79,36 @@ The executable checks null, alignment and numerical overflow. The caller must st
 
 ## Diagnostics
 
-Every file in [errors](errors/) should fail `ava check`. Compare [a rejected write to the pointer slot](errors/nested.ava) with [the valid write through its contents](raw/indirect.ava). In [the parameter example](errors/parameter-slot.ava), compare returning `p` with returning its address. A visible local origin survives a [copy inside an enum](errors/alias.ava). The checker makes no lifetime guarantee across arbitrary calls.
+Every file in [the Part A errors directory](errors/) should fail `ava check`. Compare [a rejected write to the pointer slot](errors/nested.ava) with [the valid write through its contents](raw/indirect.ava). In [the parameter example](errors/parameter-slot.ava), compare returning `p` with returning its address. A visible local origin survives a [copy inside an enum](errors/alias.ava). The checker makes no lifetime guarantee across arbitrary calls.
+
+## Sections 8–10 · Sharing a selected region
+
+Run `sh examples/pointers/check-regions.sh` from the repository root after compiling `ava.c`. The script runs the interpreter, checks diagnostics, compiles the C control and links Linux x86-64 executables. On Linux x86-64 it also runs them and builds a C host that calls Ava. On macOS it needs Clang with the x86-64 Linux target.
+
+### What does the count measure?
+
+[Row and column](regions/sequences.ava) start at the same byte. Traversing them gives 123 and 147. Only the row can be read as three consecutive bytes. [The layout calculation](regions/layout.ava) explains the stride checks. [Selections](regions/edges.ava) exercises the real operations, including an effectful index, a reversed singleton and an empty suffix.
+
+`ptr.data` returns a read-only pointer and `ptr.data_mut` requires writable storage. Both return the number of innermost elements. In [the pixel grid](regions/grid.ava) six pixels occupy 48 bytes. A successful result for an empty selection is `(null, 0)`. [Zero-sized elements](regions/markers.ava) still have a logical count, but a positive count cannot provide a raw region.
+
+Keep the owner alive and respect the original access permission and extent. Raw pointers do not extend a borrow. [Two selections](regions/extent.ava) can have the same origin and different extents. The [invalid read](regions/errors/extent.ava) is an interpreter-only diagnostic example.
+
+### When can a view become a single axis?
+
+[Write five bytes into one plane](../views/flat/plane.ava), [update a record](../views/flat/records.ava) or [select a runtime width](../views/flat/checked.ava). Flattening preserves the selected storage. A later write through the view changes the original array.
+
+For an uncertain layout, bind the selection once and establish contiguity on every path that reaches `.flat()`. Compare [two successful branches](../views/flat/branches.ava) with [rejoining after failure](../views/flat/errors/recover.ava) and [checking another view](../views/flat/errors/other.ava).
+
+### Which code executes in C?
+
+Compare [the Ava filter](regions/digits.ava) with [the C-backed filter](c/filter.ava). Both keep the same Ava wrapper. Only the implementation of `compact` changes.
+
+```sh
+./ava run examples/pointers/regions/digits.ava
+./ava show ir examples/pointers/c/filter.ava
+./ava show asm examples/pointers/c/filter.ava
+```
+
+`ava run` stops if it reaches a foreign call. [A gapped selection](c/gap.ava) fails the layout check first and returns 42, yet its object still needs `compact`. [A compile-time decision](c/skip.ava) removes that dependency. The [comparison](c/compare.ava) checks the count and the entire buffer for every possible input byte. [Two passes](c/twice.ava) return 23. Restricting the second pass to [the occupied prefix](c/prefix.ava) gives 22.
+
+[First digit](c/first.ava) handles a nullable C result. [Visit](c/callback.ava) passes a data pointer and a C-compatible Ava function to C. The [C host](c/host.c) calls the exported function directly.

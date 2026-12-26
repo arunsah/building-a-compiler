@@ -1,0 +1,18 @@
+import "std/ptr"
+
+unsafe extern "c" fn compact(p: *mut u8, count: usize) -> usize
+
+fn keep_digits(bytes: &mut [?]u8) -> Result[usize, ptr.LayoutError] {
+    let (p, count) = ptr.data_mut(bytes)?
+    // SAFETY: the exclusive view remains live and supplies both arguments.
+    Result.Ok(unsafe { compact(p, count) })
+}
+
+fn main() -> i32 {
+    var buffer: [6]u8 = [99, 65, 52, 66, 50, 57]
+    let kept = keep_digits(buffer[1..5]) catch _ { return 1 }
+    if kept != 2 { return 2 }
+    if buffer[0] != 99 or buffer[5] != 57 { return 3 }
+    if buffer != [99, 52, 50, 66, 50, 57] { return 4 }
+    (buffer[1] as i32 - 48) * 10 + (buffer[2] as i32 - 48)
+}

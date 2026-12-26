@@ -1,0 +1,15 @@
+import "std/ptr"
+
+unsafe extern "c" fn compact(p: *mut u8, count: usize) -> usize
+
+fn keep_digits(bytes: &mut [?]u8) -> Result[usize, ptr.LayoutError] {
+    let (p, count) = ptr.data_mut(bytes)?
+    // SAFETY: the exclusive view remains live and supplies both arguments.
+    Result.Ok(unsafe { compact(p, count) })
+}
+
+fn main() -> i32 {
+    var buf: [3]u8 = [52,43,50]
+    let stride = &mut buf[..].step_by(2)
+    if keep_digits(stride).is_err() and buf == [52,43,50] { 42 } else { 1 }
+}

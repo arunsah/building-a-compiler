@@ -1,0 +1,7 @@
+import "std/ptr"
+
+fn main() -> i32 {
+    let bytes: [2]u8 = 0
+    let result = ptr.data(bytes) with (unused = 1)
+    42
+}

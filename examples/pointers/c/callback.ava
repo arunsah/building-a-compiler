@@ -1,0 +1,15 @@
+import "std/ptr"
+
+unsafe extern "c" fn visit(p: *mut u8, op: unsafe abi "c" fn(*mut u8) -> void) -> void
+
+// SAFETY: the caller supplies one live, initialised, exclusively writable byte.
+unsafe export "c" fn increment(p: *mut u8) -> void {
+    unsafe { *p += 1 }
+}
+
+fn main() -> i32 {
+    var value = 41u8
+    let p = ptr.from_mut(value)
+    unsafe { visit(p, increment) }
+    value as i32
+}

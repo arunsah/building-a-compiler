@@ -1058,6 +1058,7 @@ typedef enum {
     INTRINSIC_LINUX_SYSCALL,
     INTRINSIC_PTR_FROM,
     INTRINSIC_PTR_FROM_MUT,
+    INTRINSIC_PTR_DATA, INTRINSIC_PTR_DATA_MUT,
     INTRINSIC_SIZE,
     INTRINSIC_ALIGN,
     INTRINSIC_OFFSET,
@@ -1067,8 +1068,8 @@ typedef enum {
     ARRAY_SHAPE,
     ARRAY_COUNT,
     ARRAY_GET, ARRAY_INDICES, ARRAY_WALK,
-    VIEW_STEP, VIEW_REVERSE, VIEW_STRIDES, VIEW_COPY, VIEW_EMPTY,
-    VIEW_DISJOINT, VIEW_VALIDATE,
+    VIEW_STEP, VIEW_REVERSE, VIEW_FLAT, VIEW_STRIDES, VIEW_COPY, VIEW_EMPTY,
+    VIEW_DISJOINT, VIEW_VALIDATE, VIEW_CONTIGUOUS, VIEW_CHECK_CONTIGUOUS,
     INTRINSIC_EQUAL // Internal callable form of an existing comparison.
 } IntrinsicKind;
 
@@ -1085,6 +1086,8 @@ typedef struct {
 typedef struct {
     TypeId input, root, result;
     size_t rank;
+    bool flat, needs_layout;
+    AxisFact flattened; // Result shape only. Keep the source axes for conflict checking.
     AxisFact axes[];
 } ViewPlan;
 
@@ -1145,7 +1148,8 @@ typedef struct {
     bool compares_with_calls; // A tuple comparison may also invoke methods.
     bool calls_equality; // A structure comparison has a concrete call target.
     const Trait *bound_trait; // Choice made in the abstract body, before substitution.
-    bool forms_address;    // Resolved ptr.from or ptr.from_mut, independent of its import name.
+    bool forms_address;    // Address formation is independent of the import name.
+    TypeId exposure;       // Reference to the first leaf for nonempty data queries.
     bool pointer_index;  // p[i] starts a new place, independent of the binding holding p.
     bool pointer_offset;
     TypeId pointer_source; // Before a conversion that removes outer write permission.
@@ -1222,8 +1226,16 @@ static bool array_query(IntrinsicKind k) {
     return k >= ARRAY_LEN && k <= ARRAY_GET;
 }
 
+static bool data_builtin(IntrinsicKind kind) {
+    return kind == INTRINSIC_PTR_DATA || kind == INTRINSIC_PTR_DATA_MUT;
+}
+
+static bool validating(IntrinsicKind kind) {
+    return kind == VIEW_VALIDATE || kind == VIEW_CHECK_CONTIGUOUS;
+}
+
 static bool pointer_builtin(IntrinsicKind kind) {
-    return kind == INTRINSIC_PTR_FROM || kind == INTRINSIC_PTR_FROM_MUT;
+    return kind == INTRINSIC_PTR_FROM || kind == INTRINSIC_PTR_FROM_MUT || data_builtin(kind);
 }
 
 static bool is_layout_query(IntrinsicKind kind) {
@@ -1899,7 +1911,7 @@ typedef struct {
     FieldBound *pending_bounds;
     size_t bound_count, bound_capacity;
     bool resolving_fields; // Signatures can mention a type without demanding its layout.
-    size_t error_owner, traversal_owner;
+    size_t error_owner, layout_error_owner, traversal_owner;
     TypeId shape_error, precondition_error;
     size_t range_owner; // One-based declaration in the selected core.
     unsigned range_forms[6]; // Indexed by variant, independent of declaration order.
@@ -6282,7 +6294,7 @@ typedef struct {
 
 // Before lowering PATH_CHECKED holds the syntax index of the coordinate.
 static bool view_transform(const Expression *x) {
-    return x->array_role == VIEW_STEP || x->array_role == VIEW_REVERSE;
+    return x->array_role == VIEW_STEP || x->array_role == VIEW_REVERSE || x->array_role == VIEW_FLAT;
 }
 
 static size_t path_depth(const Expression *nodes, const Expression *node,
@@ -8391,8 +8403,12 @@ static bool plan_view(const Source *, Function *, Compilation *, Expression *, b
 
 static bool infer_view(Compilation *, const ViewPlan *, TypeId, TypeId, size_t, Token, TypeId *);
 
+typedef enum { INPUT_EXACT, INPUT_INFER, INPUT_REGION } InputMode;
+
 static bool check_input(const Source *source, Function *fn, ActiveBindings *active,
-                        Argument *arg, TypeId expected, bool infer) {
+                        Argument *arg, TypeId expected, InputMode mode) {
+    bool infer = mode != INPUT_EXACT;
+    bool all_axes = mode == INPUT_REGION;
     Compilation *c = active->compilation;
     const TypeEntry *ref = reference_for(c, expected);
     if (!ref && !infer)
@@ -8410,11 +8426,16 @@ static bool check_input(const Source *source, Function *fn, ActiveBindings *acti
     size_t depth = path_depth(fn->expressions.nodes, place, &root);
     const Binding *b = &fn->bindings.items[place->binding_index];
     TypeId actual = place->type;
-    if (place->slice || view_transform(place) || view_element(&c->types, referent) ||
+    if (all_axes || place->slice || view_transform(place) || view_element(&c->types, referent) ||
         view_element(&c->types, actual)) {
-        bool generic_view = infer && view_element(&c->types, referent);
-        if (infer && (generic_view || !view_element(&c->types, actual))) actual = TYPE_UNKNOWN;
+        bool generic_view = infer && !all_axes && view_element(&c->types, referent);
+        if (infer && (all_axes || generic_view || !view_element(&c->types, actual))) actual = TYPE_UNKNOWN;
         if (!plan_view(source, fn, c, place, exclusive, infer ? TYPE_UNKNOWN : referent, &actual)) return false;
+        if (place->plan->needs_layout) {
+            if (!active->needs_flow)
+                return declaration_error(source, place->token, "cannot establish contiguous layout here");
+            *active->needs_flow = true;
+        }
         if (generic_view &&
             !infer_view(c, place->plan, referent, actual, 0, place->token, &actual)) return false;
     }
@@ -8458,7 +8479,56 @@ static bool check_input(const Source *source, Function *fn, ActiveBindings *acti
 
 static bool check_argument(const Source *source, Function *fn, ActiveBindings *active,
                            Argument *arg, TypeId expected) {
-    return check_input(source, fn, active, arg, expected, false);
+    return check_input(source, fn, active, arg, expected, INPUT_EXACT);
+}
+
+static TypeId axis_leaf(const TypeTable *, TypeId);
+static bool prepare_shape(Compilation *c, TypeId id, size_t depth);
+
+static bool region_result(Compilation *c, TypeId payload, size_t error_owner, TypeId *out) {
+    TypeTable *types = &c->types;
+    TypeId args[2] = {payload, 0};
+    return error_owner && types->result.owner &&
+           intern_structure(types, error_owner - 1, NULL, 0, &args[1]) &&
+           prepare_shape(c, args[1], 0) &&
+           intern_structure(types, types->result.owner - 1, args, 2, out) &&
+           prepare_shape(c, *out, 0);
+}
+
+// Unlike a rank-one generic parameter, T denotes the leaf across every
+// selected axis. Reuse ordinary argument borrowing, including explicit &mut.
+static bool check_data_call(const Source *source, Function *fn, ActiveBindings *active,
+                            Expression *call, const Function *callee) {
+    Compilation *c = active->compilation;
+    TypeTable *types = &c->types;
+    IntrinsicKind kind = callee->intrinsic_kind;
+    bool writable = kind == INTRINSIC_PTR_DATA_MUT;
+    if (call->argument_count != 1 || call->ordinary_argument_count != 1)
+        return declaration_error(source, call->token, "expected one array or view and no contextual arguments");
+    Argument *arg = &call->arguments[0];
+    if (!check_input(source, fn, active, arg, callee->parameters[0].type_kind, INPUT_REGION))
+        return false;
+    Expression *value = &fn->expressions.nodes[arg->value_index];
+    call->base_index = value->kind == EXPR_UNARY ? value->operand : arg->value_index;
+    call->array_role = kind;
+    call->forms_address = true;
+    TypeId leaf = axis_leaf(types, reference_for(c, arg->borrow_type)->referent);
+    const Expression *name = &fn->expressions.nodes[call->callee_index];
+    const Signature *sig = signature_for(types, name->type);
+    if (sig) {
+        const TypeEntry *ref = reference_for(c, sig->parameters[0]);
+        if (!ref || view_element(types, ref->referent) != leaf)
+            return declaration_error(source, call->token, "type argument must match the selected element type");
+    }
+    TypeId pointer, payload;
+    if (!intern_pointer(types, leaf, writable, &pointer) ||
+        !intern_reference(types, leaf, writable, &call->exposure)) return false;
+    AggregateType pair = {.count = 2, .elements = calloc(2, sizeof(TypeId))};
+    if (!pair.elements) return false;
+    pair.elements[0] = pointer;
+    pair.elements[1] = TYPE_USIZE;
+    return intern_tuple(types, pair, &payload) &&
+           region_result(c, payload, types->layout_error_owner, &call->type);
 }
 
 static bool check_direct_call(const Source *source, Function *caller,
@@ -8478,6 +8548,8 @@ static bool check_direct_call(const Source *source, Function *caller,
     }
 
     if (!match_ordinary_arguments(caller, c, call, call_header(callee))) return false;
+    if (data_builtin(callee->intrinsic_kind))
+        return check_data_call(source, caller, active, call, callee);
     Expression *name = &caller->expressions.nodes[call->callee_index];
     bool infer = is_template(callee) && !name->type;
     if (infer) {
@@ -8613,7 +8685,6 @@ static bool check_named_expression(const Source *source, Function *scope,
 
 // Copy the header. Checking an argument can grow the signature table, but
 // the input arrays owned by each entry stay in place.
-static bool prepare_shape(Compilation *c, TypeId id, size_t depth);
 
 static bool check_indirect_call(const Source *source, Function *caller,
                                 ActiveBindings *active, Expression *call, Signature sig) {
@@ -8731,6 +8802,7 @@ static bool literal_index(const Expression *x, uint64_t *out) {
 }
 
 static const AxisFact *visible_axis(const ViewPlan *plan, size_t index) {
+    if (plan && plan->flat) return index ? NULL : &plan->flattened;
     if (plan) for (size_t i = 0; i < plan->rank; i++) {
         if (plan->axes[i].dropped) continue;
         if (!index--) return &plan->axes[i];
@@ -8857,6 +8929,8 @@ static bool axis_literal(const Expression *nodes, const Expression *x, size_t ra
 
 static bool transform_facts(const Source *source, Expression *nodes, Expression *x, ViewPlan *p) {
     if (!view_transform(x)) return true;
+    if (x->array_role == VIEW_FLAT)
+        return declaration_error(source, x->token, "bind the flat view before another transformation");
     if (!transform_facts(source, nodes, &nodes[x->base_index], p)) return false;
     size_t step = x->array_role == VIEW_STEP;
     uint64_t k = 1, dim = 0;
@@ -9008,6 +9082,46 @@ static bool plan_view(const Source *source, Function *fn, Compilation *c, Expres
         } else select_fact(c, fn, &nodes[x->tuple.elements[i]], a);
         if (a->dropped) { remaining--; dyn = axis_tail(types, dyn); }
         if (!intern_reference(types, dyn, exclusive, &a->result)) return false;
+    }
+
+    if (place->array_role == VIEW_FLAT) {
+        Expression *source_view = &nodes[place->base_index];
+        if (!remaining || !transform_facts(source, nodes, source_view, p)) return false;
+        // A singleton never traverses its stride. One empty axis makes the
+        // entire selection empty, even if outer strides or lengths are unknown.
+        bool empty = false, known = true;
+        for (size_t j = 0; j < remaining; j++) {
+            const AxisFact *a = visible_axis(p, j);
+            empty |= a->known && !a->length;
+            known &= a->known;
+        }
+        uint64_t count = empty ? 0 : 1;
+        bool pitch_known = true;
+        for (size_t j = remaining; !empty && j--;) {
+            const AxisFact *a = visible_axis(p, j);
+            if ((!a->known || a->length > 1) && (!a->stride_known || a->unknown_direction ||
+                a->reversed || !pitch_known || a->pitch != count)) {
+                if (known && (a->reversed || (a->stride_known && a->pitch != count)))
+                    return declaration_error(source, place->token, "cannot flatten a noncontiguous selection");
+                p->needs_layout = true;
+            }
+            pitch_known &= a->known;
+            if (pitch_known) {
+                if (count > SIZE_MAX / a->length)
+                    return declaration_error(source, place->token, "flattened element count overflows usize");
+                count *= a->length;
+            }
+        }
+        if (p->needs_layout && !source_view->is_binding)
+            return declaration_error(source, place->token, "bind the selection and check its contiguous layout first");
+        p->flat = true;
+        p->flattened = (AxisFact){.known = empty || known, .length = count,
+                                  .stride_known = true, .pitch = 1, .step = 1};
+        TypeId flat;
+        if (!intern_axis(types, tail, false, 0, &flat) || (target && target != flat))
+            return declaration_error(source, place->token, "expected a rank-one view");
+        *actual = flat;
+        return intern_reference(types, flat, exclusive, &p->result);
     }
     if (!remaining || !transform_facts(source, nodes, place, p)) return false;
     // A step on a previously fixed suffix may change its length. Only
@@ -10008,8 +10122,11 @@ static bool check_view_call(const Source *src, Function *fn, ActiveBindings *act
                intern_structure(types, types->range_owner - 1, &endpoint, 1, &call->type) &&
                prepare_shape(c, call->type, 0);
     }
-    if (role == VIEW_DISJOINT || role == VIEW_VALIDATE) {
-        if (!v->is_binding || n < 2 || n > 3)
+    bool layout = role == VIEW_CONTIGUOUS || role == VIEW_CHECK_CONTIGUOUS;
+    if (layout || role == VIEW_DISJOINT || role == VIEW_VALIDATE) {
+        if (layout && (!v->is_binding || n))
+            return declaration_error(src, call->token, "expected a bound array or view and no arguments");
+        if (!layout && (!v->is_binding || n < 2 || n > 3))
             return declaration_error(src, call->token, "expected two selectors and an optional axis");
         for (size_t i = 0; i < n; i++) {
             Argument arg = call->arguments[i];
@@ -10031,14 +10148,11 @@ static bool check_view_call(const Source *src, Function *fn, ActiveBindings *act
                 fn->bindings.items[v->binding_index].address_taken = true;
         }
         call->type = TYPE_BOOL;
-        if (role == VIEW_DISJOINT) return true;
-        TypeId args[2] = {TYPE_UNIT, 0};
-        if (!types->error_owner || !types->result.owner)
-            return declaration_error(src, call->token, "expected core BorrowError and Result");
-        return intern_structure(types, types->error_owner - 1, NULL, 0, &args[1]) &&
-               prepare_shape(c, args[1], 0) &&
-               intern_structure(types, types->result.owner - 1, args, 2, &call->type) &&
-               prepare_shape(c, call->type, 0);
+        if (!validating(role)) return true;
+        size_t error = layout ? types->layout_error_owner : types->error_owner;
+        if (!error || !types->result.owner)
+            return declaration_error(src, call->token, "missing core error type or Result");
+        return region_result(c, TYPE_UNIT, error, &call->type);
     }
     if (role == ARRAY_GET) {
         if (!n || n > rank || !types->option.owner)
@@ -10085,6 +10199,8 @@ static bool check_projection(const Source *source, Function *function,
         if (spelling_equals(source, &node->token, "copy")) role = VIEW_COPY;
         if (spelling_equals(source, &node->token, "byte_strides")) role = VIEW_STRIDES;
         if (spelling_equals(source, &node->token, "is_empty")) role = VIEW_EMPTY;
+        if (spelling_equals(source, &node->token, "is_contiguous")) role = VIEW_CONTIGUOUS;
+        if (spelling_equals(source, &node->token, "check_contiguous")) role = VIEW_CHECK_CONTIGUOUS;
         if (spelling_equals(source, &node->token, "disjoint")) role = VIEW_DISJOINT;
         if (spelling_equals(source, &node->token, "check_disjoint")) role = VIEW_VALIDATE;
     }
@@ -10239,7 +10355,9 @@ static bool check_place(const Source *source, Function *function, ActiveBindings
     if (borrowing && target->kind == EXPR_CALL) {
         const Expression *member = &function->expressions.nodes[target->callee_index];
         bool step = spelling_equals(source, &member->token, "step_by");
-        if (member->kind != EXPR_MEMBER || (!step && !spelling_equals(source, &member->token, "reversed")))
+        bool flat = spelling_equals(source, &member->token, "flat");
+        if (flat && target->argument_count) return declaration_error(source, target->token, "flat expects no arguments");
+        if (member->kind != EXPR_MEMBER || (!flat && !step && !spelling_equals(source, &member->token, "reversed")))
             return declaration_error(source, target->token, "expected an addressable local or parameter");
         if (member->type_argument_count || target->argument_count != target->ordinary_argument_count ||
             target->argument_count < (size_t)step || target->argument_count > (size_t)step + 1)
@@ -10258,7 +10376,7 @@ static bool check_place(const Source *source, Function *function, ActiveBindings
                 if (!check_coordinate(source, function, active, arg.value_index)) return false;
             } else if (!check_axis(source, function, active, arg.value_index)) return false;
         }
-        target->array_role = step ? VIEW_STEP : VIEW_REVERSE;
+        target->array_role = flat ? VIEW_FLAT : step ? VIEW_STEP : VIEW_REVERSE;
         target->has_receiver = true;
         target->binding_index = base->binding_index;
         target->type = base->type;
@@ -11517,6 +11635,11 @@ static size_t local_root(const Compilation *c, const Function *fn, size_t bindin
     return reference_for(c, b->type) ? b->local_address : binding + 1;
 }
 
+static bool data_pair(const TypeTable *types, TypeId type) {
+    const AggregateType *pair = tuple_for(types, type);
+    return pair && pair->count == 2 && pointer_for(types, pair->elements[0]) && pair->elements[1] == TYPE_USIZE;
+}
+
 // Follow visible copies and enclosing constructors, stopping at ordinary
 // calls. Returning the contents of a slot differs from returning its address.
 static size_t local_address(const Compilation *c, const Function *fn, size_t index) {
@@ -11537,6 +11660,11 @@ static size_t local_address(const Compilation *c, const Function *fn, size_t ind
         return last ? local_address(c, fn, last->value_index) : 0;
     }
     if (x->pointer_offset) return local_address(c, fn, x->base_index);
+    if (x->kind == EXPR_PROJECT && x->position == 0 && pointer_for(&c->types, x->type) &&
+        data_pair(&c->types, nodes[x->base_index].type))
+        return local_address(c, fn, x->base_index);
+    if ((x->kind == EXPR_PROPAGATE || x->kind == EXPR_CATCH) && data_pair(&c->types, x->type))
+        return local_address(c, fn, x->left);
     if (x->kind == EXPR_CONST || (x->kind == EXPR_CAST && pointer_for(&c->types, x->type)))
         return local_address(c, fn, x->operand);
     if (x->kind == EXPR_IF && x->has_else) {
@@ -11594,7 +11722,7 @@ static bool check_declaration(const Source *source, Function *function, ActiveBi
                     "name a runtime dimension in a function signature");
             }
         }
-        if (!check_input(source, function, active, &arg, hint, !hint))
+        if (!check_input(source, function, active, &arg, hint, hint ? INPUT_EXACT : INPUT_INFER))
             return false;
         Loan *loan = active->loans;
         active->loans = loan->previous;
@@ -11648,6 +11776,15 @@ static bool check_declaration(const Source *source, Function *function, ActiveBi
     ActiveBindings pending = *active;
     if (!bind_pattern(source, function, &pending, scope_start, statement,
                       statement->target_index, type, 0)) return false;
+    // Preserve the visible origin through let (p, count) = ptr.data(...)?
+    // without treating the scalar count as an address.
+    const Expression *pattern = &function->expressions.nodes[statement->target_index];
+    if (pattern->kind == EXPR_TUPLE && data_pair(&active->compilation->types, type)) {
+        const Expression *first = &function->expressions.nodes[pattern->tuple.elements[0]];
+        if (!is_discard(source, first))
+            bindings->items[first->binding_index].local_address =
+                local_address(active->compilation, function, statement->value_index);
+    }
     active->count = pending.count;
     return true;
 }
@@ -12067,7 +12204,6 @@ static bool known_open_range(const Compilation *c, const Function *fn, const Exp
 
 // A traversal can lend a strided plane. Preserve exactly the surviving
 // extents known after selection. A runtime axis guarantees only the rank.
-static TypeId axis_leaf(const TypeTable *, TypeId);
 static bool iteration_plane(TypeTable *t, const IterationPlan *p, const ViewPlan *facts,
                             TypeId type, size_t i, TypeId *out) {
     TypeId tail = axis_tail(t, type);
@@ -12093,7 +12229,8 @@ static bool walk_method(const Source *src, const Expression *nodes, const Expres
 // also denote ordinary methods. Never visit their receiver twice.
 static bool check_walk_source(const Source *src, Function *fn, ActiveBindings *a, size_t index) {
     Expression *nodes = fn->expressions.nodes, *x = &nodes[index];
-    if ((walk_method(src, nodes, x, "step_by") || walk_method(src, nodes, x, "reversed")) &&
+    if ((walk_method(src, nodes, x, "step_by") || walk_method(src, nodes, x, "reversed") ||
+         walk_method(src, nodes, x, "flat")) &&
         selects_from_value(fn, a, &nodes[x->callee_index])) {
         Expression *member = &nodes[x->callee_index];
         if (!check_walk_source(src, fn, a, member->base_index)) return false;
@@ -12184,7 +12321,7 @@ static bool check_walk(const Source *src, Function *fn, ActiveBindings *a, State
     }
     const Expression *root;
     p->input = x->type;
-    p->rank = view_rank(t, p->input);
+    p->rank = x->array_role == VIEW_FLAT ? 1 : view_rank(t, p->input);
     if (!p->rank) {
         if (marked || iter || flat || coords)
             return declaration_error(src, x->token, "expected an array or view for traversal");
@@ -12467,6 +12604,8 @@ static void identify_intrinsic(const Source *source, Function *function) {
         [INTRINSIC_LINUX_SYSCALL] = "linux.syscall",
         [INTRINSIC_PTR_FROM] = "ptr.from",
         [INTRINSIC_PTR_FROM_MUT] = "ptr.from_mut",
+        [INTRINSIC_PTR_DATA] = "ptr.data",
+        [INTRINSIC_PTR_DATA_MUT] = "ptr.data_mut",
         [INTRINSIC_SIZE] = "layout.size",
         [INTRINSIC_ALIGN] = "layout.align",
         [INTRINSIC_OFFSET] = "layout.offset",
@@ -12565,20 +12704,34 @@ static bool check_intrinsic(const Source *source, const TypeNodes *types,
     if (function->ordinary_parameter_count != function->parameter_count)
         return declaration_error(source, name, "an intrinsic cannot have contextual parameters");
     if (pointer_builtin(function->intrinsic_kind)) {
-        bool writable = function->intrinsic_kind == INTRINSIC_PTR_FROM_MUT;
+        bool data = data_builtin(function->intrinsic_kind);
+        bool writable = function->intrinsic_kind == INTRINSIC_PTR_FROM_MUT ||
+                        function->intrinsic_kind == INTRINSIC_PTR_DATA_MUT;
         const TypeEntry *arg = function->parameter_count == 1
             ? reference_for(c, function->parameters[0].type_kind) : NULL;
         const TypeEntry *ret = type_entry(&c->types, function->result_kind);
+        TypeId element = arg ? arg->referent : TYPE_UNKNOWN;
+        if (data) {
+            element = view_element(&c->types, element);
+            const TypeEntry *err = has_role(ret, c->types.result, 2)
+                ? type_entry(&c->types, ret->arguments[1]) : NULL;
+            const AggregateType *pair = err && err->kind == KIND_STRUCTURE &&
+                err->index + 1 == c->types.layout_error_owner
+                ? tuple_for(&c->types, ret->arguments[0]) : NULL;
+            ret = pair && pair->count == 2 && pair->elements[1] == TYPE_USIZE
+                ? type_entry(&c->types, pair->elements[0]) : NULL;
+        }
         return (function->type_parameter_count == 1 && !function->type_parameters[0].value_type &&
                 !function->type_parameters[0].bound_count &&
                 function->type_parameters[0].default_type == NO_TYPE_SYNTAX &&
                 !function->impl_id && !function->is_unsafe && function->is_public &&
                 arg && !function->parameters[0].has_default && !function->parameters[0].is_mutable &&
-                arg->exclusive == writable && arg->referent == function->type_scope.first &&
+                arg->exclusive == writable && element == function->type_scope.first &&
                 ret && ret->kind == KIND_POINTER && ret->writable == writable &&
-                ret->referent == arg->referent && standard_file(c, function->module_id, "ptr/ptr.ava")) ||
-               declaration_error(source, name, writable
-                   ? "expected public std/ptr operation [T](&mut T) -> *mut T"
+                ret->referent == element && standard_file(c, function->module_id, "ptr/ptr.ava")) ||
+               declaration_error(source, name, data
+                   ? "expected public std/ptr data operation returning an address and element count"
+                   : writable ? "expected public std/ptr operation [T](&mut T) -> *mut T"
                    : "expected public std/ptr operation [T](&T) -> *T");
     }
     if (array_query(function->intrinsic_kind) || function->intrinsic_kind == ARRAY_TYPE_RANK) {
@@ -12693,10 +12846,20 @@ static bool is_c_scalar(TypeId type) {
     }
 }
 
+static bool is_c_data_pointer(const TypeTable *types, TypeId type) {
+    const TypeEntry *p = pointer_for(types, type);
+    if (!p) return false;
+    do {
+        type = p->referent;
+        p = pointer_for(types, type);
+    } while (p);
+    return is_c_scalar(type);
+}
+
 // resolve_type checks the inputs and result before interning a callback.
 // By the time we see its ID here, only its calling convention remains to check.
 static bool is_c_value(const Compilation *c, TypeId type) {
-    if (is_c_scalar(type)) return true;
+    if (is_c_scalar(type) || is_c_data_pointer(&c->types, type)) return true;
     const Signature *sig = signature_for(&c->types, type);
     return sig && sig->abi == ABI_C;
 }
@@ -15584,7 +15747,7 @@ static bool solve_inputs(CallInference *m, const Source *source, Function *calle
         if (next->borrow) {
             for (; pending < next; pending++) pending->prior = active->loans;
             pending = next + 1;
-            if (!check_input(source, caller, active, next->borrow, next->formal, true) ||
+            if (!check_input(source, caller, active, next->borrow, next->formal, INPUT_INFER) ||
                 !match_type(m, next->formal, next->borrow->borrow_type, node->token))
                 return false;
             next->checked = true;
@@ -16785,6 +16948,12 @@ static bool collect_outcome_roles(Compilation *c) {
                 spelling_equals(src, &e->variants[1].name, "Overlap") &&
                 !e->variants[0].count && !e->variants[1].count)
                 c->types.error_owner = i + 1;
+            if (e && spelling_equals(src, &decl->name, "LayoutError") && e->length == 3 &&
+                spelling_equals(src, &e->variants[0].name, "NotContiguous") &&
+                spelling_equals(src, &e->variants[1].name, "ZeroSizedElement") &&
+                spelling_equals(src, &e->variants[2].name, "Overflow") &&
+                !e->variants[0].count && !e->variants[1].count && !e->variants[2].count)
+                c->types.layout_error_owner = i + 1;
             if (!e && spelling_equals(src, &decl->name, "Traversal") && decl->type_parameter_count == 1)
                 c->types.traversal_owner = i + 1;
         }
@@ -17337,7 +17506,7 @@ static size_t access_block(BorrowFlow *, const Block *, size_t);
 // The two successors of a short-circuit test can carry different proofs.
 static size_t access_test(BorrowFlow *g, size_t index, size_t yes, size_t no) {
     const Expression *x = &g->nodes[index];
-    if (x->array_role == VIEW_DISJOINT)
+    if (x->array_role == VIEW_DISJOINT || x->array_role == VIEW_CONTIGUOUS)
         yes = add_access(g, (Access){.validation = x, .next = yes});
     if (x->kind == EXPR_UNARY && x->token.kind == TOKEN_NOT)
         return access_test(g, x->operand, no, yes);
@@ -17456,7 +17625,7 @@ static size_t access_expr(BorrowFlow *g, size_t index, size_t next) {
         for (size_t i = x->arm_count; i-- > 0;) {
             MatchArm arm = x->arms[i];
             size_t body = access_expr(g, arm.body, next);
-            if (x->operand != SIZE_MAX && g->nodes[x->operand].array_role == VIEW_VALIDATE &&
+            if (x->operand != SIZE_MAX && validating(g->nodes[x->operand].array_role) &&
                 g->nodes[arm.test].alternative == g->c->types.result.success + 1)
                 body = add_access(g, (Access){.validation = &g->nodes[x->operand], .next = body});
             if (arm.guard != SIZE_MAX) body = access_test(g, arm.guard, body, rest);
@@ -17482,12 +17651,12 @@ static size_t access_expr(BorrowFlow *g, size_t index, size_t next) {
     case EXPR_FALLBACK:
     case EXPR_CATCH: {
         size_t recover = access_expr(g, x->right, next);
-        if (g->nodes[x->left].array_role == VIEW_VALIDATE)
+        if (validating(g->nodes[x->left].array_role))
             next = add_access(g, (Access){.validation = &g->nodes[x->left], .next = next});
         return access_expr(g, x->left, add_access(g, (Access){.next = next, .other = recover}));
     }
     case EXPR_PROPAGATE:
-        if (g->nodes[x->left].array_role == VIEW_VALIDATE)
+        if (validating(g->nodes[x->left].array_role))
             next = add_access(g, (Access){.validation = &g->nodes[x->left], .next = next});
         return access_expr(g, x->left, next);
     case EXPR_CAST:
@@ -17588,11 +17757,14 @@ static size_t stable_coordinate(const BorrowFlow *g, size_t index) {
     return !b->is_mutable && is_integer(b->type) ? x->binding_index + 1 : 0;
 }
 
-typedef struct { size_t owner, axis, a, b; } RegionProof;
+typedef struct { size_t owner, axis, a, b; bool contiguous; } RegionProof;
 
-static bool proves_split(const BorrowFlow *g, const Expression *check, RegionProof proof) {
+static bool proves_region(const BorrowFlow *g, const Expression *check, RegionProof proof) {
     if (!check || !proof.owner) return false;
     const Expression *base = &g->nodes[check->base_index];
+    if (check->array_role == VIEW_CONTIGUOUS || check->array_role == VIEW_CHECK_CONTIGUOUS)
+        return proof.contiguous && base->is_binding && base->binding_index + 1 == proof.owner;
+    if (proof.contiguous) return false;
     uint64_t axis = 0;
     if (!base->is_binding || base->binding_index + 1 != proof.owner ||
         (check->argument_count == 3 &&
@@ -17605,8 +17777,8 @@ static bool proves_split(const BorrowFlow *g, const Expression *check, RegionPro
            (a->binding_index == proof.b && b->binding_index == proof.a);
 }
 
-// Remove edges proving a != b. If the access is still reachable, some
-// incoming path lacks that fact. With a == 0 this computes ordinary reachability.
+// Remove edges proving a != b or a particular region fact. A path that
+// still reaches the access lacks that proof. No fact means ordinary reachability.
 static void reach_access(const BorrowFlow *g, size_t entry, size_t a, size_t b, RegionProof proof,
                          bool *seen, size_t *work) {
     memset(seen, 0, g->count * sizeof *seen);
@@ -17616,7 +17788,7 @@ static void reach_access(const BorrowFlow *g, size_t entry, size_t a, size_t b, 
     seen[entry] = true;
     while (count) {
         const Access *event = &g->events[work[--count]];
-        if (proves_split(g, event->validation, proof)) continue;
+        if (proves_region(g, event->validation, proof)) continue;
         if (a && event->guard) {
             const Expression *test = &g->nodes[event->guard - 1];
             size_t x = stable_coordinate(g, test->left), y = stable_coordinate(g, test->right);
@@ -17684,7 +17856,7 @@ static bool prove_axis(const BorrowFlow *g, size_t entry, size_t id, const Acces
             selector_type(&g->c->types, y->type) &&
             !g->fn->bindings.items[x->binding_index].is_mutable &&
             !g->fn->bindings.items[y->binding_index].is_mutable) {
-            RegionProof p = {loan->root, i, x->binding_index, y->binding_index};
+            RegionProof p = {loan->root, i, x->binding_index, y->binding_index, false};
             reach_access(g, entry, 0, 0, p, seen, work);
             if (!seen[id]) return true;
         }
@@ -17750,6 +17922,20 @@ static bool check_access_graph(const BorrowFlow *g, size_t entry) {
     bool ok = use && work && reachable && seen && left && right;
     if (ok) reach_access(g, entry, 0, 0, (RegionProof){0}, reachable, work);
     const Sources *sources = &g->c->sources;
+    // Can execution reach this flattening without a successful layout
+    // check on the same immutable descriptor? Element writes keep the proof.
+    for (size_t i = 1; ok && i < g->count; i++) {
+        const Access *event = &g->events[i];
+        const ViewPlan *plan = event->place ? event->place->plan : NULL;
+        if (!reachable[i] || !plan || !plan->needs_layout) continue;
+        RegionProof p = {.owner = event->root, .contiguous = true};
+        reach_access(g, entry, 0, 0, p, seen, work);
+        if (seen[i]) {
+            name_location(sources, event->place->token,
+                          "error: cannot prove contiguous layout, use check_contiguous() or is_contiguous() first\n");
+            ok = false;
+        }
+    }
     for (size_t def = g->count; ok && def-- > 1;) {
         const Access *loan = &g->events[def];
         if (!reachable[def] || (!loan->local && !loan->until)) continue;
@@ -19040,6 +19226,8 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
         if (node->checked_invocation) fputs(".checked", stdout);
         if (node->pointer_offset) {
             fputs(" [pointer offset]", stdout);
+        } else if (data_builtin(node->array_role)) {
+            fputs(node->array_role == INTRINSIC_PTR_DATA ? " [ptr.data]" : " [ptr.data_mut]", stdout);
         } else if (node->array_role) {
             printf(" [array method %zu]", node->function_index);
         } else if (node->layout_type) {
@@ -19389,6 +19577,7 @@ typedef enum {
     IR_VIEW_SELECT,
     IR_VIEW_STEP,
     IR_VIEW_REVERSE,
+    IR_VIEW_FLAT,    // Check the descriptor and borrow the same leaves as one axis.
     IR_VIEW_AS,      // Change only proven shape facts or weaken permission.
     IR_VIEW_FIXED,   // Return the first address of a proven contiguous view.
     IR_VIEW_QUERY,
@@ -20195,15 +20384,18 @@ static void print_ir(const Compilation *c, size_t index, const IrFunction *progr
         case IR_VIEW_SELECT:
         case IR_VIEW_STEP:
         case IR_VIEW_REVERSE:
+        case IR_VIEW_FLAT:
         case IR_VIEW_AS:
         case IR_VIEW_FIXED:
         case IR_VIEW_QUERY: {
-            static const char *const names[] = {"shared","slice","select","step","reverse","as","fixed"};
+            static const char *const names[] = {"shared","slice","select","step","reverse","flat","as","fixed"};
             static const char *const methods[] = {
                 [ARRAY_LEN]="len", [ARRAY_RANK]="rank", [ARRAY_COUNT]="element_count",
                 [ARRAY_SHAPE]="shape", [ARRAY_GET]="get", [VIEW_EMPTY]="is_empty",
                 [VIEW_COPY]="copy", [VIEW_STRIDES]="byte_strides",
-                [VIEW_DISJOINT]="disjoint", [VIEW_VALIDATE]="check_disjoint"
+                [VIEW_DISJOINT]="disjoint", [VIEW_VALIDATE]="check_disjoint",
+                [VIEW_CONTIGUOUS]="is_contiguous", [VIEW_CHECK_CONTIGUOUS]="check_contiguous",
+                [INTRINSIC_PTR_DATA]="data", [INTRINSIC_PTR_DATA_MUT]="data_mut"
             };
             const char *name = instruction.opcode == IR_VIEW_QUERY ? methods[instruction.method] :
                                names[instruction.opcode - IR_VIEW_SHARED];
@@ -21113,6 +21305,22 @@ static bool verify_view(const IrFunction *fn, const ControlFlow *flow, size_t pc
             if (pair && i < 2 ? !selector_type(types, arg) : arg != TYPE_USIZE) return false;
         }
         const TypeEntry *out = type_entry(types, op->type);
+        if (op->method == VIEW_CONTIGUOUS) return !n && op->type == TYPE_BOOL;
+        if (op->method == VIEW_CHECK_CONTIGUOUS || data_builtin(op->method)) {
+            if (n || !has_role(out, types->result, 2)) return false;
+            const TypeEntry *err = type_entry(types, out->arguments[1]);
+            if (!err || err->kind != KIND_STRUCTURE || err->index + 1 != types->layout_error_owner)
+                return false;
+            if (op->method == VIEW_CHECK_CONTIGUOUS) return out->arguments[0] == TYPE_UNIT;
+            const AggregateType *payload = tuple_for(types, out->arguments[0]);
+            if (!payload || payload->count != 2 || payload->elements[1] != TYPE_USIZE) return false;
+            const TypeEntry *pointer = pointer_for(types, payload->elements[0]);
+            const TypeEntry *path = ir_ref(fn->owner, op->location.root_type);
+            bool writable = op->method == INTRINSIC_PTR_DATA_MUT;
+            return pointer && path && (!writable || source->exclusive) &&
+                   path->exclusive == writable && pointer->writable == writable &&
+                   path->referent == axis_leaf(types, t) && pointer->referent == path->referent;
+        }
         if (pair) {
             if (n < 2 || n > 3) return false;
             if (op->method == VIEW_DISJOINT) return op->type == TYPE_BOOL;
@@ -21140,7 +21348,7 @@ static bool verify_view(const IrFunction *fn, const ControlFlow *flow, size_t pc
     }
     const TypeEntry *target = ir_ref(fn->owner, op->type);
     if (!target || (target->exclusive && !source->exclusive) ||
-        view_rank(types, target->referent) != rank - (op->opcode == IR_VIEW_SELECT) ||
+        view_rank(types, target->referent) != (op->opcode == IR_VIEW_FLAT ? 1 : rank - (op->opcode == IR_VIEW_SELECT)) ||
         axis_leaf(types, target->referent) != axis_leaf(types, t)) return false;
     if (op->dynamic_axis) {
         if (!verify_operand(flow, pc, op->left, TYPE_USIZE)) return false;
@@ -21159,6 +21367,11 @@ static bool verify_view(const IrFunction *fn, const ControlFlow *flow, size_t pc
     case IR_VIEW_STEP:
     case IR_VIEW_SELECT: return verify_operand(flow, pc, op->right, TYPE_USIZE);
     case IR_VIEW_REVERSE: return true;
+    case IR_VIEW_FLAT:
+        // The operation checks this exact SSA descriptor and computes the
+        // count itself. No unchecked count or fixed result extent is allowed.
+        return !op->dynamic_axis && !op->position && !op->right && !op->argument_count &&
+               view_reference(types, op->type) && !type_entry(types, target->referent)->index;
     case IR_VIEW_FIXED: return !op->position && array_for(types, target->referent);
     case IR_VIEW_AS:
     case IR_VIEW_SHARED: return !op->position;
@@ -22269,22 +22482,37 @@ static bool separate_walks(View a, View b) {
     return false;
 }
 
-static bool check_descriptor(const TypeTable *types, TypeId type, const View *v, bool contiguous) {
+// Match LayoutError in the core declaration. A zero extent takes precedence
+// over zero-sized leaves, unusable strides and overflow on another axis.
+typedef enum { DENSE, GAP, ZERO_WIDTH, LAYOUT_OVERFLOW } LayoutStatus;
+
+static LayoutStatus view_layout(const TypeTable *types, TypeId type, const View *v,
+                                bool raw, uint64_t *count) {
     size_t rank = view_rank(types, type);
-    bool empty = false;
+    *count = 0;
+    for (size_t j = 0; j < rank; j++) if (!v[j].length) return DENSE;
+    uint64_t pitch = byte_size(types, axis_leaf(types, type));
+    if (raw && !pitch) return ZERO_WIDTH;
+    *count = 1;
+    while (rank) {
+        const View *a = &v[--rank];
+        if (a->length == 1) continue;
+        if (pitch && (a->stride <= 0 || (uint64_t)a->stride != pitch)) return GAP;
+        if (pitch > SIZE_MAX / a->length || *count > SIZE_MAX / a->length) return LAYOUT_OVERFLOW;
+        *count *= a->length;
+        pitch *= a->length;
+    }
+    return DENSE;
+}
+
+static bool check_descriptor(const TypeTable *types, TypeId type, const View *v, bool contiguous) {
+    uint64_t count;
+    if (contiguous && view_layout(types, type, v, false, &count) != DENSE) return false;
+    size_t rank = view_rank(types, type);
     for (size_t i = 0; i < rank; i++) {
         uint64_t n;
         if (fixed_extent(types, type, &n) && n != v[i].length) return false;
-        if (!v[i].length) empty = true;
         type = axis_tail(types, type);
-    }
-    if (!contiguous || empty) return true;
-    uint64_t pitch = byte_size(types, type);
-    while (rank) {
-        const View *axis = &v[--rank];
-        if (axis->length > 1 && (axis->stride < 0 || (uint64_t)axis->stride != pitch)) return false;
-        if (pitch > SIZE_MAX / axis->length) return false;
-        pitch *= axis->length;
     }
     return true;
 }
@@ -22313,6 +22541,14 @@ static bool derive_view(Interpreter *vm, const IrInstruction *op, const Source *
         return true;
     }
     View *out = &frame->views[handle->ref.slot];
+    if (op->opcode == IR_VIEW_FLAT) {
+        uint64_t n;
+        if (!in || view_layout(types, t, in, false, &n) != DENSE) return false;
+        *out = (View){.base = in->base, .length = n, .stride = byte_size(types, axis_leaf(types, t))};
+        handle->type = op->type;
+        handle->owner = (uint32_t)(vm->count - 1);
+        return check_descriptor(types, dst, out, false);
+    }
     if (op->opcode == IR_VIEW_SHARED) {
         for (size_t i = 0; i < rank; i++) {
             const ArrayType *a = array_for(types, t);
@@ -22391,6 +22627,8 @@ static bool transfer_view(Interpreter *vm, const View *axes, Value address, Type
     return true;
 }
 
+static bool expose_region(Interpreter *vm, Value path, size_t extent, uint64_t *word);
+
 static bool query_view(Interpreter *vm, const IrInstruction *op) {
     Frame *frame = current_frame(vm);
     const IrProgram *program = frame->function->owner;
@@ -22418,6 +22656,38 @@ static bool query_view(Interpreter *vm, const IrInstruction *op) {
     case VIEW_COPY:
         return !byte_size(types, type) ||
                transfer_view(vm, v, v->base, type, frame->bytes + out->first, true);
+    case VIEW_CONTIGUOUS:
+    case VIEW_CHECK_CONTIGUOUS:
+    case INTRINSIC_PTR_DATA:
+    case INTRINSIC_PTR_DATA_MUT: {
+        TypeId input = ir_ref(program, handle.type)->referent;
+        uint64_t count;
+        bool raw = data_builtin(op->method);
+        LayoutStatus status = view_layout(types, input, v, raw, &count);
+        bits = status == DENSE;
+        if (op->method == VIEW_CONTIGUOUS) break;
+        const AggregateType *result = aggregate_for(types, type);
+        Value *cells = frame->components + out->first;
+        memset(cells, 0, result->component_count * sizeof *cells);
+        size_t tag = bits ? types->result.success : types->result.failure;
+        cells[0] = make_value(result->elements[0], tag);
+        if (bits && !raw) return true;
+        size_t field = result->alternatives->variants[tag].first;
+        const AggregateType *payload = aggregate_for(types, result->elements[field]);
+        cells += result->ranges[field].first;
+        if (!bits) {
+            cells[0] = make_value(payload->elements[0], status - 1);
+            return true;
+        }
+        Value path = v->base;
+        path.type = op->location.root_type;
+        uint64_t word = 0;
+        size_t extent = count * byte_size(types, axis_leaf(types, input));
+        if (count && !expose_region(vm, path, extent, &word)) return false;
+        cells[0] = (Value){.type = payload->elements[0], .bits = word};
+        cells[1] = make_value(payload->elements[1], count);
+        return true;
+    }
     case VIEW_DISJOINT:
     case VIEW_VALIDATE: {
         size_t axis = n == 3 ? values[op->arguments[2].index].bits : 0;
@@ -22618,7 +22888,7 @@ static bool expose_region(Interpreter *vm, Value path, size_t extent, uint64_t *
     uint32_t id = owner->last_region;
     if (id) {
         Value prior = vm->regions[id - 1].path;
-        if (prior.type == path.type && prior.ref.slot == path.ref.slot &&
+        if (vm->regions[id - 1].extent == extent && prior.type == path.type && prior.ref.slot == path.ref.slot &&
             prior.ref.offset == path.ref.offset) {
             *word = (uint64_t)id << 32;
             return true;
@@ -22814,7 +23084,7 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
             else construct_aggregate(frame, &instruction);
             continue;
         case IR_VIEW_SHARED: case IR_VIEW_SLICE: case IR_VIEW_SELECT: case IR_VIEW_STEP:
-        case IR_VIEW_REVERSE: case IR_VIEW_AS: case IR_VIEW_FIXED:
+        case IR_VIEW_REVERSE: case IR_VIEW_FLAT: case IR_VIEW_AS: case IR_VIEW_FIXED:
             if (!derive_view(vm, &instruction, source, phase)) return false;
             continue;
         case IR_VIEW_QUERY:
@@ -24112,6 +24382,14 @@ static bool lower_view(Lowering *l, const Expression *place, TypeId type, size_t
         if (!a->dropped) axis++;
         current = op.type;
     }
+
+    if (place->array_role == VIEW_FLAT) {
+        if (!lower_transforms(l, &nodes[place->base_index], current, &parent)) return false;
+        if (l->terminated) return true;
+        IrInstruction op = {.opcode = IR_VIEW_FLAT, .operand = parent, .type = type,
+                            .token = place->token};
+        return emit_result(ir, op, result);
+    }
     if (!lower_transforms(l, place, current, &parent)) return false;
     if (l->terminated) return true;
     if (current == type) { *result = parent; return true; }
@@ -24911,6 +25189,12 @@ static bool select_length(IrFunction *ir, Token at, size_t shape, size_t rank,
 // and checks. A lookup reads the selected element after its arguments run.
 static bool lower_array_call(Lowering *l, const Expression *node, size_t *result) {
     const Expression *receiver = &l->function->expressions.nodes[node->base_index], *base;
+    if (data_builtin(node->array_role)) {
+        IrInstruction op = {.opcode = IR_VIEW_QUERY, .type = node->type, .method = node->array_role,
+                            .token = node->token, .location.root_type = node->exposure};
+        if (!lower_view(l, receiver, receiver->plan->result, &op.operand)) return false;
+        return l->terminated || emit_result(l->program, op, result);
+    }
     IrLocation loc = {0};
     loc.slot = stored_root(l, receiver, &base, &loc);
     if (node->array_role == ARRAY_INDICES) {
@@ -26993,7 +27277,7 @@ static bool *mark_byte_locals(const IrFunction *body) {
 // Parameter and shape-only conversions retain one pointer. Each new view
 // owns the base word followed by (length, signed byte stride) for every axis.
 static bool creates_descriptor(IrOpcode op) {
-    return op >= IR_VIEW_SHARED && op <= IR_VIEW_REVERSE;
+    return op >= IR_VIEW_SHARED && op <= IR_VIEW_FLAT;
 }
 
 static bool native_view_op(const IrInstruction *op) {
@@ -27499,7 +27783,7 @@ static bool receive_argument(MachineProgram *machine, FunctionAbi abi,
         return require_callback(machine, input, NULL_CALLBACK_ARGUMENT, param->token)
             && emit2(machine, X64_MOV, slot, input);
     }
-    if (value_width(type) == 64) return transfer_word(machine, slot, input);
+    if (pointer_for(machine->types, type) || value_width(type) == 64) return transfer_word(machine, slot, input);
 
     // A valid C Boolean has a low byte of 0 or 1.
     TypeId extension = type == TYPE_BOOL ? TYPE_U8 : type;
@@ -28124,6 +28408,117 @@ static bool emit_selector(MachineProgram *m, NativeAxis a, TypeId type, size_t s
     return true;
 }
 
+// Read one descriptor. Keep the running byte pitch in rsi and the logical
+// count in rcx. Nothing reads from the selected memory, even for data_mut.
+// A checked flat operation repeats the layout test at the IR boundary.
+static bool emit_view_layout(MachineProgram *m, const IrInstruction *op, TypeId input) {
+    const MachineFunction *fn = &m->functions[m->current_function];
+    size_t rank = view_rank(m->types, input);
+    size_t width = byte_size(m->types, axis_leaf(m->types, input));
+    bool flat = op->opcode == IR_VIEW_FLAT, raw = data_builtin(op->method);
+    MachineOperand empty = view_label(m), success = view_label(m), finish = view_label(m);
+    MachineOperand gap = view_label(m), overflow = view_label(m), failure = view_label(m);
+    VMOV(dst64, value_slot(fn, op->operand));
+    for (size_t j = 0; j < rank; j++) {
+        VIEW_EMIT(element_word(m, extent_offset(j), 8, true));
+        VCMP(acc64, imm(0));
+        VBR(X64_JE, empty);
+    }
+    if (!width && raw) {
+        VMOV(acc64, imm(ZERO_WIDTH - 1));
+        VBR(X64_JMP, failure);
+    } else {
+        // For logical zero-sized elements track count alone.
+        VMOV(src64, imm(width ? width : 1));
+        VMOV(count64, imm(1));
+        for (size_t j = rank; j--;) {
+            MachineOperand skip = view_label(m);
+            VIEW_EMIT(element_word(m, extent_offset(j), 8, true));
+            VCMP(acc64, imm(1));
+            VBR(X64_JE, skip);
+            if (width) {
+                VIEW_EMIT(element_word(m, stride_offset(j), 8, true));
+                VCMP(acc64, src64);
+                VBR(X64_JNE, gap);
+            }
+            // The innermost pitch is constant. Outer products use an
+            // unsigned limit so counts above INT64_MAX stay representable.
+            if (j + 1 < rank || width > 1) {
+                if (j + 1 == rank) {
+                    VMOV(data64, imm(UINT64_MAX / width));
+                } else {
+                    VMOV(acc64, imm(UINT64_MAX));
+                    VMOV(data64, imm(0));
+                    VBR(X64_DIV, src64);
+                    VMOV(data64, acc64);
+                }
+                VIEW_EMIT(element_word(m, extent_offset(j), 8, true));
+                VCMP(data64, acc64);
+                VBR(X64_JB, overflow);
+            } else if (width) {
+                VIEW_EMIT(element_word(m, extent_offset(j), 8, true));
+            }
+            VIEW_EMIT(emit2(m, X64_IMUL, src64, acc64));
+            VIEW_EMIT(emit2(m, X64_IMUL, count64, acc64));
+            VBR(MACHINE_LABEL, skip);
+        }
+        if (raw || flat) { VIEW_EMIT(element_word(m, 0, 8, true)); }
+        VBR(X64_JMP, success);
+    }
+    VBR(MACHINE_LABEL, empty);
+    VMOV(acc64, imm(0));
+    VMOV(count64, imm(0));
+    VBR(MACHINE_LABEL, success);
+    size_t slot = fn->values[op->result].first;
+    const AggregateType *result = aggregate_for(m->types, op->type);
+    if (flat) {
+        size_t home = fn->regions[op->result];
+        VMOV(view_word(home, 0), acc64);
+        VMOV(acc64, count64);
+        VMOV(view_word(home, extent_offset(0)), acc64);
+        VMOV(acc64, imm(width));
+        VMOV(view_word(home, stride_offset(0)), acc64);
+        VIEW_EMIT(region_address(m, X64_RAX, home));
+    } else if (op->method == VIEW_CONTIGUOUS) {
+        VMOV(acc64, imm(1));
+    } else {
+        if (raw) {
+            size_t field = result->alternatives->variants[m->types->result.success].first;
+            size_t first = slot + result->ranges[field].first;
+            VMOV(stack_slot(first), acc64);
+            VMOV(stack_slot(first + 1), count64);
+        }
+        VMOV(acc64, imm(m->types->result.success));
+    }
+    VMOV(value_slot(fn, op->result), acc64);
+    VBR(X64_JMP, finish);
+    VBR(MACHINE_LABEL, gap);
+    VMOV(acc64, imm(GAP - 1));
+    VBR(X64_JMP, failure);
+    VBR(MACHINE_LABEL, overflow);
+    VMOV(acc64, imm(LAYOUT_OVERFLOW - 1));
+    VBR(MACHINE_LABEL, failure);
+    if (flat) {
+        VIEW_EMIT(emit_fault_branch(m, X64_JMP, INVALID_STEP, op->token));
+    } else {
+        if (op->method == VIEW_CONTIGUOUS) {
+            VMOV(acc64, imm(0));
+        } else {
+            size_t tag = m->types->result.failure;
+            size_t field = result->alternatives->variants[tag].first;
+            VMOV(stack_slot(slot + result->ranges[field].first), acc64);
+            if (raw) {
+                VMOV(acc64, imm(0));
+                VMOV(stack_slot(slot + 2), acc64);
+            }
+            VMOV(acc64, imm(tag));
+        }
+        VMOV(stack_slot(slot), acc64);
+    }
+    VBR(MACHINE_LABEL, finish);
+    return true;
+}
+
 // Construct the result in a separate home. A permission or shape conversion
 // preserves the descriptor pointer. A fixed loan takes the data word instead.
 static bool emit_view_descriptor(MachineProgram *m, const IrInstruction *op) {
@@ -28149,6 +28544,7 @@ static bool emit_view_descriptor(MachineProgram *m, const IrInstruction *op) {
         return true;
     }
     size_t home = fn->regions[op->result];
+    if (op->opcode == IR_VIEW_FLAT) return emit_view_layout(m, op, from);
     if (op->opcode == IR_VIEW_SHARED) {
         VMOV(acc64, byte_size(t, from) ? input : imm(0));
         VMOV(view_word(home, 0), acc64);
@@ -28520,6 +28916,8 @@ static bool emit_native_view(MachineProgram *m, const IrInstruction *op) {
     size_t rank = view_rank(m->types, parent);
     if (op->method == VIEW_DISJOINT || op->method == VIEW_VALIDATE) return emit_disjoint(m, op, rank);
     if (op->method == ARRAY_GET) return emit_view_get(m, op);
+    if (data_builtin(op->method) || op->method == VIEW_CONTIGUOUS || op->method == VIEW_CHECK_CONTIGUOUS)
+        return emit_view_layout(m, op, parent);
     VMOV(dst64, value_slot(fn, op->operand));
     switch (op->method) {
     case VIEW_COPY:
@@ -30260,7 +30658,7 @@ static bool verify_parameters(const MachineProgram *program, const MachineFuncti
             continue;
         }
         bool callback = signature_for(program->types, type) != NULL;
-        bool extend = body->abi == ABI_C && !callback &&
+        bool extend = body->abi == ABI_C && !callback && !pointer_for(program->types, type) &&
                       type != TYPE_I64 && type != TYPE_U64 && type != TYPE_USIZE && type != TYPE_ISIZE;
         ComponentRange range = fn->values[param->result];
         if (range.count > 2) {
@@ -30684,6 +31082,9 @@ static bool verify_native_view(const MachineProgram *p, const MachineFunction *f
         (end - begin != 3 || !moves_slot(fn, code[0], X64_RDI, op->operand, true) ||
          code[1].second.kind != OPERAND_ELEMENT || code[1].second.offset != 8 + 16 * op->position ||
          !moves_slot(fn, code[2], X64_RAX, op->result, false))) return false;
+    if ((op->opcode == IR_VIEW_FLAT || (op->opcode == IR_VIEW_QUERY &&
+         (data_builtin(op->method) || op->method == VIEW_CONTIGUOUS || op->method == VIEW_CHECK_CONTIGUOUS))) &&
+        (end == begin || !moves_slot(fn, code[0], X64_RDI, op->operand, true))) return false;
     // Each indexed axis must use its own stride and the checked index.
     if (view_access(p->types, op)) {
         TypeId t = op->opcode == IR_BORROW ? type_entry(p->types, op->type)->referent : op->type;

@@ -1,0 +1,1 @@
+pub unsafe extern "c" fn compact(p: *mut u8, count: usize) -> usize

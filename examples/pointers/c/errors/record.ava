@@ -1,0 +1,3 @@
+struct Item { value: u8, }
+unsafe extern "c" fn compact(p: *Item, count: usize) -> usize
+fn main() -> i32 { 0 }

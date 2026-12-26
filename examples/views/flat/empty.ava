@@ -1,0 +1,5 @@
+fn main() -> i32 {
+    let m: [3, 0]u8 = 0
+    let bytes = &m.flat()
+    bytes.len() as i32
+}

@@ -1,0 +1,10 @@
+fn length(m: &[2, 4]u8, width: usize) -> usize {
+    let a = &m[.., ..width]
+    if a.is_contiguous() {
+        let flat = &m[.., 1..width].flat()
+        return flat.len()
+    }
+    0
+}
+
+fn main() -> i32 { 42 }

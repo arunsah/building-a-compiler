@@ -1,0 +1,9 @@
+fn length(a: &[?, ?]u8, b: &[?, ?]u8) -> usize {
+    if a.is_contiguous() {
+        let flat = &b.flat()
+        return flat.len()
+    }
+    0
+}
+
+fn main() -> i32 { 42 }

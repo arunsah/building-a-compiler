@@ -1,0 +1,4 @@
+import "./read.ava"
+import "./write.ava"
+
+fn main() -> i32 { 0 }

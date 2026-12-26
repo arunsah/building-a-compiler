@@ -1,4 +1,12 @@
+import "core" { Result }
+pub import "core" { LayoutError }
+
 // The checked borrow lasts for the call. The address retains neither a loan
 // nor the lifetime of the original storage. Access through it is unsafe.
 pub builtin "ptr.from" fn from[T](x: &T) -> *T
 pub builtin "ptr.from_mut" fn from_mut[T](x: &mut T) -> *mut T
+
+// T is the leaf type across the selected axes. Count is in elements.
+// An empty selection gives (null, 0). Access still requires a live owner.
+pub builtin "ptr.data" fn data[T](values: &[?]T) -> Result[(*T, usize), LayoutError]
+pub builtin "ptr.data_mut" fn data_mut[T](values: &mut [?]T) -> Result[(*mut T, usize), LayoutError]

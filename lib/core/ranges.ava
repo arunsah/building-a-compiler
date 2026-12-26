@@ -1,3 +1,5 @@
+import "./core.ava" { Equal }
+
 // Endpoints belong to the request. The consumer supplies the length.
 pub enum Range[T = usize] {
     All,
@@ -47,3 +49,6 @@ pub struct ShapeError {
 
 @derive(Equal)
 pub enum PreconditionError { Shape(ShapeError) }
+
+@derive(Equal)
+pub enum LayoutError { NotContiguous, ZeroSizedElement, Overflow }

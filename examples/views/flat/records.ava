@@ -1,0 +1,13 @@
+struct Sample {
+    kind: u8,
+    value: u32,
+}
+
+fn main() -> i32 {
+    var grid: [2, 3]Sample = Sample { kind = 1, value = 0 }
+    let cells = &mut grid.flat()
+    cells[4].value = 26
+
+    if grid[1, 1].kind != 1 or grid[1, 0].value != 0 { return 1 }
+    grid[1, 1].value as i32
+}

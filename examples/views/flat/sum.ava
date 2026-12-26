@@ -1,0 +1,10 @@
+fn sum(bytes: &[?]u8) -> i32 {
+    var total = 0
+    for byte in bytes { total += byte as i32 }
+    total
+}
+
+fn main() -> i32 {
+    let image: [2, 3]u8 = [[2, 4, 6], [8, 10, 12]]
+    sum(image.flat())
+}

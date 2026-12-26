@@ -1,0 +1,5 @@
+fn use(a: &[?, ?]u8) -> usize {
+    let flat = &a.flat()
+    flat.len()
+}
+fn main() -> i32 { 42 }

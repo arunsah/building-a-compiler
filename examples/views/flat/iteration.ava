@@ -1,0 +1,11 @@
+fn total(v: &[?, ?]u8) -> i32 {
+    if not v.is_contiguous() { return 0 }
+    var sum = 0
+    for x in v.flat() { sum += x as i32 }
+    sum
+}
+
+fn main() -> i32 {
+    let m: [2, 3]u8 = 7
+    total(m) + total(m[.., 1..])
+}

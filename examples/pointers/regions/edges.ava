@@ -1,0 +1,36 @@
+import "std/ptr"
+
+fn next(i: &mut usize) -> usize {
+    let old = i
+    i += 1
+    old
+}
+
+fn inspect() -> i32 {
+    let m: [3, 3]u8 = [[1,2,3],[4,5,6],[7,8,9]]
+    var i = 0usize
+    let (p, n) = ptr.data(m[next(i), ..]) catch _ { return 1 }
+    if n != 3 or i != 1 { return 2 }
+    let r = unsafe { p[0] * 100 + p[1] * 10 + p[2] }
+    if r != 123 { return 3 }
+    let col = ptr.data(m[.., next(i)])
+    if col.is_ok() { return 4 }
+    if i != 2 { return 5 }
+
+    let v: [5]u8 = [10,20,30,40,50]
+    let backwards = &v[..].reversed()
+    if ptr.data(backwards).is_ok() { return 6 }
+    let one = &v[2..3].reversed()
+    let (q, k) = ptr.data(one) catch _ { return 7 }
+    if k != 1 or unsafe { q[0] } != 30 { return 8 }
+    let (z, k0) = ptr.data(v[5..]) catch _ { return 9 }
+    if k0 != 0 or z != null { return 10 }
+    42
+}
+
+fn main() -> i32 {
+    const saved = inspect()
+    let live = inspect()
+    if saved != live { return 11 }
+    live
+}

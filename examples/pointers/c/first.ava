@@ -1,0 +1,17 @@
+import "std/ptr"
+
+unsafe extern "c" fn first_digit(p: *u8, count: usize) -> *u8
+
+fn first(bytes: &[?]u8) -> i32 {
+    let (p, count) = ptr.data(bytes) catch _ { return -2 }
+    let found = unsafe { first_digit(p, count) }
+    if found == null { return -1 }
+    unsafe { (*found as i32) - 48 }
+}
+
+fn main() -> i32 {
+    let bytes: [4]u8 = [65, 52, 66, 50]
+    if first(bytes[..1]) != -1 { return 1 }
+    if first(bytes[4..]) != -1 { return 2 }
+    first(bytes) * 10 + first(bytes[2..])
+}

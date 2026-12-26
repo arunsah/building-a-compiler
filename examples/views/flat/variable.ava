@@ -1,0 +1,22 @@
+fn receive(bytes: &mut [?]u8) -> usize {
+    var used = 0usize
+    while used < bytes.len() and used < 5 {
+        bytes[used] = (used + 1) as u8
+        used += 1
+    }
+    used
+}
+
+fn test_plane(i: usize) -> i32 {
+    var image: [2, 2, 3]u8 = 9
+    let used = receive(image[i, .., ..].flat())
+
+    if used != 5 { return 1 }
+    if image[0] != [[9, 9, 9], [9, 9, 9]] { return 2 }
+    if image[1, 0] != [1, 2, 3] { return 3 }
+    if image[1, 1] != [4, 5, 9] { return 4 }
+
+    10 * (image[1, 1, 1] as i32) + (image[1, 1, 2] as i32)
+}
+
+fn main() -> i32 { test_plane(1) }
