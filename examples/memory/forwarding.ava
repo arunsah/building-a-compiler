@@ -1,0 +1,50 @@
+import "std/memory" { Allocator, Resettable, Arena, AllocError, Box }
+import "std/testing" { assert_eq }
+
+fn parse[A](n: i32) -> Result[Box[i32], AllocError]
+    with (allocator: &mut A)
+    where A: Allocator
+{
+    Box[i32].new(n)
+}
+
+fn prepare(output: &mut Arena, scratch: &mut Arena) -> Result[Box[i32], AllocError] {
+    scratch.reset()
+    parse(23) with (allocator = output)
+}
+
+fn both(output: &mut Arena, scratch: &mut Arena) -> Result[(Box[i32], Box[i32]), AllocError] {
+    let a = parse(19) with (allocator = output)?
+    let b = parse(23) with (allocator = scratch)?
+    Result.Ok((a, b))
+}
+
+fn calculate() -> Result[i32, AllocError] {
+    var bytes: [64]u8 = 0
+    var temp: [64]u8 = 0
+    var output = Arena.new(bytes)
+    var scratch = Arena.new(temp)
+    let (a, b) = both(output, scratch)?
+    let saved = b.value()
+    drop(b)
+    let second = prepare(output, scratch)?
+    if second.value() != saved { return Result.Ok(-1) }
+    Result.Ok(a.value() + second.value())
+}
+
+fn main() -> i32 { calculate() catch _ { -2 } }
+
+test "tuple paths protect the output after the scratch owner is consumed" {
+    assert_eq(main(), 42)
+}
+
+test "the same code can use different providers through a function value" -> Result[void, AllocError] {
+    var bytes: [64]u8 = 0
+    var temp: [64]u8 = 0
+    var output = Arena.new(bytes)
+    var scratch = Arena.new(temp)
+    let choose = prepare
+    let a = choose(output, scratch)?
+    assert_eq(a.value(), 23)
+    Result.Ok(())
+}

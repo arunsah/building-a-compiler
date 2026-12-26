@@ -1,0 +1,44 @@
+import "std/memory" { Allocator, AllocError, Arena, Box, Layout, MemoryBlock }
+import "std/testing" { assert_eq }
+
+struct Counting {
+    inner: Arena,
+    calls: usize = 0,
+    wrong_layout: bool = false,
+}
+
+impl Allocator for Counting {
+    fn reserve(self: &mut Self, layout: Layout) -> Result[MemoryBlock, AllocError] {
+        self.calls += 1
+        if self.wrong_layout {
+            return self.inner.reserve(Layout.new(1, 1)?)
+        }
+        self.inner.reserve(layout)
+    }
+}
+
+fn make(provider: &mut Counting, n: i32) -> Result[Box[i32], AllocError] {
+    Box[i32].new(n) with (allocator = provider)
+}
+
+fn main() -> i32 {
+    var bytes: [64]u8 = 0
+    var provider = Counting { inner = Arena.new(bytes) }
+    let request = make
+    let first = request(provider, 19) catch _ { return -1 }
+    let second = request(provider, 23) catch _ { return -2 }
+    if provider.calls != 2 { return -3 }
+    first.value() + second.value()
+}
+
+test "a forwarding provider updates counters while two owners coexist" {
+    assert_eq(main(), 42)
+}
+
+test "verify the granted layout before writing a value" {
+    var bytes: [64]u8 = 0
+    var provider = Counting { inner = Arena.new(bytes), wrong_layout = true }
+    let result = make(provider, 42)
+    assert_eq(result.err(), Option.Some(AllocError.WrongLayout))
+    assert_eq(provider.inner.retired(), 1usize)
+}

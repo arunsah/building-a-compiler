@@ -1,0 +1,82 @@
+import "std/memory" { Allocator, Resettable, Arena, AllocError, Layout, repeated, Box }
+import "std/testing" { assert_eq }
+
+struct Token { kind: u8, offset: u32 }
+struct Storage { header: u64 = 0, bytes: [32]u8 = 0 }
+
+fn sample(shift: usize) -> Result[usize, AllocError] {
+    var storage = Storage {}
+    var arena = Arena.new(storage.bytes[shift..shift + 24])
+    let input = arena.reserve(repeated[u8](3)?)?
+    let token = arena.reserve(repeated[Token](1)?)?
+    if input.offset() != 0 or token.offset() != 4 - shift { return Result.Ok(0) }
+    Result.Ok(arena.used())
+}
+
+fn main() -> i32 {
+    let a = sample(0) catch _ { return -1 }
+    let b = sample(1) catch _ { return -2 }
+    (a + b + 19) as i32
+}
+
+test "alignment includes the base of a borrowed subview" {
+    assert_eq(sample(0) catch _ { 0usize }, 12usize)
+    assert_eq(sample(1) catch _ { 0usize }, 11usize)
+}
+
+test "three grants, failed request and zero bytes at alignment eight" -> Result[void, AllocError] {
+    var storage = Storage {}
+    var arena = Arena.new(storage.bytes[2..26])
+    let a = arena.reserve(Layout.new(3, 1)?)?
+    let b = arena.reserve(Layout.new(8, 4)?)?
+    let c = arena.reserve(Layout.new(8, 8)?)?
+    assert_eq(a.offset(), 0usize)
+    assert_eq(b.offset(), 6usize)
+    assert_eq(c.offset(), 14usize)
+    assert_eq(c.layout().align(), 8usize)
+    assert_eq(arena.reserve(Layout.new(4, 4)?).err(), Option.Some(AllocError.Full))
+    let z = arena.reserve(Layout.new(0, 8)?)?
+    assert_eq(z.layout().size(), 0usize)
+    assert_eq(arena.used(), 22usize)
+    assert_eq(arena.capacity(), 24usize)
+    Result.Ok(())
+}
+
+test "layout overflow, invalid alignment and padding alone exceeding capacity" -> Result[void, AllocError] {
+    assert_eq(repeated[Token](0usize - 1).err(), Option.Some(AllocError.Overflow))
+    assert_eq(Layout.new(1, 3).err(), Option.Some(AllocError.InvalidAlignment))
+    assert_eq(Layout.new(0, 0).err(), Option.Some(AllocError.InvalidAlignment))
+    var storage = Storage {}
+    var arena = Arena.new(storage.bytes[1..3])
+    assert_eq(arena.reserve(Layout.new(1, 8)?).err(), Option.Some(AllocError.Full))
+    assert_eq(arena.used(), 0usize)
+    Result.Ok(())
+}
+
+test "an exact fit stays reserved until reset" -> Result[void, AllocError] {
+    var storage = Storage {}
+    var arena = Arena.new(storage.bytes[..4])
+    let first = Box[i32].new(19) with (allocator = arena)?
+    assert_eq(arena.retired(), 0usize)
+    let fail = Box[i32].new(23) with (allocator = arena)
+    assert_eq(fail.err(), Option.Some(AllocError.Full))
+    assert_eq(first.value(), 19)
+    drop(first)
+    assert_eq(arena.retired(), 1usize)
+    assert_eq(arena.used(), 4usize)
+    arena.reset()
+    let next = Box[i32].new(42) with (allocator = arena)?
+    assert_eq(next.value(), 42)
+    drop(next)
+    assert_eq(arena.retired(), 2usize)
+    Result.Ok(())
+}
+
+test "strided storage cannot provide a dense grant" {
+    var bytes: [16]u8 = 0
+    let view = &mut bytes.step_by(2)
+    var arena = Arena.new(view)
+    let result = Box[i32].new(42) with (allocator = arena)
+    assert_eq(result.err(), Option.Some(AllocError.NotContiguous))
+    assert_eq(arena.used(), 0usize)
+}

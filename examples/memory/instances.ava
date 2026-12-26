@@ -1,0 +1,56 @@
+import "std/testing" { assert_eq }
+
+// The experiment passes offsets only. A successful request advances
+// a byte counter. No storage or lifetime escapes from these methods.
+trait Reserve {
+    fn reserve(self: &mut Self, bytes: usize) -> Option[usize]
+}
+
+struct Arena { capacity: usize, used: usize = 0 }
+
+impl Reserve for Arena {
+    fn reserve(self: &mut Self, bytes: usize) -> Option[usize] {
+        if bytes > self.capacity - self.used { return Option.None }
+        let start = self.used
+        self.used += bytes
+        Option.Some(start)
+    }
+}
+
+fn word[A]() -> Option[usize]
+    with (allocator: &mut A)
+    where A: Reserve
+{
+    allocator.reserve(4)
+}
+
+fn offsets[A](scratch: &mut A) -> Option[(usize, usize, usize)]
+    with (allocator: &mut A)
+    where A: Reserve
+{
+    let a = word()?
+    let b = word() with (allocator = scratch)?
+    let c = word()?
+    Option.Some((a, b, c))
+}
+
+fn main() -> i32 {
+    var output = Arena { capacity = 8 }
+    var temp = Arena { capacity = 4 }
+    let (a, b, c) = offsets(temp) with (allocator = output) ?? { return -1 }
+    if (a, b, c) != (0usize, 0usize, 4usize) { return -2 }
+    (10 * output.used + temp.used) as i32
+}
+
+test "the middle call overrides the context for that call alone" {
+    assert_eq(main(), 84)
+}
+
+test "failure on the selected provider does not retry with the other one" {
+    var output = Arena { capacity = 8 }
+    var temp = Arena { capacity = 3 }
+    let result = offsets(temp) with (allocator = output)
+    assert_eq(result.is_none(), true)
+    assert_eq(output.used, 4usize)
+    assert_eq(temp.used, 0usize)
+}

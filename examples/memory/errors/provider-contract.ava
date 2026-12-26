@@ -1,0 +1,15 @@
+import "std/memory" { Allocator, Arena, Resettable, Layout, MemoryBlock, AllocError, Box }
+struct Broken { storage: Arena }
+impl Allocator for Broken {
+    fn reserve(self: &mut Self, layout: Layout) -> Result[MemoryBlock, AllocError] {
+        self.storage.reset()
+        self.storage.reserve(layout)
+    }
+}
+fn main() -> i32 {
+    var bytes: [32]u8 = 0
+    var a = Broken { storage = Arena.new(bytes) }
+    let first = Box[i32].new(19) with (allocator = a) catch _ { return -1 }
+    let second = Box[i32].new(23) with (allocator = a) catch _ { return -2 }
+    first.value() + second.value()
+}

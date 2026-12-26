@@ -1,0 +1,109 @@
+import "std/ptr"
+import "std/testing" { assert_eq }
+
+// Part A control. All pointees belong to the caller. The hook records a
+// digit instead of freeing anything. There is no allocation here.
+struct Policy { digit: i32, trace: *mut i32 }
+struct Receipt { data: *i32, policy: *Policy }
+
+impl Drop for Receipt {
+    fn drop(self: &mut Self) -> void {
+        // SAFETY: each caller keeps the policy and trace alive until retirement.
+        let policy = unsafe { *self.policy }
+        let trace = policy.trace
+        unsafe { *trace = *trace * 10 + policy.digit }
+    }
+}
+
+fn value(item: &Receipt) -> i32 {
+    // SAFETY: the caller owns the cell throughout this call.
+    unsafe { *item.data }
+}
+
+fn issue(data: *i32, policy: *Policy) -> Receipt {
+    Receipt { data, policy }
+}
+
+fn obtain(data: *i32, policy: *Policy, fail: bool) -> Result[Receipt, u8] {
+    if fail { return Result.Err(7u8) }
+    Result.Ok(issue(data, policy))
+}
+
+fn pair(output: *Policy, scratch: *Policy, fail: bool) -> Result[i32, u8] {
+    let x = 19
+    let y = 23
+    let first = obtain(ptr.from(x), output, false)?
+    let make = obtain
+    let second = make(ptr.from(y), scratch, fail)?
+    Result.Ok(value(first) + value(second))
+}
+
+fn run(fail: bool) -> (i32, i32) {
+    var trace = 0
+    let output = Policy { digit = 1, trace = ptr.from_mut(trace) }
+    let scratch = Policy { digit = 2, trace = ptr.from_mut(trace) }
+    let answer = pair(ptr.from(output), ptr.from(scratch), fail) catch e {
+        return (0 - (e as i32), trace)
+    }
+    (answer, trace)
+}
+
+fn submit(item: Receipt, ready: bool) -> Result[void, Receipt] {
+    if not ready { return Result.Err(item) }
+    Result.Ok(())
+}
+
+fn forward(item: Receipt, ready: bool) -> Result[void, Receipt] {
+    submit(item, ready)?
+    Result.Ok(())
+}
+
+fn retry(ready: bool) -> i32 {
+    var trace = 0
+    let policy = Policy { digit = 2, trace = ptr.from_mut(trace) }
+    let x = 23
+    let item = issue(ptr.from(x), ptr.from(policy))
+    let result = forward(item, ready)
+    trace = trace * 10 + 4
+    match result {
+        Result.Ok(_) -> {},
+        Result.Err(returned) -> { drop(returned) },
+    }
+    trace
+}
+
+fn main() -> i32 { run(false).0 }
+
+test "the caller sees the sum and the originating policies in reverse order" {
+    assert_eq(run(false), (42, 21))
+}
+
+test "failure of request two leaves one receipt to retire" {
+    assert_eq(run(true), (-7, 1))
+}
+
+test "the error payload carries ownership through propagation" {
+    assert_eq(retry(false), 42)
+    assert_eq(retry(true), 24)
+}
+
+fn select(use_scratch: bool, data: *i32, output: *Policy, scratch: *Policy) -> Receipt {
+    if use_scratch { return issue(data, scratch) }
+    issue(data, output)
+}
+
+fn choose(use_scratch: bool) -> (i32, i32) {
+    var trace = 0
+    let output = Policy { digit = 1, trace = ptr.from_mut(trace) }
+    let scratch = Policy { digit = 2, trace = ptr.from_mut(trace) }
+    let x = 42
+    let item = select(use_scratch, ptr.from(x), ptr.from(output), ptr.from(scratch))
+    let n = value(item)
+    drop(item)
+    (n, trace)
+}
+
+test "the selected policy survives the join" {
+    assert_eq(choose(false), (42, 1))
+    assert_eq(choose(true), (42, 2))
+}

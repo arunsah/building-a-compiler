@@ -1,0 +1,9 @@
+import "std/memory" { Arena }
+
+fn main() -> i32 {
+    var bytes: [32]u8 = 0
+    let view = &mut bytes[..]
+    var a = Arena.new(view)
+    var b = Arena.new(view)
+    (a.capacity() + b.capacity()) as i32
+}

@@ -1,0 +1,18 @@
+import "std/memory" { Arena, Box, AllocError, Resettable }
+
+fn example(stop: bool) -> Result[void, AllocError] {
+    var bytes: [32]u8 = 0
+    var arena = Arena.new(bytes)
+    let item = Box[i32].new(42) with (allocator = arena)?
+    if stop {
+        drop(item)
+    }
+    // The other path still needs the arena for the implicit destructor.
+    arena.reset()
+    Result.Ok(())
+}
+
+fn main() -> i32 {
+    example(false) catch _ { return -1 }
+    0
+}

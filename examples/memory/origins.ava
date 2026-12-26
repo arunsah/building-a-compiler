@@ -1,0 +1,96 @@
+import "std/memory" { Allocator, Resettable, Arena, AllocError, Box }
+import "std/testing" { assert_eq }
+
+fn make[A](value: i32) -> Result[Box[i32], AllocError]
+    with (allocator: &mut A)
+    where A: Allocator
+{
+    Box[i32].new(value)
+}
+
+fn select[A](flag: bool, scratch: &mut A) -> Result[Box[i32], AllocError]
+    with (allocator: &mut A)
+    where A: Allocator
+{
+    if flag { return make(42) with (allocator = scratch) }
+    make(42)
+}
+
+fn choose(flag: bool) -> Result[(i32, usize, usize), AllocError] {
+    var a: [64]u8 = 0
+    var b: [64]u8 = 0
+    var output = Arena.new(a)
+    var scratch = Arena.new(b)
+    let item = select(flag, scratch) with (allocator = output)?
+    let answer = item.value()
+    drop(item)
+    scratch.reset()
+    output.reset()
+    Result.Ok((answer, output.retired(), scratch.retired()))
+}
+
+fn run[A](scratch: &mut A) -> Result[i32, AllocError]
+    with (allocator: &mut A)
+    where A: Allocator
+{
+    let first = make(10)?
+    let second = make(20) with (allocator = scratch)?
+    let third = make(12)?
+    let moved = first
+    Result.Ok(moved.value() + second.value() + third.value())
+}
+
+struct Storage { header: u64 = 0, data: [16]u8 = 0 }
+
+fn counts(n: usize) -> (i32, usize, usize) {
+    var a = Storage {}
+    var b = Storage {}
+    var output = Arena.new(a.data[..n])
+    var scratch = Arena.new(b.data)
+    let answer = run(scratch) with (allocator = output) catch _ { -1 }
+    (answer, output.retired(), scratch.retired())
+}
+
+fn main() -> i32 {
+    if counts(8) != (42, 2usize, 1usize) { return -1 }
+    if counts(4) != (-1, 1usize, 1usize) { return -2 }
+    if counts(0) != (-1, 0usize, 0usize) { return -3 }
+    if choose(true) != Result.Ok((42, 0usize, 1usize)) { return -4 }
+    if choose(false) != Result.Ok((42, 1usize, 0usize)) { return -5 }
+    42
+}
+
+test "a conditional result retires through the selected instance" {
+    assert_eq(choose(false), Result.Ok((42, 1usize, 0usize)))
+    assert_eq(choose(true), Result.Ok((42, 0usize, 1usize)))
+}
+
+test "early exit retires only successful reservations" {
+    assert_eq(counts(8), (42, 2usize, 1usize))
+    assert_eq(counts(4), (-1, 1usize, 1usize))
+    assert_eq(counts(0), (-1, 0usize, 0usize))
+}
+
+fn submit(item: Box[i32], ready: bool) -> Result[void, Box[i32]] {
+    if not ready { return Result.Err(item) }
+    Result.Ok(())
+}
+
+fn forward(item: Box[i32], ready: bool) -> Result[void, Box[i32]] {
+    submit(item, ready)?
+    Result.Ok(())
+}
+
+test "the error payload owns the box until the caller retires it" -> Result[void, AllocError] {
+    var bytes: [32]u8 = 0
+    var output = Arena.new(bytes)
+    let item = make(42) with (allocator = output)?
+    let outcome = forward(item, false)
+    assert_eq(output.retired(), 0usize)
+    match outcome {
+        Result.Err(returned) -> { assert_eq(returned.value(), 42) },
+        Result.Ok(_) -> { assert_eq(false, true) },
+    }
+    assert_eq(output.retired(), 1usize)
+    Result.Ok(())
+}

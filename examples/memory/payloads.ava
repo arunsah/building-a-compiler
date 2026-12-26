@@ -1,0 +1,81 @@
+import "std/memory" { Allocator, Arena, AllocError, Box, Resettable }
+import "std/testing" { assert_eq }
+import "std/ptr"
+
+struct Ticket { attempts: *mut i32 }
+
+impl Drop for Ticket {
+    fn drop(self: &mut Self) -> void {
+        let p = self.attempts
+        // SAFETY: the caller keeps the counter alive across both outcomes.
+        unsafe { *p = *p + 1 }
+    }
+}
+
+fn attempts(capacity: usize) -> (i32, usize) {
+    var calls = 0
+    var bytes: [32]u8 = 0
+    var arena = Arena.new(bytes[..capacity])
+    let file = Ticket { attempts = ptr.from_mut(calls) }
+    let owner = Box[Ticket].new(file) with (allocator = arena) catch _ {
+        return (calls, arena.retired())
+    }
+    if calls != 0 { return (-1, 0usize) }
+    drop(owner)
+    (calls, arena.retired())
+}
+
+struct Token { kind: u8, offset: u32 }
+
+fn wrap() -> Result[i32, AllocError] {
+    var bytes: [64]u8 = 0
+    var arena = Arena.new(bytes)
+    let token = Token { kind = 19, offset = 23 }
+    let item = Box[Token].new(token) with (allocator = arena)?
+    let a = item.value()
+    let b = item.value()
+    let nested = Box[Box[Token]].new(item) with (allocator = arena)?
+    drop(nested)
+    if arena.retired() != 2 { return Result.Ok(-1) }
+    Result.Ok((a.kind as i32) + (b.offset as i32))
+}
+
+fn main() -> i32 {
+    if attempts(0) != (1, 0usize) { return -2 }
+    if attempts(32) != (1, 1usize) { return -3 }
+    let result = zero_bytes() catch _ { return -5 }
+    if result != (0usize, 1usize) { return -6 }
+    wrap() catch _ { -4 }
+}
+
+test "a failed request destroys the input, a successful request transfers it" {
+    assert_eq(attempts(0), (1, 0usize))
+    assert_eq(attempts(32), (1, 1usize))
+}
+
+test "two levels of cleanup with a padded record" {
+    assert_eq(main(), 42)
+}
+
+fn zero_bytes() -> Result[(usize, usize), AllocError] {
+    var empty: [0]u8 = []
+    var arena = Arena.new(empty)
+    let item = Box[void].new(()) with (allocator = arena)?
+    item.value()
+    drop(item)
+    Result.Ok((arena.used(), arena.retired()))
+}
+
+test "unit uses zero bytes but has one retirement" {
+    assert_eq(zero_bytes(), Result.Ok((0usize, 1usize)))
+}
+
+test "box layout and its tagged result" {
+    assert_eq(size_of[Box[i32]](), 16usize)
+    assert_eq(size_of[Result[Box[i32], AllocError]](), 24usize)
+}
+
+test "a supported constant may return a calculation" {
+    const answer = wrap() catch _ { -4 }
+    assert_eq(answer, 42)
+}

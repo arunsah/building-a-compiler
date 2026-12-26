@@ -1,0 +1,138 @@
+import "std/testing" { assert_eq }
+
+// A teaching record. The scanner uses a separate enum and offsets array.
+struct Token { kind: u8, offset: u32 }
+
+@derive(Equal)
+enum AllocError { InvalidAlignment, Overflow, Full }
+
+@derive(Equal)
+struct Layout { bytes: usize, alignment: usize }
+
+impl Layout {
+    fn new(bytes: usize, alignment: usize) -> Result[Self, AllocError] {
+        if alignment == 0 or (alignment & (alignment - 1)) != 0 {
+            return Result.Err(AllocError.InvalidAlignment)
+        }
+        Result.Ok(Self { bytes, alignment })
+    }
+}
+
+fn repeated[T](count: usize) -> Result[Layout, AllocError] {
+    let width = size_of[T]()
+    if width != 0 and count > (0usize - 1) / width {
+        return Result.Err(AllocError.Overflow)
+    }
+    Layout.new(count * width, align_of[T]())
+}
+
+// A placement describes arithmetic only. It cannot confer access to memory.
+@derive(Equal)
+enum Placement { Empty, At(usize) }
+
+struct Cursor {
+    capacity: usize,
+    base: usize,
+    used: usize = 0,
+}
+
+impl Cursor {
+    fn reserve(self: &mut Self, layout: Layout) -> Result[Placement, AllocError] {
+        if layout.bytes == 0 { return Result.Ok(Placement.Empty) }
+        let a = layout.alignment
+        let residue = (self.base % a + self.used % a) % a
+        let padding = (a - residue) % a
+        let left = self.capacity - self.used
+        if padding > left or layout.bytes > left - padding {
+            return Result.Err(AllocError.Full)
+        }
+        let start = self.used + padding
+        self.used = start + layout.bytes
+        Result.Ok(Placement.At(start))
+    }
+}
+
+// Both views have length 24. The u32 field gives the backing record
+// four-byte alignment and the bytes field starts at offset four.
+struct Backing { header: u32 = 0, bytes: [25]u8 = 0 }
+
+fn sample(shift: usize) -> Result[usize, AllocError] {
+    var storage = Backing {}
+    let region = &mut storage.bytes[shift..shift + 24]
+    // Only the residue is needed. The requests here align to 1 or 4.
+    var cursor = Cursor { capacity = region.len(), base = shift }
+    let input = cursor.reserve(repeated[u8](3)?)?
+    let first = match input {
+        Placement.At(i) -> i,
+        Placement.Empty -> { return Result.Err(AllocError.Full) },
+    }
+    region[first] = 52
+    region[first + 1] = 43
+    region[first + 2] = 50
+    let _ = cursor.reserve(repeated[Token](1)?)?
+    Result.Ok(cursor.used)
+}
+
+fn main() -> i32 {
+    let a = sample(0) catch _ { return -1 }
+    let b = sample(1) catch _ { return -2 }
+    (100 * a + b) as i32
+}
+
+test "shift only the base" {
+    assert_eq(size_of[Token](), 8usize)
+    assert_eq(align_of[Token](), 4usize)
+    assert_eq(offset_of[Token](.offset), 4usize)
+    assert_eq(align_of[Backing](), 4usize)
+    assert_eq(offset_of[Backing](.bytes), 4usize)
+    const answer = main()
+    assert_eq(answer, 1211)
+    assert_eq(main(), answer)
+}
+
+test "one byte too many, then an exact fit" -> Result[void, AllocError] {
+    var c = Cursor { capacity = 24, base = 0 }
+    let input = Layout.new(3, 1)?
+    let record = Layout.new(8, 4)?
+    assert_eq(c.reserve(input), Result.Ok(Placement.At(0)))
+    assert_eq(c.reserve(record), Result.Ok(Placement.At(4)))
+    assert_eq(c.used, 12usize)
+    let big = Layout.new(13, 4)?
+    assert_eq(c.reserve(big), Result.Err(AllocError.Full))
+    assert_eq(c.used, 12usize)
+    let exact = Layout.new(12, 4)?
+    assert_eq(c.reserve(exact), Result.Ok(Placement.At(12)))
+    let empty = Layout.new(0, 8)?
+    assert_eq(c.reserve(empty), Result.Ok(Placement.Empty))
+    assert_eq(c.used, 24usize)
+    Result.Ok(())
+}
+
+test "reject invalid layouts before committing" {
+    let invalid: Result[Layout, AllocError] = Result.Err(AllocError.InvalidAlignment)
+    let overflow: Result[Layout, AllocError] = Result.Err(AllocError.Overflow)
+    assert_eq(Layout.new(0, 0), invalid)
+    assert_eq(Layout.new(1, 3), invalid)
+    assert_eq(repeated[Token](0usize - 1), overflow)
+    assert_eq(repeated[void](0usize - 1).is_ok(), true)
+}
+
+test "padding alone does not fit" -> Result[void, AllocError] {
+    var c = Cursor { capacity = 5, base = 0, used = 5 }
+    let one = Layout.new(1, 4)?
+    assert_eq(c.reserve(one), Result.Err(AllocError.Full))
+    assert_eq(c.used, 5usize)
+    Result.Ok(())
+}
+
+test "two requests commit independently" -> Result[void, AllocError] {
+    var c = Cursor { capacity = 24, base = 0, used = 12 }
+    let pair = Layout.new(16, 4)?
+    let record = Layout.new(8, 4)?
+    assert_eq(c.reserve(pair), Result.Err(AllocError.Full))
+    assert_eq(c.used, 12usize)
+    assert_eq(c.reserve(record), Result.Ok(Placement.At(12)))
+    assert_eq(c.reserve(record), Result.Err(AllocError.Full))
+    assert_eq(c.used, 20usize)
+    Result.Ok(())
+}

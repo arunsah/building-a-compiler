@@ -1,0 +1,18 @@
+struct Arena {
+    cells: [4]i32 = 0,
+    used: usize = 0,
+}
+
+fn push(value: i32) -> void with (arena: &mut Arena) {
+    let i = arena.used
+    arena.cells[i] = value
+    arena.used += 1
+}
+
+fn main() -> i32 {
+    var output = Arena {}
+    push(19) with (arena = output)
+    let first = &output.cells[0]
+    push(23) with (arena = output)
+    first + output.cells[1]
+}

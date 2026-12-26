@@ -1,0 +1,16 @@
+import "std/memory" { Allocator, AllocError, Resettable, Arena, Box }
+
+// Putting 19 back at the original offset cannot preserve its old identity.
+fn restore(a: &mut Arena) -> Result[void, AllocError] {
+    a.reset()
+    let other = Box[i32].new(19) with (allocator = a)?
+    Result.Ok(())
+}
+
+fn main() -> i32 {
+    var storage: [32]u8 = 0
+    var arena = Arena.new(storage)
+    let first = Box[i32].new(19) with (allocator = arena) catch _ { return -1 }
+    restore(arena) catch _ { return -2 }
+    first.value()
+}

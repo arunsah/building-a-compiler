@@ -1,0 +1,70 @@
+import "std/testing" { assert_eq }
+
+// A cursor model. It returns offsets, never raw storage or an owned value.
+// Assume a 4-aligned base and requests for at most 4-byte alignment.
+struct Token { kind: u8, offset: u32 }
+
+struct Layout { bytes: usize, alignment: usize }
+
+trait Reserve {
+    fn reserve(provider: &mut Self, layout: Layout) -> Option[usize]
+}
+
+struct Arena { used: usize = 0 }
+
+impl Reserve for Arena {
+    fn reserve(provider: &mut Self, layout: Layout) -> Option[usize] {
+        let a = layout.alignment
+        if a != 1 and a != 2 and a != 4 { return Option.None }
+        if layout.bytes == 0 { return Option.Some(0usize) }
+        let padding = (a - provider.used % a) % a
+        let left = 24 - provider.used
+        if padding > left or layout.bytes > left - padding {
+            return Option.None
+        }
+        let start = provider.used + padding
+        provider.used = start + layout.bytes
+        Option.Some(start)
+    }
+}
+
+// Both functions satisfy the same public type and trait bound. Reserve
+// reports offsets. There are no raw pointers and no actual allocations.
+fn preserve[A](spare: A) -> Option[usize]
+    with (allocator: &mut A)
+    where A: Reserve
+{
+    A.reserve(allocator, Layout { bytes = 4, alignment = 4 })
+}
+
+fn replace[A](spare: A) -> Option[usize]
+    with (allocator: &mut A)
+    where A: Reserve
+{
+    allocator = spare
+    A.reserve(allocator, Layout { bytes = 4, alignment = 4 })
+}
+
+fn sum(restart: bool) -> i32 {
+    var arena = Arena {}
+    var data: [6]i32 = 0
+    let i = preserve(Arena {}) with (allocator = arena) ?? 24usize
+    data[i / 4] = 19
+    let j = if restart {
+        replace(Arena {}) with (allocator = arena) ?? 24usize
+    } else {
+        preserve(Arena {}) with (allocator = arena) ?? 24usize
+    }
+    data[j / 4] = 23
+    data[i / 4] + data[j / 4]
+}
+
+fn main() -> i32 { sum(false) }
+
+test "preserving the cursor gives two independent cells" {
+    assert_eq(sum(false), 42)
+}
+
+test "replacing the cursor repeats a previously issued offset" {
+    assert_eq(sum(true), 46)
+}

@@ -1,0 +1,6 @@
+import "std/memory" { Layout }
+
+fn main() -> i32 {
+    let bad = Layout { bytes = 4, alignment = 0 }
+    bad.size() as i32
+}

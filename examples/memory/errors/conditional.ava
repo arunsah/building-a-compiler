@@ -1,0 +1,23 @@
+import "std/memory" { Allocator, Arena, AllocError, Resettable, Box }
+
+fn make[A]() -> Result[Box[i32], AllocError]
+    with (allocator: &mut A)
+    where A: Allocator
+{
+    Box[i32].new(42)
+}
+
+fn choose(flag: bool, a: &mut Arena, b: &mut Arena) -> Result[Box[i32], AllocError] {
+    if flag { return make() with (allocator = b) }
+    make() with (allocator = a)
+}
+
+fn main() -> i32 {
+    var bytes: [32]u8 = 0
+    var other: [32]u8 = 0
+    var arena = Arena.new(bytes)
+    var scratch = Arena.new(other)
+    let item = choose(false, arena, scratch) catch _ { return -1 }
+    scratch.reset()
+    item.value()
+}

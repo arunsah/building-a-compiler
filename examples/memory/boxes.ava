@@ -1,0 +1,64 @@
+import "std/memory" { Allocator, AllocError, Arena, Box, Resettable }
+import "std/testing" { assert_eq }
+
+fn make[A](value: i32) -> Result[Box[i32], AllocError]
+    with (allocator: &mut A)
+    where A: Allocator
+{
+    Box[i32].new(value)
+}
+
+fn calculate[A]() -> Result[i32, AllocError]
+    with (allocator: &mut A)
+    where A: Allocator
+{
+    let first = make(19)?
+    let second = make(23)?
+    Result.Ok(first.value() + second.value())
+}
+
+fn main() -> i32 {
+    var storage: [64]u8 = 0
+    var arena = Arena.new(storage)
+    let answer = calculate() with (allocator = arena) catch _ { return -1 }
+    if arena.retired() != 2 { return -2 }
+    arena.reset()
+    let n = release_all() catch _ { return -3 }
+    if n != 24 { return -4 }
+    answer
+}
+
+test "a second allocation preserves the first" {
+    assert_eq(main(), 42)
+}
+
+test "repeated retirement releases policy dependencies before reset" -> Result[void, AllocError] {
+    var bytes: [16]u8 = 0
+    var arena = Arena.new(bytes)
+    for i in 0..16 {
+        let item = make(i as i32) with (allocator = arena)?
+        assert_eq(item.value(), i as i32)
+        drop(item)
+        arena.reset()
+    }
+    assert_eq(arena.retired(), 16usize)
+    Result.Ok(())
+}
+
+fn release_all() -> Result[i32, AllocError] {
+    var bytes: [32]u8 = 0
+    let original = Arena.new(bytes)
+    var arena = original
+    let a = make(19) with (allocator = arena)?
+    let b = make(23) with (allocator = arena)?
+    drop(a)
+    let saved = b.value()
+    drop(b)
+    drop(arena)
+    bytes[0] = 1
+    Result.Ok(saved + (bytes[0] as i32))
+}
+
+test "moving an idle arena keeps the borrow until its explicit release" {
+    assert_eq(release_all(), Result.Ok(24))
+}

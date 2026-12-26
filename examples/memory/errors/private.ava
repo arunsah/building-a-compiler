@@ -1,0 +1,3 @@
+builtin "memory.grant" fn grant(data: *mut u8, bytes: usize) -> *mut u8
+
+fn main() -> i32 { 0 }

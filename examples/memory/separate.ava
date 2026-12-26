@@ -1,0 +1,25 @@
+struct Arena {
+    cells: [4]i32 = 0,
+    used: usize = 0,
+}
+
+// This example makes exactly two requests. Keep the claims separate
+// from the checked, fallible interface in arena.ava.
+fn next() -> usize with (used: &mut usize) {
+    let index = used
+    used += 1
+    index
+}
+
+fn main() -> i32 {
+    var output = Arena {}
+    let i = next() with (used = output.used)
+    output.cells[i] = 19
+    let first = &output.cells[i]
+    let j = next() with (used = output.used)
+    if i != j {
+        output.cells[j] = 23
+        return first + output.cells[j]
+    }
+    -1
+}

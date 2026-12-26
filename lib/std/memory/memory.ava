@@ -1,0 +1,169 @@
+import "std/ptr"
+
+// Only this module can issue a grant, initialise a fresh place or take its
+// last value. None of these operations allocates backing storage.
+builtin "memory.base" fn base_address(data: *mut u8) -> usize
+builtin "memory.grant" fn grant(data: *mut u8, bytes: usize) -> *mut u8
+builtin "memory.retire" fn retire(data: *mut u8) -> void
+builtin "memory.init" fn initialise[T](data: *mut T, value: T) -> void
+builtin "memory.take" fn take[T](data: *mut T) -> T
+
+@derive(Equal)
+pub enum AllocError { InvalidAlignment, Overflow, Full, NotContiguous, WrongLayout }
+
+@derive(Equal)
+pub struct Layout { bytes: usize, alignment: usize }
+
+impl Layout {
+    pub fn new(bytes: usize, alignment: usize) -> Result[Self, AllocError] {
+        if alignment == 0 or (alignment & (alignment - 1)) != 0 {
+            return Result.Err(AllocError.InvalidAlignment)
+        }
+        Result.Ok(Self { bytes, alignment })
+    }
+
+    pub fn size(self) -> usize { self.bytes }
+    pub fn align(self) -> usize { self.alignment }
+}
+
+pub fn repeated[T](count: usize) -> Result[Layout, AllocError] {
+    let width = size_of[T]()
+    if width != 0 and count > (0usize - 1) / width {
+        return Result.Err(AllocError.Overflow)
+    }
+    Layout.new(count * width, align_of[T]())
+}
+
+pub trait Allocator {
+    fn reserve(self: &mut Self, layout: Layout) -> Result[MemoryBlock, AllocError]
+}
+
+pub trait Deallocator {
+    fn deallocate(self: &mut Self, block: MemoryBlock) -> void
+}
+
+pub trait Resettable {
+    fn reset(self: &mut Self) -> void
+}
+
+// One record per arena. The counter is the context of this release policy.
+// No self-reference is installed when the arena itself is constructed.
+struct Policy { retired: usize, release: fn(*mut Policy) -> void }
+
+fn record_retirement(p: *mut Policy) -> void {
+    // SAFETY: the originating arena is stable until the last retirement.
+    unsafe { (*p).retired += 1 }
+}
+
+fn finish(data: *mut u8, policy: *mut Policy) -> void {
+    retire(data)
+    let release = unsafe { (*policy).release }
+    release(policy)
+}
+
+pub struct MemoryBlock {
+    data: *mut u8,
+    policy: *mut Policy,
+    layout: Layout,
+    start: usize,
+}
+
+impl MemoryBlock {
+    pub fn offset(self: &Self) -> usize { self.start }
+    pub fn layout(self: &Self) -> Layout { self.layout }
+}
+
+impl Drop for MemoryBlock {
+    fn drop(self: &mut Self) -> void {
+        if self.policy != null { finish(self.data, self.policy) }
+    }
+}
+
+@move_only
+pub struct Arena {
+    data: *mut u8,
+    capacity: usize,
+    used: usize,
+    contiguous: bool,
+    empty: u8 = 0,
+    policy: Policy,
+}
+
+impl Arena {
+    pub fn new(storage: &mut [?]u8) -> Self {
+        let policy = Policy { retired = 0, release = record_retirement }
+        let (data, capacity) = ptr.data_mut(storage) catch _ {
+            return Self { data = null, capacity = 0, used = 0, contiguous = false, policy }
+        }
+        Self { data, capacity, used = 0, contiguous = true, policy }
+    }
+
+    pub fn used(self: &Self) -> usize { self.used }
+    pub fn capacity(self: &Self) -> usize { self.capacity }
+    pub fn retired(self: &Self) -> usize { self.policy.retired }
+}
+
+impl Resettable for Arena {
+    fn reset(self: &mut Self) -> void { self.used = 0 }
+}
+
+impl Allocator for Arena {
+    fn reserve(self: &mut Self, layout: Layout) -> Result[MemoryBlock, AllocError] {
+        if not self.contiguous { return Result.Err(AllocError.NotContiguous) }
+        let policy = ptr.from_mut(self.policy)
+        if layout.bytes == 0 {
+            return Result.Ok(MemoryBlock { data = grant(ptr.from_mut(self.empty), 0), policy, layout, start = 0 })
+        }
+        let a = layout.alignment
+        let residue = (base_address(self.data) % a + self.used % a) % a
+        let padding = (a - residue) % a
+        let left = self.capacity - self.used
+        if padding > left or layout.bytes > left - padding {
+            return Result.Err(AllocError.Full)
+        }
+        let start = self.used + padding
+        // SAFETY: the entire grant lies in the exclusive contiguous suffix.
+        let data = grant(unsafe { self.data.offset(start as isize) }, layout.bytes)
+        self.used = start + layout.bytes
+        Result.Ok(MemoryBlock { data, policy, layout, start })
+    }
+}
+
+pub struct Box[T] { data: *mut T, policy: *mut Policy }
+
+impl[T] Box[T] {
+    pub fn new[A](value: T) -> Result[Self, AllocError]
+        with (allocator: &mut A)
+        where A: Allocator
+    {
+        let layout = repeated[T](1)?
+        var block = allocator.reserve(layout)?
+        // A forwarding implementation can select a different layout.
+        // Never give a typed store more bytes than the actual reservation.
+        if block.layout != layout { return Result.Err(AllocError.WrongLayout) }
+        // SAFETY: reserve granted exactly the requested layout. The raw
+        // reservation transfers its single retirement to the typed owner.
+        let data = unsafe { block.data as *mut T }
+        initialise[T](data, value)
+        let policy = block.policy
+        block.policy = null
+        Result.Ok(Self { data, policy })
+    }
+}
+
+impl[T: Copy] Box[T] {
+    pub fn value(self: &Self) -> T { unsafe { *self.data } }
+}
+
+impl[T] Drop for Box[T] {
+    fn drop(self: &mut Self) -> void {
+        drop(take[T](self.data))
+        finish(unsafe { self.data as *mut u8 }, self.policy)
+    }
+}
+
+// Keep the exclusive backing loan until the arena leaves scope. Moving
+// the arena transfers that obligation. No individual byte buffer is freed.
+impl Drop for Arena {
+    fn drop(self: &mut Self) -> void { self.used = 0 }
+}

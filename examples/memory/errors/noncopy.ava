@@ -1,0 +1,11 @@
+import "std/memory" { Arena, Box }
+
+@move_only
+struct Ticket { id: i32 }
+
+fn main() -> i32 {
+    var bytes: [32]u8 = 0
+    var a = Arena.new(bytes)
+    let x = Box[Ticket].new(Ticket { id = 1 }) with (allocator = a) catch _ { return -1 }
+    x.value().id
+}
