@@ -1,0 +1,7 @@
+import "./storage.ava" { numbers, prepare }
+fn main() -> i32 {
+    var bytes: [48]u8 = 0
+    var a = prepare(bytes)
+    let pair = numbers(a) catch _ { return 1 }
+    pair[0] + pair[1]
+}

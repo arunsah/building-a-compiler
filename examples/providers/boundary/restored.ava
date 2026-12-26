@@ -1,0 +1,18 @@
+// Model one occupied cell. Both versions fail through the same early return.
+pub struct Arena {
+    pub used: usize,
+    pub cell: i32,
+}
+
+fn reset(arena: &mut Arena) -> void { arena.used = 0 }
+
+fn check_input() -> Result[void, u8] { Result.Err(7u8) }
+
+pub fn attempt(arena: &mut Arena) -> Result[i32, u8] {
+    reset(arena)
+    arena.cell = 23
+    arena.used = 1
+    arena.cell = 19
+    check_input()?
+    Result.Ok(0)
+}

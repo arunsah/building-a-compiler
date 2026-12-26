@@ -1,0 +1,31 @@
+import "./calc.ava" { calculate, Problem }
+import "std/io" { Handle }
+
+// A finite test stream. Accept up to eight bytes, even across short reads.
+fn main() -> i32 {
+    var prefix: [7]u8 = 0
+    var used = 0usize
+    while used < prefix.len() {
+        let n = Handle.STDIN.read(prefix[used..]) catch _ { return 90 }
+        if n == 0 { break }
+        used += n
+    }
+    var line: [8]u8 = 0
+    for i in 0usize..used { line[i] = prefix[i] }
+    if used == prefix.len() {
+        var extra: [1]u8 = 0
+        let n = Handle.STDIN.read(extra) catch _ { return 91 }
+        if n != 0 {
+            line[used] = extra[0]
+            used += 1
+            if (Handle.STDIN.read(extra) catch _ { return 92 }) != 0 { return 93 }
+        }
+    }
+    calculate(line[..used]) catch problem {
+        match problem {
+            Problem.Unexpected(i) -> i as i32,
+            Problem.WrongCount -> 80,
+            Problem.Storage(_) -> 81,
+        }
+    }
+}

@@ -1,0 +1,5 @@
+import "std/ptr"
+
+pub fn select() -> *i32 with (output: &i32, scratch: &i32) {
+    ptr.from(output)
+}

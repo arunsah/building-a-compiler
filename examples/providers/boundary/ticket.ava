@@ -1,0 +1,19 @@
+import "std/memory" { Arena, AllocError, Box }
+import "std/io" { Handle }
+
+// The client receives the value. Its final cleanup runs in this object.
+pub struct Ticket { code: Box[i32] }
+
+impl Drop for Ticket {
+    fn drop(self: &mut Self) -> void {
+        if self.code.value() == 42 {
+            let marker: [1]u8 = [84]
+            let _ = Handle.STDOUT.write_all(marker)
+        }
+    }
+}
+
+pub fn issue(a: &mut Arena) -> Result[Ticket, AllocError] {
+    let code = Box[i32].new(42) with (allocator = a)?
+    Result.Ok(Ticket { code })
+}

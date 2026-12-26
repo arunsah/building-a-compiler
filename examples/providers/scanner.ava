@@ -1,11 +1,11 @@
-import "std/memory" { Allocator, AllocError, Arena, PageAllocator, Traced, Inspect }
+import "std/memory" { Allocator, AllocError, Arena, PageAllocator, Traced, Inspect, EventKind, Resettable }
 import "std/array"
 import "std/testing" { assert_eq }
 
 enum Token { Invalid, Digit(i32), Plus }
 
 @derive(Equal)
-enum Problem { Storage(AllocError), WrongCount, Unexpected(usize) }
+pub enum Problem { Storage(AllocError), WrongCount, Unexpected(usize) }
 
 struct Scan {
     tokens: [?]Token,
@@ -74,6 +74,23 @@ fn shared(source: &[?]u8, pages: &mut PageAllocator) -> Result[i32, Problem] {
     once(source, workspace)
 }
 
+struct Storage { header: u64 = 0, bytes: [104]u8 = 0 }
+
+fn dedicated(source: &[?]u8, small: &mut Traced[Arena]) -> Result[i32, Problem] {
+    defer small.reset()
+    once(source, small)
+}
+
+fn retry[A: Allocator](source: &[?]u8, small: &mut Traced[Arena], spare: &mut A)
+    -> Result[i32, Problem]
+{
+    let result = dedicated(source, small)
+    if result == Result.Err(Problem.Storage(AllocError.Full)) {
+        return once(source, spare)
+    }
+    result
+}
+
 fn main() -> i32 {
     var storage: [4096]u8 = 0
     var parent = Arena.new(storage)
@@ -88,4 +105,103 @@ fn main() -> i32 {
 
 test "the scanner can retry without resetting the parent" {
     assert_eq(main(), 42)
+}
+
+fn verify_retry() -> i32 {
+    var a = Storage {}
+    var b = Storage {}
+    var small = Traced[Arena].new(Arena.new(a.bytes[..48]))
+    var spare = Traced[Arena].new(Arena.new(b.bytes[..96]))
+    let text: [7]u8 = [49, 57, 32, 43, 32, 50, 51]
+    let answer = retry(text, small, spare) catch _ { return -1 }
+    if small.retired() != 1 or small.failures() != 1 or small.live() != 0 { return -2 }
+    if small.stats().reserved != Option.Some(0usize) { return -3 }
+    if spare.retired() != 2 or spare.live() != 0 { return -4 }
+    if spare.stats().reserved != Option.Some(80usize) { return -5 }
+    let a0 = small.event(0) ?? { return -6 }
+    let a1 = small.event(1) ?? { return -7 }
+    let a2 = small.event(2) ?? { return -8 }
+    let a3 = small.event(3) ?? { return -9 }
+    if a0.kind != EventKind.Granted or a0.id != 1 or a0.bytes != 40 { return -10 }
+    if a1.kind != EventKind.Refused or a1.bytes != 40 { return -11 }
+    if a2.kind != EventKind.Retired or a2.id != 1 or a3.kind != EventKind.Reset { return -12 }
+    let b0 = spare.event(0) ?? { return -13 }
+    let b1 = spare.event(1) ?? { return -14 }
+    let b2 = spare.event(2) ?? { return -15 }
+    let b3 = spare.event(3) ?? { return -16 }
+    if b0.id != 1 or b0.offset != 0 or b1.id != 2 or b1.offset != 40 { return -17 }
+    if b2.kind != EventKind.Retired or b2.id != 2 { return -18 }
+    if b3.kind != EventKind.Retired or b3.id != 1 { return -19 }
+    answer
+}
+
+test "only Full retries, after retiring the first reservation" {
+    assert_eq(verify_retry(), 42)
+}
+
+test "a syntax error with a full event log never requests spare space" {
+    var a = Storage {}
+    var b = Storage {}
+    var primary = Traced[Arena].new(Arena.new(a.bytes[..96]), limit = 3)
+    var spare = Traced[Arena].new(Arena.new(b.bytes))
+    var text: [7]u8 = [49, 57, 32, 43, 32, 50, 120]
+    assert_eq(retry(text, primary, spare), Result.Err(Problem.Unexpected(6)))
+    assert_eq(primary.retired(), 2usize)
+    assert_eq(primary.count(), 3usize)
+    assert_eq(primary.missed(), 2usize)
+    text[6] = 51
+    assert_eq(retry(text, primary, spare), Result.Ok(42))
+    assert_eq(primary.missed(), 7usize)
+    assert_eq(primary.retired(), 4usize)
+    assert_eq(primary.live(), 0usize)
+    assert_eq(spare.count(), 0usize)
+    assert_eq(spare.missed(), 0usize)
+}
+
+test "storage can fail before an invalid character is diagnosed" {
+    var a = Storage {}
+    var b = Storage {}
+    var primary = Traced[Arena].new(Arena.new(a.bytes[..48]))
+    var spare = Traced[Arena].new(Arena.new(b.bytes))
+    let text: [7]u8 = [49, 57, 32, 43, 32, 50, 120]
+    assert_eq(retry(text, primary, spare), Result.Err(Problem.Unexpected(6)))
+    assert_eq(primary.failures(), 1usize)
+    assert_eq(primary.retired(), 1usize)
+    assert_eq(spare.grants(), 2usize)
+    assert_eq(spare.retired(), 2usize)
+}
+
+test "one retry only even if the second workspace is also full" {
+    var a = Storage {}
+    var b = Storage {}
+    var primary = Traced[Arena].new(Arena.new(a.bytes[..48]))
+    var spare = Traced[Arena].new(Arena.new(b.bytes[..79]))
+    let text: [7]u8 = [49, 57, 32, 43, 32, 50, 51]
+    assert_eq(retry(text, primary, spare), Result.Err(Problem.Storage(AllocError.Full)))
+    assert_eq(primary.failures(), 1usize)
+    assert_eq(spare.failures(), 1usize)
+    assert_eq(spare.retired(), 1usize)
+}
+
+test "all capacities, two base alignments and a full trace" {
+    let good: [7]u8 = [49, 57, 32, 43, 32, 50, 51]
+    for start in 0usize..2usize {
+        for capacity in 0usize..=96usize {
+            var storage = Storage {}
+            var t = Traced[Arena].new(Arena.new(storage.bytes[start..start + capacity]), limit = 1)
+            let first = if start == 0 { 40usize } else { 43usize }
+            let both = if start == 0 { 80usize } else { 87usize }
+            let result = once(good, t)
+            if capacity < both {
+                assert_eq(result, Result.Err(Problem.Storage(AllocError.Full)))
+            } else {
+                assert_eq(result, Result.Ok(42))
+            }
+            let expected = if capacity < first { 0usize } else if capacity < both { first } else { both }
+            assert_eq(t.stats().reserved, Option.Some(expected))
+            assert_eq(t.live(), 0usize)
+            assert_eq(t.retired(), if capacity < first { 0usize } else if capacity < both { 1usize } else { 2usize })
+            assert_eq(t.missed(), if capacity < first { 0usize } else if capacity < both { 2usize } else { 3usize })
+        }
+    }
 }

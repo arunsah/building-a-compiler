@@ -1,0 +1,35 @@
+import "std/memory" { Allocator, AllocError, Arena, Box, Resettable }
+import "std/array"
+
+fn pack[A: Allocator](n: i32) -> Result[Box[i32], AllocError]
+    with (allocator: &mut A)
+{
+    Box[i32].new(n)
+}
+
+pub fn deliver(n: i32) -> Result[Box[i32], AllocError]
+    with (output: &mut Arena, scratch: &mut Arena)
+{
+    pack(n) with (allocator = output)
+}
+
+// The outer Result describes allocation. Both inner alternatives own a box.
+pub fn route(retry: bool) -> Result[Result[Box[i32], Box[i32]], AllocError]
+    with (output: &mut Arena, scratch: &mut Arena)
+{
+    if retry {
+        let pending = Box[i32].new(19) with (allocator = scratch)?
+        return Result.Ok(Result.Err(pending))
+    }
+    let answer = Box[i32].new(23) with (allocator = output)?
+    Result.Ok(Result.Ok(answer))
+}
+
+// A borrowed child holds the unused suffix until its last dependent retires.
+pub fn lend(parent: &mut Arena) -> Arena { parent.scratch() }
+
+pub fn observe(a: &mut Arena) -> usize { a.used() }
+pub fn prepare(bytes: &mut [?]u8) -> Arena { Arena.new(bytes) }
+pub fn numbers(a: &mut Arena) -> Result[[?]i32, AllocError] {
+    array.filled([2], 21) with (allocator = a)
+}

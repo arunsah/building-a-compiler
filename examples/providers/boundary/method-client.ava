@@ -1,0 +1,8 @@
+import "./api.ava" { memory0, Workspace }
+fn main() -> i32 {
+    var bytes: [48]u8 = 0
+    var a = Workspace.new(bytes)
+    let s = memory0 { n = 42 }
+    let item = s.item(a) catch _ { return -1 }
+    item.value()
+}

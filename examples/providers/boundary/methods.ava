@@ -1,0 +1,9 @@
+pub import "std/memory" { Arena as Workspace }
+import "std/memory" { Arena, Box, AllocError }
+
+pub struct memory0 { pub n: i32 }
+impl memory0 {
+    pub fn item(self, a: &mut Arena) -> Result[Box[i32], AllocError] {
+        Box[i32].new(self.n) with (allocator = a)
+    }
+}

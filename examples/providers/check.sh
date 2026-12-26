@@ -112,3 +112,4 @@ AVA
 "$work/ava" test "$work/script.ava"
 test "$("$work/ava" run "$work/script.ava")" = 42
 echo "Provider checks passed. Native execution on this host = $native."
+sh "$dir/check-boundary.sh"

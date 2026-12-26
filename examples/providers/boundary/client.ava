@@ -1,0 +1,20 @@
+import "std/memory" { Arena, AllocError, Resettable }
+import "./storage.ava" { deliver as receive, observe }
+
+fn use_box() -> Result[i32, AllocError] {
+    var a: [32]u8 = 0
+    var b: [32]u8 = 0
+    var first = Arena.new(a)
+    var second = Arena.new(b)
+    let f = receive
+    let item = f(42) with (output = first, scratch = second)?
+    second.reset()
+    let inspect = observe
+    if inspect(first) != 4 { return Result.Ok(-1) }
+    let answer = item.value()
+    drop(item)
+    if first.retired() != 1 or second.retired() != 0 { return Result.Ok(-2) }
+    Result.Ok(answer)
+}
+
+fn main() -> i32 { use_box() catch _ { -3 } }

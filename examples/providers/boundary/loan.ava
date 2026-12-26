@@ -1,0 +1,17 @@
+import "std/memory" { Arena, Box }
+import "./storage.ava" { lend, deliver }
+
+fn main() -> i32 {
+    var a: [64]u8 = 0
+    var b: [64]u8 = 0
+    var parent = Arena.new(a)
+    var second = Arena.new(b)
+    let older = Box[i32].new(19) with (allocator = parent) catch _ { return 1 }
+    let result = {
+        var child = lend(parent)
+        let next = deliver(23) with (output = child, scratch = second) catch _ { return 2 }
+        older.value() + next.value()
+    }
+    if parent.used() != 4 { return 3 }
+    result
+}

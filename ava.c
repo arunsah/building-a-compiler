@@ -1318,6 +1318,9 @@ typedef struct Function {
     Token external_name;   // Original name before any local alias.
     char *external_symbol; // Owned link name of an external Ava declaration.
     char *member_symbol; // Owned export of a source implementation member.
+    bool destruction_entry; // Compiler-only routine consuming one complete value.
+    Token ownership_text;    // Source of an imported ownership contract.
+    char *ownership;         // Canonical, checked ABI suffix, owned by this declaration.
     IntrinsicKind intrinsic_kind;
     bool takes_path; // The .path operand in a builtin declaration.
     Token intrinsic_name;
@@ -1430,6 +1433,7 @@ typedef enum { AVA_RECORD, C_OPAQUE, C_RECORD } RecordKind;
 typedef struct Structure {
     Token name;
     RecordKind record_kind;
+    bool standard_memory; // Reuse the selected std/memory declaration in interfaces.
     bool has_drop;
     bool move_only;
     TypeParameter *type_parameters;
@@ -1883,7 +1887,7 @@ typedef struct {
     uint32_t index; // Position in the description array for this kind.
     const TypeParameter *parameter; // Borrowed from the declaration for KIND_PARAMETER.
     size_t drop_slot; // One-based hook. A wrapper may need only its children.
-    bool drop_checked, needs_drop;
+    bool drop_checked, needs_drop, external_drop;
     size_t equal_slot; // One plus the selected concrete function index, zero until requested.
     TypeId *arguments; // Owned for KIND_STRUCTURE, in parameter order.
     size_t argument_count;
@@ -2094,7 +2098,7 @@ typedef enum {
     INTERFACE_DATA,
     INTERFACE_FORMULAS,
     INTERFACE_ARRAYS,
-    INTERFACE_REFERENCES, INTERFACE_VIEWS, INTERFACE_POINTERS
+    INTERFACE_REFERENCES, INTERFACE_VIEWS, INTERFACE_POINTERS, INTERFACE_OWNERS
 } InterfaceFormat;
 
 typedef struct {
@@ -2122,8 +2126,9 @@ typedef struct {
     TypeTable types;
     InterfaceFormat interface_format;
     bool needs_layout_alias;
-    bool needs_core;
+    bool needs_core, needs_memory;
     char core_alias[48];
+    char memory_alias[48];
     LibraryRoots libraries;
     const Target *target;
     FeatureSetting features[FEATURE_COUNT];
@@ -2216,6 +2221,7 @@ static void free_function(Function *function) {
     }
     free(function->external_symbol);
     free(function->member_symbol);
+    free(function->ownership);
     if (function->type_scope.arguments) {
         // Only the enclosing concrete function owns the argument array.
         if (!function->is_anonymous) free(function->type_scope.arguments);
@@ -2257,7 +2263,7 @@ static bool make_checked_view(Function *fn, Function *syntax, TypeScope scope) {
     *fn = *syntax;
     fn->syntax = syntax;
     fn->type_scope = scope;
-    fn->external_symbol = fn->member_symbol = NULL;
+    fn->external_symbol = fn->member_symbol = fn->ownership = NULL;
     fn->bindings = (Bindings){0};
     fn->expressions = (Expressions){0};
     fn->body.statements = NULL;
@@ -4746,9 +4752,11 @@ static bool parse_import_header(Compilation *c, Parser *parser,
 
 // Both a quoted module name and an option value supply a bounded range.
 #define CORE_MODULE "ava.core"
+#define MEMORY_MODULE "ava.memory"
 
 static bool reserved_module(const unsigned char *name, size_t length) {
-    return length == sizeof CORE_MODULE - 1 && memcmp(name, CORE_MODULE, length) == 0;
+    return (length == sizeof CORE_MODULE - 1 && memcmp(name, CORE_MODULE, length) == 0) ||
+           (length == sizeof MEMORY_MODULE - 1 && memcmp(name, MEMORY_MODULE, length) == 0);
 }
 
 static bool valid_module_name(const unsigned char *name, size_t length) {
@@ -5003,6 +5011,31 @@ static bool try_type_declaration(Parser *parser, bool is_public, Token module,
     return attach_derive(program, request);
 }
 
+static bool ownership_interface(const Source *source);
+
+// These annotations are confined to generated external declarations. Keep
+// the canonical spelling until types and the complete signature are known.
+static bool parse_ownership(Parser *p, Function *fn, bool *destroy) {
+    if (p->current.kind != TOKEN_AT) return true;
+    Parser look = *p;
+    if (!advance_token(&look)) return false;
+    const Source *src = p->lexer.source;
+    Token name = look.current;
+    bool entry = spelling_equals(src, &name, "destroy");
+    if (!entry && !spelling_equals(src, &name, "ownership")) return true;
+    if (!ownership_interface(src))
+        return declaration_error(src, name, "ownership metadata requires interface format 11");
+    if (!advance_token(&look)) return false;
+    if (entry) {
+        if (!destroy) return declaration_error(src, name, "expected a structure after @destroy");
+        *destroy = true;
+    } else if (!expect_token(&look, TOKEN_LEFT_PAREN, "expected '('") ||
+               !take_token(&look, TOKEN_STRING, "expected ownership summary", &fn->ownership_text) ||
+               !expect_token(&look, TOKEN_RIGHT_PAREN, "expected ')'")) return false;
+    *p = look;
+    return true;
+}
+
 static bool parse_ava_group(Parser *parser, Program *program, const Function *header) {
     const Source *source = parser->lexer.source;
     if (header->is_public)
@@ -5017,7 +5050,8 @@ static bool parse_ava_group(Parser *parser, Program *program, const Function *he
         !take_token(parser, TOKEN_STRING, "expected a quoted module name", &module))
         return false;
     if (reserved_module(source->bytes + module.start + 1, module.length - 2))
-        return declaration_error(source, module, "module name 'ava.core' is reserved");
+        return declaration_error(source, module, module.length == sizeof CORE_MODULE + 1
+            ? "module name 'ava.core' is reserved" : "module name 'ava.memory' is reserved");
     if (!valid_module_name(source->bytes + module.start + 1, module.length - 2))
         return declaration_error(source, module, "invalid module name");
     if (!expect_token(parser, TOKEN_LEFT_BRACE, "expected '{' after module name"))
@@ -5036,13 +5070,21 @@ static bool parse_ava_group(Parser *parser, Program *program, const Function *he
             .external_module = module
         };
         ImplBlock request = {0};
-        bool repr, move;
-        if (!parse_record_annotation(parser, &request, &repr, &move)) return false;
+        bool repr, move, destroy = false;
+        if (!parse_ownership(parser, &member, &destroy) ||
+            !parse_record_annotation(parser, &request, &repr, &move)) return false;
         member.is_public = parser->current.kind == TOKEN_PUB;
         if (member.is_public && !advance_token(parser)) return false;
         bool matched;
         if (!try_type_declaration(parser, member.is_public, module, request, repr, move, &matched))
             return false;
+        if (destroy) {
+            if (!matched || !move || program->structures[program->structure_count - 1].type_parameter_count)
+                return declaration_error(source, module, "@destroy requires a concrete move-only type");
+            program->structures[program->structure_count - 1].has_drop = true;
+        }
+        if (member.ownership_text.length && (matched || !member.is_public))
+            return declaration_error(source, member.ownership_text, "expected a public function after @ownership");
         if (matched) continue;
         if (request.derive.length)
             return declaration_error(source, request.derive, "expected a type after @derive");
@@ -5323,8 +5365,14 @@ static const char *const interface_prefixes[] = {
     [INTERFACE_ARRAYS] = INTERFACE_PREFIX("7"),
     [INTERFACE_REFERENCES] = INTERFACE_PREFIX("8"),
     [INTERFACE_VIEWS] = INTERFACE_PREFIX("9"),
-    [INTERFACE_POINTERS] = INTERFACE_PREFIX("10")
+    [INTERFACE_POINTERS] = INTERFACE_PREFIX("10"),
+    [INTERFACE_OWNERS] = INTERFACE_PREFIX("11")
 };
+
+static bool ownership_interface(const Source *source) {
+    const char *prefix = interface_prefixes[INTERFACE_OWNERS];
+    return source->length >= strlen(prefix) && !memcmp(source->bytes, prefix, strlen(prefix));
+}
 
 static bool check_interface_header(const Source *file, const Target *target) {
     const unsigned char *bytes = file->bytes;
@@ -6219,16 +6267,19 @@ static bool parse_impl(Parser *parser, const Function *external) {
         if (parser->current.kind == TOKEN_EOF)
             return declaration_error(parser->lexer.source, parser->current,
                                      "expected '}' to close impl");
+        Function fn = external ? *external : (Function){0};
+        if (external && !parse_ownership(parser, &fn, NULL)) return false;
         bool is_public = parser->current.kind == TOKEN_PUB;
         if (block.trait_path != NO_TYPE_SYNTAX && (is_public || parser->current.kind == TOKEN_CONST))
             return declaration_error(parser->lexer.source, parser->current,
                                      "expected a trait function without 'pub'");
         if (is_public && !advance_token(parser)) return false;
+        if (fn.ownership_text.length && (!is_public || parser->current.kind == TOKEN_CONST))
+            return declaration_error(parser->lexer.source, fn.ownership_text, "expected a public method after @ownership");
         if (!external || parser->current.kind == TOKEN_CONST) {
             if (!parse_definition(parser, is_public, NULL)) return false;
             continue;
         }
-        Function fn = *external;
         fn.impl_id = parser->impl_id;
         fn.is_public = is_public;
         fn.is_unsafe = parser->current.kind == TOKEN_UNSAFE;
@@ -7561,6 +7612,7 @@ static bool reserve_structures(Compilation *c) {
         decl->representative = i;
         const Source *src = &c->sources.items[decl->name.source_id];
         if (standard_file(c, decl->module_id, "memory/memory.ava")) {
+            decl->standard_memory = true;
             if (spelling_equals(src, &decl->name, "OwnedArray")) table->array_owner = i + 1;
             if (spelling_equals(src, &decl->name, "AllocError")) table->alloc_error_owner = i + 1;
         }
@@ -7569,7 +7621,8 @@ static bool reserve_structures(Compilation *c) {
                 const Structure *older = &c->program.structures[j];
                 if (!same_spelling(&c->sources, decl->external_module, older->external_module) ||
                     !same_spelling(&c->sources, decl->external_name, older->external_name)) continue;
-                if (decl->move_only != older->move_only || decl->record_kind != older->record_kind ||
+                if (decl->has_drop != older->has_drop ||
+                    decl->move_only != older->move_only || decl->record_kind != older->record_kind ||
                     !!decl->enumeration != !!older->enumeration ||
                     decl->type_parameter_count != older->type_parameter_count) {
                     name_location(&c->sources, decl->name, "error: conflicting type declaration\n");
@@ -7957,6 +8010,8 @@ static void write_resolved_type(FILE *out, const Compilation *c, TypeId id, cons
     const Structure *decl = structure_for(c, id);
     if (decl) {
         if (alias && *alias && core_type(c, decl)) fprintf(out, "%s.", alias);
+        if (alias && decl->standard_memory && c->memory_alias[0])
+            fprintf(out, "%s.", c->memory_alias);
         Token name = decl->interface_name.length ? decl->interface_name : decl->name;
         fwrite(c->sources.items[name.source_id].bytes + name.start, 1, name.length, out);
         if (entry->argument_count) {
@@ -17857,7 +17912,7 @@ static bool select_c_exports(Compilation *compilation) {
 // A source declaration gets its owner when first published. Re-exporting
 // an external declaration changes only the name used in this interface.
 static bool publish_structure(Compilation *c, Structure *decl, const Module *root) {
-    if (decl != structure_for(c, decl->id) || core_type(c, decl)) return true;
+    if (decl != structure_for(c, decl->id) || core_type(c, decl) || decl->standard_memory) return true;
     const ModuleName *first = NULL, *another = NULL, *original = NULL;
     Token preferred = decl->external_module.length ? decl->external_name : decl->name;
     for (size_t j = 0; j < root->name_count; j++) {
@@ -18973,9 +19028,11 @@ static bool external_field_default(const Compilation *c, const Structure *decl,
     const char *arrays = interface_prefixes[INTERFACE_ARRAYS];
     const char *refs = interface_prefixes[INTERFACE_REFERENCES];
     const char *views = interface_prefixes[INTERFACE_VIEWS];
+    const char *owners = interface_prefixes[INTERFACE_OWNERS];
     const char *ptrs = interface_prefixes[INTERFACE_POINTERS];
     if (decl->type_parameter_count && field->type_kind == TYPE_USIZE &&
-        ((source->length >= strlen(ptrs) && !memcmp(source->bytes, ptrs, strlen(ptrs))) ||
+        ((source->length >= strlen(owners) && !memcmp(source->bytes, owners, strlen(owners))) ||
+         (source->length >= strlen(ptrs) && !memcmp(source->bytes, ptrs, strlen(ptrs))) ||
          (source->length >= strlen(formula) && !memcmp(source->bytes, formula, strlen(formula))) ||
          (source->length >= strlen(views) && !memcmp(source->bytes, views, strlen(views))) ||
          (source->length >= strlen(refs) && !memcmp(source->bytes, refs, strlen(refs))) ||
@@ -19287,7 +19344,12 @@ static bool prepare_destruction(Compilation *c, TypeId id) {
         }
     } else {
         const Structure *decl = structure_for(c, id);
-        if (decl && decl->has_drop) {
+        if (decl && decl->has_drop && decl->external_module.length) {
+            // Imported cleanup consumes the entire value, including private fields.
+            // The index is assigned after the specialisation queue is complete.
+            item->external_drop = true;
+            needed = true;
+        } else if (decl && decl->has_drop) {
             const Trait *trait = types->drop_trait;
             size_t index;
             if (!concrete_method(c, id, trait, trait->requirements[0].name, &index)) return false;
@@ -19353,6 +19415,32 @@ static bool complete_instances(Compilation *c) {
         if (!append_function(p, p->instances[i].body)) return false;
     }
     free_instances(p);
+    return true;
+}
+
+// A hidden by-value entry takes over the complete destruction plan on the
+// defining side. It has no module binding. Appending it after specialisation
+// preserves every index already reserved by the checker.
+static bool add_destruction_entries(Compilation *c) {
+    Program *p = &c->program;
+    for (size_t i = 0; i < p->structure_count; i++) {
+        const Structure *s = &p->structures[i];
+        bool imported = s->external_module.length != 0;
+        if (!s->has_drop || (!imported && !s->described) || s->representative != i) continue;
+        Token name = imported ? s->external_name : s->interface_name;
+        Function fn = {
+            .name = name, .module_id = s->module_id, .destruction_entry = true,
+            .implementation = imported ? IMPL_EXTERNAL : IMPL_SOURCE, .abi = ABI_AVA,
+            .external_module = s->external_module, .external_name = name,
+            .is_ava_export = !imported, .result_kind = TYPE_UNIT, .ordinary_parameter_count = 1,
+        };
+        Parameter value = {.name = name, .type_kind = s->id};
+        if (!append_parameter(&fn, value) || !record_signature(c, &fn) || !append_function(p, &fn)) {
+            free_function(&fn);
+            return false;
+        }
+        if (imported) c->types.entries[s->id - FIRST_DYNAMIC].drop_slot = p->count;
+    }
     return true;
 }
 
@@ -28257,6 +28345,10 @@ static bool expand_drop(Lowering *l, TypeId type, size_t value, Token at) {
     if (e->kind == KIND_ARRAY) return drop_array(l, &e->array, value, at);
     const AggregateType *shape = ir_aggregate(ir->owner, type);
     if (!shape) return false;
+    if (e->external_drop) {
+        size_t unused;
+        return e->drop_slot && emit_cursor_call(ir, at, e->drop_slot - 1, TYPE_UNIT, value, &unused);
+    }
     if (e->drop_slot) {
         size_t slot, ref, unused, method = e->drop_slot - 1;
         if (method >= ir->owner->function_count || !cleanup_slot(l, type, &slot) ||
@@ -28313,6 +28405,14 @@ static bool lower_pass(const Source *source, const Function *function,
         .source = source, .function = function, .program = program,
         .purpose = purpose, .resolved = resolved, .constants = constants
     };
+    if (function->destruction_entry) {
+        TypeId type = function->parameters[0].type_kind;
+        IrInstruction param = {.opcode = IR_PARAM, .type = type, .token = function->name};
+        size_t value;
+        return emit_result(program, param, &value) &&
+               expand_drop(&lowering, type, value, function->name) &&
+               emit_return(&lowering, LOWERED_UNIT);
+    }
     if (function->constructor) return lower_constructor(&lowering);
     if (function->implementation == IMPL_INTRINSIC) return lower_intrinsic(&lowering);
 
@@ -33056,9 +33156,9 @@ static bool verify_ava_exports(const MachineProgram *program, const IrProgram *i
     for (size_t i = 0; i < ir->function_count; i++) {
         const Function *decl = &program->declarations->functions[i];
         const IrFunction *body = &ir->functions[i];
-        bool member = decl->impl_id && body->is_ava_export;
+        bool member = (decl->impl_id || decl->destruction_entry) && body->is_ava_export;
         if (member != (decl->member_symbol != NULL)) return false;
-        if (member && (!decl->is_public || body->abi != ABI_AVA ||
+        if (member && ((!decl->is_public && !decl->destruction_entry) || body->abi != ABI_AVA ||
                        body_plan(body) != BODY_LOCAL || !body->count)) return false;
     }
     const Module *root = program->root;
@@ -35486,6 +35586,7 @@ typedef struct {
     LinkField qualified_name; // Empty for a function used as a type.
     bool associated;
     const char *encoding; // Beginning of the signature, after the qualified name.
+    const char *ownership; // Optional suffix on a top-level symbol.
     bool is_c;
     bool is_unsafe;
     const char *ordinary;
@@ -35604,6 +35705,14 @@ static bool read_link_type(const char **p, size_t depth, bool print, LinkScan *s
         if (field_equals(shape, "opaque")) {
             if (print) fputs(" (opaque)", stderr);
             return true;
+        }
+        if (field_equals(shape, "move")) {
+            if (print) fputs(" @move_only", stderr);
+            shape = next_link_field(p);
+            if (field_equals(shape, "destroy")) {
+                if (print) fputs(" @destroy", stderr);
+                shape = next_link_field(p);
+            }
         }
         if (field_equals(shape, "crepr")) {
             if (print) fputs(" @repr(\"c\")", stderr);
@@ -35765,7 +35874,11 @@ static bool decode_ava_symbol(const char *name, LinkSignature *sig) {
     *sig = (LinkSignature){.qualified_name = {start, (size_t)(p - start)},
                            .associated = associated, .encoding = p};
     LinkScan scan = {0};
-    return read_link_signature(&p, sig, 0, &scan) && *p == '\0';
+    if (!read_link_signature(&p, sig, 0, &scan)) return false;
+    if (!*p) return true;
+    if (strncmp(p, ".own.", 5) != 0) return false;
+    sig->ownership = p + 5;
+    return true;
 }
 
 static void print_link_field(LinkField field) {
@@ -35861,6 +35974,12 @@ static void explain_undefined(const LinkObject *objects, const GlobalSymbols *gl
         fputs("  provided: ", stderr);
         print_link_signature(&available);
         fprintf(stderr, " [%s]\n", objects[symbol->definition.object_index].file->path);
+        if ((expected.ownership || available.ownership) &&
+            (!expected.ownership || !available.ownership ||
+             strcmp(expected.ownership, available.ownership) != 0))
+            fprintf(stderr, "  ownership contract differs: expected %s, provided %s\n",
+                    expected.ownership ? expected.ownership : "none",
+                    available.ownership ? available.ownership : "none");
         size_t offset = 0;
         while (expected.encoding[offset] &&
                expected.encoding[offset] == available.encoding[offset]) offset++;
@@ -36691,7 +36810,10 @@ static Token canonical_name(const Structure *decl) {
 
 static bool symbol_owner(ByteBuffer *out, const Compilation *c, const Structure *decl) {
     Token owner = decl->external_module;
-    if (core_type(c, decl)) {
+    if (decl->standard_memory) {
+        if (!symbol_module(out, 'm', (const unsigned char *)MEMORY_MODULE,
+                           sizeof MEMORY_MODULE - 1)) return false;
+    } else if (core_type(c, decl)) {
         if (!symbol_module(out, 'm', (const unsigned char *)CORE_MODULE,
                            sizeof CORE_MODULE - 1)) return false;
     } else if (owner.length) {
@@ -36809,6 +36931,7 @@ static bool symbol_type(SymbolWriter *writer, TypeId type, size_t depth) {
         if (!symbol_count_field(out, 's', number) || !symbol_owner(out, c, decl)) return false;
         if (decl->record_kind == C_OPAQUE) return symbol_text(out, ".opaque");
         if (decl->move_only && !symbol_text(out, ".move")) return false;
+        if (decl->has_drop && !symbol_text(out, ".destroy")) return false;
         if (decl->record_kind == C_RECORD && !symbol_text(out, ".crepr")) return false;
         if (entry->argument_count) {
             if (!symbol_count_field(out, 'g', entry->argument_count)) return false;
@@ -36928,7 +37051,7 @@ static bool encode_ava_symbol(ByteBuffer *out, const Compilation *c,
     // An associated item has a separate name even when its signature
     // matches a free function in a module named after the structure.
     if (!symbol_text(out, AVA_ABI_NAME) ||
-        !symbol_module(out, fn->impl_id ? 'a' : 'm', module, length)) return false;
+        !symbol_module(out, fn->destruction_entry ? 'd' : fn->impl_id ? 'a' : 'm', module, length)) return false;
     if (fn->impl_id) {
         const ModuleName *owner = c->program.impls[fn->impl_id - 1].owner;
         const Structure *decl = structure_for(c, owner_type(c, owner));
@@ -36938,7 +37061,9 @@ static bool encode_ava_symbol(ByteBuffer *out, const Compilation *c,
     const Signature *sig = signature_for(&c->types, fn->signature_id);
     SymbolWriter writer = {.compilation = c, .out = out};
     bool ok = sig && emit_byte(out, '.') && symbol_token(out, &c->sources, name) &&
-              symbol_signature(&writer, sig, 0) && emit_byte(out, 0);
+              symbol_signature(&writer, sig, 0) &&
+              (!fn->ownership || (symbol_text(out, ".own.") && symbol_text(out, fn->ownership))) &&
+              emit_byte(out, 0);
     free(writer.numbers);
     return ok;
 }
@@ -36975,7 +37100,7 @@ static bool prepare_ava_symbols(Compilation *compilation) {
     const char *module = compilation->library_module;
     for (size_t i = 0; i < program->count; i++) {
         Function *fn = &program->functions[i];
-        if (!fn->impl_id || !fn->is_ava_export) continue;
+        if ((!fn->impl_id && !fn->destruction_entry) || !fn->is_ava_export) continue;
         fn->member_symbol = ava_link_name(compilation, (const unsigned char *)module,
                                            strlen(module), fn->name, fn);
         if (!fn->member_symbol) return false;
@@ -37313,6 +37438,7 @@ static bool interface_field(FILE *out, const Compilation *c, const IrProgram *ir
 static bool include_interface_function(Compilation *c, size_t index) {
     Function *decl = &c->program.functions[index];
     if (decl->impl_id && !is_external_ava(decl)) decl->is_ava_export = true;
+    if (decl->ownership_text.length) c->interface_format = INTERFACE_OWNERS;
     if (!include_interface_type(c, decl->result_kind)) return false;
     for (size_t j = 0; j < decl->parameter_count; j++)
         if (!include_interface_type(c, decl->parameters[j].type_kind)) return false;
@@ -37359,7 +37485,12 @@ static bool include_interface_type(Compilation *c, TypeId type) {
         } else if (c->interface_format < INTERFACE_STRUCTURES)
             c->interface_format = INTERFACE_STRUCTURES;
         // Import the definition, but still visit each actual type argument.
-        if (core_type(c, decl)) c->needs_core = true;
+        if (decl->standard_memory) {
+            // Reuse the source implementation and its private release policy.
+            // This also preserves nominal identity when clients import std/memory.
+            c->needs_memory = true;
+            if (decl->has_drop) c->interface_format = INTERFACE_OWNERS;
+        } else if (core_type(c, decl)) c->needs_core = true;
         else if (!decl->interface_name.length) decl->interface_name = decl->name;
         // An argument can be absent from every field and still name a type.
         for (size_t j = 0; j < entry->argument_count; j++)
@@ -37403,9 +37534,12 @@ static bool describable_comparison(Compilation *c, TypeId type, Token at) {
 }
 
 static bool include_description(Compilation *c, const Structure *decl) {
-    if (decl->has_drop)
-        return declaration_error(&c->sources.items[decl->name.source_id], decl->name,
-                                 "cannot publish a type with a private destruction hook");
+    if (decl->has_drop) {
+        if (decl->type_parameter_count)
+            return declaration_error(&c->sources.items[decl->name.source_id], decl->name,
+                                     "a generic destruction hook requires its source definition");
+        c->interface_format = INTERFACE_OWNERS;
+    }
     for (size_t i = 0; i < decl->type_parameter_count; i++) {
         const TypeParameter *p = &decl->type_parameters[i];
         for (size_t j = 0; j < p->bound_count; j++)
@@ -37507,6 +37641,12 @@ static bool plan_interface(Compilation *c) {
             }
         }
     } while (changed);
+    if (c->needs_memory) {
+        size_t suffix = 0;
+        do {
+            snprintf(c->memory_alias, sizeof c->memory_alias, "memory%zu", suffix++);
+        } while (alias_taken(c, c->memory_alias));
+    }
     if (c->needs_core || c->needs_layout_alias) {
         const char *prefix = c->needs_core ? "core" : "layout";
         size_t suffix = 0;
@@ -37736,6 +37876,8 @@ static bool write_interface_member(FILE *out, const Compilation *c,
     const IrFunction *fn = &evaluation->functions[entry->target];
     const Sources *sources = &c->sources;
 
+    if (decl->ownership)
+        fprintf(out, "%s    @ownership(\"%s\")\n", decl->impl_id ? "    " : "", decl->ownership);
     if (decl->impl_id) fputs("    ", out);
     fputs(decl->is_unsafe ? "    pub unsafe fn " : "    pub fn ", out);
     if (is_external_ava(decl) &&
@@ -37753,6 +37895,7 @@ static bool write_interface_structure(FILE *out, const Compilation *c,
     Token local = decl->interface_name;
     Token canonical = decl->external_module.length ? decl->external_name : local;
     if (decl->record_kind == C_RECORD) fputs("    @repr(\"c\")\n", out);
+    if (decl->has_drop) fputs("    @destroy\n", out);
     if (decl->move_only) fputs("    @move_only\n", out);
     if (decl->derive_impl) fputs("    @derive(Equal)\n", out);
     fputs(decl->published ? "    pub " : "    ", out);
@@ -37835,14 +37978,16 @@ static bool write_interface(FILE *out, const Compilation *c,
     bool first = true;
 
     fprintf(out, "%s%s\n", interface_prefixes[c->interface_format], c->target->name);
+    if (c->memory_alias[0])
+        fprintf(out, "import \"std/memory\" as %s\n", c->memory_alias);
     if (c->core_alias[0])
         fprintf(out, "import \"core\" as %s\n", c->core_alias);
     for (size_t i = 0; i < root->name_count; i++) {
         const ModuleName *n = &root->names[i];
         if (!n->is_public || n->kind != NAME_STRUCTURE) continue;
         const Structure *decl = structure_for(c, owner_type(c, n));
-        if (!core_type(c, decl)) continue;
-        fputs("pub import \"core\" { ", out);
+        if (!core_type(c, decl) && !decl->standard_memory) continue;
+        fprintf(out, "pub import \"%s\" { ", decl->standard_memory ? "std/memory" : "core");
         write_interface_name(out, &c->sources, decl->name);
         if (!same_spelling(&c->sources, decl->name, n->name)) {
             fputs(" as ", out);
@@ -38742,7 +38887,8 @@ static bool same_saved_leaf(const Compilation *c, Value x, Value y) {
     if (!is_external_ava(f) || !is_external_ava(g) ||
         !same_spelling(&c->sources, f->external_module, g->external_module) ||
         !same_spelling(&c->sources, f->external_name, g->external_name)) return false;
-    if (!!f->impl_id != !!g->impl_id) return false;
+    if (!!f->impl_id != !!g->impl_id || !!f->ownership != !!g->ownership ||
+        (f->ownership && strcmp(f->ownership, g->ownership) != 0)) return false;
     if (f->impl_id && owner_type(c, c->program.impls[f->impl_id - 1].owner) !=
                       owner_type(c, c->program.impls[g->impl_id - 1].owner)) return false;
     return true;
@@ -38923,6 +39069,14 @@ static bool memory_type(const ProviderAnalysis *a, TypeId t, const char *name) {
            spelling_equals(&a->c->sources.items[s->name.source_id], &s->name, name);
 }
 
+// Stop at the public owner. Its policy and private fields are implementation
+// details. Both analysis and the interface codec use the same leaf rule.
+static bool origin_leaf(const ProviderAnalysis *a, TypeId t) {
+    return owned_view(&a->c->types, t) || memory_type(a, t, "Box") ||
+           memory_type(a, t, "MemoryBlock") || memory_type(a, t, "Arena") ||
+           memory_type(a, t, "PageAllocator");
+}
+
 // Arrays share one element summary, regardless of their length. Avoid
 // expanding an exponentially nested product by merging large subtrees.
 static size_t origin_width(ProviderAnalysis *a, TypeId t) {
@@ -38933,8 +39087,7 @@ static size_t origin_width(ProviderAnalysis *a, TypeId t) {
     size_t n = 0;
     const ArrayType *arr = array_for(types, t);
     const AggregateType *shape = aggregate_for(types, t);
-    if (owned_view(types, t) || memory_type(a, t, "Box") || memory_type(a, t, "MemoryBlock") ||
-        memory_type(a, t, "Arena") || memory_type(a, t, "PageAllocator")) n = 1;
+    if (origin_leaf(a, t)) n = 1;
     else if (arr) n = origin_width(a, arr->element);
     else if (shape) {
         for (size_t i = 0; i < shape->count; i++) {
@@ -39278,7 +39431,7 @@ static bool analyse_provider(ProviderAnalysis *a, const IrFunction *f, ProviderS
             case IR_CALL: case IR_CALL_INDIRECT: {
                 const ProviderSummary *callee = NULL;
                 size_t target = op->opcode == IR_CALL ? op->function_index + 1 : v[op->operand].function;
-                if (target && ir->functions[target - 1].count)
+                if (target && (ir->functions[target - 1].count || a->summaries[target - 1].trusted))
                     callee = &a->summaries[target - 1];
                 changed |= provider_call(f, op, callee, v, *out, &effects[pc]);
                 break;
@@ -39317,24 +39470,146 @@ done:
     return ok;
 }
 
-static bool check_providers(const Compilation *c, const IrProgram *ir) {
+// Format 11. Parameter masks use source positions, including context arguments.
+// Walk the checked result shape in both directions. The reader reconstructs
+// the exact spelling, so a missing variant, extra field or invalid mask cannot
+// silently change which owner the next pair of masks describes.
+typedef struct {
+    ByteBuffer text;
+    const char *input;
+    size_t length;
+    OriginSet available;
+} OwnershipCodec;
+
+static bool contract_mask(OwnershipCodec *codec, char tag, OriginSet *bits, OriginSet allowed) {
+    if (codec->input) {
+        if (codec->text.count >= codec->length) return false;
+        const char *cursor = codec->input + codec->text.count;
+        size_t value;
+        if (!link_count(&cursor, tag, &value)) return false;
+        *bits = value;
+    }
+    return !(*bits & ~allowed) && symbol_count_field(&codec->text, tag, (size_t)*bits);
+}
+
+static bool result_contract(ProviderAnalysis *a, OwnershipCodec *codec, Origins value) {
+    if (!value.count) return true;
+    const TypeTable *types = &a->c->types;
+    const ArrayType *array = array_for(types, value.type);
+    if (array)
+        return symbol_text(&codec->text, ".array") &&
+               result_contract(a, codec, origin_part(a, value, 0));
+    const AggregateType *shape = aggregate_for(types, value.type);
+    const Enumeration *cases = shape ? shape->alternatives : NULL;
+    size_t count = 0;
+    if (shape && !origin_leaf(a, value.type)) {
+        for (size_t i = 0; i < shape->count; i++)
+            count += origin_width(a, shape->elements[i]);
+    }
+    if (!count || count > 64) {
+        OriginPart *part = value.parts;
+        return value.count == 1 &&
+               contract_mask(codec, 'r', &part->roots, codec->available) &&
+               contract_mask(codec, 't', &part->tails, part->roots);
+    }
+    for (size_t i = 0; i < shape->count; i++) {
+        Origins field = origin_part(a, value, i);
+        if (!field.count) continue;
+        size_t index = i;
+        if (cases) {
+            size_t k = 0;
+            while (k < cases->length && (i < cases->variants[k].first ||
+                   i - cases->variants[k].first >= cases->variants[k].count)) k++;
+            if (k == cases->length || !symbol_text(&codec->text, ".v") ||
+                !symbol_token(&codec->text, &a->c->sources, cases->variants[k].name)) return false;
+            index -= cases->variants[k].first;
+        }
+        if (!symbol_count_field(&codec->text, 'p', index) ||
+            !result_contract(a, codec, field) || !symbol_text(&codec->text, ".end")) return false;
+    }
+    return true;
+}
+
+static bool provider_contract(ProviderAnalysis *a, Function *fn, ProviderSummary *s) {
+    if (fn->destruction_entry) return true;
+    Token text = fn->ownership_text;
+    const Source *src = &a->c->sources.items[fn->name.source_id];
+    bool needed = s->result.count != 0;
+    OwnershipCodec codec = {0};
+    OriginSet writable = 0;
+    for (size_t j = 0; j < fn->parameter_count; j++) {
+        TypeId type = fn->parameters[j].type_kind;
+        const TypeEntry *ref = reference_for(a->c, type);
+        size_t width = origin_width(a, ref ? ref->referent : type);
+        if (ref && width) needed = true;
+        if (ref || width) codec.available |= origin_bit(j, false);
+        if (ref && ref->exclusive) writable |= origin_bit(j, false);
+    }
+    if (!needed && !text.length) return true;
+    // Local analysis may coalesce high positions. Never publish that as an
+    // exact contract for a new call across a library boundary.
+    if (fn->parameter_count > ORIGIN_HALF)
+        return declaration_error(src, fn->name, "too many parameters for an ownership contract");
+    if (is_external_ava(fn) && !text.length)
+        return declaration_error(src, fn->name, "missing ownership contract on external Ava function");
+    char *input = NULL;
+    if (text.length) {
+        codec.length = text.length - 2;
+        input = malloc(codec.length + 1);
+        if (!input) return false;
+        memcpy(input, src->bytes + text.start + 1, codec.length);
+        input[codec.length] = 0;
+        codec.input = input;
+    }
+    // Only exclusive parameters can authorise invalidation or growth.
+    s->effects.invalidates &= writable;
+    s->effects.grows &= writable;
+    bool ok = needed && symbol_text(&codec.text, "v1") &&
+              contract_mask(&codec, 'i', &s->effects.invalidates, writable) &&
+              contract_mask(&codec, 'g', &s->effects.grows, writable) &&
+              result_contract(a, &codec, s->result) &&
+              (!input || (codec.text.count == codec.length && !memcmp(input, codec.text.bytes, codec.length))) &&
+              emit_byte(&codec.text, 0);
+    free(input);
+    if (!ok) {
+        free(codec.text.bytes);
+        return declaration_error(src, text.length ? text : fn->name, "invalid allocator ownership contract");
+    }
+    fn->ownership = (char *)codec.text.bytes;
+    return true;
+}
+
+static bool check_providers(Compilation *c, const IrProgram *ir) {
     size_t module = SIZE_MAX;
     for (size_t i = 0; i < c->program.structure_count; i++) {
         const Structure *s = &c->program.structures[i];
-        if (spelling_equals(&c->sources.items[s->name.source_id], &s->name, "MemoryBlock") &&
-            standard_file(c, s->module_id, "memory/memory.ava")) { module = s->module_id; break; }
+        if (s->standard_memory) { module = s->module_id; break; }
     }
-    if (module == SIZE_MAX) return true;
+    if (module == SIZE_MAX) {
+        for (size_t i = 0; i < c->program.count; i++) {
+            Token at = c->program.functions[i].ownership_text;
+            if (at.length) return declaration_error(&c->sources.items[at.source_id], at,
+                                                     "unexpected allocator ownership contract");
+        }
+        return true;
+    }
     ProviderAnalysis a = {.c = c, .module = module,
         .summaries = calloc(ir->function_count, sizeof *a.summaries),
         .widths = calloc(c->types.count, sizeof *a.widths)};
     bool ok = a.summaries && a.widths;
     for (size_t i = 0; ok && i < ir->function_count; i++) {
         const IrFunction *f = &ir->functions[i];
-        if (!f->count) continue;
+        Function *fn = &c->program.functions[i];
+        if (!f->count && !f->external_ava) continue;
         ProviderSummary *s = &a.summaries[i];
         ok = init_origins(&a, &s->result, f->result_kind);
-        if (!ok || c->program.functions[i].module_id != module) continue;
+        if (!ok) break;
+        if (f->external_ava) {
+            ok = provider_contract(&a, fn, s);
+            s->trusted = ok && fn->ownership != NULL;
+            continue;
+        }
+        if (fn->module_id != module) continue;
         // The private provider implementation establishes the fresh-grant
         // contract. Only its constructors retain actual arguments.
         s->trusted = true;
@@ -39343,7 +39618,9 @@ static bool check_providers(const Compilation *c, const IrProgram *ir) {
         bool scratch = spelling_equals(src, &f->name, "scratch");
         for (size_t j = 0; s->result.count && j < f->parameter_count; j++) {
             OriginSet bit = origin_bit(j, false);
-            add_origins(s->result, (OriginPart){.roots = bit, .tails = scratch ? bit : 0});
+            TypeId input = f->instructions[j].type;
+            if (ir_ref(ir, input) || origin_width(&a, input))
+                add_origins(s->result, (OriginPart){.roots = bit, .tails = scratch ? bit : 0});
             // A trusted constructor with an exclusive provider may consume
             // capacity or lend the tail, even through a contextual argument.
             const TypeEntry *ref = ir_ref(ir, f->instructions[j].type);
@@ -39367,6 +39644,10 @@ static bool check_providers(const Compilation *c, const IrProgram *ir) {
             break;
         }
         ok = analyse_provider(&a, &ir->functions[i], &a.summaries[i], true, &updated);
+        if (ok && fn->is_ava_export) {
+            ok = provider_contract(&a, &c->program.functions[i], &a.summaries[i]);
+            if (fn->ownership) c->interface_format = INTERFACE_OWNERS;
+        }
     }
     if (a.summaries) for (size_t i = 0; i < ir->function_count; i++) free(a.summaries[i].result.parts);
     free(a.summaries);
@@ -39531,7 +39812,15 @@ static int process_program(Compilation *compilation, ParsedAction action,
                     !prepare_link_type(compilation, fn->signature_id, 0)) return 1;
             }
         }
-        if (!complete_instances(compilation) || !check_field_bounds(compilation)) return 1;
+        // An exported owner might never be destroyed by an ordinary local function.
+        // Request its private hook and child plans before closing the queue.
+        for (size_t i = 0; i < program->structure_count; i++) {
+            const Structure *s = &program->structures[i];
+            if (s->has_drop && (s->described || s->external_module.length) &&
+                !prepare_destruction(compilation, s->id)) return 1;
+        }
+        if (!complete_instances(compilation) || !add_destruction_entries(compilation) ||
+            !check_field_bounds(compilation)) return 1;
         // No active checker holds a pointer into the declaration table now.
         for (size_t i = 0; i < program->pending_count; i++)
             if (!append_module_constant(program, program->pending_constants[i])) return 1;
@@ -40538,7 +40827,7 @@ static bool read_options(Compilation *compilation, int *argc, char **argv) {
         }
         const char *name = compilation->library_module;
         if (reserved_module((const unsigned char *)name, strlen(name))) {
-            fputs("ava: module name 'ava.core' is reserved\n", stderr);
+            fprintf(stderr, "ava: module name '%s' is reserved\n", name);
             return false;
         }
         if (!valid_module_name((const unsigned char *)name, strlen(name))) {

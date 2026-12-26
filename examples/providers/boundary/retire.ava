@@ -1,0 +1,14 @@
+import "std/memory" { Arena }
+import "./tickets.ava" { issue as acquire }
+
+fn main() -> i32 {
+    var bytes: [32]u8 = 0
+    var arena = Arena.new(bytes)
+    {
+        let first = acquire(arena) catch _ { return -1 }
+        let last = first
+        if arena.retired() != 0 { return -2 }
+    }
+    if arena.retired() != 1 { return -3 }
+    42
+}

@@ -1,0 +1,28 @@
+import "std/memory" { Arena, AllocError, Resettable }
+import "./storage.ava" { route }
+
+fn examine(retry: bool) -> Result[(i32, usize, usize), AllocError] {
+    var a: [32]u8 = 0
+    var b: [32]u8 = 0
+    var first = Arena.new(a)
+    var second = Arena.new(b)
+    let result = route(retry) with (output = first, scratch = second)?
+    let n = match result {
+        Result.Ok(item) -> {
+            second.reset()
+            item.value()
+        },
+        Result.Err(pending) -> {
+            first.reset()
+            pending.value()
+        },
+    }
+    Result.Ok((n, first.retired(), second.retired()))
+}
+
+fn main() -> i32 {
+    let ok = examine(false) catch _ { return -1 }
+    let err = examine(true) catch _ { return -2 }
+    if ok != (23, 1usize, 0usize) or err != (19, 0usize, 1usize) { return -3 }
+    ok.0 + err.0
+}
