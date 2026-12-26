@@ -1,0 +1,12 @@
+pub extern "c" type Counter
+
+unsafe extern "c" fn counter() -> *mut Counter
+unsafe extern "c" fn add(p: *mut Counter, amount: u32) -> u32
+
+fn main() -> i32 {
+    let p: *mut Counter = unsafe { counter() }
+    if p == null { return 1 }
+    // This library lends its counter for the duration of the program.
+    let total = unsafe { add(p, 23) }
+    total as i32
+}

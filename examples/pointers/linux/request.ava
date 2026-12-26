@@ -1,0 +1,10 @@
+import "std/os/linux" { raw }
+import "std/ptr"
+
+// Section 1 revisited. Check the raw call without executing it.
+fn request(bytes: &mut [4]u8) -> i64 {
+    let p: *mut u8 = ptr.from_mut(bytes[0])
+    unsafe { raw.syscall(0, 0, p, 1) }
+}
+
+fn main() -> i32 { 0 }

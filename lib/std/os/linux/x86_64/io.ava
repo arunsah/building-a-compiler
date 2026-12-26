@@ -1,0 +1,14 @@
+import "./numbers.ava" as numbers
+import "./raw.ava" as raw
+
+/// # Safety
+/// Keep count consecutive bytes live and exclusively writable during the call.
+pub unsafe fn read(fd: i32, p: *mut u8, count: usize) -> i64 {
+    unsafe { raw.syscall(numbers.READ, fd, p, count) }
+}
+
+/// # Safety
+/// Keep count consecutive initialised bytes live and readable during the call.
+pub unsafe fn write(fd: i32, p: *u8, count: usize) -> i64 {
+    unsafe { raw.syscall(numbers.WRITE, fd, p, count) }
+}

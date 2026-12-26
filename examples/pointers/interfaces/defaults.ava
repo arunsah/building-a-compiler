@@ -1,0 +1,9 @@
+pub extern "c" type Counter
+
+@repr("c")
+pub struct State {
+    pub owner: *mut Counter = null,
+    pub count: usize = 42,
+}
+
+pub fn empty(p: *Counter = null) -> bool { p == null }

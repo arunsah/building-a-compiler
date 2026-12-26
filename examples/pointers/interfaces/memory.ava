@@ -1,0 +1,2 @@
+import "std/c"
+pub fn missing_slot(p: *mut *mut c.Void) -> bool { p == null }

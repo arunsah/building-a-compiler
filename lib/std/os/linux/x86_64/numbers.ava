@@ -2,3 +2,6 @@
 pub const GETPID: usize = 39
 pub const GETPPID: usize = 110
 pub const LSEEK: usize = 8
+
+pub const READ: usize = 0
+pub const WRITE: usize = 1

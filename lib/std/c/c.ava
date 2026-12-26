@@ -1,0 +1,3 @@
+unsafe extern "ava" module "ava.std.c" {
+    pub extern "c" type Void
+}

@@ -1,0 +1,47 @@
+import "std/c"
+import "std/testing" { assert_eq }
+
+pub extern "c" type Arena
+
+@repr("c")
+struct Dimensions { width: u16, height: u16 }
+
+@repr("c")
+struct Image { dimensions: Dimensions, pixels: *mut u8 }
+
+@repr("c")
+struct Allocation {
+    owner: *mut Arena,
+    data: *mut c.Void,
+    bytes: usize,
+}
+
+unsafe extern "c" fn reserve(arena: *mut Arena, bytes: usize, result: *mut Allocation) -> i32
+
+// An ordinary empty structure still has a known layout. 'type' stays contextual.
+struct Empty {}
+fn type(x: Empty) -> usize { size_of[Empty]() }
+
+test "an opaque pointer has a size of its own" {
+    assert_eq(type(Empty {}), 0usize)
+    assert_eq(size_of[*Arena](), 8usize)
+    assert_eq(size_of[[4]*mut Arena](), 32usize)
+    assert_eq(size_of[Option[*Arena]](), 16usize)
+    assert_eq(size_of[*mut *mut c.Void](), 8usize)
+}
+
+test "nested records respect alignment" {
+    assert_eq(size_of[Dimensions](), 4usize)
+    assert_eq(offset_of[Image](.pixels), 8usize)
+    assert_eq(size_of[Image](), 16usize)
+}
+
+test "an output record contains two addresses and a count" {
+    assert_eq(size_of[Allocation](), 24usize)
+    assert_eq(align_of[Allocation](), 8usize)
+    assert_eq(offset_of[Allocation](.owner), 0usize)
+    assert_eq(offset_of[Allocation](.data), 8usize)
+    assert_eq(offset_of[Allocation](.bytes), 16usize)
+}
+
+fn main() -> i32 { size_of[Allocation]() as i32 }

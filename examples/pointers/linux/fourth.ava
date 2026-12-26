@@ -1,0 +1,17 @@
+// Assembly inspection only. The three foreign functions have no definitions.
+import "std/os/linux" { raw }
+
+unsafe extern "c" fn fourth_word(a: usize, b: usize, c: usize, address: *u8) -> i64
+
+unsafe fn compare(number: usize, address: *u8) -> i64 {
+    let a = unsafe { fourth_word(1, 2, 3, address) }
+    let b = unsafe { raw.syscall(number, 1, 2, 3, address) }
+    a + b
+}
+
+unsafe extern "c" fn supply_number() -> usize
+unsafe extern "c" fn supply_address() -> *u8
+
+fn main() -> i32 {
+    unsafe { compare(supply_number(), supply_address()) as i32 }
+}

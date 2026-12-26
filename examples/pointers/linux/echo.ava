@@ -1,0 +1,21 @@
+import "std/os/linux" { io }
+import "std/ptr"
+
+fn main() -> i32 {
+    var storage: [6]u8 = [99, 0, 0, 0, 57, 88]
+    let (p, capacity) = ptr.data_mut(storage[1..5]) catch _ { return 1 }
+
+    // SAFETY: the selected four bytes are live and exclusively writable.
+    let n = unsafe { io.read(0, p, capacity) }
+    if n < 0 { return 2 }
+    let used = n as usize
+    if used > capacity { return 3 }
+    if storage[0] != 99 or storage[5] != 88 { return 4 }
+    if used == 0 { return 0 }
+
+    // SAFETY: only the initialised prefix returned by this read is sent.
+    let written = unsafe { io.write(1, p, used) }
+    if written < 0 { return 5 }
+    if written != n { return 6 }
+    0
+}

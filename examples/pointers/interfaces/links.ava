@@ -1,0 +1,8 @@
+pub extern "c" type Counter
+@repr("c")
+pub struct Link { pub next: *mut Link, pub handle: *Counter }
+pub struct Box[T] { pub item: T }
+
+pub fn keep_link(p: *Link) -> *Link { p }
+pub fn keep(x: Box[Box[*mut Counter]]) -> Box[Box[*mut Counter]] { x }
+pub fn inspect(slot: *mut *mut Counter) -> bool { slot == null }

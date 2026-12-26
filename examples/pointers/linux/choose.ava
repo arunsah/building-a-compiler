@@ -1,0 +1,17 @@
+import "std/os/linux" { io }
+import "std/ptr"
+
+fn choose(take: bool) -> i32 {
+    var bytes: [4]u8 = 0
+    if take {
+        let p = ptr.from_mut(bytes[0])
+        // SAFETY: the selected byte stays exclusively writable until read returns.
+        return unsafe { io.read(0, p, 1) as i32 }
+    }
+    42
+}
+
+fn main() -> i32 {
+    const answer = choose(false)
+    answer
+}

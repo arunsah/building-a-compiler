@@ -1,0 +1,7 @@
+import "./defaults.ava" { State, empty }
+
+fn main() -> i32 {
+    let s = State {}
+    if s.owner != null or not empty() { return 1 }
+    s.count as i32
+}

@@ -1415,8 +1415,11 @@ typedef struct Enumeration {
     size_t length, allocated;
 } Enumeration;
 
+typedef enum { AVA_RECORD, C_OPAQUE, C_RECORD } RecordKind;
+
 typedef struct Structure {
     Token name;
+    RecordKind record_kind;
     TypeParameter *type_parameters;
     size_t type_parameter_count;
     bool is_public;
@@ -2067,7 +2070,7 @@ typedef enum {
     INTERFACE_DATA,
     INTERFACE_FORMULAS,
     INTERFACE_ARRAYS,
-    INTERFACE_REFERENCES, INTERFACE_VIEWS
+    INTERFACE_REFERENCES, INTERFACE_VIEWS, INTERFACE_POINTERS
 } InterfaceFormat;
 
 typedef struct {
@@ -4860,6 +4863,60 @@ static bool attach_derive(Program *program, ImplBlock request);
 static bool parse_structure(Parser *parser, bool is_public, Token module);
 static bool parse_impl(Parser *parser, const Function *external);
 
+static bool parse_record_annotation(Parser *parser, ImplBlock *request, bool *repr) {
+    *repr = false;
+    if (parser->current.kind != TOKEN_AT) return true;
+    Parser look = *parser;
+    if (!advance_token(&look)) return false;
+    const Source *source = look.lexer.source;
+    if (look.current.kind != TOKEN_IDENTIFIER || !spelling_equals(source, &look.current, "repr"))
+        return parse_derive(parser, request);
+    Token abi;
+    if (!advance_token(&look) ||
+        !expect_token(&look, TOKEN_LEFT_PAREN, "expected '('") ||
+        !take_token(&look, TOKEN_STRING, "expected ABI name", &abi) ||
+        !expect_token(&look, TOKEN_RIGHT_PAREN, "expected ')'")) return false;
+    if (!spelling_equals(source, &abi, "\"c\""))
+        return declaration_error(source, abi, "unsupported representation");
+    *repr = true;
+    *parser = look;
+    return true;
+}
+
+// Source files and generated interfaces accept the same type declarations.
+// Leave the parser untouched for a function, including an ordinary extern.
+static bool try_type_declaration(Parser *parser, bool is_public, Token module,
+                                 ImplBlock request, bool repr, bool *matched) {
+    const Source *source = parser->lexer.source;
+    Token first = parser->current;
+    bool word = first.kind == TOKEN_IDENTIFIER;
+    bool record = word && spelling_equals(source, &first, "struct");
+    if (repr && !record)
+        return declaration_error(source, first, "expected a concrete structure after @repr");
+
+    *matched = false;
+    if (word && spelling_equals(source, &first, "extern")) {
+        Parser look = *parser;
+        if (!advance_token(&look)) return false;
+        if (look.current.kind != TOKEN_STRING ||
+            !spelling_equals(source, &look.current, "\"c\"")) return true;
+        if (!advance_token(&look)) return false;
+        if (look.current.kind != TOKEN_IDENTIFIER ||
+            !spelling_equals(source, &look.current, "type")) return true;
+        if (request.derive.length)
+            return declaration_error(source, first, "cannot derive on an opaque type");
+        *parser = look;
+    } else if (!record && !(word && spelling_equals(source, &first, "enum"))) {
+        return true;
+    }
+
+    *matched = true;
+    if (!parse_structure(parser, is_public, module)) return false;
+    Program *program = parser->program;
+    if (repr) program->structures[program->structure_count - 1].record_kind = C_RECORD;
+    return attach_derive(program, request);
+}
+
 static bool parse_ava_group(Parser *parser, Program *program, const Function *header) {
     const Source *source = parser->lexer.source;
     if (header->is_public)
@@ -4893,16 +4950,14 @@ static bool parse_ava_group(Parser *parser, Program *program, const Function *he
             .external_module = module
         };
         ImplBlock request = {0};
-        if (parser->current.kind == TOKEN_AT && !parse_derive(parser, &request)) return false;
+        bool repr;
+        if (!parse_record_annotation(parser, &request, &repr)) return false;
         member.is_public = parser->current.kind == TOKEN_PUB;
         if (member.is_public && !advance_token(parser)) return false;
-        if (parser->current.kind == TOKEN_IDENTIFIER &&
-            (spelling_equals(source, &parser->current, "struct") ||
-             spelling_equals(source, &parser->current, "enum"))) {
-            if (!parse_structure(parser, member.is_public, module) ||
-                !attach_derive(program, request)) return false;
-            continue;
-        }
+        bool matched;
+        if (!try_type_declaration(parser, member.is_public, module, request, repr, &matched))
+            return false;
+        if (matched) continue;
         if (request.derive.length)
             return declaration_error(source, request.derive, "expected a type after @derive");
         if (!member.is_public && parser->current.kind == TOKEN_IDENTIFIER &&
@@ -5181,7 +5236,8 @@ static const char *const interface_prefixes[] = {
     [INTERFACE_FORMULAS] = INTERFACE_PREFIX("6"),
     [INTERFACE_ARRAYS] = INTERFACE_PREFIX("7"),
     [INTERFACE_REFERENCES] = INTERFACE_PREFIX("8"),
-    [INTERFACE_VIEWS] = INTERFACE_PREFIX("9")
+    [INTERFACE_VIEWS] = INTERFACE_PREFIX("9"),
+    [INTERFACE_POINTERS] = INTERFACE_PREFIX("10")
 };
 
 static bool check_interface_header(const Source *file, const Target *target) {
@@ -5843,6 +5899,7 @@ static bool parse_structure(Parser *parser, bool is_public, Token module) {
     }
     Structure *decl = &program->structures[program->structure_count++];
     *decl = (Structure){.module_id = parser->module_id, .is_public = is_public};
+    bool opaque = spelling_equals(parser->lexer.source, &parser->current, "type");
     bool is_enum = spelling_equals(parser->lexer.source, &parser->current, "enum");
     if (!advance_token(parser) ||
         !take_token(parser, TOKEN_IDENTIFIER, "expected a structure name", &decl->name))
@@ -5868,15 +5925,19 @@ static bool parse_structure(Parser *parser, bool is_public, Token module) {
         }
     }
     if (is_enum) return parse_enum(parser, decl);
+    decl->defaults.module_id = parser->module_id;
+    decl->defaults.external_module = module;
+    decl->defaults.name = decl->name;
+    if (opaque) {
+        decl->record_kind = C_OPAQUE;
+        return true;
+    }
     if (parser->current.kind == TOKEN_LEFT_BRACKET &&
         !parse_type_parameter_list(parser, &decl->type_parameters, &decl->type_parameter_count))
         return false;
     if (!expect_token(parser, TOKEN_LEFT_BRACE, "expected '{' after structure name"))
         return false;
 
-    decl->defaults.module_id = parser->module_id;
-    decl->defaults.external_module = module;
-    decl->defaults.name = decl->name;
     parser->expressions = &decl->defaults.expressions;
     while (parser->current.kind != TOKEN_RIGHT_BRACE) {
         Field field = {.is_public = parser->current.kind == TOKEN_PUB};
@@ -6197,18 +6258,16 @@ static bool parse_declarations(Compilation *compilation, size_t module_id) {
 
     while (parser.current.kind != TOKEN_EOF) {
         ImplBlock request = {0};
-        if (parser.current.kind == TOKEN_AT && !parse_derive(&parser, &request)) return false;
+        bool repr;
+        if (!parse_record_annotation(&parser, &request, &repr)) return false;
         bool is_public = parser.current.kind == TOKEN_PUB;
         if (is_public && !advance_token(&parser)) return false;
 
         Token first = parser.current;
-        if (first.kind == TOKEN_IDENTIFIER &&
-            (spelling_equals(parser.lexer.source, &first, "struct") ||
-             spelling_equals(parser.lexer.source, &first, "enum"))) {
-            if (!parse_structure(&parser, is_public, (Token){0})) return false;
-            if (!attach_derive(program, request)) return false;
-            continue;
-        }
+        bool matched;
+        if (!try_type_declaration(&parser, is_public, (Token){0}, request, repr, &matched))
+            return false;
+        if (matched) continue;
         // A builtin prefix may still introduce an enum after the role.
         bool builtin = first.kind == TOKEN_IDENTIFIER &&
                        spelling_equals(parser.lexer.source, &first, "builtin");
@@ -7400,7 +7459,8 @@ static bool reserve_structures(Compilation *c) {
                 const Structure *older = &c->program.structures[j];
                 if (!same_spelling(&c->sources, decl->external_module, older->external_module) ||
                     !same_spelling(&c->sources, decl->external_name, older->external_name)) continue;
-                if (!!decl->enumeration != !!older->enumeration ||
+                if (decl->record_kind != older->record_kind ||
+                    !!decl->enumeration != !!older->enumeration ||
                     decl->type_parameter_count != older->type_parameter_count) {
                     name_location(&c->sources, decl->name, "error: conflicting type declaration\n");
                     name_location(&c->sources, older->name, "note: previous declaration here\n");
@@ -7452,6 +7512,11 @@ static const Structure *structure_for(const Compilation *c, TypeId id) {
     const TypeEntry *entry = type_entry(&c->types, id);
     if (!entry || entry->kind != KIND_STRUCTURE) return NULL;
     return &c->program.structures[entry->index];
+}
+
+static bool is_opaque(const Compilation *c, TypeId type) {
+    const Structure *decl = structure_for(c, type);
+    return decl && decl->record_kind == C_OPAQUE;
 }
 
 // Each interning function consumes its candidate, even on a match or failure.
@@ -8153,8 +8218,12 @@ static bool check_syscall_word(const Source *source, Function *caller,
     const Expression *value = &caller->expressions.nodes[index];
     Token at = value->token;
     TypeId type = value->type;
+    if (pointer_for(&active->compilation->types, type)) {
+        argument->word_type = TYPE_USIZE;
+        return true;
+    }
     if (!is_integer(type)) {
-        fprintf(stderr, "%s:%zu:%zu: error: expected an integer system call argument\n",
+        fprintf(stderr, "%s:%zu:%zu: error: expected an integer or raw data pointer as a system call argument\n",
                 source->path, at.line, at.column);
         return false;
     }
@@ -9168,6 +9237,8 @@ static bool check_stride(const Source *source, Function *fn, ActiveBindings *act
                          Token at, TypeId type) {
     if (!active->allow_unsafe)
         return declaration_error(source, at, "raw pointer movement requires an unsafe block");
+    if (is_opaque(active->compilation, type))
+        return declaration_error(source, at, "cannot step over an opaque type");
     if (!prepare_shape(active->compilation, type, 0)) return false;
     if (is_template(fn)) return true;
     ObjectLayout layout;
@@ -9757,6 +9828,8 @@ static bool check_structure_literal(const Source *source, Function *scope,
         declaration = entry->target;
     }
     const Structure *decl = &c->program.structures[declaration];
+    if (decl->record_kind == C_OPAQUE)
+        return declaration_error(source, node->token, "cannot construct an opaque type");
     if (decl->enumeration) {
         if (!node->variant_literal)
             return declaration_error(source, node->token, "construct an enum through a declared variant");
@@ -10337,6 +10410,8 @@ static bool check_dereference(const Source *source, Function *fn, ActiveBindings
         return declaration_error(source, node->token, "expected a raw pointer to dereference");
     if (writing && !ptr->writable)
         return declaration_error(source, node->token, "cannot write through a read-only pointer");
+    if (is_opaque(active->compilation, ptr->referent))
+        return declaration_error(source, node->token, "cannot dereference an opaque type");
     node->type = ptr->referent;
     return prepare_shape(active->compilation, node->type, 0);
 }
@@ -12846,20 +12921,22 @@ static bool is_c_scalar(TypeId type) {
     }
 }
 
-static bool is_c_data_pointer(const TypeTable *types, TypeId type) {
+static bool is_c_data_pointer(const Compilation *c, TypeId type) {
+    const TypeTable *types = &c->types;
     const TypeEntry *p = pointer_for(types, type);
     if (!p) return false;
     do {
         type = p->referent;
         p = pointer_for(types, type);
     } while (p);
-    return is_c_scalar(type);
+    const Structure *decl = structure_for(c, type);
+    return is_c_scalar(type) || (decl && decl->record_kind != AVA_RECORD);
 }
 
 // resolve_type checks the inputs and result before interning a callback.
 // By the time we see its ID here, only its calling convention remains to check.
 static bool is_c_value(const Compilation *c, TypeId type) {
-    if (is_c_scalar(type) || is_c_data_pointer(&c->types, type)) return true;
+    if (is_c_scalar(type) || is_c_data_pointer(c, type)) return true;
     const Signature *sig = signature_for(&c->types, type);
     return sig && sig->abi == ABI_C;
 }
@@ -13509,14 +13586,22 @@ static bool resolve_input(Compilation *c, size_t module_id, TypeScope scope,
            intern_reference(&c->types, referent, node->mut_start != 0, id);
 }
 
+static bool resolve_use(Compilation *, size_t, TypeScope, TypeSyntaxIndex, TypeId *, bool);
 static bool resolve_type(Compilation *c, size_t module_id, TypeScope scope,
                          TypeSyntaxIndex index, TypeId *id) {
+    return resolve_use(c, module_id, scope, index, id, false);
+}
+
+// Only the direct target of a raw pointer may have an unknown layout.
+// For *[4]T the array still needs the stride of each T.
+static bool resolve_use(Compilation *c, size_t module_id, TypeScope scope,
+                        TypeSyntaxIndex index, TypeId *id, bool pointee) {
     const TypeNodes *types = &c->program.types;
     const TypeSyntax *node = ungroup_type(types, index);
     const Source *source = &c->sources.items[node->first.source_id];
     if (node->kind == TYPE_SYNTAX_POINTER) {
         TypeId referent;
-        return resolve_type(c, module_id, scope, node->child, &referent) &&
+        return resolve_use(c, module_id, scope, node->child, &referent, true) &&
                intern_pointer(&c->types, referent, node->mut_start != 0, id);
     }
     if (node->kind == TYPE_SYNTAX_REFERENCE)
@@ -13583,6 +13668,8 @@ static bool resolve_type(Compilation *c, size_t module_id, TypeScope scope,
             return resolve_application(c, module_id, scope, &omitted, id);
         }
         *id = owner_type(c, entry);
+        if (!pointee && is_opaque(c, *id))
+            return declaration_error(source, node->last, "opaque type requires a raw pointer");
         return true;
     }
 
@@ -13844,6 +13931,7 @@ static bool record_structure_shapes(Compilation *c) {
     }
     for (size_t i = 0; i < count; i++) {
         const Structure *decl = &c->program.structures[i];
+        if (decl->record_kind == C_OPAQUE) continue;
         if (!decl->type_parameter_count) {
             if (!prepare_shape(c, decl->id, 0)) return false;
         } else {
@@ -13968,6 +14056,23 @@ static bool resolve_structures(Compilation *c) {
         return false;
     }
 
+    // Check every marked declaration, including unused and embedded records.
+    // The ordinary inline-layout walk below still rejects by-value cycles.
+    for (size_t i = 0; i < program->structure_count; i++) {
+        const Structure *decl = &program->structures[i];
+        if (decl->record_kind != C_RECORD) continue;
+        const Source *src = &c->sources.items[decl->name.source_id];
+        if (decl->type_parameter_count || !decl->field_count)
+            return declaration_error(src, decl->name, "expected a nonempty concrete C record");
+        for (size_t j = 0; j < decl->field_count; ++j) {
+            const Field *field = &decl->fields[j];
+            TypeId t = field->type_kind;
+            const Structure *child = structure_for(c, t);
+            if ((is_c_scalar(t) && t != TYPE_BOOL) || is_c_data_pointer(c, t) ||
+                (child && child->record_kind == C_RECORD)) continue;
+            return declaration_error(src, field->name, "unsupported C record field");
+        }
+    }
     // All edges now refer to stable IDs. This walk adds no new types.
     for (size_t i = 0; i < program->structure_count; i++) {
         InlineWalk walk = {0};
@@ -14040,6 +14145,7 @@ static bool layout_fields(Compilation *, TypeId, const Structure *, const Aggreg
                           ObjectLayout *);
 
 static bool layout_of(Compilation *c, TypeId id, ObjectLayout *out) {
+    if (is_opaque(c, id)) return false;
     if (id == TYPE_UNIT) {
         *out = (ObjectLayout){.alignment = 1};
         return true;
@@ -14177,6 +14283,7 @@ static bool needs_layout(const TypeTable *types, const TypeEntry *entry) {
 
 static bool plan_layouts(Compilation *c) {
     for (size_t i = 0; i < c->types.count; i++) {
+        if (is_opaque(c, FIRST_DYNAMIC + (TypeId)i)) continue;
         if (!needs_layout(&c->types, &c->types.entries[i])) continue;
         ObjectLayout layout;
         if (!layout_of(c, FIRST_DYNAMIC + (TypeId)i, &layout)) return false;
@@ -15119,6 +15226,10 @@ static bool match_type(CallInference *m, TypeId formal, TypeId actual, Token at)
     Compilation *c = m->c;
     if (actual == TYPE_UNKNOWN) return true;
     if (inference_slot(m->scope, formal)) {
+        // Inferred arguments must obey the same rule as explicit type arguments.
+        if (is_opaque(c, actual))
+            return declaration_error(&c->sources.items[at.source_id], at,
+                                     "an opaque type cannot be a type argument, use a raw pointer");
         if (view_element(&c->types, actual))
             return declaration_error(&c->sources.items[at.source_id], at, "a generic value needs a fixed-size element");
         size_t i = formal - m->scope.first;
@@ -17041,6 +17152,8 @@ static bool valid_owner(Compilation *c, ImplBlock *block, const TypeSyntax *targ
                         const TypeSyntax *applied, const Structure *decl) {
     const Source *source = &c->sources.items[target->last.source_id];
     Program *program = &c->program;
+    if (decl->record_kind == C_OPAQUE)
+        return declaration_error(source, target->last, "cannot implement an opaque type by value");
     if (block->derive.length) return true;
     if (applied && (!decl->type_parameter_count || block->external_module.length))
         return declaration_error(source, target->last, "expected a generic source structure");
@@ -17436,7 +17549,7 @@ static bool interface_data(const Compilation *c, const Function *scope, size_t i
         return true;
     case EXPR_LEAF:
         if (node->token.kind == TOKEN_INTEGER || node->token.kind == TOKEN_TRUE ||
-            node->token.kind == TOKEN_FALSE) return true;
+            node->token.kind == TOKEN_FALSE || node->token.kind == TOKEN_NULL) return true;
         // fall through
     case EXPR_MEMBER:
         if (node->is_module_constant || node->is_function_ref) return true;
@@ -18168,8 +18281,10 @@ static bool external_field_default(const Compilation *c, const Structure *decl,
     const char *arrays = interface_prefixes[INTERFACE_ARRAYS];
     const char *refs = interface_prefixes[INTERFACE_REFERENCES];
     const char *views = interface_prefixes[INTERFACE_VIEWS];
+    const char *ptrs = interface_prefixes[INTERFACE_POINTERS];
     if (decl->type_parameter_count && field->type_kind == TYPE_USIZE &&
-        ((source->length >= strlen(formula) && !memcmp(source->bytes, formula, strlen(formula))) ||
+        ((source->length >= strlen(ptrs) && !memcmp(source->bytes, ptrs, strlen(ptrs))) ||
+         (source->length >= strlen(formula) && !memcmp(source->bytes, formula, strlen(formula))) ||
          (source->length >= strlen(views) && !memcmp(source->bytes, views, strlen(views))) ||
          (source->length >= strlen(refs) && !memcmp(source->bytes, refs, strlen(refs))) ||
          (source->length >= strlen(arrays) && !memcmp(source->bytes, arrays, strlen(arrays))))) {
@@ -18691,6 +18806,7 @@ static void print_layouts(Compilation *c) {
         if (!needs_layout(&c->types, entry)) continue;
         TypeId id = FIRST_DYNAMIC + (TypeId)i;
         const Structure *decl = structure_for(c, id);
+        if (decl && decl->record_kind == C_OPAQUE) continue;
         const AggregateType *shape = aggregate_for(&c->types, id);
         const ObjectLayout *layout = &entry->layout;
         if (entry->kind == KIND_ARRAY) {
@@ -24273,11 +24389,12 @@ static bool lower_linux_syscall(Lowering *lowering, const Expression *node, size
             return ok;
         }
 
-        // Widen the completed result, preserving the argument's source location.
+        // Convert the completed value once, at the Linux word boundary.
         const Expression *expr = &lowering->function->expressions.nodes[argument->value_index];
         if (expr->type != argument->word_type) {
             IrInstruction cast = {
-                .opcode = IR_CAST, .operand = value,
+                .opcode = pointer_for(caller->owner->types, expr->type) ? IR_PTR_CAST : IR_CAST,
+                .operand = value,
                 .type = argument->word_type, .token = expr->token
             };
             if (!emit_result(caller, cast, &value)) {
@@ -33856,6 +33973,11 @@ static bool read_link_type(const char **p, size_t depth, bool print, LinkScan *s
         if (print) fputc(']', stderr);
         return read_link_type(p, depth + 1, print, scan);
     }
+    if (field_equals(tag, "ptr") || field_equals(tag, "mutptr")) {
+        if (depth >= MAX_LINK_NESTING) return false;
+        if (print) fputs(field_equals(tag, "ptr") ? "*" : "*mut ", stderr);
+        return read_link_type(p, depth + 1, print, scan);
+    }
     if (field_equals(tag, "ref") || field_equals(tag, "mutref")) {
         if (depth >= MAX_LINK_NESTING) return false;
         if (print) fputs(field_equals(tag, "ref") ? "&" : "&mut ", stderr);
@@ -33902,6 +34024,15 @@ static bool read_link_type(const char **p, size_t depth, bool print, LinkScan *s
         if (!name.start) return false;
         if (print) print_link_field(name);
         LinkField shape = next_link_field(p);
+        if (field_equals(shape, "opaque")) {
+            if (print) fputs(" (opaque)", stderr);
+            return true;
+        }
+        if (field_equals(shape, "crepr")) {
+            if (print) fputs(" @repr(\"c\")", stderr);
+            shape = next_link_field(p);
+            if (!field_count(shape, 'f', &count) || !count) return false;
+        }
         if (field_count(shape, 'g', &count)) {
             if (!count) return false;
             if (print) fputc('[', stderr);
@@ -35012,9 +35143,8 @@ static bool prepare_link_type(Compilation *c, TypeId id, size_t depth) {
         return false;
     }
     table->entries[id - FIRST_DYNAMIC].link_seen = true;
-    if (entry->kind == KIND_VIEW)
-        return prepare_link_type(c, entry->referent, depth + 1);
-    if (entry->kind == KIND_REFERENCE)
+    if (is_opaque(c, id)) return true;
+    if (entry->kind == KIND_VIEW || entry->kind == KIND_REFERENCE || entry->kind == KIND_POINTER)
         return prepare_link_type(c, entry->referent, depth + 1);
 
     if (entry->kind == KIND_ARRAY) {
@@ -35062,6 +35192,10 @@ static bool symbol_type(SymbolWriter *writer, TypeId type, size_t depth) {
         return false;
     }
 
+    const TypeEntry *ptr = pointer_for(&c->types, type);
+    if (ptr)
+        return symbol_text(out, ptr->writable ? ".mutptr" : ".ptr") &&
+               symbol_type(writer, ptr->referent, depth + 1);
     const TypeEntry *ref = reference_for(c, type);
     if (ref)
         return symbol_text(out, ref->exclusive ? ".mutref" : ".ref") &&
@@ -35079,7 +35213,7 @@ static bool symbol_type(SymbolWriter *writer, TypeId type, size_t depth) {
     if (decl) {
         const TypeEntry *entry = type_entry(&c->types, type);
         const AggregateType *shape = aggregate_for(&c->types, type);
-        if (!shape)
+        if (!shape && decl->record_kind != C_OPAQUE)
             return call_error(&c->sources, decl->name, "missing type description for", decl->name);
         // Two applications can have the same declaration and different types.
         size_t index = type - FIRST_DYNAMIC;
@@ -35096,6 +35230,8 @@ static bool symbol_type(SymbolWriter *writer, TypeId type, size_t depth) {
         size_t number = writer->count++;
         writer->numbers[index] = number + 1;
         if (!symbol_count_field(out, 's', number) || !symbol_owner(out, c, decl)) return false;
+        if (decl->record_kind == C_OPAQUE) return symbol_text(out, ".opaque");
+        if (decl->record_kind == C_RECORD && !symbol_text(out, ".crepr")) return false;
         if (entry->argument_count) {
             if (!symbol_count_field(out, 'g', entry->argument_count)) return false;
             for (size_t i = 0; i < entry->argument_count; i++) {
@@ -35439,6 +35575,13 @@ static bool write_default_value(FILE *out, const Compilation *c, const Function 
         }
         return true;
     }
+    if (pointer_for(types, value.type)) {
+        // Only null can survive saving a compile-time data pointer.
+        if (value.bits) return declaration_error(&c->sources.items[at.source_id], at,
+                                                 "cannot publish a non-null pointer");
+        if (out) fputs("null", out);
+        return true;
+    }
     if (signature_for(&c->types, value.type)) {
         const Token *name = public_callback(c, at, expr, value);
         if (!name) return false;
@@ -35461,6 +35604,10 @@ static bool literal_fill(FILE *out, const Expression *e) {
     if (e->kind != EXPR_LEAF) return false;
     if (e->token.kind == TOKEN_TRUE || e->token.kind == TOKEN_FALSE) {
         if (out) fputs(e->token.kind == TOKEN_TRUE ? "true" : "false", out);
+        return true;
+    }
+    if (e->token.kind == TOKEN_NULL) {
+        if (out) fputs("null", out);
         return true;
     }
     if (e->token.kind != TOKEN_INTEGER || !is_integer(e->type)) return false;
@@ -35597,11 +35744,16 @@ static bool include_interface_function(Compilation *c, size_t index) {
 // A callback can lead back to its owning structure. Mark a type on discovery
 // and inspect its fields and members once, in the worklist below.
 static bool include_interface_type(Compilation *c, TypeId type) {
-    if (type == TYPE_ISIZE) c->interface_format = INTERFACE_VIEWS;
+    if (type == TYPE_ISIZE && c->interface_format < INTERFACE_VIEWS)
+        c->interface_format = INTERFACE_VIEWS;
     const TypeEntry *entry = type_entry(&c->types, type);
     if (!entry || entry->kind == KIND_PARAMETER) return true;
     if (entry->kind == KIND_VIEW) {
-        c->interface_format = INTERFACE_VIEWS;
+        if (c->interface_format < INTERFACE_VIEWS) c->interface_format = INTERFACE_VIEWS;
+        return include_interface_type(c, entry->referent);
+    }
+    if (entry->kind == KIND_POINTER) {
+        if (c->interface_format < INTERFACE_POINTERS) c->interface_format = INTERFACE_POINTERS;
         return include_interface_type(c, entry->referent);
     }
     if (entry->kind == KIND_REFERENCE) {
@@ -35622,6 +35774,8 @@ static bool include_interface_type(Compilation *c, TypeId type) {
     }
     if (entry->kind == KIND_STRUCTURE) {
         Structure *decl = &c->program.structures[entry->index];
+        if (decl->record_kind != AVA_RECORD && c->interface_format < INTERFACE_POINTERS)
+            c->interface_format = INTERFACE_POINTERS;
         if (decl->type_parameter_count || decl->enumeration || decl->derive_impl) {
             if (c->interface_format < INTERFACE_DATA) c->interface_format = INTERFACE_DATA;
         } else if (c->interface_format < INTERFACE_STRUCTURES)
@@ -36013,9 +36167,11 @@ static bool write_interface_structure(FILE *out, const Compilation *c,
     const Sources *src = &c->sources;
     Token local = decl->interface_name;
     Token canonical = decl->external_module.length ? decl->external_name : local;
+    if (decl->record_kind == C_RECORD) fputs("    @repr(\"c\")\n", out);
     if (decl->derive_impl) fputs("    @derive(Equal)\n", out);
     fputs(decl->published ? "    pub " : "    ", out);
-    fputs(decl->enumeration ? "enum " : "struct ", out);
+    fputs(decl->record_kind == C_OPAQUE ? "extern \"c\" type " :
+          decl->enumeration ? "enum " : "struct ", out);
     write_interface_name(out, src, canonical);
     bool alias = !same_spelling(src, canonical, local);
     if (alias) {
@@ -36034,6 +36190,10 @@ static bool write_interface_structure(FILE *out, const Compilation *c,
         }
         fputs(", ", out);
         write_interface_name(out, src, n->name);
+    }
+    if (decl->record_kind == C_OPAQUE) {
+        fputc('\n', out);
+        return true;
     }
     write_type_parameters(out, c, decl);
     if (decl->enumeration) {

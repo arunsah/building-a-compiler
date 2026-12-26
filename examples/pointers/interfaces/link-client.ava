@@ -1,0 +1,13 @@
+import "./links.ava" { Counter, Link, Box, keep, keep_link, inspect }
+import "std/ptr"
+
+fn main() -> i32 {
+    var p: *mut Counter = null
+    let item = Box { item = Box { item = p } }
+    if keep(item).item.item != null { return 1 }
+    let slot: *mut *mut Counter = ptr.from_mut(p)
+    if inspect(slot) { return 2 }
+    let node = Link { next = null, handle = null }
+    if keep_link(ptr.from(node)) == null { return 3 }
+    42
+}

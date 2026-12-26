@@ -1,0 +1,9 @@
+import "./memory.ava" { missing_slot }
+import "std/c"
+import "std/ptr"
+
+fn main() -> i32 {
+    var slot: *mut c.Void = null
+    if missing_slot(ptr.from_mut(slot)) { return 1 }
+    42
+}

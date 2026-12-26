@@ -2,4 +2,5 @@ if target.os == .linux and target.arch == .x86_64 {
     pub import "./x86_64/numbers.ava" as numbers
     pub import "./x86_64/raw.ava" as raw
     pub import "./x86_64/errors.ava" as errors
+    pub import "./x86_64/io.ava" as io
 }

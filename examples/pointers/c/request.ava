@@ -1,0 +1,33 @@
+import "std/c"
+import "std/testing" { assert_eq }
+import "std/ptr"
+
+@repr("c")
+struct Request {
+    flags: u8,
+    bytes: usize,
+    alignment: usize,
+}
+
+unsafe extern "c" fn sample(request: *Request, out: *mut *mut c.Void) -> i32
+
+fn main() -> i32 {
+    let request = Request { flags = 0, bytes = 96, alignment = 32 }
+    var slot: *mut c.Void = null
+    // SAFETY: the request and output slot are live and separate.
+    let status = unsafe { sample(ptr.from(request), ptr.from_mut(slot)) }
+    if status != 0 { return 1 }
+    if slot == null { return 2 }
+
+    // The provider promises 96 initialised bytes of static storage.
+    let data = unsafe { slot as *u8 }
+    unsafe { (data[0] as i32) + (data[request.bytes - 1] as i32) }
+}
+
+test "the request agrees with the C declaration" {
+    assert_eq(size_of[Request](), 24usize)
+    assert_eq(align_of[Request](), 8usize)
+    assert_eq(offset_of[Request](.flags), 0usize)
+    assert_eq(offset_of[Request](.bytes), 8usize)
+    assert_eq(offset_of[Request](.alignment), 16usize)
+}

@@ -1,0 +1,23 @@
+pub extern "c" type Counter
+
+@repr("c")
+pub struct Request {
+    pub flags: u8,
+    pub bytes: usize,
+    pub alignment: usize,
+}
+
+unsafe extern "c" fn counter() -> *mut Counter
+unsafe extern "c" fn add(p: *mut Counter, amount: u32) -> u32
+
+// The C library lends one counter with static storage.
+pub fn acquire() -> *mut Counter {
+    unsafe { counter() }
+}
+
+/// # Safety
+/// Supply the live counter returned by acquire with exclusive access
+/// and a readable, initialised request for the duration of this call.
+pub unsafe fn charge(p: *mut Counter, request: *Request) -> u32 {
+    unsafe { add(p, (*request).bytes as u32) }
+}

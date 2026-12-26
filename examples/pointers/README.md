@@ -112,3 +112,51 @@ Compare [the Ava filter](regions/digits.ava) with [the C-backed filter](c/filter
 `ava run` stops if it reaches a foreign call. [A gapped selection](c/gap.ava) fails the layout check first and returns 42, yet its object still needs `compact`. [A compile-time decision](c/skip.ava) removes that dependency. The [comparison](c/compare.ava) checks the count and the entire buffer for every possible input byte. [Two passes](c/twice.ava) return 23. Restricting the second pass to [the occupied prefix](c/prefix.ava) gives 22.
 
 [First digit](c/first.ava) handles a nullable C result. [Visit](c/callback.ava) passes a data pointer and a C-compatible Ava function to C. The [C host](c/host.c) calls the exported function directly.
+
+## Section 11 · What can we learn from a C declaration?
+
+[The counter](c/counter.ava) uses an opaque type. Compile [its C implementation](c/counter.c) with and without `-DTRACK_CALLS`. Linking either object with the same Ava caller gives 42. The address has a known size even when the target has no Ava layout.
+
+[The request](c/request.ava) describes an actual record. Compare its layout tests with the independent assertions in [request.c](c/request.c). The fields begin at offsets 0, 8 and 16. Exchanging 96 and 32 keeps the size and alignment intact but the provider declines the request. It writes through the `void **` output slot only on success.
+
+```sh
+./ava test examples/pointers/c/layout.ava
+./ava test examples/pointers/c/request.ava
+./ava show layout examples/pointers/c/request.ava
+```
+
+## Section 12 · What does the client need?
+
+Build [the provider](interfaces/provider.ava) into an empty directory and copy [the client](interfaces/client.ava) there. The client imports the generated `meter.ava`. It can compile before we supply the implementation of the counter.
+
+```sh
+work=$(mktemp -d)
+./ava emit obj examples/pointers/interfaces/provider.ava "$work/meter.o" --as-library --module acme.meter
+cat "$work/meter.ava"
+cp examples/pointers/interfaces/client.ava "$work/"
+./ava emit obj "$work/client.ava" "$work/client.o"
+```
+
+Keep `client.o` while changing the permission on `request`, swapping the two `usize` fields or removing `@repr("c")`. Each change breaks the old link. [An alias](interfaces/api.ava) preserves the original identity. [A recursive link](interfaces/links.ava) needs a finite symbol name. [Pointer defaults](interfaces/defaults.ava) retain `null`, and [a C output slot](interfaces/storage.ava) uses the same `c.Void` in either import order.
+
+## Section 13 · Which bytes reach Linux?
+
+[The raw request](linux/request.ava) accepts the address of the first selected byte. [The echo program](linux/echo.ava) reads once into four bytes and writes the occupied prefix once. Compare the count passed to each adapter. [The fourth argument](linux/fourth.ava) is an assembly exercise with deliberately unresolved C declarations. [The unused branch](linux/choose.ava) explains why evaluation can still produce 42.
+
+```sh
+./ava run examples/pointers/linux/choose.ava
+./ava show ir examples/pointers/linux/echo.ava
+./ava show asm examples/pointers/linux/fourth.ava
+./ava build examples/pointers/linux/echo.ava "$work/echo"
+```
+
+On Linux x86-64, run `chmod +x "$work/echo"` and `printf '4+2' | "$work/echo" | od -An -tx1`. Expect `34 2b 32`. Change only the write length to `capacity` and the spare digit appears as a fourth byte, `39`. This single-transfer exercise reports a short write with status 6.
+
+### Repeating the Part B checks
+
+With `./ava` built, run both scripts from the repository root. On macOS they use Clang to produce Linux objects and check the links. Linux x86-64 also executes the programs, calls Ava from a C host and compares output byte for byte.
+
+```sh
+sh examples/pointers/check-regions.sh
+sh examples/pointers/check-boundaries.sh
+```

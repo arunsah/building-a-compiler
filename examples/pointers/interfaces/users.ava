@@ -1,0 +1,13 @@
+import "./meter.ava" { Counter }
+import "./front.ava" { Handle, acquire, Request, charge }
+import "std/ptr"
+
+fn main() -> i32 {
+    let p: *mut Counter = acquire()
+    if p == null { return 1 }
+    let q: *mut Handle = p
+    let request = Request { flags = 0, bytes = 23, alignment = 8 }
+    // SAFETY: this is the only user of the counter and the request is live.
+    let total = unsafe { charge(q, ptr.from(request)) }
+    total as i32
+}
