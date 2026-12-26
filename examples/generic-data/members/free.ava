@@ -6,7 +6,7 @@ struct Entry[T] {
 }
 
 // The function receives T from the entry and U from the callback.
-fn project[T, U](e: Entry[T], f: fn(T) -> U) -> Entry[U] {
+fn project[T: Copy, U](e: Entry[T], f: fn(T) -> U) -> Entry[U] {
     Entry[U] { item = f(e.item), score = e.score }
 }
 

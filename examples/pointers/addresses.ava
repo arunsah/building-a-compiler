@@ -1,7 +1,7 @@
 import "std/ptr"
 import "std/testing" { assert_eq }
 
-unsafe fn first[T](p: *T) -> T {
+unsafe fn first[T: Copy](p: *T) -> T {
     // The caller supplies one readable T.
     unsafe { p[0] }
 }

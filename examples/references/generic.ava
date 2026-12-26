@@ -1,5 +1,5 @@
 fn identity[T](x: T) -> T { x }
-fn inspect[T](x: &T) -> T { x }
+fn inspect[T: Copy](x: &T) -> T { x }
 fn replace[T](x: &mut T, next: T) -> void { x = next }
 
 fn calculate(x: &mut i32) -> i32 {

@@ -1,0 +1,12 @@
+@move_only
+struct Ticket { id: i32 }
+
+fn try_new() -> Result[Ticket, i32] { Result.Err(1) }
+
+fn keep_new(old: Ticket, new: Ticket) -> Ticket { new }
+
+fn main() -> i32 {
+    var current = Ticket { id = 7 }
+    current = keep_new(current, try_new() catch _ { return current.id })
+    current.id
+}

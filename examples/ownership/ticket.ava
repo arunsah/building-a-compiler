@@ -1,0 +1,75 @@
+import "std/testing" { assert_eq }
+
+struct Ticket { id: i32 }
+struct Envelope[T] { item: T }
+
+fn duplicate[T](x: T) -> (T, T) where T: Copy {
+    (x, x)
+}
+
+fn close(ticket: Ticket, attempts: &mut i32) -> void {
+    if ticket.id == 7 { attempts += 1 }
+}
+
+fn main() -> i32 {
+    var attempts = 0
+    let ticket = Ticket { id = 7 }
+    let (a, b) = duplicate(Envelope { item = ticket })
+
+    close(a.item, attempts)
+    close(b.item, attempts)
+
+    attempts
+}
+
+test "one seed supplies two elements" {
+    var attempts = 0
+    let tickets: [2]Ticket = Ticket { id = 7 }
+    close(tickets[0], attempts)
+    close(tickets[1], attempts)
+    assert_eq(attempts, 2)
+}
+
+@derive(Equal)
+enum Failure { Read(i32) }
+
+fn read_value(ticket: &Ticket, fail: bool) -> Result[i32, Failure] {
+    if fail { return Result.Err(Failure.Read(ticket.id)) }
+    Result.Ok(42)
+}
+
+fn manual(ticket: Ticket, fail: bool, attempts: &mut i32)
+    -> Result[i32, Failure]
+{
+    let value = read_value(ticket, fail)?
+    close(ticket, attempts)
+    Result.Ok(value)
+}
+
+fn saved(ticket: Ticket, fail: bool, attempts: &mut i32)
+    -> Result[i32, Failure]
+{
+    let outcome = read_value(ticket, fail)
+    close(ticket, attempts)
+    outcome
+}
+
+test "count close attempts on both paths" {
+    for fail in [false, true] {
+        var a = 0
+        var b = 0
+        let first = manual(Ticket { id = 7 }, fail, a)
+        let second = saved(Ticket { id = 7 }, fail, b)
+
+        let expected: Result[i32, Failure] = if fail {
+            Result.Err(Failure.Read(7))
+        } else {
+            Result.Ok(42)
+        }
+
+        assert_eq(first, expected)
+        assert_eq(second, expected)
+        assert_eq(a, if fail { 0 } else { 1 })
+        assert_eq(b, 1)
+    }
+}

@@ -1,5 +1,5 @@
 import "./context.ava" { TestContext }
-import "core" { Equal, Option }
+import "core" { Copy, Equal, Option }
 
 builtin "testing.fail" fn fail[T](context: TestContext, actual: T, expected: T) -> void
 
@@ -7,7 +7,7 @@ pub fn assert(condition: bool) -> void with (runner: TestContext) {
     if not condition { fail(runner, condition, true) }
 }
 
-pub fn assert_eq[T: Equal](actual: T, expected: T) -> void with (runner: TestContext) {
+pub fn assert_eq[T: Equal + Copy](actual: T, expected: T) -> void with (runner: TestContext) {
     if actual != expected { fail(runner, actual, expected) }
 }
 
@@ -24,7 +24,7 @@ enum PropertyReport[T] {
 fn no_candidate[T](input: T) -> Option[T] { Option.None }
 fn any_input[T](input: T) -> bool { true }
 
-fn reduce_failure[T](start: T, smaller: fn(T) -> Option[T],
+fn reduce_failure[T: Copy](start: T, smaller: fn(T) -> Option[T],
                      permitted: fn(T) -> bool, property: fn(T) -> bool,
                      limit: i32) -> T {
     var best = start
@@ -38,7 +38,7 @@ fn reduce_failure[T](start: T, smaller: fn(T) -> Option[T],
     best
 }
 
-pub fn check_property[T](
+pub fn check_property[T: Copy](
     generate: fn(u32) -> (u32, T),
     property: fn(T) -> bool,
     smaller: fn(T) -> Option[T] = no_candidate[T],

@@ -1,0 +1,7 @@
+struct Envelope[T] { item: T }
+
+fn extract[T](box: &Envelope[T]) -> T {
+    box.item
+}
+
+fn main() -> i32 { 0 }

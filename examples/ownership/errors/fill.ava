@@ -1,0 +1,8 @@
+@move_only
+struct Ticket { id: i32 }
+
+fn main() -> i32 {
+    let ticket = Ticket { id = 42 }
+    let tickets: [1]Ticket = ticket
+    tickets[0].id
+}

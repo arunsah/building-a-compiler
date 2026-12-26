@@ -1,0 +1,10 @@
+@move_only
+struct Ticket { id: i32 }
+
+fn duplicate[T: Copy](x: T) -> (T, T) { (x, x) }
+
+fn main() -> i32 {
+    let empty: Option[Ticket] = Option.None
+    let _ = duplicate(empty)
+    0
+}

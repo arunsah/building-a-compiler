@@ -1,4 +1,4 @@
-fn replace[T](a: &mut [n?]T, row: T) -> T {
+fn replace[T: Copy](a: &mut [n?]T, row: T) -> T {
     let previous = a[0]
     a[0] = row
     previous

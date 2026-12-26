@@ -4,6 +4,9 @@ struct Holder[T] { value: T }
 
 impl[T] Holder[T] {
     fn set(self: &mut Self, value: T) -> void { self.value = value }
+}
+
+impl[T: Copy] Holder[T] {
     fn get(self: &Self) -> T { self.value }
 }
 

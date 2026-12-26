@@ -1,0 +1,11 @@
+@move_only
+enum Pass { Open, Closed }
+
+fn main() -> i32 {
+    let original = Pass.Open
+    let next = original
+    match original {
+        Pass.Open -> 1,
+        Pass.Closed -> 0,
+    }
+}

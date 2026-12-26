@@ -1,0 +1,8 @@
+// This local trait has no special permissions.
+trait Copy {}
+
+fn duplicate[T: Copy](x: T) -> (T, T) {
+    (x, x)
+}
+
+fn main() -> i32 { 0 }

@@ -1,0 +1,9 @@
+@move_only
+struct Ticket { id: i32 }
+
+fn consume(a: Ticket, b: Ticket) -> i32 { a.id + b.id }
+
+fn main() -> i32 {
+    let ticket = Ticket { id = 21 }
+    consume(b = ticket, a = ticket)
+}

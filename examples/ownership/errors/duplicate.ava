@@ -1,0 +1,6 @@
+// The generic body needs a Copy bound even without a caller.
+fn duplicate[T](x: T) -> (T, T) {
+    (x, x)
+}
+
+fn main() -> i32 { 0 }

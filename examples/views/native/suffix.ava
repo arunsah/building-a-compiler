@@ -1,4 +1,4 @@
-fn first[T](data: &[rows?]T) -> Option[T] { data.get(0) }
+fn first[T: Copy](data: &[rows?]T) -> Option[T] { data.get(0) }
 
 fn main() -> i32 {
     var a = [[1, 2, 42, 4], [3, 4, 5, 6]]

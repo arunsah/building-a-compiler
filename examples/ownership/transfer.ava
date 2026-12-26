@@ -1,0 +1,14 @@
+@move_only
+struct Ticket { id: i32 }
+
+fn identity[T](x: T) -> T { x }
+
+fn number(ticket: &Ticket) -> i32 { ticket.id }
+
+fn main() -> i32 {
+    let ticket = Ticket { id = 21 }
+    let a = number(ticket)
+    let b = number(ticket)
+    let next = identity(ticket)
+    a + b + next.id
+}

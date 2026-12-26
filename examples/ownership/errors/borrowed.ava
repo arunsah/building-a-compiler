@@ -1,0 +1,9 @@
+@move_only
+struct Ticket { id: i32 }
+
+fn main() -> i32 {
+    let ticket = Ticket { id = 21 }
+    let reader = &ticket
+    let next = ticket
+    reader.id + next.id
+}

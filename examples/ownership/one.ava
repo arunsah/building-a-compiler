@@ -1,0 +1,9 @@
+struct Ticket { id: i32 }
+
+fn main() -> i32 {
+    let t = Ticket { id = 19 }
+    let u = Ticket { id = 23 }
+    let a: [1]Ticket = [t]
+    let b: [1]Ticket = u
+    a[0].id + b[0].id
+}

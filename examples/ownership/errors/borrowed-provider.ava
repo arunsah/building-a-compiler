@@ -1,0 +1,10 @@
+@move_only
+struct Ticket { id: i32 }
+
+fn consume() -> i32 with (ticket: Ticket) { ticket.id }
+
+fn observe() -> i32 with (ticket: &Ticket) {
+    consume()
+}
+
+fn main() -> i32 { 0 }

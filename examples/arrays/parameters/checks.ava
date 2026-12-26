@@ -1,12 +1,12 @@
 import "std/testing" { assert_eq }
 import "./support/dimensions.ava" as dims
 
-fn repeat[const N: usize, T](value: T) -> [N]T {
+fn repeat[const N: usize, T: Copy](value: T) -> [N]T {
     let copies: [N]T = value
     copies
 }
 
-fn grid[const N: usize, T](value: T) -> [2, N]T {
+fn grid[const N: usize, T: Copy](value: T) -> [2, N]T {
     let copies: [2, N]T = value
     copies
 }

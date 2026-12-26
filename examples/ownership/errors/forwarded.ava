@@ -1,0 +1,10 @@
+@move_only
+struct Ticket { id: i32 }
+
+fn consume() -> i32 with (ticket: Ticket) { ticket.id }
+
+fn twice() -> i32 with (ticket: Ticket) {
+    consume() + consume()
+}
+
+fn main() -> i32 { twice() with (ticket = Ticket { id = 21 }) }

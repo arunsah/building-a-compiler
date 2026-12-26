@@ -1,0 +1,46 @@
+import "std/testing" { assert_eq }
+
+@move_only
+struct Ticket { id: i32 }
+
+fn make(fail: bool) -> Result[Ticket, i32] {
+    if fail { return Result.Err(1) }
+    Result.Ok(Ticket { id = 2 })
+}
+
+fn replace(var current: Ticket, fail: bool) -> i32 {
+    // When make fails it has never received current.
+    current = make(fail) catch _ { return current.id }
+    current.id
+}
+
+fn keep_new(old: Ticket, new: Ticket, trace: &mut i32) -> Ticket {
+    trace = trace * 10 + old.id
+    new
+}
+
+fn renew(var current: Ticket, fail: bool, trace: &mut i32) -> Result[Ticket, i32] {
+    // On the failure path current has already moved into argument one.
+    // The marker alone schedules no cleanup.
+    current = keep_new(current, make(fail)?, trace)
+    Result.Ok(current)
+}
+
+fn main() -> i32 {
+    var trace = 0
+    let ticket = renew(Ticket { id = 7 }, false, trace) catch _ { return -1 }
+    trace * 10 + ticket.id
+}
+
+test "a failed right-hand side preserves an untouched destination" {
+    assert_eq(replace(Ticket { id = 7 }, true), 7)
+    assert_eq(replace(Ticket { id = 7 }, false), 2)
+}
+
+test "a failed later argument skips the callee" {
+    var trace = 0
+    let result = renew(Ticket { id = 7 }, true, trace)
+    assert_eq(result.is_err(), true)
+    assert_eq(trace, 0)
+    assert_eq(main(), 72)
+}

@@ -2,7 +2,7 @@ import "std/testing" { assert_eq }
 
 struct Once[T] { value: T, ready: bool = true }
 
-impl[T] Once[T] {
+impl[T: Copy] Once[T] {
     fn next(self: &mut Self) -> Option[T] {
         if not self.ready { return Option.None }
         self.ready = false
@@ -10,7 +10,7 @@ impl[T] Once[T] {
     }
 }
 
-fn count[T](source: &mut Once[T]) -> i32 {
+fn count[T: Copy](source: &mut Once[T]) -> i32 {
     var n = 0
     for item in source {
         n += 1
@@ -26,13 +26,13 @@ fn main() -> i32 {
 
 struct Box[T] { item: T }
 
-impl[T] Box[T] {
+impl[T: Copy] Box[T] {
     fn iter(self: &Self) -> Once[T] {
         Once { value = self.item }
     }
 }
 
-fn copies[T](box: &Box[T]) -> i32 {
+fn copies[T: Copy](box: &Box[T]) -> i32 {
     var n = 0
     for item in box {
         n += 1

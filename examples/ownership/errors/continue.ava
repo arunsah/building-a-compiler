@@ -1,0 +1,13 @@
+@move_only
+struct Ticket { id: i32 }
+
+fn cycle(var ticket: Ticket, count: i32) -> i32 {
+    for i in 0..count {
+        let previous = ticket
+        if i == 0 { continue }
+        ticket = Ticket { id = previous.id + 1 }
+    }
+    ticket.id
+}
+
+fn main() -> i32 { cycle(Ticket { id = 40 }, 2) }

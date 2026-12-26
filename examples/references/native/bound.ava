@@ -16,7 +16,7 @@ impl Scale for i32 {
 
 // While checking this body the receiver belongs to the trait requirement.
 // Only the concrete call in main selects the implementation for i32.
-fn double[T: Scale](n: &mut T) -> void {
+fn double[T: Scale + Copy](n: &mut T) -> void {
     n = n.scale(2)
 }
 

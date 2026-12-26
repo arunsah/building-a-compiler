@@ -8,13 +8,13 @@ struct Entry[T] {
     score: i32 = 0,
 }
 
-impl[T: Equal] Equal for Entry[T] {
+impl[T: Equal + Copy] Equal for Entry[T] {
     fn equal(self, other: Self) -> bool {
         self.item == other.item and self.score == other.score
     }
 }
 
-fn compete[T](round: Round[Entry[T]]) -> Decision[Entry[T]] {
+fn compete[T: Copy](round: Round[Entry[T]]) -> Decision[Entry[T]] {
     let a = round.left
     let b = round.right
     match {

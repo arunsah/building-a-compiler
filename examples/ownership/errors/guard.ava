@@ -1,0 +1,13 @@
+@move_only
+struct Ticket { id: i32 }
+
+fn valid(ticket: Ticket) -> bool { ticket.id > 0 }
+
+fn main() -> i32 {
+    let result = Option.Some(Ticket { id = 42 })
+    match result {
+        Option.Some(t) if valid(t) -> 1,
+        Option.Some(t) -> t.id,
+        Option.None -> 0,
+    }
+}

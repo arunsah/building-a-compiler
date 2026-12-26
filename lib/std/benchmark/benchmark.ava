@@ -1,5 +1,6 @@
 // The runner owns the clock, command-line overrides and provisional report.
 import "./context.ava" { BenchmarkContext }
+import "core" { Copy }
 
 builtin "benchmark.event" fn event(context: BenchmarkContext, action: u32, value: i64) -> void
 builtin "benchmark.now" fn now() -> i64
@@ -55,7 +56,7 @@ fn next_count(n: i32, elapsed: i64) -> i32 {
 
 // Call the body once per batch with the same initial value. The callback owns
 // the loop and returns an observation that stays live across the stop reading.
-pub fn measure_batch[S](initial: S, work: fn(i32, S) -> i64,
+pub fn measure_batch[S: Copy](initial: S, work: fn(i32, S) -> i64,
                         validate: fn() -> bool, batch: i32 = AUTO,
                         warmup: i32 = 3, samples: i32 = 9) -> void
     with (runner: BenchmarkContext) {

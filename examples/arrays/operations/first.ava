@@ -1,4 +1,4 @@
-fn first[const N: usize, T](items: [N]T) -> Option[T] {
+fn first[const N: usize, T: Copy](items: [N]T) -> Option[T] {
     items.get(0)
 }
 fn main() -> i32 {

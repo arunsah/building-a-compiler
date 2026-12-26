@@ -3,3 +3,6 @@
 pub builtin "ops.equal" trait Equal {
     fn equal(self, other: Self) -> bool
 }
+
+// The checker derives this permission from the complete stored value.
+pub builtin "ops.copy" trait Copy {}

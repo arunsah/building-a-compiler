@@ -13,7 +13,7 @@ impl[T] Entry[T] {
     }
 }
 
-impl[T: Equal] Equal for Entry[T] {
+impl[T: Equal + Copy] Equal for Entry[T] {
     fn equal(self, other: Self) -> bool {
         self.item == other.item and self.score == other.score
     }
@@ -25,7 +25,7 @@ struct Round[T] {
     entry_bytes: usize = size_of[T](),
 }
 
-fn compete[T](round: Round[Entry[T]]) -> (bool, Entry[T]) {
+fn compete[T: Copy](round: Round[Entry[T]]) -> (bool, Entry[T]) {
     let a = round.left
     let b = round.right
     if a.score > b.score { return (true, a) }

@@ -11,6 +11,6 @@ struct Examples {
     span: Entry[Span],
 }
 
-fn item[U](e: Entry[U]) -> U { e.item }
+fn item[U: Copy](e: Entry[U]) -> U { e.item }
 
 fn main() -> i32 { 42 }

@@ -1,0 +1,38 @@
+import "std/testing" { assert_eq }
+
+@move_only
+struct Ticket { id: i32 }
+
+fn release(ticket: Ticket, trace: &mut i32) -> void {
+    trace = trace * 10 + ticket.id
+}
+
+fn submit(ticket: Ticket, ready: bool, trace: &mut i32) -> Result[void, Ticket] {
+    if not ready { return Result.Err(ticket) }
+    release(ticket, trace)
+    Result.Ok(())
+}
+
+fn forward(ticket: Ticket, ready: bool, trace: &mut i32) -> Result[void, Ticket] {
+    submit(ticket, ready, trace)?
+    Result.Ok(())
+}
+
+fn run(ready: bool) -> i32 {
+    var trace = 0
+    let ticket = Ticket { id = 2 }
+    let outcome = forward(ticket, ready, trace)
+    trace = trace * 10 + 4
+    match outcome {
+        Result.Ok(_) -> {},
+        Result.Err(returned) -> { release(returned, trace) },
+    }
+    trace
+}
+
+fn main() -> i32 { run(false) }
+
+test "exactly one side receives the ticket" {
+    assert_eq(run(false), 42)
+    assert_eq(run(true), 24)
+}

@@ -4,7 +4,7 @@ trait Zero { fn zero() -> Self }
 impl Zero for u8 { fn zero() -> u8 { 0 } }
 impl Zero for u16 { fn zero() -> u16 { 0 } }
 
-struct Counter[T: Zero = u8] { value: T = T.zero() }
+struct Counter[T: Zero + Copy = u8] { value: T = T.zero() }
 
 fn main() -> i32 {
     let a = Counter {}

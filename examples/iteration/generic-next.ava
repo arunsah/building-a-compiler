@@ -13,7 +13,7 @@ impl Cursor {
 
 struct Source[Label, T] { label: Label, value: T, empty: T }
 
-impl[Label, T] Source[Label, T] {
+impl[Label, T: Copy] Source[Label, T] {
     fn next(self: &mut Self) -> T {
         let item = self.value
         self.value = self.empty

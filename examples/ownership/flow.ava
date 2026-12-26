@@ -1,0 +1,57 @@
+import "std/testing" { assert_eq }
+
+// The marker prohibits duplication. These tickets need no destruction.
+@move_only
+struct Ticket { id: i32 }
+
+fn identity[T](value: T) -> T { value }
+
+fn process(ticket: Ticket, early: bool) -> i32 {
+    if early {
+        let other = identity(ticket)
+        return other.id
+    }
+    ticket.id
+}
+
+fn cycle(var ticket: Ticket, count: i32) -> i32 {
+    for i in 0..count {
+        let previous = identity(ticket)
+        ticket = Ticket { id = previous.id + 1 }
+    }
+    ticket.id
+}
+
+fn observe(ticket: Ticket) -> i32 {
+    let reader = &ticket
+    let value = reader.id
+    let next = identity(ticket)
+    value + next.id
+}
+
+fn restore(var ticket: Ticket, early: bool) -> i32 {
+    if early {
+        let previous = identity(ticket)
+        if previous.id == 0 { return 0 }
+    }
+    ticket = Ticket { id = 42 }
+    ticket.id
+}
+
+fn main() -> i32 {
+    cycle(Ticket { id = 40 }, 2)
+}
+
+test "only paths that reach the read must supply the ticket" {
+    for early in [true, false] {
+        assert_eq(process(Ticket { id = 42 }, early), 42)
+        assert_eq(restore(Ticket { id = 7 }, early), 42)
+    }
+    assert_eq(observe(Ticket { id = 21 }), 42)
+}
+
+test "each iteration supplies the next owner" {
+    assert_eq(cycle(Ticket { id = 7 }, 0), 7)
+    assert_eq(cycle(Ticket { id = 7 }, 2), 9)
+    assert_eq(main(), 42)
+}

@@ -1,7 +1,7 @@
 import "./digits.ava" { BadDigit, Place, decode }
 
 // Callers check that cases is positive before starting the search.
-fn find_failure[T](seed: u32, cases: i32,
+fn find_failure[T: Copy](seed: u32, cases: i32,
                    generate: fn(u32) -> (u32, T),
                    property: fn(T) -> bool) -> Option[(i32, T)] {
     var state = seed

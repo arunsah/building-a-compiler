@@ -1,0 +1,100 @@
+import "std/testing/context.ava" { TestContext }
+import "std/testing" { assert_eq }
+
+// v0.36.0 control. A release records a digit. No resources are acquired.
+struct Ticket { id: i32 }
+
+fn make(id: i32, fail_at: i32, order: &mut i32) -> Result[Ticket, i32] {
+    order = order * 10 + id
+    if id == fail_at { return Result.Err(id) }
+    Result.Ok(Ticket { id })
+}
+
+fn release(ticket: Ticket, trace: &mut i32) -> void {
+    trace = trace * 10 + ticket.id
+}
+
+fn consume(a: Ticket, b: Ticket, trace: &mut i32) -> void {
+    trace = trace * 10 + 9
+    release(b, trace)
+    release(a, trace)
+}
+
+fn prepare(fail_at: i32, order: &mut i32, trace: &mut i32) -> Result[void, i32] {
+    consume(make(1, fail_at, order)?, make(2, fail_at, order)?, trace)
+    Result.Ok(())
+}
+
+fn reversed(fail_at: i32, order: &mut i32, trace: &mut i32) -> Result[void, i32] {
+    consume(
+        b = make(2, fail_at, order)?,
+        a = make(1, fail_at, order)?,
+        trace = trace,
+    )
+    Result.Ok(())
+}
+
+fn staged(fail_at: i32, order: &mut i32, trace: &mut i32) -> Result[void, i32] {
+    let first = make(1, fail_at, order)?
+    let second = make(2, fail_at, order) catch error {
+        release(first, trace)
+        return Result.Err(error)
+    }
+    consume(first, second, trace)
+    Result.Ok(())
+}
+
+fn staged_reversed(fail_at: i32, order: &mut i32, trace: &mut i32) -> Result[void, i32] {
+    let first = make(2, fail_at, order)?
+    let second = make(1, fail_at, order) catch error {
+        release(first, trace)
+        return Result.Err(error)
+    }
+    consume(b = first, a = second, trace = trace)
+    Result.Ok(())
+}
+
+fn main() -> i32 {
+    var order = 0
+    var trace = 0
+    let _ = prepare(2, order, trace)
+    trace
+}
+
+fn check_case(run: fn(i32, &mut i32, &mut i32) -> Result[void, i32],
+              fail_at: i32, expected_order: i32, expected_trace: i32) -> void
+    with (runner: TestContext)
+{
+    var order = 0
+    var trace = 0
+    let result = run(fail_at, order, trace)
+    let expected: Result[void, i32] = if fail_at == 0 {
+        Result.Ok(())
+    } else {
+        Result.Err(fail_at)
+    }
+    assert_eq(result, expected)
+    assert_eq(order, expected_order)
+    assert_eq(trace, expected_trace)
+}
+
+test "two successful arguments reach the same formal parameters" {
+    check_case(prepare, 0, 12, 921)
+    check_case(reversed, 0, 21, 921)
+    check_case(staged, 0, 12, 921)
+    check_case(staged_reversed, 0, 21, 921)
+}
+
+test "ticket one fails" {
+    check_case(prepare, 1, 1, 0)
+    check_case(reversed, 1, 21, 0)
+    check_case(staged, 1, 1, 0)
+    check_case(staged_reversed, 1, 21, 2)
+}
+
+test "ticket two fails" {
+    check_case(prepare, 2, 12, 0)
+    check_case(reversed, 2, 2, 0)
+    check_case(staged, 2, 12, 1)
+    check_case(staged_reversed, 2, 2, 0)
+}

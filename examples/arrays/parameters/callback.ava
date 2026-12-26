@@ -1,4 +1,4 @@
-fn first[T, const N: usize](values: [N]T) -> T {
+fn first[T: Copy, const N: usize](values: [N]T) -> T {
     values[0]
 }
 

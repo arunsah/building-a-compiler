@@ -21,7 +21,7 @@ test "batch and width vary within one specialisation" {
     assert_eq(main(), 1266)
 }
 
-fn first[T](data: &[batch?]T) -> Option[T] { data.get(0) }
+fn first[T: Copy](data: &[batch?]T) -> Option[T] { data.get(0) }
 
 test "a fixed suffix can be an owned element of a strided view" {
     var a = [[1, 2, 42, 4], [3, 4, 5, 6]]

@@ -1,0 +1,9 @@
+@move_only
+struct Ticket { id: i32 }
+struct Envelope[T] { item: T }
+
+fn main() -> i32 {
+    let box = Envelope { item = Ticket { id = 42 } }
+    let ticket = box.item
+    ticket.id
+}

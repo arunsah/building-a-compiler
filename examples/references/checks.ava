@@ -135,7 +135,7 @@ test "match and catch bindings can lend scalar payloads" {
 
 struct Point { x: i32, y: i32 }
 
-fn exchange[T](a: &mut T, b: &mut T) -> void {
+fn exchange[T: Copy](a: &mut T, b: &mut T) -> void {
     let saved = a
     a = b
     b = saved

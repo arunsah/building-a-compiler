@@ -1,0 +1,11 @@
+@move_only
+struct Ticket { id: i32 }
+
+fn process(ticket: Ticket, early: bool) -> i32 {
+    if early {
+        let other = ticket
+    }
+    ticket.id
+}
+
+fn main() -> i32 { process(Ticket { id = 42 }, false) }

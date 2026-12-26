@@ -1,0 +1,6 @@
+@move_only
+struct Ticket { id: i32 }
+
+impl Copy for Ticket {}
+
+fn main() -> i32 { 0 }

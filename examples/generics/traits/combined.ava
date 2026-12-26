@@ -1,6 +1,6 @@
 import "./ops" { Scale, Shift }
 
-fn both[T: Scale + Shift](x: T) -> i32 {
+fn both[T: Scale + Shift + Copy](x: T) -> i32 {
     // Both traits define scale. Each call says which operation we want.
     Scale.scale(x, 2) + Shift.scale(x, 2)
 }

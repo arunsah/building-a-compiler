@@ -10,9 +10,9 @@ impl Counter {
 }
 
 fn take_two[I, T](cursor: I, step: fn(I) -> (T, I)) -> (T, T) {
-    let first = step(cursor)
-    let second = step(first.1)
-    (first.0, second.0)
+    let (first, next) = step(cursor)
+    let (second, _) = step(next)
+    (first, second)
 }
 
 fn main() -> i32 {

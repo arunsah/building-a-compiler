@@ -1420,6 +1420,7 @@ typedef enum { AVA_RECORD, C_OPAQUE, C_RECORD } RecordKind;
 typedef struct Structure {
     Token name;
     RecordKind record_kind;
+    bool move_only;
     TypeParameter *type_parameters;
     size_t type_parameter_count;
     bool is_public;
@@ -1878,6 +1879,7 @@ typedef struct {
     AggregateType *application; // Separate storage survives growth of entries.
     StructureState planning;
     bool link_seen; // The symbol walk also follows callbacks and unused type arguments.
+    enum { COPY_UNKNOWN, COPY_ALLOWED, COPY_FORBIDDEN } copy_status;
     bool comparison_checked; // This applied type's equality can be regenerated.
     ObjectLayout layout;
 } TypeEntry;
@@ -1898,6 +1900,7 @@ typedef struct {
 typedef struct {
     OutcomeRole option, result;
     const Trait *equal_trait; // Borrowed after all sources have been parsed.
+    const Trait *copy_trait;
     TypeEntry *entries;
     size_t count;
     size_t capacity;
@@ -4863,34 +4866,49 @@ static bool attach_derive(Program *program, ImplBlock request);
 static bool parse_structure(Parser *parser, bool is_public, Token module);
 static bool parse_impl(Parser *parser, const Function *external);
 
-static bool parse_record_annotation(Parser *parser, ImplBlock *request, bool *repr) {
-    *repr = false;
-    if (parser->current.kind != TOKEN_AT) return true;
-    Parser look = *parser;
-    if (!advance_token(&look)) return false;
-    const Source *source = look.lexer.source;
-    if (look.current.kind != TOKEN_IDENTIFIER || !spelling_equals(source, &look.current, "repr"))
-        return parse_derive(parser, request);
-    Token abi;
-    if (!advance_token(&look) ||
-        !expect_token(&look, TOKEN_LEFT_PAREN, "expected '('") ||
-        !take_token(&look, TOKEN_STRING, "expected ABI name", &abi) ||
-        !expect_token(&look, TOKEN_RIGHT_PAREN, "expected ')'")) return false;
-    if (!spelling_equals(source, &abi, "\"c\""))
-        return declaration_error(source, abi, "unsupported representation");
-    *repr = true;
-    *parser = look;
+static bool parse_record_annotation(Parser *parser, ImplBlock *request, bool *repr, bool *move) {
+    *repr = *move = false;
+    const Source *source = parser->lexer.source;
+    while (parser->current.kind == TOKEN_AT) {
+        Parser look = *parser;
+        if (!advance_token(&look)) return false;
+        Token name = look.current;
+        if (name.kind == TOKEN_IDENTIFIER && spelling_equals(source, &name, "move_only")) {
+            if (*move) return declaration_error(source, name, "duplicate @move_only");
+            *move = true;
+            if (!advance_token(&look)) return false;
+        } else if (name.kind == TOKEN_IDENTIFIER && spelling_equals(source, &name, "repr")) {
+            if (*repr || request->derive.length)
+                return declaration_error(source, name, "conflicting record annotation");
+            Token abi;
+            if (!advance_token(&look) ||
+                !expect_token(&look, TOKEN_LEFT_PAREN, "expected '('") ||
+                !take_token(&look, TOKEN_STRING, "expected ABI name", &abi) ||
+                !expect_token(&look, TOKEN_RIGHT_PAREN, "expected ')'")) return false;
+            if (!spelling_equals(source, &abi, "\"c\""))
+                return declaration_error(source, abi, "unsupported representation");
+            *repr = true;
+        } else {
+            if (*repr || request->derive.length)
+                return declaration_error(source, name, "only one @derive request is supported");
+            if (!parse_derive(parser, request)) return false;
+            continue;
+        }
+        *parser = look;
+    }
     return true;
 }
 
 // Source files and generated interfaces accept the same type declarations.
 // Leave the parser untouched for a function, including an ordinary extern.
 static bool try_type_declaration(Parser *parser, bool is_public, Token module,
-                                 ImplBlock request, bool repr, bool *matched) {
+                                 ImplBlock request, bool repr, bool move, bool *matched) {
     const Source *source = parser->lexer.source;
     Token first = parser->current;
     bool word = first.kind == TOKEN_IDENTIFIER;
     bool record = word && spelling_equals(source, &first, "struct");
+    if (move && !record && !(word && spelling_equals(source, &first, "enum")))
+        return declaration_error(source, first, "expected a structure or enum after @move_only");
     if (repr && !record)
         return declaration_error(source, first, "expected a concrete structure after @repr");
 
@@ -4913,7 +4931,9 @@ static bool try_type_declaration(Parser *parser, bool is_public, Token module,
     *matched = true;
     if (!parse_structure(parser, is_public, module)) return false;
     Program *program = parser->program;
-    if (repr) program->structures[program->structure_count - 1].record_kind = C_RECORD;
+    Structure *decl = &program->structures[program->structure_count - 1];
+    decl->move_only = move;
+    if (repr) decl->record_kind = C_RECORD;
     return attach_derive(program, request);
 }
 
@@ -4950,12 +4970,12 @@ static bool parse_ava_group(Parser *parser, Program *program, const Function *he
             .external_module = module
         };
         ImplBlock request = {0};
-        bool repr;
-        if (!parse_record_annotation(parser, &request, &repr)) return false;
+        bool repr, move;
+        if (!parse_record_annotation(parser, &request, &repr, &move)) return false;
         member.is_public = parser->current.kind == TOKEN_PUB;
         if (member.is_public && !advance_token(parser)) return false;
         bool matched;
-        if (!try_type_declaration(parser, member.is_public, module, request, repr, &matched))
+        if (!try_type_declaration(parser, member.is_public, module, request, repr, move, &matched))
             return false;
         if (matched) continue;
         if (request.derive.length)
@@ -6098,8 +6118,6 @@ static bool parse_derive(Parser *parser, ImplBlock *request) {
         !expect_token(parser, TOKEN_LEFT_PAREN, "expected '(' after 'derive'") ||
         !parse_type(parser, TYPE_INDEPENDENT, "expected a trait in @derive", &request->trait_path) ||
         !expect_token(parser, TOKEN_RIGHT_PAREN, "expected ')' after the trait")) return false;
-    if (parser->current.kind == TOKEN_AT)
-        return declaration_error(source, parser->current, "only one @derive request is supported");
     return true;
 }
 
@@ -6258,14 +6276,14 @@ static bool parse_declarations(Compilation *compilation, size_t module_id) {
 
     while (parser.current.kind != TOKEN_EOF) {
         ImplBlock request = {0};
-        bool repr;
-        if (!parse_record_annotation(&parser, &request, &repr)) return false;
+        bool repr, move;
+        if (!parse_record_annotation(&parser, &request, &repr, &move)) return false;
         bool is_public = parser.current.kind == TOKEN_PUB;
         if (is_public && !advance_token(&parser)) return false;
 
         Token first = parser.current;
         bool matched;
-        if (!try_type_declaration(&parser, is_public, (Token){0}, request, repr, &matched))
+        if (!try_type_declaration(&parser, is_public, (Token){0}, request, repr, move, &matched))
             return false;
         if (matched) continue;
         // A builtin prefix may still introduce an enum after the role.
@@ -7459,7 +7477,7 @@ static bool reserve_structures(Compilation *c) {
                 const Structure *older = &c->program.structures[j];
                 if (!same_spelling(&c->sources, decl->external_module, older->external_module) ||
                     !same_spelling(&c->sources, decl->external_name, older->external_name)) continue;
-                if (decl->record_kind != older->record_kind ||
+                if (decl->move_only != older->move_only || decl->record_kind != older->record_kind ||
                     !!decl->enumeration != !!older->enumeration ||
                     decl->type_parameter_count != older->type_parameter_count) {
                     name_location(&c->sources, decl->name, "error: conflicting type declaration\n");
@@ -8350,6 +8368,8 @@ static void note_forwarded(const Sources *sources, Token at, Token role, Token p
     name_location(sources, provider, "note: contextual parameter declared here\n");
 }
 
+static bool require_copy(const Compilation *c, TypeId type, Token at, const char *why);
+
 // The role was selected earlier. The temporary permission begins here.
 static bool check_forwarded(const Source *source, Function *caller,
                             ActiveBindings *active, Expression *call, Signature sig) {
@@ -8385,6 +8405,8 @@ static bool check_forwarded(const Source *source, Function *caller,
             note_context_requirement(c, caller, call, slot, sig.parameters[slot]);
             return false;
         }
+        if (!need && have && !require_copy(c, actual, call->token, "forwarding a borrowed value"))
+            return false;
         if (need) {
             Loan *child = calloc(1, sizeof *child);
             if (!child) return false;
@@ -9939,12 +9961,77 @@ typedef struct {
     const Trait *trait;
 } MissingBound;
 
+// Copy depends on the stored representation, including every possible
+// variant. A pointer or function address ends the walk. A loan retains its
+// own access rules and cannot stand in for an independently owned value.
+static bool can_copy(const Compilation *c, TypeId type) {
+    const TypeTable *types = &c->types;
+    const TypeEntry *entry = type_entry(types, type);
+    if (!entry) return true;
+    if (entry->copy_status) return entry->copy_status == COPY_ALLOWED;
+    if (entry->kind == KIND_PARAMETER) {
+        const TypeParameter *p = entry->parameter;
+        for (size_t i = 0; types->copy_trait && i < p->bound_count; i++)
+            if (p->bounds[i].trait == types->copy_trait) return true;
+        return false;
+    }
+    if (entry->kind == KIND_REFERENCE || entry->kind == KIND_VIEW) return false;
+    if (entry->kind == KIND_ARRAY) return can_copy(c, entry->array.element);
+    if (entry->kind != KIND_TUPLE && entry->kind != KIND_STRUCTURE) return true;
+    const Structure *decl = structure_for(c, type);
+    if (decl && decl->move_only) return false;
+    const AggregateType *fields = aggregate_for(types, type);
+    if (!fields || entry->planning == STRUCT_VISITING) return false;
+    bool allowed = true;
+    for (size_t i = 0; i < fields->count; i++) {
+        if (!can_copy(c, fields->elements[i])) {
+            allowed = false;
+            break;
+        }
+    }
+    // Never cache a provisional answer while field types are being resolved.
+    if (entry->planning == STRUCT_COMPLETE)
+        types->entries[type - FIRST_DYNAMIC].copy_status = allowed ? COPY_ALLOWED : COPY_FORBIDDEN;
+    return allowed;
+}
+
+static void suggest_copy(const Compilation *c, TypeId type, Token site) {
+    const TypeEntry *entry = type_entry(&c->types, type);
+    if (entry && entry->kind == KIND_PARAMETER) {
+        const TypeParameter *parameter = entry->parameter;
+        for (size_t i = 0; i < parameter->bound_count; i++) {
+            const Trait *bound = parameter->bounds[i].trait;
+            if (bound && bound != c->types.copy_trait &&
+                spelling_equals(&c->sources.items[bound->name.source_id], &bound->name, "Copy")) {
+                name_location(&c->sources, bound->name,
+                              "note: this trait is distinct from the core Copy trait\n");
+                return;
+            }
+        }
+        Token name = parameter->name;
+        name_location(&c->sources, site, "help: consider adding the bound 'where ");
+        fprintf(stderr, "%.*s: Copy'\n", (int)name.length,
+                c->sources.items[name.source_id].bytes + name.start);
+    }
+}
+
+static bool require_copy(const Compilation *c, TypeId type, Token at, const char *why) {
+    if (can_copy(c, type)) return true;
+    name_location(&c->sources, at, "error: ");
+    fprintf(stderr, "%s requires Copy, found '", why);
+    write_checked_type(stderr, c, type);
+    fputs("'\n", stderr);
+    suggest_copy(c, type, at);
+    return false;
+}
+
 // No functions are queued here. During validation of a derive request,
 // a parameter can acquire a condition. A concrete use must discharge it.
 static bool prove(const Compilation *c, TypeId type, const Trait *trait, bool deriving,
                   size_t depth, MissingBound *missing) {
     if (missing) *missing = (MissingBound){type, trait};
     if (!trait || depth > MAX_APPLICATION_DEPTH) return false;
+    if (trait == c->types.copy_trait) return can_copy(c, type);
     const TypeEntry *entry = type_entry(&c->types, type);
     if (entry && entry->kind == KIND_PARAMETER) {
         if (deriving) return true;
@@ -11615,6 +11702,7 @@ static bool check_initial_value(const Source *source, Function *fn, ActiveBindin
         TypeId wanted = array_for(&c->types, value->type) ? expected : leaf;
         return check_expected_type(c, value->token, wanted, value->type, role);
     }
+    if (!require_copy(c, value->type, value->token, "an array fill")) return false;
     value->fill_type = expected;
     return true;
 }
@@ -11644,6 +11732,11 @@ static bool check_initialiser(const Source *source, Function *function, ActiveBi
     if (ok && *type == TYPE_UNKNOWN) {
         *type = function->expressions.nodes[statement->value_index].type;
     }
+    // A fieldless enum constructor has a compiler-generated tag calculation.
+    // Each spelling constructs a fresh value, even for a move-only enum.
+    if (ok && statement->keyword.kind == TOKEN_CONST &&
+        !function->expressions.nodes[statement->value_index].variant_literal)
+        return require_copy(active->compilation, *type, statement->keyword, "a constant");
     return ok;
 }
 
@@ -17008,6 +17101,20 @@ static bool collect_trait_roles(Compilation *c) {
         Token role = trait->role;
         role.start++;
         role.length -= 2;
+        if (spelling_equals(source, &role, "ops.copy")) {
+            if (!trait->is_public || !is_core_source(c, trait->module_id))
+                return declaration_error(source, trait->role,
+                                         "ops.copy requires a public trait in the selected core");
+            if (trait->count)
+                return declaration_error(source, trait->role, "ops.copy requires an empty trait");
+            if (c->types.copy_trait) {
+                declaration_error(source, trait->role, "duplicate ops.copy role");
+                name_location(&c->sources, c->types.copy_trait->role, "note: first declaration here\n");
+                return false;
+            }
+            c->types.copy_trait = trait;
+            continue;
+        }
         if (!spelling_equals(source, &role, "ops.equal"))
             return declaration_error(source, trait->role, "unknown builtin trait role");
         if (!trait->is_public || !is_core_source(c, trait->module_id))
@@ -17196,6 +17303,8 @@ static bool bind_trait_impl(Compilation *c, size_t index) {
     if (entry->kind != NAME_TRAIT)
         return call_error(&c->sources, path->last, "expected a trait, found", path->last);
     block->trait = &program->traits[entry->target];
+    if (block->trait == c->types.copy_trait)
+        return declaration_error(source, path->last, "Copy is inferred and cannot be implemented explicitly");
     if (block->derive.length && block->trait != c->types.equal_trait)
         return declaration_error(source, path->last,
                                  "@derive requires the selected core's ops.equal trait");
@@ -17576,6 +17685,8 @@ static bool interface_data(const Compilation *c, const Function *scope, size_t i
 
 enum { MAX_CONSTANT_DEPTH = 128 };
 
+typedef enum { OWNER_READ, OWNER_TAKE, OWNER_INSTALL } OwnerAction;
+
 // Ordered source accesses survive even in an unspecialised function or a
 // discarded expression. Edges point to continuations. Zero denotes an exit.
 typedef struct {
@@ -17590,6 +17701,8 @@ typedef struct {
     const Expression *place;
     Token at;
     bool write, reserved;
+    size_t owner;       // One-based binding, then anonymous pending arguments.
+    OwnerAction action;
 } Access;
 
 typedef struct {
@@ -17599,8 +17712,20 @@ typedef struct {
     Access *events;
     size_t count, capacity;
     struct AccessLoop *loop;
+    size_t owners;      // Bindings followed by temporary slots.
+    bool tracks_owners;
     bool failed;
 } BorrowFlow;
+
+// A reference binding names a loan. Reading the referent by value is
+// checked separately from using the loan to select a field or make a call.
+static bool owner_type_needed(const Compilation *c, TypeId type) {
+    return type && !reference_for(c, type) && !view_element(&c->types, type) && !can_copy(c, type);
+}
+
+static bool owned_binding(const BorrowFlow *g, size_t binding) {
+    return owner_type_needed(g->c, g->fn->bindings.items[binding].type);
+}
 
 static size_t add_access(BorrowFlow *g, Access event) {
     if (g->failed) return 0;
@@ -17609,6 +17734,8 @@ static size_t add_access(BorrowFlow *g, Access event) {
         if (!more) { g->failed = true; return 0; }
         g->events = more;
     }
+    if (g->tracks_owners && event.root && owned_binding(g, event.root - 1))
+        event.owner = event.root;
     g->events[g->count] = event;
     return g->count++;
 }
@@ -17652,6 +17779,8 @@ static size_t coordinates(BorrowFlow *g, const Expression *x, size_t next) {
         x = &g->nodes[x->base_index];
     }
     if (x->is_binding) return next;
+    if (x->kind == EXPR_UNARY && x->token.kind == TOKEN_STAR)
+        return access_expr(g, x->operand, next);
     if (x->property_owner) return access_expr(g, x->base_index, next);
     return access_expr(g, (size_t)(x - g->nodes), next);
 }
@@ -17668,10 +17797,40 @@ static size_t access_place(BorrowFlow *g, const Expression *x, Access event) {
 
 static size_t access_pattern(BorrowFlow *g, const Expression *p, size_t next) {
     if (p->kind != EXPR_TUPLE)
-        return access_place(g, p, (Access){.write = true, .next = next});
+        return access_place(g, p, (Access){.write = true, .next = next,
+            .action = p->is_binding ? OWNER_INSTALL : OWNER_READ});
     for (size_t i = p->tuple.count; i-- > 0;)
         next = access_pattern(g, &g->nodes[p->tuple.elements[i]], next);
     return next;
+}
+
+static size_t install_binding(BorrowFlow *g, size_t binding, size_t next) {
+    if (!owned_binding(g, binding)) return next;
+    return add_access(g, (Access){.next = next, .owner = binding + 1, .action = OWNER_INSTALL,
+                                 .at = g->fn->bindings.items[binding].name});
+}
+
+static size_t install_pattern(BorrowFlow *g, const Expression *p, size_t next) {
+    if (p->kind == EXPR_TUPLE) {
+        for (size_t i = p->tuple.count; i-- > 0;)
+            next = install_pattern(g, &g->nodes[p->tuple.elements[i]], next);
+    } else if (owner_type_needed(g->c, p->type) &&
+               !is_discard(&g->c->sources.items[p->token.source_id], p)) {
+        next = install_binding(g, p->binding_index, next);
+    }
+    return next;
+}
+
+// Evaluate an owner into a pending slot. Only a path which reaches the
+// invocation takes it out again. Slots follow written arguments, independent
+// of the eventual parameter permutation.
+static size_t pending_argument(BorrowFlow *g, TypeId type, Token at, size_t call, size_t next) {
+    if (!g->tracks_owners || g->failed || !owner_type_needed(g->c, type)) return next;
+    size_t slot = ++g->owners;
+    size_t take = add_access(g, (Access){.next = g->events[call].next, .owner = slot,
+                                        .action = OWNER_TAKE, .at = at});
+    if (!g->failed) g->events[call].next = take;
+    return add_access(g, (Access){.next = next, .owner = slot, .action = OWNER_INSTALL, .at = at});
 }
 
 static size_t access_call(BorrowFlow *g, const Expression *x, size_t next) {
@@ -17685,17 +17844,22 @@ static size_t access_call(BorrowFlow *g, const Expression *x, size_t next) {
     for (size_t i = x->forwarded_count; i-- > 0;) {
         ForwardedArgument f = x->forwarded[i];
         const TypeEntry *ref = reference_for(g->c, f.borrow_type);
+        TypeId type = g->fn->bindings.items[f.binding_index].type;
+        bool move = !ref && owner_type_needed(g->c, type);
+        if (move) next = pending_argument(g, type, x->token, call, next);
         next = add_access(g, (Access){.next = next, .root = f.binding_index + 1,
-                          .at = x->token, .until = ref ? call : 0, .write = ref && ref->exclusive});
+                          .at = x->token, .until = ref ? call : 0, .write = move || (ref && ref->exclusive),
+                          .action = move ? OWNER_TAKE : OWNER_READ});
     }
     for (size_t i = x->argument_count; i-- > 0;) {
         Argument arg = x->arguments[i];
         const TypeEntry *ref = reference_for(g->c, arg.borrow_type);
+        const Expression *v = &g->nodes[arg.value_index];
         if (!ref) {
+            next = pending_argument(g, v->type, v->token, call, next);
             next = access_expr(g, arg.value_index, next);
             continue;
         }
-        const Expression *v = &g->nodes[arg.value_index];
         const Expression *place = v->kind == EXPR_UNARY ? &g->nodes[v->operand] : v;
         next = access_place(g, place, (Access){.next = next, .write = ref->exclusive,
                                                .at = v->token, .until = call});
@@ -17706,7 +17870,15 @@ static size_t access_call(BorrowFlow *g, const Expression *x, size_t next) {
                                                .reserved = self->exclusive});
         return coordinates(g, base, next);
     }
-    if (base) return access_expr(g, x->base_index, next);
+    if (base && x->array_role) {
+        if ((x->array_role == ARRAY_GET || x->array_role == VIEW_COPY) &&
+            !require_copy(g->c, x->type, x->token, "copying from an array or view")) g->failed = true;
+        return coordinates(g, base, access_place(g, base, (Access){.next = next}));
+    }
+    if (base) {
+        next = pending_argument(g, base->type, base->token, call, next);
+        return access_expr(g, x->base_index, next);
+    }
     return x->is_indirect ? access_expr(g, x->callee_index, next) : next;
 }
 
@@ -17714,6 +17886,24 @@ typedef struct AccessLoop {
     struct AccessLoop *outer;
     size_t body, leave, repeat;
 } AccessLoop;
+
+// If a guard fails, another arm may bind the very same payload. Inspect
+// the guard's events only. Its successful body is free to take the value.
+static bool guard_keeps_payload(const BorrowFlow *g, size_t first, const Expression *pattern) {
+    for (size_t i = first; i < g->count; i++) {
+        const Access *event = &g->events[i];
+        if (!event->root || event->action != OWNER_TAKE) continue;
+        for (size_t j = 0; j < pattern->argument_count; j++) {
+            const Expression *part = &g->nodes[pattern->arguments[j].value_index];
+            if (part->binding_index + 1 != event->root ||
+                is_discard(&g->c->sources.items[part->token.source_id], part)) continue;
+            name_location(&g->c->sources, event->at, "error: cannot move a payload in a match guard\n");
+            name_location(&g->c->sources, part->token, "note: a later arm may need this payload\n");
+            return false;
+        }
+    }
+    return true;
+}
 
 static size_t access_expr(BorrowFlow *g, size_t index, size_t next) {
     const Expression *x = &g->nodes[index];
@@ -17741,14 +17931,43 @@ static size_t access_expr(BorrowFlow *g, size_t index, size_t next) {
             if (x->operand != SIZE_MAX && validating(g->nodes[x->operand].array_role) &&
                 g->nodes[arm.test].alternative == g->c->types.result.success + 1)
                 body = add_access(g, (Access){.validation = &g->nodes[x->operand], .next = body});
-            if (arm.guard != SIZE_MAX) body = access_test(g, arm.guard, body, rest);
+            const Expression *pattern = &g->nodes[arm.test];
+            if (arm.guard != SIZE_MAX) {
+                size_t start = g->count;
+                body = access_test(g, arm.guard, body, rest);
+                if (!guard_keeps_payload(g, start, pattern)) {
+                    g->failed = true;
+                    return 0;
+                }
+            }
+            if (x->operand == SIZE_MAX) {
+                rest = i + 1 == x->arm_count ? body : access_test(g, arm.test, body, rest);
+                continue;
+            }
+            for (size_t j = pattern->argument_count; j-- > 0;)
+                body = install_pattern(g, &g->nodes[pattern->arguments[j].value_index], body);
             rest = add_access(g, (Access){.next = body, .other = rest});
         }
         return x->operand == SIZE_MAX ? rest : access_expr(g, x->operand, rest);
     }
-    case EXPR_LEAF: return access_place(g, x, (Access){.next = next});
+    case EXPR_LEAF: {
+        bool move = x->is_binding && owner_type_needed(g->c, x->type);
+        if (move && reference_for(g->c, g->fn->bindings.items[x->binding_index].type)) {
+            require_copy(g->c, x->type, x->token, "taking a borrowed value");
+            g->failed = true;
+            return 0;
+        }
+        return access_place(g, x, (Access){.next = next, .write = move,
+                                           .action = move ? OWNER_TAKE : OWNER_READ});
+    }
     case EXPR_BRACKETS:
     case EXPR_PROJECT:
+        if (owner_type_needed(g->c, x->type) && !x->variant_literal && !x->is_module_constant) {
+            require_copy(g->c, x->type, x->token, x->kind == EXPR_BRACKETS
+                ? "taking an indexed element" : "moving a single field");
+            g->failed = true;
+            return 0;
+        }
         return coordinates(g, x, access_place(g, x, (Access){.next = next}));
     case EXPR_CALL:
     case EXPR_STRUCT: return access_call(g, x, next);
@@ -17764,6 +17983,8 @@ static size_t access_expr(BorrowFlow *g, size_t index, size_t next) {
     case EXPR_FALLBACK:
     case EXPR_CATCH: {
         size_t recover = access_expr(g, x->right, next);
+        if (x->kind == EXPR_CATCH)
+            recover = install_pattern(g, &g->nodes[x->catch_name], recover);
         if (validating(g->nodes[x->left].array_role))
             next = add_access(g, (Access){.validation = &g->nodes[x->left], .next = next});
         return access_expr(g, x->left, add_access(g, (Access){.next = next, .other = recover}));
@@ -17771,10 +17992,19 @@ static size_t access_expr(BorrowFlow *g, size_t index, size_t next) {
     case EXPR_PROPAGATE:
         if (validating(g->nodes[x->left].array_role))
             next = add_access(g, (Access){.validation = &g->nodes[x->left], .next = next});
+        // The error edge leaves the function with any earlier arguments
+        // still pending. It cannot reach the successful invocation.
+        if (g->tracks_owners) {
+            size_t failure = add_access(g, (Access){.at = x->token});
+            next = add_access(g, (Access){.next = next, .other = failure});
+        }
         return access_expr(g, x->left, next);
+    case EXPR_UNARY:
+        if (x->token.kind == TOKEN_STAR &&
+            !require_copy(g->c, x->type, x->token, "taking a value through a pointer")) g->failed = true;
+        return access_expr(g, x->operand, next);
     case EXPR_CAST:
-    case EXPR_CONST:
-    case EXPR_UNARY: return access_expr(g, x->operand, next);
+    case EXPR_CONST: return access_expr(g, x->operand, next);
     case EXPR_UNIT:
     case EXPR_MEMBER:
     case EXPR_ANONYMOUS_FUNCTION: return next;
@@ -17795,6 +18025,8 @@ static size_t access_block(BorrowFlow *g, const Block *block, size_t next) {
             size_t body = access_expr(g, s->body_index, resume);
             g->loop = loop.outer;
             if (s->iterates) {
+                for (size_t i = 0; i < s->walk.item_count; i++)
+                    body = install_binding(g, s->binding_index + i, body);
                 if (!g->failed) {
                     g->events[head].next = body;
                     g->events[head].other = next;
@@ -17845,7 +18077,12 @@ static size_t access_block(BorrowFlow *g, const Block *block, size_t next) {
         }
         case STMT_DECLARATION: {
             const TypeEntry *ref = reference_for(g->c, s->declared_type);
-            if (!ref) { next = access_expr(g, s->value_index, next); break; }
+            if (!ref) {
+                if (s->has_pattern) next = install_pattern(g, &g->nodes[s->target_index], next);
+                else next = install_binding(g, s->binding_index, next);
+                next = access_expr(g, s->value_index, next);
+                break;
+            }
             const Expression *init = &g->nodes[s->value_index];
             const Expression *place = &g->nodes[init->operand];
             next = access_place(g, place, (Access){.next = next, .local = s->binding_index + 1,
@@ -18062,7 +18299,15 @@ static bool check_access_graph(const BorrowFlow *g, size_t entry) {
             Relation relation = compare_paths(left, n, right, m);
             if (relation == SEPARATE || (relation == UNPROVED &&
                 prove_axis(g, entry, i, loan, left, n, right, m, seen, work))) continue;
-            if (loan->cursor) {
+            if (event->action == OWNER_TAKE) {
+                Token name = g->fn->bindings.items[event->root - 1].name;
+                name_location(sources, event->at, "error: cannot move '");
+                fprintf(stderr, "%.*s' while it is borrowed\n", (int)name.length,
+                        sources->items[name.source_id].bytes + name.start);
+                name_location(sources, loan->at, "note: borrow begins here\n");
+                if (loan->local)
+                    name_location(sources, g->events[use[i]].at, "note: borrow still needed here\n");
+            } else if (loan->cursor) {
                 name_location(sources, event->at, "error: access conflicts with cursor traversal\n");
                 name_location(sources, loan->at, "note: cursor borrowed here for the loop body\n");
             } else if (loan->local) {
@@ -18086,15 +18331,112 @@ static bool check_access_graph(const BorrowFlow *g, size_t entry) {
     return ok;
 }
 
-static bool check_borrow_flow(const Compilation *c, const Function *fn, size_t expr) {
-    BorrowFlow g = {.c = c, .fn = fn, .nodes = fn->expressions.nodes};
-    add_access(&g, (Access){0});
-    size_t entry = expr == SIZE_MAX ? access_block(&g, &fn->body, 0) : access_expr(&g, expr, 0);
-    bool ok = check_access_graph(&g, entry);
-    free(g.events);
+// Empty (zero) is unreachable. A merge accumulates the possibilities
+// supplied by reachable predecessors. Only LIVE alone permits another use.
+typedef enum { OWNER_UNAVAILABLE = 1, OWNER_LIVE = 2, OWNER_MAYBE_LIVE = 3 } OwnerState;
+
+typedef struct {
+    OwnerState state;
+    size_t moved_at;
+} OwnerFact;
+
+static bool owner_error(const BorrowFlow *g, const Access *event, OwnerFact fact) {
+    const Sources *sources = &g->c->sources;
+    if (event->owner > g->fn->bindings.count) {
+        name_location(sources, event->at, "error: missing pending argument\n");
+        return false;
+    }
+    const Binding *b = &g->fn->bindings.items[event->owner - 1];
+    Token name = b->name, use = event->at;
+    if (event->place) {
+        const Expression *base;
+        path_depth(g->nodes, event->place, &base);
+        if (base->is_binding) use = base->token;
+    }
+    name_location(sources, use, "error: value '");
+    fprintf(stderr, "%.*s' %s\n", (int)name.length, sources->items[name.source_id].bytes + name.start,
+            fact.state == OWNER_MAYBE_LIVE ? "may have already been moved" : "is used after being moved");
+    if (fact.moved_at) {
+        const Access *move = &g->events[fact.moved_at];
+        name_location(sources, move->at, move == event
+                      ? "note: ownership was transferred here on a previous iteration\n"
+                      : "note: ownership was transferred here\n");
+    }
+    suggest_copy(g->c, b->type, use);
+    name_location(sources, use, "help: borrow the value if the earlier use only needs to inspect it\n");
+    return false;
+}
+
+// Solve one owner at a time. The same work space serves every binding and
+// temporary. Each event can gain each of the two bits at most once, even
+// when a continue edge returns to the head of a loop.
+static bool check_owner_flow(const BorrowFlow *g, size_t entry) {
+    if (!entry) return true;
+    OwnerFact *facts = calloc(g->count, sizeof *facts);
+    size_t *work = calloc(g->count, 2 * sizeof *work);
+    bool ok = facts && work;
+    if (!ok) perror("calloc");
+    for (size_t slot = 1; ok && slot <= g->owners; slot++) {
+        bool named = slot <= g->fn->bindings.count;
+        if (named && !owned_binding(g, slot - 1)) continue;
+        memset(facts, 0, g->count * sizeof *facts);
+        facts[entry].state = named && g->fn->bindings.items[slot - 1].is_parameter
+            ? OWNER_LIVE : OWNER_UNAVAILABLE;
+        work[0] = entry;
+        size_t count = 1;
+        while (count) {
+            size_t at = work[--count];
+            const Access *event = &g->events[at];
+            OwnerFact out = facts[at];
+            if (event->owner == slot) {
+                if (event->action == OWNER_INSTALL) out = (OwnerFact){OWNER_LIVE, 0};
+                if (event->action == OWNER_TAKE) out = (OwnerFact){OWNER_UNAVAILABLE, at};
+            }
+            size_t edges[] = {event->next, event->other};
+            for (size_t j = 0; j < 2; j++) {
+                if (!edges[j]) continue;
+                OwnerFact *in = &facts[edges[j]];
+                OwnerState merged = (OwnerState)(in->state | out.state);
+                if (merged == in->state) continue;
+                in->state = merged;
+                if (out.moved_at) in->moved_at = out.moved_at;
+                work[count++] = edges[j];
+            }
+        }
+        // Diagnose only after all predecessors have contributed. The graph
+        // builder appends continuations before their input expressions.
+        for (size_t i = g->count; i-- > 1;) {
+            const Access *event = &g->events[i];
+            if (event->owner != slot || event->action == OWNER_INSTALL ||
+                !(facts[i].state & OWNER_UNAVAILABLE)) continue;
+            ok = owner_error(g, event, facts[i]);
+            break;
+        }
+    }
+    free(work);
+    free(facts);
     return ok;
 }
 
+// Even a body without a single reference may move an argument. Check
+// projections from unnamed expressions as well as uses of named owners.
+static bool check_borrow_flow(const Compilation *c, const Function *fn, size_t expr, bool loans) {
+    BorrowFlow g = {.c = c, .fn = fn, .nodes = fn->expressions.nodes, .owners = fn->bindings.count};
+    bool owners = false;
+    for (size_t i = 0; !owners && i < fn->bindings.count; i++) owners = owned_binding(&g, i);
+    for (size_t i = 0; !owners && i < fn->expressions.count; i++)
+        owners = owner_type_needed(c, g.nodes[i].type);
+    if (!loans && !owners) return true;
+    g.tracks_owners = owners;
+    add_access(&g, (Access){0});
+    size_t entry = expr == SIZE_MAX ? access_block(&g, &fn->body, 0) : access_expr(&g, expr, 0);
+    // A by-value argument can become an exclusive access here even if
+    // the earlier type check saw only reads and a temporary shared loan.
+    bool ok = !g.failed && (!owners || check_owner_flow(&g, entry)) &&
+              check_access_graph(&g, entry);
+    free(g.events);
+    return ok;
+}
 
 static bool check_module_constant(Compilation *compilation,
                                   ModuleConstant *constant, Token use, size_t depth) {
@@ -18123,7 +18465,7 @@ static bool check_module_constant(Compilation *compilation,
     };
     if (!prepare_bindings(scope, &active)) return false;
     bool ok = check_initialiser(source, scope, &active, decl, &scope->result_kind) &&
-              (!flow || check_borrow_flow(compilation, scope, decl->value_index)) &&
+              check_borrow_flow(compilation, scope, decl->value_index, flow) &&
               interface_data(compilation, scope, decl->value_index);
     free_inference(&active.results);
     free(active.indices);
@@ -18310,7 +18652,8 @@ static bool check_default_view(Compilation *c, const Structure *decl, Function *
         };
         bool ok = check_initial_value(source, scope, &local, field->default_index,
                                       elements ? elements[j] : field->type_kind, "the field default") &&
-                  (!flow || check_borrow_flow(c, scope, field->default_index)) &&
+                  require_copy(c, elements ? elements[j] : field->type_kind, field->name, "a field default") &&
+                  check_borrow_flow(c, scope, field->default_index, flow) &&
                   external_field_default(c, decl, scope, field);
         free_inference(&local.results);
         if (!ok) {
@@ -18455,7 +18798,8 @@ static bool check_defaults(const Source *source, Function *function,
         };
         bool ok = visit_expected_expression(source, function, &local, parameter->default_index,
                                             parameter->type_kind, "the parameter default") &&
-                  (!flow || check_borrow_flow(body->compilation, function, parameter->default_index)) &&
+                  require_copy(body->compilation, parameter->type_kind, parameter->name, "a parameter default") &&
+                  check_borrow_flow(body->compilation, function, parameter->default_index, flow) &&
                   interface_data(body->compilation, function, parameter->default_index);
         free_inference(&local.results);
         if (!ok) {
@@ -18518,7 +18862,7 @@ static bool check_function(Compilation *compilation, Function *function,
              visit_block(source, function, &active, &function->body, function->result_kind, 0);
         if (ok && function->result_kind == TYPE_UNKNOWN)
             ok = finish_result(source, function, &active);
-        if (ok && flow) ok = check_borrow_flow(compilation, function, SIZE_MAX);
+        if (ok) ok = check_borrow_flow(compilation, function, SIZE_MAX, flow);
     }
     Token first = {0};
     if (active.results.root) first = active.results.positions[active.results.root].first;
@@ -20079,6 +20423,7 @@ static void print_structure(const Compilation *c, const Structure *decl,
     const Source *source = &c->sources.items[decl->name.source_id];
     TreePrinter printer = {.source = source, .program = &c->program,
                            .function = &decl->defaults, .checked = checked ? c : NULL};
+    if (decl->move_only) puts("@move_only");
     if (decl->derive_impl)
         print_named_type(source, &c->program.types, 0, "@derive",
                          c->program.impls[decl->derive_impl - 1].trait_path);
@@ -35231,6 +35576,7 @@ static bool symbol_type(SymbolWriter *writer, TypeId type, size_t depth) {
         writer->numbers[index] = number + 1;
         if (!symbol_count_field(out, 's', number) || !symbol_owner(out, c, decl)) return false;
         if (decl->record_kind == C_OPAQUE) return symbol_text(out, ".opaque");
+        if (decl->move_only && !symbol_text(out, ".move")) return false;
         if (decl->record_kind == C_RECORD && !symbol_text(out, ".crepr")) return false;
         if (entry->argument_count) {
             if (!symbol_count_field(out, 'g', entry->argument_count)) return false;
@@ -35828,7 +36174,8 @@ static bool include_description(Compilation *c, const Structure *decl) {
     for (size_t i = 0; i < decl->type_parameter_count; i++) {
         const TypeParameter *p = &decl->type_parameters[i];
         for (size_t j = 0; j < p->bound_count; j++)
-            if (p->bounds[j].trait != c->types.equal_trait)
+            if (p->bounds[j].trait != c->types.equal_trait &&
+                p->bounds[j].trait != c->types.copy_trait)
                 return call_error(&c->sources, p->name, "cannot publish trait bound on", p->name);
         if (p->value_type && c->interface_format < INTERFACE_ARRAYS)
             c->interface_format = INTERFACE_ARRAYS;
@@ -35977,7 +36324,10 @@ static void write_type_parameters(FILE *out, const Compilation *c, const Structu
         if (p->value_type) fputs("const ", out);
         write_interface_name(out, &c->sources, p->name);
         if (p->value_type) fprintf(out, ": %s", type_names[p->value_type]);
-        if (p->bound_count) fputs(": Equal", out);
+        for (size_t j = 0; j < p->bound_count; j++) {
+            fputs(j ? " + " : ": ", out);
+            fputs(p->bounds[j].trait == c->types.copy_trait ? "Copy" : "Equal", out);
+        }
         if (p->default_type != NO_TYPE_SYNTAX) {
             fputs(" = ", out);
             write_resolved_type(out, c, p->fallback, c->core_alias);
@@ -36168,6 +36518,7 @@ static bool write_interface_structure(FILE *out, const Compilation *c,
     Token local = decl->interface_name;
     Token canonical = decl->external_module.length ? decl->external_name : local;
     if (decl->record_kind == C_RECORD) fputs("    @repr(\"c\")\n", out);
+    if (decl->move_only) fputs("    @move_only\n", out);
     if (decl->derive_impl) fputs("    @derive(Equal)\n", out);
     fputs(decl->published ? "    pub " : "    ", out);
     fputs(decl->record_kind == C_OPAQUE ? "extern \"c\" type " :

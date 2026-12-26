@@ -1,4 +1,6 @@
-fn repeat[const N: usize, T](value: T) -> [N]T {
+fn repeat[const N: usize, T](value: T) -> [N]T
+    where T: Copy
+{
     let copies: [N]T = value
     copies
 }

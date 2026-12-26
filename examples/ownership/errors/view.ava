@@ -1,0 +1,9 @@
+@move_only
+struct Ticket { id: i32 }
+
+fn main() -> i32 {
+    let tickets = [Ticket { id = 21 }]
+    let view = &tickets[..]
+    let next = tickets
+    view[0].id + next[0].id
+}

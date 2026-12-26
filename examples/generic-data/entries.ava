@@ -3,7 +3,7 @@ struct Span { start: u32, end: u32 }
 struct ByteEntry { item: u8, score: i32 }
 struct SpanEntry { item: Span, score: i32 }
 
-fn best[T](a: T, b: T, score: fn(T) -> i32) -> T {
+fn best[T: Copy](a: T, b: T, score: fn(T) -> i32) -> T {
     if score(a) > score(b) { a } else { b }
 }
 

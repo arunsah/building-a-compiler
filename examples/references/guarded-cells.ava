@@ -1,6 +1,6 @@
 import "std/testing" { assert_eq }
 
-fn exchange[T](a: &mut T, b: &mut T) -> void {
+fn exchange[T: Copy](a: &mut T, b: &mut T) -> void {
     let saved = a
     a = b
     b = saved

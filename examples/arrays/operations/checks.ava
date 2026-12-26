@@ -87,7 +87,7 @@ test "the concrete tail supplies another axis" {
     assert_eq(width([[3, 4]]), 2usize)
 }
 
-fn select[const N: usize, const M: usize, T](rows: [N, M]T) -> Option[T] {
+fn select[const N: usize, const M: usize, T: Copy](rows: [N, M]T) -> Option[T] {
     rows.get(0, 1)
 }
 

@@ -1,6 +1,6 @@
 struct Box[T] { value: T }
 
-fn keep[T](x: &mut T) -> Box[T] {
+fn keep[T: Copy](x: &mut T) -> Box[T] {
     Box { value = x }
 }
 
