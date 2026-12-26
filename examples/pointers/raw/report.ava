@@ -1,0 +1,16 @@
+import "std/ptr"
+
+fn twice(x: i32) -> i32 { x * 2 }
+
+fn report() -> (i32, fn(i32) -> i32) {
+    var n = 19
+    let p = ptr.from_mut(n)
+    unsafe { *p += 2 }
+    (n, twice)
+}
+
+fn main() -> i32 {
+    const pair = report()
+    let operation = pair.1
+    operation(pair.0)
+}

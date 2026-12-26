@@ -1,0 +1,22 @@
+import "std/ptr"
+
+struct Sample {
+    flag: bool,
+    delta: i8,
+    count: u16,
+    total: i64,
+}
+
+fn main() -> i32 {
+    var sample = Sample { flag = false, delta = -2, count = 300, total = 40 }
+    let p = ptr.from_mut(sample)
+    unsafe {
+        (*p).flag = true
+        (*p).delta -= 1
+        (*p).count += 5
+        (*p).total -= 300
+        let copy = *p
+        if copy.flag { (copy.delta as i32) + (copy.count as i32) + (copy.total as i32) }
+        else { 0 }
+    }
+}

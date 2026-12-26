@@ -1,0 +1,9 @@
+import "std/ptr"
+
+fn main() -> i32 {
+    const saved = {
+        var n = 42
+        ptr.from(n)
+    }
+    7
+}

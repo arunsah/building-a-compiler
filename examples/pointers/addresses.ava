@@ -1,0 +1,89 @@
+import "std/ptr"
+import "std/testing" { assert_eq }
+
+unsafe fn first[T](p: *T) -> T {
+    // The caller supplies one readable T.
+    unsafe { p[0] }
+}
+
+fn recurse(p: *mut i32, depth: i32) -> void {
+    if depth > 0 {
+        recurse(p, depth - 1)
+    } else {
+        // Each caller keeps the original integer alive.
+        unsafe { *p += 2 }
+    }
+}
+
+fn calculate() -> i32 {
+    var value = 40
+    let p = ptr.from_mut(value)
+    recurse(p, 24)
+    unsafe { first(p) }
+}
+
+fn main() -> i32 {
+    const answer = calculate()
+    if answer == calculate() { answer } else { 0 }
+}
+
+test "a pointer into the caller survives growth of the frame table" {
+    assert_eq(main(), 42)
+}
+
+test "a checked column selects the original cell" {
+    var data = [[10, 20], [30, 40]]
+    let column = &mut data[.., 1]
+    let p = ptr.from_mut(column[1])
+    unsafe { *p += 2 }
+    assert_eq(data[1, 1], 42)
+    assert_eq(data[0, 1], 20)
+}
+
+test "one past the first row is the start of the second" {
+    let m = [[10, 11], [20, 21]]
+    let a = ptr.from(m[0])
+    let b = ptr.from(m[1])
+    unsafe {
+        let end = a.offset(1)
+        assert_eq(end == b, true)
+        assert_eq((*end.offset(-1))[1], 11)
+        assert_eq((*b)[0], 20)
+    }
+}
+
+test "a zero-sized place still permits a typed access" {
+    var unit = ()
+    let p = ptr.from_mut(unit)
+    unsafe {
+        *p = ()
+        *p
+    }
+}
+
+test "the skipped path never reads a null pointer" {
+    let p: *i32 = null
+    assert_eq(p == null or unsafe { *p == 1 }, true)
+}
+
+test "loading through a pointer returns a snapshot" {
+    var before = (17u8, (38, 99u16))
+    let p = ptr.from_mut(before)
+    unsafe {
+        let old = *p
+        let field = ptr.from_mut(before.1.0)
+        *field += 4
+        assert_eq(old.1.0, 38)
+        assert_eq((*p).1.0, 42)
+        assert_eq((*p).1.1, 99u16)
+    }
+}
+
+test "repeated exposure and a dropped permission keep the address" {
+    var x = 42
+    let p = ptr.from_mut(x)
+    let read: *i32 = p
+    let again = ptr.from(x)
+    assert_eq(read == again, true)
+    unsafe { assert_eq(*read, 42) }
+}

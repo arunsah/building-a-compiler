@@ -1,0 +1,8 @@
+import "std/ptr"
+
+fn main() -> i32 {
+    var n = 40
+    let p = ptr.from(n)
+    unsafe { p[0] += 2 }
+    n
+}

@@ -1,0 +1,9 @@
+import "std/ptr"
+
+fn main() -> i32 {
+    const address = {
+        let n = 42
+        unsafe { ptr.from(n) as usize }
+    }
+    address as i32
+}

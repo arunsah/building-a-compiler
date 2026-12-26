@@ -1,0 +1,16 @@
+import "std/ptr"
+
+struct Saved {
+    location: *mut i32,
+}
+
+fn main() -> i32 {
+    var value = 19
+    let p = ptr.from_mut(value)
+    let saved = Saved { location = p }
+
+    unsafe {
+        *p += 23
+        *saved.location
+    }
+}

@@ -1,0 +1,16 @@
+import "std/ptr"
+
+struct Saved { value: i32, next: *i32 }
+
+fn build() -> Saved {
+    var n = 40
+    let p = ptr.from_mut(n)
+    unsafe { *p += 2 }
+    Saved { value = n, next = null }
+}
+
+fn main() -> i32 {
+    const record = build()
+    if record.next != null { return 0 }
+    record.value
+}

@@ -1,0 +1,11 @@
+fn attempt(active: bool) -> i32 {
+    let p: *mut i32 = null
+    if active {
+        unsafe { *p = 42 }
+    }
+    7
+}
+
+fn main() -> i32 {
+    attempt(false)
+}

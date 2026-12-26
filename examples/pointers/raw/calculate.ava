@@ -1,0 +1,21 @@
+import "std/ptr"
+
+fn address(x: &mut i32) -> *mut i32 {
+    ptr.from_mut(x)
+}
+
+fn increase(x: &mut i32) -> void {
+    let p = address(x)
+    unsafe { *p += 2 }
+}
+
+fn calculate() -> i32 {
+    var n = 40
+    increase(n)
+    n
+}
+
+fn main() -> i32 {
+    let answer = calculate()
+    answer
+}

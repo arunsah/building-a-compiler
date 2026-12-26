@@ -1,0 +1,20 @@
+import "std/ptr"
+
+fn read(native: bool) -> i32 {
+    let value = 42
+    let p = ptr.from(value)
+    unsafe {
+        if native {
+            let word = p as usize
+            let q = word as *i32
+            return *q
+        }
+        *p
+    }
+}
+
+fn main() -> i32 {
+    const answer = read(false)
+    let runtime = read(true)
+    if answer == runtime { runtime } else { 0 }
+}

@@ -1,0 +1,10 @@
+import "std/ptr"
+
+fn main() -> i32 {
+    let value = 42
+    let p = ptr.from(value)
+    unsafe {
+        let bytes = p as *mut u8
+        *bytes as i32
+    }
+}

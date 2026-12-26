@@ -1,0 +1,17 @@
+import "std/ptr"
+
+fn calculate() -> i32 {
+    var a = [19, 23]
+    var b = [0, 0]
+    let out = ptr.from_mut(b)
+    let input = ptr.from(a)
+    unsafe { *out = *input }
+    a[0] = 99
+    b[0] + b[1]
+}
+
+fn main() -> i32 {
+    const answer = calculate()
+    if answer != 42 { return 0 }
+    calculate()
+}

@@ -1,0 +1,11 @@
+import "std/ptr"
+
+fn visit(x: i32) -> i32 {
+    var value = x
+    let p = ptr.from(value)
+    unsafe { *p }
+}
+
+fn main() -> i32 {
+    visit(23) + visit(99)
+}

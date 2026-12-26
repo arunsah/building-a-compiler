@@ -1,0 +1,13 @@
+import "std/ptr"
+
+fn main() -> i32 {
+    var m: [2, 3]i32 = [[10, 11, 12], [20, 21, 22]]
+    let row = ptr.from_mut(m[1])
+    unsafe {
+        // Form the one-past address, then move back before accessing a row.
+        let end = row.offset(1)
+        let beginning = end.offset(-1)
+        beginning[0][1] += 1
+        (*row)[0] + (*beginning)[1]
+    }
+}

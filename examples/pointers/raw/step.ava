@@ -1,0 +1,19 @@
+import "std/ptr"
+
+fn next(i: &mut usize) -> usize {
+    let old = i
+    i += 1
+    old
+}
+
+fn main() -> i32 {
+    var m: [2, 3]i32 = [[10, 11, 12], [20, 21, 22]]
+    var i = 0usize
+    unsafe {
+        (*ptr.from_mut(m[next(i)]))[next(i)] += {
+            m[0, 1] = 100
+            31
+        }
+    }
+    (i as i32) * 100 + m[0, 1]
+}

@@ -1,0 +1,19 @@
+import "std/ptr"
+
+enum Item {
+    Empty,
+    Count(usize),
+    Address(*i32),
+}
+
+struct Table {
+    rows: [2]Item,
+}
+
+fn main() -> i32 {
+    const table = {
+        let n = 42
+        Table { rows = [Item.Empty, Item.Address(ptr.from(n))] }
+    }
+    7
+}

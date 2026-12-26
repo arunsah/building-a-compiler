@@ -1,0 +1,22 @@
+enum Item {
+    Empty,
+    Count(usize),
+    Address(*i32),
+}
+
+struct Table {
+    rows: [2]Item,
+}
+
+fn build() -> Table {
+    Table { rows = [Item.Empty, Item.Count(4294967300usize)] }
+}
+
+fn main() -> i32 {
+    const table = build()
+    match table.rows[1] {
+        Item.Empty -> 0,
+        Item.Count(n) -> (n as u8) as i32 + 38,
+        Item.Address(_) -> 7,
+    }
+}

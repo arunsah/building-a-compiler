@@ -1,0 +1,23 @@
+import "std/ptr"
+
+struct Entry { tag: u8, value: i32 }
+
+fn pick(calls: &mut i32) -> usize {
+    calls += 1
+    0
+}
+
+fn main() -> i32 {
+    var a = Entry { tag = 1, value = 40 }
+    var b = Entry { tag = 2, value = 100 }
+    var p = ptr.from_mut(a)
+    var calls = 0
+    unsafe {
+        p[pick(calls)].value += {
+            p = ptr.from_mut(b)
+            1
+        }
+        if (*p).value != 100 { return 0 }
+    }
+    calls + a.value
+}

@@ -1,0 +1,8 @@
+import "std/ptr"
+
+fn main() -> i32 {
+    let x = ()
+    let p = ptr.from(x)
+    unsafe { let q = p.offset(1) }
+    7
+}

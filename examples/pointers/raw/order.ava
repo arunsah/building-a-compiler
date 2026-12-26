@@ -1,0 +1,11 @@
+fn attempt(count: usize, divisor: i32) -> i32 {
+    let p: *mut i32 = null
+    if count != 0 {
+        unsafe { *p += 42 / divisor }
+    }
+    7
+}
+
+fn main() -> i32 {
+    attempt(0, 0)
+}
