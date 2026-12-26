@@ -1,0 +1,8 @@
+import "std/ptr"
+
+fn main() -> i32 {
+    let m: [2, 3]i32 = 0
+    let column = &m[.., 1]
+    let p = ptr.from(column)
+    0
+}

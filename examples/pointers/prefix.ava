@@ -1,0 +1,40 @@
+import "std/testing" { assert_eq }
+
+fn supply(out: &mut [4]u8) -> usize {
+    out[0] = 52
+    out[1] = 43
+    out[2] = 50
+    3
+}
+
+fn scan(input: &[?]u8) -> i32 {
+    var sum = 0
+    for byte in input {
+        if byte == 43 { continue }
+        if byte < 48 or byte > 57 { return -1 }
+        sum += (byte as i32) - 48
+    }
+    sum
+}
+
+fn main() -> i32 {
+    var buffer: [4]u8 = [0, 0, 0, 57]
+    let used = supply(buffer)
+    scan(buffer[..used])
+}
+
+fn next_read(out: &mut [4]u8) -> usize {
+    out[0] = 55
+    1
+}
+
+test "a second read can leave valid digits outside its prefix" {
+    var buffer: [4]u8 = [0, 0, 0, 57]
+    let first = supply(buffer)
+    assert_eq(scan(buffer[..first]), 6)
+    assert_eq(scan(buffer[..]), 15)
+    let second = next_read(buffer)
+    assert_eq(scan(buffer[..second]), 7)
+    assert_eq(scan(buffer[..first]), 9)
+    assert_eq(scan(buffer[..]), 18)
+}

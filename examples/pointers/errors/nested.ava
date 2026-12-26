@@ -1,0 +1,9 @@
+import "std/ptr"
+
+fn main() -> i32 {
+    var value = 40
+    var p = ptr.from_mut(value)
+    let slot: **mut i32 = ptr.from_mut(p)
+    unsafe { *slot = null }
+    value
+}

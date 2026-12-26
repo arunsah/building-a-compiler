@@ -1,0 +1,4 @@
+// The checked borrow lasts for the call. The address retains neither a loan
+// nor the lifetime of the original storage. Access through it is unsafe.
+pub builtin "ptr.from" fn from[T](x: &T) -> *T
+pub builtin "ptr.from_mut" fn from_mut[T](x: &mut T) -> *mut T

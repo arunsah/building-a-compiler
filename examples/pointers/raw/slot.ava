@@ -1,0 +1,22 @@
+import "std/ptr"
+
+fn main() -> i32 {
+    var m: [2, 3]i32 = [
+        [10, 11, 12],
+        [20, 21, 22],
+    ]
+
+    let row = ptr.from_mut(m[1])
+    let first = ptr.from_mut(m[1, 0])
+
+    var p = first
+    let slot = ptr.from_mut(p)
+
+    unsafe {
+        *first += 2
+        *slot = ptr.from_mut(m[0, 2])
+        *p += 3
+    }
+
+    m[1, 0] + m[0, 2]
+}

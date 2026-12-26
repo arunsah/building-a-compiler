@@ -1,0 +1,13 @@
+import "std/ptr"
+
+fn main() -> i32 {
+    var m: [2, 3]i32 = [[10, 11, 12], [20, 21, 22]]
+    let matrix = ptr.from(m)
+    let row = ptr.from(&m[0])
+    let cell = ptr.from(m[0, 0])
+    let column = &m[.., 1]
+    let other = ptr.from(column[1])
+    let writable = ptr.from_mut(&mut m[0, 0])
+    unsafe { *writable += *other }
+    m[0, 0]
+}

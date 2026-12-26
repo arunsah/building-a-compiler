@@ -1,0 +1,8 @@
+import "std/os/linux" { raw }
+
+// Check only. A checked reference cannot supply a raw Linux argument word.
+fn request(bytes: &mut [4]u8) -> i64 {
+    unsafe { raw.syscall(0, 0, &mut bytes[0], bytes.len()) }
+}
+
+fn main() -> i32 { 0 }

@@ -319,6 +319,7 @@ typedef enum {
     TOKEN_CONTINUE,
     TOKEN_TRUE,
     TOKEN_FALSE,
+    TOKEN_NULL,
     TOKEN_AND,
     TOKEN_OR,
     TOKEN_NOT,
@@ -476,6 +477,7 @@ static const FixedSpelling keywords[] = {
     {"continue", TOKEN_CONTINUE},
     {"true",     TOKEN_TRUE},
     {"false",    TOKEN_FALSE},
+    {"null",     TOKEN_NULL},
     {"and",      TOKEN_AND},
     {"or",       TOKEN_OR},
     {"not",      TOKEN_NOT},
@@ -715,7 +717,9 @@ static bool scan_symbol(Lexer *lexer, Token *token) {
     bool is_operator = is_operator_byte(first);
     size_t length = 1;
 
-    if (is_operator) {
+    // Adjacent pointer prefixes in **T and **p each consume one token.
+    bool stars = first == '*' && start + 1 < source->length && source->bytes[start + 1] == '*';
+    if (is_operator && !stars) {
         size_t end = start;
         while (end < source->length &&
                is_operator_byte(source->bytes[end]) &&
@@ -874,6 +878,7 @@ typedef enum {
     TYPE_SYNTAX_APPLY,
     TYPE_SYNTAX_UNIT,
     TYPE_SYNTAX_REFERENCE,
+    TYPE_SYNTAX_POINTER,
     TYPE_SYNTAX_GROUP,
     TYPE_SYNTAX_ARRAY,
     TYPE_SYNTAX_RUNTIME_AXIS,
@@ -1051,6 +1056,8 @@ typedef enum {
     INTRINSIC_BENCH_SETTING,
     INTRINSIC_POP_COUNT,
     INTRINSIC_LINUX_SYSCALL,
+    INTRINSIC_PTR_FROM,
+    INTRINSIC_PTR_FROM_MUT,
     INTRINSIC_SIZE,
     INTRINSIC_ALIGN,
     INTRINSIC_OFFSET,
@@ -1138,6 +1145,8 @@ typedef struct {
     bool compares_with_calls; // A tuple comparison may also invoke methods.
     bool calls_equality; // A structure comparison has a concrete call target.
     const Trait *bound_trait; // Choice made in the abstract body, before substitution.
+    bool forms_address;    // Resolved ptr.from or ptr.from_mut, independent of its import name.
+    TypeId pointer_source; // Before a conversion that removes outer write permission.
     bool is_binding;       // Resolved local leaf, even through a place projection.
     TypeId receiver_borrow;
     bool has_receiver;     // A dot call supplies parameter zero from base_index.
@@ -1164,6 +1173,7 @@ typedef struct {
     bool is_mutable;
     bool address_taken;
     const Statement *constant_decl;
+    size_t local_address; // One-based root of an address known to point into this frame.
     size_t stable_value; // One-based initializer of a simple immutable binding.
     size_t extent_of, extent_axis; // One-based parameter for a local dimension name.
     const ViewPlan *facts;
@@ -1210,6 +1220,10 @@ static bool array_query(IntrinsicKind k) {
     return k >= ARRAY_LEN && k <= ARRAY_GET;
 }
 
+static bool pointer_builtin(IntrinsicKind kind) {
+    return kind == INTRINSIC_PTR_FROM || kind == INTRINSIC_PTR_FROM_MUT;
+}
+
 static bool is_layout_query(IntrinsicKind kind) {
     return kind == INTRINSIC_SIZE || kind == INTRINSIC_ALIGN || kind == INTRINSIC_OFFSET;
 }
@@ -1227,7 +1241,7 @@ static BodyPlan implementation_plan(ImplementationKind implementation, Intrinsic
     case IMPL_INTRINSIC:
         if (intrinsic == INTRINSIC_POP_COUNT || intrinsic == INTRINSIC_EQUAL) return BODY_LOCAL;
         if (intrinsic == INTRINSIC_LINUX_SYSCALL || intrinsic == INTRINSIC_TEST_FAIL ||
-            benchmark_service(intrinsic))
+            pointer_builtin(intrinsic) || benchmark_service(intrinsic))
             return BODY_AT_CALL;
         break;
     case IMPL_EXTERNAL:
@@ -1795,6 +1809,7 @@ typedef enum {
     KIND_FUNCTION,
     KIND_TUPLE,
     KIND_REFERENCE,
+    KIND_POINTER,
     KIND_VIEW, // One axis of a strided referent. Only its reference has a value.
     KIND_ARRAY,
     KIND_STRUCTURE,
@@ -1825,8 +1840,9 @@ typedef struct ValueMemo {
 typedef struct {
     TypeKind kind;
     ArrayType array; // A view may also carry a symbolic fixed extent during inference.
-    TypeId referent; // Borrowed type for a reference, element type for a view.
+    TypeId referent; // Target of a reference or pointer, element of a view.
     bool exclusive;
+    bool writable; // A raw address carries no exclusive loan.
     TokenKind operation;
     TypeId lhs, rhs, alternative;
     ValueMemo *memo;
@@ -2072,6 +2088,7 @@ typedef struct {
     FeatureSetting features[FEATURE_COUNT];
     BuildOptions build;
     ObjectPaths objects;
+    Token raw_operation; // First use awaiting pointer IR.
     const char *lib_root; // Borrowed from argv when --lib-root is present.
 } Compilation;
 
@@ -2689,10 +2706,11 @@ static bool parse_type(Parser *parser, TypePosition position,
         return advance_token(parser) && parse_array_axis(parser, position, index);
     TypeSyntax node = {.first = first, .last = first};
     bool ok;
-    if (first.kind == TOKEN_BIT_AND) {
-        node.kind = TYPE_SYNTAX_REFERENCE;
+    if (first.kind == TOKEN_BIT_AND || first.kind == TOKEN_STAR) {
+        node.kind = first.kind == TOKEN_STAR ? TYPE_SYNTAX_POINTER : TYPE_SYNTAX_REFERENCE;
         if (!advance_token(parser) || !take_mut(parser, &node.mut_start) ||
-            !parse_type(parser, position, "expected a referenced type", &node.child))
+            !parse_type(parser, position, first.kind == TOKEN_STAR ?
+                        "expected a pointee type" : "expected a referenced type", &node.child))
             return false;
         node.last = type_node(&parser->program->types, node.child)->last;
         return append_type(&parser->program->types, node, index);
@@ -3087,7 +3105,8 @@ static bool parse_slot(Parser *p, TypeSyntaxIndex *out) {
         }
         truncate_types(types, mark);
     }
-    if (k == TOKEN_LEFT_BRACKET || k == TOKEN_FN || k == TOKEN_UNSAFE)
+    if (k == TOKEN_LEFT_BRACKET || k == TOKEN_FN || k == TOKEN_UNSAFE ||
+        k == TOKEN_STAR)
         return parse_type(p, TYPE_INDEPENDENT, "expected a type argument", out);
     return parse_value_argument(p, PREC_LOWEST, out);
 }
@@ -3161,12 +3180,13 @@ static bool parse_type_argument_list(Parser *parser, TypeArgument **args, size_t
     return expect_token(parser, TOKEN_RIGHT_BRACKET, "expected ',' or ']' after type argument");
 }
 
-// Keep both readings of a[i] until we know a. Only names, paths and
-// nested applications can be both types and usize expressions here.
+// Keep both readings of a[i] until we know a. A leading star can be a pointer
+// type argument or a dereference in a coordinate.
 static bool coordinate_syntax(const TypeNodes *types, TypeSyntaxIndex id) {
     const TypeSyntax *n = type_node(types, id);
     switch (n->kind) {
     case TYPE_SYNTAX_NAME: return true;
+    case TYPE_SYNTAX_POINTER: return !n->mut_start && coordinate_syntax(types, n->child);
     case TYPE_SYNTAX_GROUP:
     case TYPE_SYNTAX_QUALIFIED: return coordinate_syntax(types, n->child);
     case TYPE_SYNTAX_APPLY:
@@ -3209,6 +3229,10 @@ static bool coordinate_node(Parser *p, TypeSyntaxIndex id, size_t *out) {
                 return false;
         }
         return append_expression(p->expressions, x, out);
+    }
+    if (n->kind == TYPE_SYNTAX_POINTER) {
+        x.kind = EXPR_UNARY;
+        return coordinate_node(p, n->child, &x.operand) && append_expression(p->expressions, x, out);
     }
     if (n->kind == TYPE_SYNTAX_GROUP) return coordinate_node(p, n->child, out);
     if (n->kind != TYPE_SYNTAX_NAME && !coordinate_node(p, n->child, &x.base_index))
@@ -3408,7 +3432,8 @@ static bool starts_match(const Parser *p, bool before_body) {
         if (!next_token(&l, &t)) return false;
     }
     return t.kind == TOKEN_LEFT_BRACE || t.kind == TOKEN_IDENTIFIER ||
-           t.kind == TOKEN_TRUE || t.kind == TOKEN_FALSE || t.kind == TOKEN_INTEGER ||
+           t.kind == TOKEN_TRUE || t.kind == TOKEN_FALSE || t.kind == TOKEN_NULL ||
+           t.kind == TOKEN_STAR || t.kind == TOKEN_INTEGER ||
            t.kind == TOKEN_IF || t.kind == TOKEN_NOT || t.kind == TOKEN_CONST;
 }
 
@@ -3575,6 +3600,7 @@ static bool parse_primary(Parser *parser, size_t *index, const char *expected, b
     case TOKEN_INTEGER:
     case TOKEN_TRUE:
     case TOKEN_FALSE:
+    case TOKEN_NULL:
     case TOKEN_IDENTIFIER: {
         if (!advance_token(parser)) return false;
         Expression leaf = {.kind = EXPR_LEAF, .token = token};
@@ -3778,6 +3804,7 @@ static bool parse_prefix(Parser *parser, size_t *index, const char *expected) {
     case TOKEN_MINUS:
     case TOKEN_BIT_NOT:
     case TOKEN_BIT_AND:
+    case TOKEN_STAR:
     case TOKEN_NOT: {
         if (!advance_token(parser)) {
             return false;
@@ -4129,7 +4156,8 @@ static bool parse_expression_entry(Parser *parser, Statement *statement) {
         while (target->kind == EXPR_PROJECT || target->kind == EXPR_MEMBER ||
                target->kind == EXPR_BRACKETS)
             target = &parser->expressions->nodes[target->base_index];
-        if (!is_name_expression(target)) {
+        bool indirect = target->kind == EXPR_UNARY && target->token.kind == TOKEN_STAR;
+        if (!is_name_expression(target) && !indirect) {
             fprintf(stderr,
                     "%s:%zu:%zu: expected a name or a field of a binding on the left of an assignment\n",
                     parser->lexer.source->path, start.line, start.column);
@@ -7016,6 +7044,17 @@ static ValueFlow expression_flow(const Function *function, size_t index) {
     abort();
 }
 
+// A bare null, including the final expression of a branch, supplies no type.
+static bool needs_pointer_type(const Function *fn, size_t index) {
+    const Expression *x = &fn->expressions.nodes[index];
+    while (x->kind == EXPR_BLOCK && !x->block.repeats) {
+        const Statement *last = block_result(&x->block);
+        if (!last) return false;
+        x = &fn->expressions.nodes[last->value_index];
+    }
+    return x->kind == EXPR_LEAF && x->token.kind == TOKEN_NULL;
+}
+
 // Can this expression still take its integer type from context? In 1 + x
 // we may have to check x first, even though execution evaluates 1 first.
 static bool needs_integer_type(Function *function, size_t index) {
@@ -7140,7 +7179,8 @@ static bool check_comparison_operands(const Source *source, Function *function,
                                       ActiveBindings *active, Expression *node) {
     size_t first = node->left;
     size_t second = node->right;
-    if (needs_integer_type(function, first) && !needs_integer_type(function, second)) {
+    if (needs_pointer_type(function, first) ||
+        (needs_integer_type(function, first) && !needs_integer_type(function, second))) {
         first = node->right;
         second = node->left;
     }
@@ -7228,6 +7268,32 @@ static bool intern_view_axis(TypeTable *table, TypeId element, bool fixed, uint6
 
 static bool intern_axis(TypeTable *table, TypeId element, bool fixed, uint64_t n, TypeId *id) {
     return intern_view_axis(table, element, fixed, n, 0, id);
+}
+
+// Two raw addresses have the same type when their targets and permissions agree.
+static bool intern_pointer(TypeTable *table, TypeId target, bool writable, TypeId *id) {
+    for (size_t i = 0; i < table->count; ++i) {
+        const TypeEntry *e = &table->entries[i];
+        if (e->kind == KIND_POINTER && e->referent == target && e->writable == writable) {
+            *id = FIRST_DYNAMIC + (TypeId)i;
+            return true;
+        }
+    }
+    if (!reserve_type(table, KIND_POINTER)) return false;
+    *id = FIRST_DYNAMIC + (TypeId)table->count;
+    table->entries[table->count++] = (TypeEntry){
+        .kind = KIND_POINTER, .referent = target, .writable = writable
+    };
+    return true;
+}
+
+static bool weaker_permission(const TypeEntry *from, const TypeEntry *to) {
+    return from && to && from->kind == KIND_POINTER && to->kind == KIND_POINTER &&
+           from->writable && !to->writable;
+}
+
+static bool drops_write(const TypeEntry *from, const TypeEntry *to) {
+    return weaker_permission(from, to) && from->referent == to->referent;
 }
 
 // Storage identity is a property of a loan, not part of its type.
@@ -7429,7 +7495,7 @@ static bool plan_components(TypeTable *table, AggregateType *shape) {
             shape->contains_array = true;
             entry = type_entry(table, entry->array.element);
         }
-        if (!entry || entry->kind == KIND_FUNCTION) continue;
+        if (!entry || entry->kind == KIND_FUNCTION || entry->kind == KIND_POINTER) continue;
         if (entry->kind == KIND_PARAMETER) return true; // Shape awaits substitution.
         if (entry->kind == KIND_STRUCTURE && !table->structure_shapes) return true;
         AggregateType *child = entry->kind == KIND_TUPLE ? &table->tuples[entry->index]
@@ -7599,6 +7665,11 @@ static void write_resolved_type(FILE *out, const Compilation *c, TypeId id, cons
         }
         fputc(']', out);
         write_resolved_type(out, c, id, alias);
+        return;
+    }
+    if (entry && entry->kind == KIND_POINTER) {
+        fputs(entry->writable ? "*mut " : "*", out);
+        write_resolved_type(out, c, entry->referent, alias);
         return;
     }
     if (entry && entry->kind == KIND_REFERENCE) {
@@ -8204,7 +8275,8 @@ static bool check_forwarded(const Source *source, Function *caller,
         }
         TypeId expected = need ? need->referent : sig.parameters[slot];
         TypeId actual = have ? have->referent : binding->type;
-        if (actual != expected) {
+        if (actual != expected && (need || !drops_write(type_entry(&c->types, actual),
+                                                      type_entry(&c->types, expected)))) {
             call_error(sources, call->token, "incompatible context for", role);
             Token site = caller->is_case && binding->is_parameter ? caller->name : binding->name;
             fprintf(stderr, "%s:%zu:%zu: note: provider has type '",
@@ -8405,6 +8477,12 @@ static bool check_direct_call(const Source *source, Function *caller,
         applied = *sig; // A nested argument can grow the signature table.
     }
     call->type = is_template(callee) ? applied.result : callee->result_kind;
+    if (pointer_builtin(callee->intrinsic_kind)) {
+        const TypeEntry *ptr = type_entry(&c->types, call->type);
+        if (!ptr || ptr->kind != KIND_POINTER || view_element(&c->types, ptr->referent))
+            return declaration_error(source, call->token, "select an object or element before taking its address");
+        call->forms_address = true;
+    }
     // Inference has already checked both lists and selected the providers.
     if (call->receiver_borrow)
         call->receiver_borrow = is_template(callee) ? applied.parameters[0]
@@ -10073,12 +10151,35 @@ static bool check_projection(const Source *source, Function *function,
     return true;
 }
 
+// A raw store changes the designated object even when the pointer binding is fixed.
+static bool check_dereference(const Source *source, Function *fn, ActiveBindings *active,
+                              Expression *node, bool writing) {
+    if (!active->allow_unsafe)
+        return declaration_error(source, node->token, "raw pointer dereference requires an unsafe block");
+    if (!visit_expected_expression(source, fn, active, node->operand, TYPE_UNKNOWN,
+                                   "the pointer operand")) return false;
+    if (expression_flow(fn, node->operand) == FLOW_EXITS) return true;
+    const TypeEntry *ptr = type_entry(&active->compilation->types,
+                                      fn->expressions.nodes[node->operand].type);
+    if (!ptr || ptr->kind != KIND_POINTER)
+        return declaration_error(source, node->token, "expected a raw pointer to dereference");
+    if (writing && !ptr->writable)
+        return declaration_error(source, node->token, "cannot write through a read-only pointer");
+    node->type = ptr->referent;
+    return prepare_shape(active->compilation, node->type, 0);
+}
+
 static bool check_place(const Source *source, Function *function, ActiveBindings *active,
                         size_t target_index, bool borrowing) {
     Expression *target = &function->expressions.nodes[target_index];
     resolve_brackets(function, active, target);
     if (target->index_form && selects_from_value(function, active, target))
         use_index_form(function, target);
+    if (target->kind == EXPR_UNARY && target->token.kind == TOKEN_STAR) {
+        if (borrowing)
+            return declaration_error(source, target->token, "cannot create a checked borrow from a raw pointer");
+        return check_dereference(source, function, active, target, true);
+    }
     if (borrowing && target->kind == EXPR_CALL) {
         const Expression *member = &function->expressions.nodes[target->callee_index];
         bool step = spelling_equals(source, &member->token, "step_by");
@@ -10539,7 +10640,20 @@ static bool visit_expression(const Source *source, Function *function,
     function->type_scope.locals = &function->bindings;
     function->type_scope.active = active;
     bool ok = visit_node(source, function, active, index, expected);
-    const Expression *node = &function->expressions.nodes[index];
+    Expression *node = &function->expressions.nodes[index];
+    if (ok) {
+        Compilation *c = active->compilation;
+        const TypeEntry *actual = type_entry(&c->types, node->type);
+        if (actual && actual->kind == KIND_POINTER) {
+            if (!c->raw_operation.length) c->raw_operation = node->token;
+            // Convert the complete value only. Storage, nested pointees and
+            // callback signatures keep exact identity.
+            if (drops_write(actual, type_entry(&c->types, expected))) {
+                node->pointer_source = node->type;
+                node->type = expected;
+            }
+        }
+    }
     if (ok && active->selection_base != node && view_element(&active->compilation->types, node->type))
         ok = declaration_error(source, node->token, "a view cannot be used as an owned value");
     if (ok && (node->kind == EXPR_PROJECT || node->kind == EXPR_BRACKETS))
@@ -10788,6 +10902,13 @@ static bool visit_node(const Source *source, Function *function, ActiveBindings 
             return declaration_error(source, node->token, "only a layout offset query accepts a field path");
         if (is_name_expression(node))
             return check_named_expression(source, function, active, node, USE_VALUE, expected);
+        if (node->token.kind == TOKEN_NULL) {
+            const TypeEntry *t = type_entry(&active->compilation->types, expected);
+            if (!t || t->kind != KIND_POINTER)
+                return declaration_error(source, node->token, "null requires an expected raw pointer type");
+            node->type = expected;
+            return true;
+        }
         if (node->token.kind == TOKEN_TRUE || node->token.kind == TOKEN_FALSE) {
             node->type = TYPE_BOOL;
         } else if (node->token.kind == TOKEN_INTEGER) {
@@ -10797,6 +10918,8 @@ static bool visit_node(const Source *source, Function *function, ActiveBindings 
 
     case EXPR_UNARY: {
         Token op = node->token;
+        if (op.kind == TOKEN_STAR)
+            return check_dereference(source, function, active, node, false);
         if (op.kind == TOKEN_BIT_AND)
             return declaration_error(source, op, "a borrow must be passed to a reference parameter");
         if (op.kind == TOKEN_NOT) {
@@ -11045,7 +11168,8 @@ static bool visit_node(const Source *source, Function *function, ActiveBindings 
         size_t second = node->else_index;
         if (expected == TYPE_UNKNOWN && has_tuple_literal(function, index))
             return infer_pair(source, function, active, first, second, &node->type);
-        if (needs_integer_type(function, first) && !needs_integer_type(function, second)) {
+        if (needs_pointer_type(function, first) ||
+            (needs_integer_type(function, first) && !needs_integer_type(function, second))) {
             first = node->else_index;
             second = node->then_index;
         }
@@ -11065,7 +11189,8 @@ static bool visit_node(const Source *source, Function *function, ActiveBindings 
             // A generic call in either branch can use the enclosing result
             // type. A previous branch can also settle the integer width.
             TypeId hint = expected;
-            if (is_integer(result_type)) hint = result_type;
+            if (is_integer(result_type) || (result_type && needs_pointer_type(function, branch)))
+                hint = result_type;
             if (!visit_expected_expression(source, function, active, branch,
                                            hint, "a branch of 'if'")) return false;
 
@@ -11289,6 +11414,58 @@ static bool bind_pattern(const Source *source, Function *function, ActiveBinding
 
 static bool resolve_input(Compilation *, size_t, TypeScope, TypeSyntaxIndex, TypeId *);
 
+// A parameter passed by value has its own slot. A reference parameter
+// designates caller storage. Local reborrows remember their original slot.
+static size_t local_root(const Compilation *c, const Function *fn, size_t binding) {
+    const Binding *b = &fn->bindings.items[binding];
+    return reference_for(c, b->type) ? b->local_address : binding + 1;
+}
+
+// Follow visible copies and enclosing constructors, stopping at ordinary
+// calls. Returning the contents of a slot differs from returning its address.
+static size_t local_address(const Compilation *c, const Function *fn, size_t index) {
+    const Expression *nodes = fn->expressions.nodes;
+    const Expression *x = &nodes[index];
+    if (x->forms_address) {
+        const Expression *place = &nodes[x->arguments[0].value_index];
+        if (place->kind == EXPR_UNARY && place->token.kind == TOKEN_BIT_AND)
+            place = &nodes[place->operand];
+        return local_root(c, fn, place->binding_index);
+    }
+    if (x->kind == EXPR_LEAF && x->is_binding) {
+        const Binding *b = &fn->bindings.items[x->binding_index];
+        return reference_for(c, b->type) ? 0 : b->local_address;
+    }
+    if (x->kind == EXPR_BLOCK) {
+        const Statement *last = block_result(&x->block);
+        return last ? local_address(c, fn, last->value_index) : 0;
+    }
+    if (x->kind == EXPR_CONST) return local_address(c, fn, x->operand);
+    if (x->kind == EXPR_IF && x->has_else) {
+        size_t left = local_address(c, fn, x->then_index);
+        return left ? left : local_address(c, fn, x->else_index);
+    }
+    if (x->kind == EXPR_MATCH) {
+        for (size_t i = 0; i < x->arm_count; i++) {
+            size_t root = local_address(c, fn, x->arms[i].body);
+            if (root) return root;
+        }
+    }
+    if (x->kind == EXPR_TUPLE || x->kind == EXPR_ARRAY) {
+        for (size_t i = 0; i < x->tuple.count; i++) {
+            size_t root = local_address(c, fn, x->tuple.elements[i]);
+            if (root) return root;
+        }
+    }
+    if (x->kind == EXPR_STRUCT || (x->kind == EXPR_CALL && x->alternative)) {
+        for (size_t i = 0; i < x->argument_count; i++) {
+            size_t root = local_address(c, fn, x->arguments[i].value_index);
+            if (root) return root;
+        }
+    }
+    return 0;
+}
+
 static bool check_declaration(const Source *source, Function *function, ActiveBindings *active,
                               size_t scope_start, Statement *statement) {
     Bindings *bindings = &function->bindings;
@@ -11336,6 +11513,7 @@ static bool check_declaration(const Source *source, Function *function, ActiveBi
         statement->binding_index = record_binding(bindings, active, statement,
                                                   statement->name, arg.borrow_type, 0);
         bindings->items[statement->binding_index].facts = place->plan;
+        bindings->items[statement->binding_index].local_address = local_root(c, function, parent);
         if (derived) bindings->items[statement->binding_index].view_parent = parent + 1;
         return true;
     }
@@ -11363,6 +11541,8 @@ static bool check_declaration(const Source *source, Function *function, ActiveBi
     if (!statement->has_pattern) {
         statement->binding_index = record_binding(bindings, active, statement,
                                                   statement->name, type, 0);
+        bindings->items[statement->binding_index].local_address =
+            local_address(active->compilation, function, statement->value_index);
         return true;
     }
 
@@ -11706,12 +11886,21 @@ static bool infer_pair(const Source *source, Function *function, ActiveBindings 
 
 static bool visit_result(const Source *source, Function *function,
                          ActiveBindings *active, size_t index) {
-    if (function->result_kind != TYPE_UNKNOWN)
-        return visit_expected_expression(source, function, active, index,
-                                         function->result_kind, "the function result");
-    ResultInference *r = &active->results;
-    if (!r->root) r->root = add_positions(r, 0, 1);
-    return r->root && collect_result(source, function, active, index, r->root, false);
+    if (function->result_kind != TYPE_UNKNOWN) {
+        if (!visit_expected_expression(source, function, active, index,
+                                       function->result_kind, "the function result")) return false;
+    } else {
+        ResultInference *r = &active->results;
+        if (!r->root) r->root = add_positions(r, 0, 1);
+        if (!r->root || !collect_result(source, function, active, index, r->root, false)) return false;
+    }
+    size_t root = local_address(active->compilation, function, index);
+    if (!root) return true;
+    declaration_error(source, function->expressions.nodes[index].token,
+                      "cannot return a pointer to local storage");
+    name_location(&active->compilation->sources, function->bindings.items[root - 1].name,
+                  "note: local storage declared here\n");
+    return false;
 }
 
 static bool finish_result(const Source *source, Function *function, ActiveBindings *active) {
@@ -12096,6 +12285,11 @@ static bool visit_block(const Source *source, Function *function,
             if (op.kind == TOKEN_ASSIGN || takes_matching_integers(op.kind)) {
                 ok = visit_expected_expression(source, function, active, statement->value_index,
                                                target->type, "the assigned value");
+                if (ok && op.kind == TOKEN_ASSIGN && target->kind == EXPR_LEAF && target->is_binding) {
+                    Binding *dest = &function->bindings.items[target->binding_index];
+                    if (!reference_for(active->compilation, dest->type))
+                        dest->local_address = local_address(active->compilation, function, statement->value_index);
+                }
                 if (ok && op.kind != TOKEN_ASSIGN) {
                     TypeId right = operand_value_type(function, statement->value_index);
                     ok = check_integer_operands(source, op, target->type, right);
@@ -12173,6 +12367,8 @@ static void identify_intrinsic(const Source *source, Function *function) {
         [INTRINSIC_BENCH_SETTING] = "benchmark.setting",
         [INTRINSIC_POP_COUNT] = "bits.pop_count",
         [INTRINSIC_LINUX_SYSCALL] = "linux.syscall",
+        [INTRINSIC_PTR_FROM] = "ptr.from",
+        [INTRINSIC_PTR_FROM_MUT] = "ptr.from_mut",
         [INTRINSIC_SIZE] = "layout.size",
         [INTRINSIC_ALIGN] = "layout.align",
         [INTRINSIC_OFFSET] = "layout.offset",
@@ -12197,9 +12393,9 @@ static void identify_intrinsic(const Source *source, Function *function) {
 
 }
 
-// Restrict the runner operation to the selected standard library, including
+// Restrict a builtin to the selected standard library, including
 // when the same file is imported under a different name in an application.
-static bool testing_file(const Compilation *c, size_t module, const char *file) {
+static bool standard_file(const Compilation *c, size_t module, const char *file) {
     const char *std = find_library(&c->libraries, "std", 3);
     if (!std) return false;
     char *path = join_path(std, file);
@@ -12221,7 +12417,7 @@ static bool valid_runner_context(const Source *source, const Structure *decl) {
 }
 
 static bool check_test_failure(const Compilation *c, const Function *fn) {
-    if (!testing_file(c, fn->module_id, "testing/testing.ava") ||
+    if (!standard_file(c, fn->module_id, "testing/testing.ava") ||
         fn->is_public || fn->is_unsafe || fn->takes_path || fn->result_kind != TYPE_UNIT ||
         fn->type_parameter_count != 1 || fn->type_parameters[0].bound_count ||
         fn->type_parameters[0].default_type != NO_TYPE_SYNTAX || fn->parameter_count != 3)
@@ -12230,7 +12426,7 @@ static bool check_test_failure(const Compilation *c, const Function *fn) {
     for (size_t i = 0; i < 3; i++)
         if (p[i].has_default || p[i].is_mutable) return false;
     const Structure *context = structure_for(c, p[0].type_kind);
-    if (!context || !testing_file(c, context->module_id, "testing/context.ava")) return false;
+    if (!context || !standard_file(c, context->module_id, "testing/context.ava")) return false;
     const Source *source = &c->sources.items[context->name.source_id];
     return spelling_equals(source, &context->name, "TestContext") &&
            valid_runner_context(source, context) &&
@@ -12238,7 +12434,7 @@ static bool check_test_failure(const Compilation *c, const Function *fn) {
 }
 
 static bool check_benchmark_service(const Compilation *c, const Function *fn) {
-    if (!testing_file(c, fn->module_id, "benchmark/benchmark.ava") ||
+    if (!standard_file(c, fn->module_id, "benchmark/benchmark.ava") ||
         fn->is_public || fn->is_unsafe || fn->takes_path || fn->type_parameter_count ||
         fn->abi != ABI_AVA) return false;
     const Parameter *p = fn->parameters;
@@ -12251,7 +12447,7 @@ static bool check_benchmark_service(const Compilation *c, const Function *fn) {
                p[0].type_kind == TYPE_U32 && p[1].type_kind == TYPE_I32;
     if (fn->parameter_count != 3 || fn->result_kind != TYPE_UNIT) return false;
     const Structure *context = structure_for(c, p[0].type_kind);
-    if (!context || !testing_file(c, context->module_id, "benchmark/context.ava")) return false;
+    if (!context || !standard_file(c, context->module_id, "benchmark/context.ava")) return false;
     const Source *source = &c->sources.items[context->name.source_id];
     return spelling_equals(source, &context->name, "BenchmarkContext") &&
            valid_runner_context(source, context) &&
@@ -12270,6 +12466,23 @@ static bool check_intrinsic(const Source *source, const TypeNodes *types,
         return declaration_error(source, function->name, "main cannot be an intrinsic");
     if (function->ordinary_parameter_count != function->parameter_count)
         return declaration_error(source, name, "an intrinsic cannot have contextual parameters");
+    if (pointer_builtin(function->intrinsic_kind)) {
+        bool writable = function->intrinsic_kind == INTRINSIC_PTR_FROM_MUT;
+        const TypeEntry *arg = function->parameter_count == 1
+            ? reference_for(c, function->parameters[0].type_kind) : NULL;
+        const TypeEntry *ret = type_entry(&c->types, function->result_kind);
+        return (function->type_parameter_count == 1 && !function->type_parameters[0].value_type &&
+                !function->type_parameters[0].bound_count &&
+                function->type_parameters[0].default_type == NO_TYPE_SYNTAX &&
+                !function->impl_id && !function->is_unsafe && function->is_public &&
+                arg && !function->parameters[0].has_default && !function->parameters[0].is_mutable &&
+                arg->exclusive == writable && arg->referent == function->type_scope.first &&
+                ret && ret->kind == KIND_POINTER && ret->writable == writable &&
+                ret->referent == arg->referent && standard_file(c, function->module_id, "ptr/ptr.ava")) ||
+               declaration_error(source, name, writable
+                   ? "expected public std/ptr operation [T](&mut T) -> *mut T"
+                   : "expected public std/ptr operation [T](&T) -> *T");
+    }
     if (array_query(function->intrinsic_kind) || function->intrinsic_kind == ARRAY_TYPE_RANK) {
         if (!is_core_source(c, function->module_id) || function->is_unsafe || function->takes_path ||
             function->ellipsis.kind == TOKEN_ELLIPSIS)
@@ -13040,6 +13253,11 @@ static bool resolve_type(Compilation *c, size_t module_id, TypeScope scope,
     const TypeNodes *types = &c->program.types;
     const TypeSyntax *node = ungroup_type(types, index);
     const Source *source = &c->sources.items[node->first.source_id];
+    if (node->kind == TYPE_SYNTAX_POINTER) {
+        TypeId referent;
+        return resolve_type(c, module_id, scope, node->child, &referent) &&
+               intern_pointer(&c->types, referent, node->mut_start != 0, id);
+    }
     if (node->kind == TYPE_SYNTAX_REFERENCE)
         return declaration_error(source, node->first, "expected a value type here");
     if (node->kind == TYPE_SYNTAX_RUNTIME_AXIS)
@@ -13172,7 +13390,7 @@ static bool inline_limit(void) {
 static bool follow_field(Compilation *c, size_t owner, size_t start, TypeId id,
                          InlineWalk *walk) {
     const TypeEntry *entry = type_entry(&c->types, id);
-    if (!entry || entry->kind == KIND_FUNCTION) return true;
+    if (!entry || entry->kind == KIND_FUNCTION || entry->kind == KIND_POINTER) return true;
     if (entry->kind == KIND_ARRAY)
         return follow_field(c, owner, start, entry->array.element, walk);
     Structure *decl = &c->program.structures[owner];
@@ -13245,6 +13463,9 @@ static bool summarise(Compilation *c, size_t owner, InlineWalk *walk) {
 // Follow exposed type mentions, including the signature of a callback.
 // Type arguments are visible to callers, even when the fields are private.
 static bool public_value_type(const Compilation *c, TypeId id, Token at, const char *message) {
+    const TypeEntry *pointer = type_entry(&c->types, id);
+    if (pointer && pointer->kind == KIND_POINTER)
+        return public_value_type(c, pointer->referent, at, message);
     const ArrayType *array = array_for(&c->types, id);
     if (array) return public_value_type(c, array->element, at, message);
     const Structure *decl = structure_for(c, id);
@@ -13282,7 +13503,7 @@ static bool prepare_shape(Compilation *c, TypeId id, size_t depth) {
     const TypeEntry *entry = type_entry(table, id);
     if (entry && (entry->kind == KIND_REFERENCE || entry->kind == KIND_VIEW))
         return prepare_shape(c, entry->referent, depth);
-    if (!entry || entry->kind == KIND_FUNCTION ||
+    if (!entry || entry->kind == KIND_FUNCTION || entry->kind == KIND_POINTER ||
         entry->kind == KIND_VALUE ||
         entry->kind == KIND_FORMULA || entry->kind == KIND_PARAMETER)
         return true;
@@ -13562,7 +13783,9 @@ static bool layout_of(Compilation *c, TypeId id, ObjectLayout *out) {
         *out = (ObjectLayout){.alignment = 1};
         return true;
     }
-    bool word = id == TYPE_USIZE || id == TYPE_ISIZE || signature_for(&c->types, id);
+    const TypeEntry *t = type_entry(&c->types, id);
+    bool word = id == TYPE_USIZE || id == TYPE_ISIZE ||
+                (t && (t->kind == KIND_FUNCTION || t->kind == KIND_POINTER));
     if (word || id == TYPE_BOOL || is_integer(id)) {
         uint64_t bytes;
         if (id == TYPE_BOOL) bytes = 1;
@@ -13678,7 +13901,8 @@ static bool needs_layout(const TypeTable *types, const TypeEntry *entry) {
     if (entry->kind == KIND_ARRAY) {
         if (entry->array.symbolic) return false;
         const TypeEntry *child = type_entry(types, entry->array.element);
-        return !child || child->kind == KIND_FUNCTION || needs_layout(types, child);
+        return !child || child->kind == KIND_FUNCTION || child->kind == KIND_POINTER ||
+               needs_layout(types, child);
     }
     if (entry->kind == KIND_STRUCTURE) {
         if (!entry->argument_count) return true;
@@ -13796,7 +14020,8 @@ static bool check_signature(Compilation *c, Function *function, const Signature 
         if (ref && function->abi == ABI_C)
             return declaration_error(source, name, "a C parameter cannot be an Ava reference");
         if (ref && (parameter->is_mutable ||
-                    (function->implementation != IMPL_SOURCE && !is_external_ava(function))))
+                    (function->implementation != IMPL_SOURCE && !is_external_ava(function) &&
+                     !pointer_builtin(function->intrinsic_kind))))
             return declaration_error(source, name, "invalid reference parameter");
         if (i == function->ordinary_parameter_count) saw_default = false;
         if (parameter->has_default) {
@@ -13915,7 +14140,8 @@ static bool resolve_bounds(Compilation *c, Function *fn, TypeParameter *paramete
 static bool declare_type_parameters(Compilation *c, Function *fn) {
     const Source *source = &c->sources.items[fn->name.source_id];
     if ((fn->implementation != IMPL_SOURCE && !is_layout_query(fn->intrinsic_kind) &&
-         !array_query(fn->intrinsic_kind) && fn->intrinsic_kind != ARRAY_TYPE_RANK &&
+         !pointer_builtin(fn->intrinsic_kind) && !array_query(fn->intrinsic_kind) &&
+         fn->intrinsic_kind != ARRAY_TYPE_RANK &&
          fn->intrinsic_kind != INTRINSIC_TEST_FAIL) ||
         fn->abi != ABI_AVA || fn->requests_c_export)
         return declaration_error(source, fn->name, "expected an ordinary generic Ava function");
@@ -13970,7 +14196,7 @@ static bool inspect_argument(const TypeTable *types, TypeId id, TypeScope caller
                (!entry->alternative ||
                 inspect_argument(types, entry->alternative, caller, depth + 1, remaining, dependency));
     if (!entry || entry->kind == KIND_VALUE) return true;
-    if (entry->kind == KIND_REFERENCE || entry->kind == KIND_VIEW)
+    if (entry->kind == KIND_POINTER || entry->kind == KIND_REFERENCE || entry->kind == KIND_VIEW)
         return (!entry->array.symbolic ||
                 inspect_argument(types, entry->array.symbolic, caller, depth + 1, remaining, dependency)) &&
                inspect_argument(types, entry->referent, caller, depth + 1, remaining, dependency);
@@ -14662,6 +14888,9 @@ static bool match_type(CallInference *m, TypeId formal, TypeId actual, Token at)
             return check_expected_type(c, at, formal, actual, "the view extent");
         return match_type(m, f, a, at);
     }
+    if (formal_entry && actual_entry && formal_entry->kind == KIND_POINTER &&
+        actual_entry->kind == KIND_POINTER && formal_entry->writable == actual_entry->writable)
+        return match_type(m, formal_entry->referent, actual_entry->referent, at);
     if (formal_entry && actual_entry && formal_entry->kind == KIND_REFERENCE &&
         actual_entry->kind == KIND_REFERENCE && formal_entry->exclusive == actual_entry->exclusive)
         return match_type(m, formal_entry->referent, actual_entry->referent, at);
@@ -14723,7 +14952,8 @@ static bool type_ready(const CallInference *m, TypeId type) {
     if (inference_slot(m->scope, type))
         return m->scope.arguments && m->scope.arguments[type - m->scope.first] != 0;
     const TypeEntry *entry = type_entry(&m->c->types, type);
-    if (entry && (entry->kind == KIND_REFERENCE || entry->kind == KIND_VIEW))
+    if (entry && (entry->kind == KIND_POINTER || entry->kind == KIND_REFERENCE ||
+                  entry->kind == KIND_VIEW))
         return (!entry->array.symbolic || type_ready(m, entry->array.symbolic)) &&
                type_ready(m, entry->referent);
     if (entry && entry->kind == KIND_FORMULA)
@@ -14929,6 +15159,7 @@ typedef enum { READY_VALUE, NESTED_CALL, READY_BODY, INTEGER_FALLBACK, WAIT_INPU
 
 static InputStage input_stage(const CallInference *m, Function *caller, const InferenceInput *in) {
     Expression *node = &caller->expressions.nodes[in->value];
+    if (needs_pointer_type(caller, in->value) && !type_ready(m, in->formal)) return WAIT_INPUT;
     if (node->kind == EXPR_ANONYMOUS_FUNCTION) {
         Function *child = &m->c->program.functions[node->function_index];
         const Signature *sig = signature_for(&m->c->types, in->formal);
@@ -15197,9 +15428,16 @@ static bool infer_value_input(CallInference *m, const Source *source, Function *
             }
         } else if (!visit_expression(source, caller, active, next->value, hint)) return false;
     }
-    if (expression_flow(caller, next->value) != FLOW_EXITS &&
-        !match_type(m, next->formal, node->type, node->token)) return false;
-    return true;
+    if (expression_flow(caller, next->value) == FLOW_EXITS) return true;
+    // Without a result hint, *T can infer T from a *mut U argument. Make
+    // this conversion here, never during recursive matching of storage.
+    const TypeEntry *formal = type_entry(&m->c->types, next->formal);
+    const TypeEntry *actual = type_entry(&m->c->types, node->type);
+    if (weaker_permission(actual, formal)) {
+        node->pointer_source = node->type;
+        if (!intern_pointer(&m->c->types, actual->referent, false, &node->type)) return false;
+    }
+    return match_type(m, next->formal, node->type, node->token);
 }
 
 // Revisit blocked inputs after each new fact. A checked expression is
@@ -15289,8 +15527,13 @@ static bool infer_call(const Source *source, Function *caller, ActiveBindings *a
                         caller->expressions.nodes[call->base_index].type, call->token);
     }
     if (ok && expected != TYPE_UNKNOWN &&
-        expression_flow(caller, (size_t)(call - caller->expressions.nodes)) != FLOW_EXITS)
-        ok = match_type(&m, fn->result_kind, expected, call->token);
+        expression_flow(caller, (size_t)(call - caller->expressions.nodes)) != FLOW_EXITS) {
+        const TypeEntry *ret = type_entry(&c->types, fn->result_kind);
+        const TypeEntry *want = type_entry(&c->types, expected);
+        if (weaker_permission(ret, want))
+            ok = match_type(&m, ret->referent, want->referent, call->token);
+        else ok = match_type(&m, fn->result_kind, expected, call->token);
+    }
     if (ok) {
         const Signature *sig = signature_for(&c->types, fn->signature_id);
         ok = match_context_arguments(source, caller, active, call, *sig);
@@ -15301,8 +15544,12 @@ static bool infer_call(const Source *source, Function *caller, ActiveBindings *a
         TypeId formal = fn->parameters[arg.parameter_index].type_kind;
         const TypeEntry *need = reference_for(c, formal);
         const TypeEntry *have = reference_for(c, binding->type);
-        ok = match_type(&m, need ? need->referent : formal,
-                        have ? have->referent : binding->type, binding->name);
+        TypeId value = have ? have->referent : binding->type;
+        const TypeEntry *from = type_entry(&c->types, value);
+        const TypeEntry *to = type_entry(&c->types, formal);
+        if (weaker_permission(from, to))
+            ok = match_type(&m, to->referent, from->referent, binding->name);
+        else ok = match_type(&m, need ? need->referent : formal, value, binding->name);
     }
     for (size_t i = 0; ok && i < call->argument_count; i++) {
         Argument arg = call->arguments[i];
@@ -16003,6 +16250,10 @@ static void write_type(FILE *out, const Source *source, const TypeNodes *types,
         fputc('(', out);
         write_type(out, source, types, node->child);
         fputc(')', out);
+        return;
+    case TYPE_SYNTAX_POINTER:
+        fputs(node->mut_start ? "*mut " : "*", out);
+        write_type(out, source, types, node->child);
         return;
     case TYPE_SYNTAX_REFERENCE:
         fputs(node->mut_start ? "&mut " : "&", out);
@@ -17692,6 +17943,8 @@ static bool same_query_type(const Compilation *c, TypeScope a, TypeId x, TypeSco
         return p->array.length == q->array.length &&
                same_query_type(c, a, p->array.symbolic, b, q->array.symbolic) &&
                same_query_type(c, a, p->array.element, b, q->array.element);
+    if (p->kind == KIND_POINTER)
+        return p->writable == q->writable && same_query_type(c, a, p->referent, b, q->referent);
     if (p->kind == KIND_PARAMETER) return x - a.first == y - b.first;
     if (p->kind == KIND_FUNCTION) {
         const Signature *s = signature_for(&c->types, x), *t = signature_for(&c->types, y);
@@ -18653,7 +18906,7 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
         } else if (node->token.kind == TOKEN_INTEGER) {
             label = "integer";
         } else {
-            label = "boolean";
+            label = node->token.kind == TOKEN_NULL ? "literal" : "boolean";
         }
         break;
     default:
@@ -18700,6 +18953,11 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
         if (flow == FLOW_EXITS) {
             fputs(" [exits]", stdout);
         } else if (node->type != TYPE_UNKNOWN) {
+            if (node->pointer_source) {
+                fputs(" [from ", stdout);
+                write_checked_type(stdout, printer->checked, node->pointer_source);
+                putchar(']');
+            }
             fputs(" : ", stdout);
             write_checked_type(stdout, printer->checked, node->type);
         } else {
@@ -35809,6 +36067,22 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
     Program *program = &compilation->program;
     IrProgram evaluation = {.sources = sources, .types = &compilation->types};
     IrProgram runtime = {.sources = sources, .types = &compilation->types};
+    // This checkpoint checks raw expressions before their IR is available.
+    // Never let a pointer operation reach integer or reference lowering.
+    if (compilation->raw_operation.length) {
+        if (action == SHOW_TYPED) {
+            for (size_t i = 0; i < program->structure_count; i++)
+                print_structure(compilation, &program->structures[i], NULL, true);
+            print_function_trees(compilation, true, NULL, NULL);
+            return true;
+        }
+        if (action == CHECK_PROGRAM && !compilation->case_run) {
+            puts("check ok (raw pointers: front end only)");
+            return true;
+        }
+        Token at = compilation->raw_operation;
+        return declaration_error(&sources->items[at.source_id], at, "raw pointer lowering is not available yet");
+    }
     bool ok = prepare_evaluation(sources, program, &evaluation);
     if (ok && action == SHOW_EVAL_IR) {
         ok = process_ir(compilation, &evaluation, NULL, action, output_path);

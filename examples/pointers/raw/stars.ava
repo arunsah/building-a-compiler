@@ -1,0 +1,20 @@
+import "std/ptr"
+
+// SAFETY: p points to a live i32 with permission to read and write.
+unsafe fn double(p: *mut i32) -> void {
+    unsafe { *p = 2 * *p }
+}
+
+// SAFETY: index points to a live, readable usize. The array remains checked.
+unsafe fn select(values: &[2]i32, index: *usize) -> i32 {
+    unsafe { values[*index] }
+}
+
+fn main() -> i32 {
+    var values = [0, 21]
+    let mut = 1usize
+    unsafe {
+        double(ptr.from_mut(values[1]))
+        select(values, ptr.from(mut))
+    }
+}

@@ -1,0 +1,3 @@
+pub builtin "ptr.from" fn from[T](x: &T) -> *mut T
+
+fn main() -> i32 { 0 }

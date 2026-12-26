@@ -1,0 +1,18 @@
+import "std/ptr"
+
+// The slot belongs to the caller. No pointer to a local copy escapes.
+fn address[T](x: &mut T) -> *mut T { ptr.from_mut(x) }
+
+fn choose(calls: &mut usize) -> usize {
+    calls += 1
+    calls
+}
+
+fn main() -> i32 {
+    var data = [10, 20, 40, 70]
+    var calls = 0usize
+    let window = &mut data[1..3]
+    let p = address(window[choose(calls)])
+    unsafe { *p += 2 }
+    (calls as i32) * 100 + data[2]
+}

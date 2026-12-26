@@ -1,0 +1,8 @@
+import "std/ptr"
+
+fn main() -> i32 {
+    var x = 40
+    let p: *i32 = ptr.from_mut(x)
+    unsafe { *p += 2 }
+    x
+}

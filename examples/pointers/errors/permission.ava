@@ -1,0 +1,5 @@
+fn replace(slot: *mut *mut i32) -> *mut *i32 {
+    slot
+}
+
+fn main() -> i32 { 0 }

@@ -1,0 +1,49 @@
+import "std/testing" { assert_eq }
+
+fn width[T](place: &T) -> usize { size_of[T]() }
+
+fn main() -> i32 {
+    let m: [2, 3]i32 = [[10, 11, 12], [20, 21, 22]]
+    let column = &m[.., 1]
+    let adjacent = &m[0, 1..]
+    column[1] - adjacent[1]
+}
+
+test "a whole array, a row and an element have different types" {
+    let m: [2, 3]i32 = [[10, 11, 12], [20, 21, 22]]
+    assert_eq(width(m), 24usize)
+    assert_eq(width(m[0]), 12usize)
+    assert_eq(width(m[0, 0]), 4usize)
+}
+
+test "same first cell and length, different second cells" {
+    let m: [2, 3]i32 = [[10, 11, 12], [20, 21, 22]]
+    let column = &m[.., 1]
+    let adjacent = &m[0, 1..]
+    assert_eq(column.len(), adjacent.len())
+    assert_eq(column[0], adjacent[0])
+    assert_eq(column.byte_strides(), [12isize])
+    assert_eq(adjacent.byte_strides(), [4isize])
+    assert_eq(column[1], 21)
+    assert_eq(adjacent[1], 12)
+    assert_eq(main(), 9)
+}
+
+test "reversal changes origin and direction" {
+    let m: [2, 3]i32 = [[10, 11, 12], [20, 21, 22]]
+    let row = &m[1, ..].reversed()
+    assert_eq(row.byte_strides(), [-4isize])
+    assert_eq(row[0], 22)
+    assert_eq(row[1], 21)
+}
+
+test "zero elements and zero-sized elements are different" {
+    let m: [3, 0]i32 = 0
+    let rows = &m[..]
+    assert_eq(rows.len(), 3usize)
+    assert_eq(rows.element_count(), 0usize)
+    assert_eq(rows.get(0, 0).is_none(), true)
+    let units: [3]void = ()
+    assert_eq(units.len(), 3usize)
+    assert_eq(width(units[0]), 0usize)
+}

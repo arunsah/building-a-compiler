@@ -1,0 +1,8 @@
+import "std/ptr"
+
+fn answer() -> *mut i32 {
+    var value = 42
+    ptr.from_mut(value)
+}
+
+fn main() -> i32 { 0 }

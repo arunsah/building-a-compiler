@@ -1,0 +1,7 @@
+fn consume(p: *mut i32) -> void {}
+
+fn main() -> i32 {
+    var n = 41
+    consume(&mut n)
+    n
+}

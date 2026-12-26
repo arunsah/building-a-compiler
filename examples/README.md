@@ -923,3 +923,7 @@ Start with the [guide to all three parts](views/README.md) for commands, expecte
 ## Iteration and `for` loops · Lesson 35
 
 [Follow the Part A examples](iteration/README.md) from a [shared update](iteration/doubling.ava) to a [labelled search](iteration/control.ava). Compare [two traversal orders](iteration/order.ava) and [multiply matrices using nested ranges](iteration/product.ava).
+
+## Raw pointers and byte I/O · Lesson 36
+
+[Compare the length of a read with the capacity of its buffer](pointers/prefix.ava). Then [check which object a pointer designates](pointers/README.md) and follow a selected cell through type inference and borrowing.

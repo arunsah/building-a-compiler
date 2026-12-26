@@ -1,0 +1,10 @@
+import "std/ptr"
+
+fn answer() -> Option[*mut i32] {
+    var value = 42
+    let p = ptr.from_mut(&mut value)
+    let q = p
+    Option.Some(q)
+}
+
+fn main() -> i32 { 0 }

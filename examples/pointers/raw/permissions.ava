@@ -1,0 +1,20 @@
+import "std/ptr"
+
+// SAFETY: a and b must point to live, initialised integers.
+// The caller allows updates of a and reads of b throughout the call.
+unsafe fn update(a: *mut i32, b: *i32) -> i32 {
+    let out = a
+    var input: *i32 = out
+    let saved = input
+    input = b
+    unsafe {
+        *out += *input
+        *saved + *input
+    }
+}
+
+fn main() -> i32 {
+    var x = 19
+    let y = 23
+    unsafe { update(ptr.from_mut(x), ptr.from(y)) }
+}

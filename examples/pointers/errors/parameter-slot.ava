@@ -1,0 +1,7 @@
+import "std/ptr"
+
+fn incorrect(p: *mut i32) -> **mut i32 {
+    ptr.from(p)
+}
+
+fn main() -> i32 { 0 }

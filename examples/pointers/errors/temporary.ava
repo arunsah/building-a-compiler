@@ -1,0 +1,7 @@
+import "std/ptr"
+
+fn main() -> i32 {
+    let value = 40
+    let p = unsafe { ptr.from(value + 2) }
+    value
+}

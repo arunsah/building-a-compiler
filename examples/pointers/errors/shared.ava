@@ -1,0 +1,7 @@
+import "std/ptr"
+
+fn inspect(value: &i32) -> void {
+    let p = unsafe { ptr.from_mut(value) }
+}
+
+fn main() -> i32 { 0 }

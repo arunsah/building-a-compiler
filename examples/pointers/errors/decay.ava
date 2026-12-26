@@ -1,0 +1,7 @@
+import "std/ptr"
+
+fn main() -> i32 {
+    let m: [2, 3]i32 = 0
+    let cell: *i32 = ptr.from(m)
+    0
+}

@@ -1,0 +1,15 @@
+import "std/ptr" { from_mut as expose }
+
+struct Pair { x: i32, y: i32 }
+
+// Only the imported declaration has the builtin identity.
+fn from_mut(x: i32) -> i32 { x }
+
+fn main() -> i32 {
+    var pair = Pair { x = 40, y = 2 }
+    let r = &pair.y
+    let p = expose(pair.x)
+    unsafe { *p += r }
+    let q = expose(&mut pair.x)
+    from_mut(unsafe { *q })
+}

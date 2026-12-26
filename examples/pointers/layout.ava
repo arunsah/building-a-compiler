@@ -1,0 +1,24 @@
+import "std/testing" { assert_eq }
+
+struct Link {
+    value: i32,
+    next: *mut Link,
+}
+
+fn main() -> i32 {
+    size_of[Link]() as i32
+}
+
+test "a pointer ends the inline layout dependency" {
+    assert_eq(main(), 16)
+    assert_eq(align_of[Link](), 8usize)
+    assert_eq(offset_of[Link](.next), 8usize)
+    assert_eq(size_of[[1024]Link](), 16384usize)
+}
+
+test "the pointed-to type and the pointer have separate sizes" {
+    assert_eq(size_of[*mut [1024]u8](), 8usize)
+    assert_eq(size_of[[1024]*mut u8](), 8192usize)
+    assert_eq(size_of[**mut i32](), 8usize)
+    assert_eq(size_of[Option[*u8]](), 16usize)
+}
