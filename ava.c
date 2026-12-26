@@ -14413,11 +14413,21 @@ static const Function *walk_method_header(const Compilation *c, const ModuleName
 
 // An unrelated method with the same spelling must not hide a collection's
 // factory. Check eligibility before testing the binding's write permission.
-static bool cursor_candidate(const Compilation *c, Token at, const ModuleName *m) {
+static bool cursor_candidate(const Compilation *c, Token at, TypeId owner, const ModuleName *m) {
     if (!m || (!m->is_public && m->site.source_id != at.source_id)) return false;
     const Function *fn = walk_method_header(c, m, true);
     if (!fn) return false;
-    const TypeEntry *entry = type_entry(&c->types, fn->result_kind);
+    // Only a bare owner parameter can change the outer result type. Inspect
+    // its substitution without queuing a specialisation of an unused method.
+    TypeId result = fn->result_kind;
+    if (result >= fn->type_scope.first && result - fn->type_scope.first < fn->owner_count) {
+        const TypeEntry *receiver = type_entry(&c->types, owner);
+        if (!receiver || receiver->argument_count != fn->owner_count) return false;
+        result = receiver->arguments[result - fn->type_scope.first];
+    }
+    const TypeEntry *entry = type_entry(&c->types, result);
+    // An abstract caller cannot assume an unconstrained result will always
+    // be unrelated. Keep the normal core Option check in that case.
     return has_role(entry, c->types.option, 1) || (entry && entry->kind == KIND_PARAMETER);
 }
 
@@ -14453,7 +14463,7 @@ static bool check_cursor(const Source *src, Function *fn, ActiveBindings *a, Sta
     p->cursor = p->input;
     const ModuleName *next = walk_member(c, p->input, "next");
     const ModuleName *factory = walk_member(c, p->input, "iter");
-    if (!next || (factory && !cursor_candidate(c, x->token, next))) {
+    if (!next || (factory && !cursor_candidate(c, x->token, p->input, next))) {
         if (!factory)
             return declaration_error(src, x->token,
                 "expected an integer range, array, view, cursor or collection after 'in'");

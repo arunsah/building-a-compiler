@@ -140,6 +140,7 @@ The first three attempt to write an ordinal, bind only one enum variant and reve
 | 14 | [dual.ava](dual.ava) | 12323 | After reading 1, a fresh cursor supplies 123 and the original supplies 23. |
 | 14 | [factory.ava](factory.ava) | 234 | Find one call each to `make` and `iter` before the request block. |
 | 14 | [cursor-once.ava](cursor-once.ava) | 110 | Look for the two concrete `next` methods. The third call to `count` sees the exhausted integer cursor. |
+| 14 | [generic-next.ava](generic-next.ava) | 2 | Substitute the receiver’s second type argument. An integer result leaves `iter` available. A core `Option` result selects `next` and advances the original. |
 | 14 | [cursor-gap.ava](cursor-gap.ava) | 474 | The first `None` ends this loop. A second loop obtains 7 at ordinal zero. |
 | 14 | [cursor-exercise.ava](cursor-exercise.ava) | 132303 | Change `source.enumerate()` to `source.iter().enumerate()` and compare what remains in the original. |
 | 15 | [scanner.ava](scanner.ava) | 6 | Check the occupied prefix, the position after a break, and the spare slot in both the owner and a saved copy. |

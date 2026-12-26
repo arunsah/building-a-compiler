@@ -1,0 +1,52 @@
+import "std/testing" { assert_eq }
+
+struct Cursor { position: i32 = 2 }
+
+impl Cursor {
+    fn next(self: &mut Self) -> Option[i32] {
+        if self.position == 5 { return Option.None }
+        let n = self.position
+        self.position += 1
+        Option.Some(n)
+    }
+}
+
+struct Source[Label, T] { label: Label, value: T, empty: T }
+
+impl[Label, T] Source[Label, T] {
+    fn next(self: &mut Self) -> T {
+        let item = self.value
+        self.value = self.empty
+        item
+    }
+
+    fn iter(self: &Self) -> Cursor { Cursor {} }
+}
+
+fn main() -> i32 {
+    var source = Source { label = true, value = 1, empty = 0 }
+    for x in source { return x }
+    0
+}
+
+test "a non-Option next leaves the shared factory available" {
+    let source = Source { label = Option.Some(7), value = 1, empty = 0 }
+    var digits = 0
+    for x in source { digits = 10 * digits + x }
+    assert_eq(digits, 234)
+    assert_eq(source.value, 1)
+    const first = main()
+    assert_eq(first, 2)
+}
+
+test "a core Option in the result slot advances the original cursor" {
+    var source: Source[bool, Option[i32]] = Source {
+        label = true, value = Option.Some(42), empty = Option.None,
+    }
+    var total = 0
+    for x in source { total += x }
+    assert_eq(total, 42)
+    assert_eq(source.value.is_none(), true)
+    for x in source.iter() { total += x }
+    assert_eq(total, 51)
+}
