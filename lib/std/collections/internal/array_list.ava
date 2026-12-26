@@ -1,0 +1,49 @@
+import "std/memory" { Allocator, AllocError, Buffer }
+import "./insertion.ava" { InsertError }
+
+// Length counts live values. Capacity counts places in the current grant.
+pub struct ArrayList[T: Storable] { buffer: Buffer[T] }
+
+impl[T] ArrayList[T] {
+    pub fn init[A: Allocator]() -> Self with (allocator: &mut A) {
+        Self { buffer = Buffer[T].init(allocator) }
+    }
+
+    pub fn with_capacity[A: Allocator](n: usize) -> Result[Self, AllocError]
+        with (allocator: &mut A)
+    {
+        var list = Self.init()
+        list.reserve(n)?
+        Result.Ok(list)
+    }
+
+    pub fn len(self: &Self) -> usize { self.buffer.len() }
+    pub fn capacity(self: &Self) -> usize { self.buffer.capacity() }
+    pub fn is_empty(self: &Self) -> bool { self.len() == 0 }
+
+    pub fn reserve(self: &mut Self, n: usize) -> Result[void, AllocError] {
+        self.buffer.reserve(n)
+    }
+
+    pub fn reserve_additional(self: &mut Self, extra: usize) -> Result[void, AllocError] {
+        if extra > (0usize - 1) - self.len() { return Result.Err(AllocError.Overflow) }
+        self.reserve(self.len() + extra)
+    }
+
+    fn prepare(self: &mut Self) -> Result[void, AllocError] {
+        let capacity = self.capacity()
+        if self.len() < capacity { return Result.Ok(()) }
+        if capacity > (0usize - 1) / 2 { return Result.Err(AllocError.Overflow) }
+        self.reserve(if capacity == 0 { 4usize } else { capacity * 2 })
+    }
+
+    pub fn append(self: &mut Self, item: T) -> Result[void, InsertError] {
+        self.prepare().map_err(InsertError.Allocation)?
+        self.buffer.push(item)
+        Result.Ok(())
+    }
+}
+
+impl[T: Copy] ArrayList[T] {
+    pub fn get(self: &Self, index: usize) -> Option[T] { self.buffer.get(index) }
+}

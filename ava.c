@@ -1063,7 +1063,7 @@ typedef enum {
     INTRINSIC_PTR_FROM,
     INTRINSIC_PTR_FROM_MUT,
     INTRINSIC_PTR_DATA, INTRINSIC_PTR_DATA_MUT,
-    MEMORY_BASE, MEMORY_GRANT, MEMORY_RETIRE, MEMORY_INIT, MEMORY_TAKE,
+    MEMORY_BASE, MEMORY_GRANT, MEMORY_RETIRE, MEMORY_INDEX, MEMORY_INIT, MEMORY_TAKE,
     INTRINSIC_SIZE,
     INTRINSIC_ALIGN,
     INTRINSIC_OFFSET,
@@ -13104,6 +13104,7 @@ static void identify_intrinsic(const Source *source, Function *function) {
         [MEMORY_BASE] = "memory.base",
         [MEMORY_GRANT] = "memory.grant",
         [MEMORY_RETIRE] = "memory.retire",
+        [MEMORY_INDEX] = "memory.index",
         [MEMORY_INIT] = "memory.init",
         [MEMORY_TAKE] = "memory.take",
         [INTRINSIC_SIZE] = "layout.size",
@@ -13199,11 +13200,13 @@ static bool check_memory_service(const Compilation *c, const Function *f) {
         f->type_parameter_count != (size_t)typed ||
         (typed && (f->type_parameters[0].bound_count || f->type_parameters[0].value_type ||
                    f->type_parameters[0].default_type != NO_TYPE_SYNTAX)) ||
-        f->parameter_count != (size_t)(k == MEMORY_GRANT || k == MEMORY_INIT ? 2 : 1)) return false;
+        f->parameter_count != (size_t)(k == MEMORY_GRANT || k == MEMORY_INIT || k == MEMORY_INDEX ? 2 : 1)) return false;
     const Parameter *p = f->parameters;
     for (size_t i = 0; i < f->parameter_count; i++)
         if (p[i].has_default || p[i].is_mutable) return false;
     const TypeEntry *ptr = pointer_for(&c->types, p[0].type_kind);
+    if (k == MEMORY_INDEX)
+        return f->result_kind == TYPE_USIZE && p[0].type_kind == TYPE_USIZE && p[1].type_kind == TYPE_USIZE;
     TypeId element = typed ? f->type_scope.first : TYPE_U8;
     if (!ptr || !ptr->writable || ptr->referent != element) return false;
     if (k == MEMORY_BASE) return f->result_kind == TYPE_USIZE;
@@ -20715,6 +20718,7 @@ typedef struct {
     bool dynamic_bound; // right identifies the exact view, position the logical axis.
     bool cleanup_local; // Guarded destructor uses a local instead of an SSA value.
     bool installs_owner; // IR_STORE arms a conditional cleanup.
+    bool value_bound; // right names a usize length rather than a view descriptor.
     bool guarded;     // IR_CHECK_INDEX reuses a verified successful branch.
     TypeId enum_type; // Concrete owner of a test or extraction.
     size_t variant;   // Declaration order. Payload positions are variant-relative.
@@ -21487,6 +21491,11 @@ static void print_ir(const Compilation *c, size_t index, const IrFunction *progr
             break;
         }
         case IR_CHECK_INDEX:
+            if (instruction.value_bound) {
+                printf("    %%%zu = check_index.usize %%%zu, %%%zu\n",
+                       instruction.result, instruction.operand, instruction.right);
+                break;
+            }
             if (instruction.dynamic_bound) {
                 printf("    %%%zu = %s_index.usize %%%zu, %%%zu, axis %zu\n",
                        instruction.result, instruction.guarded ? "proven" : "check",
@@ -22216,7 +22225,7 @@ static bool verify_path(const IrFunction *fn, const ControlFlow *flow, size_t pc
         if (step.kind == PATH_CHECKED) {
             if (!verify_operand(flow, pc, step.index, TYPE_USIZE)) return false;
             const IrInstruction *producer = &fn->instructions[flow->definitions[step.index].pc];
-            if (producer->opcode != IR_CHECK_INDEX || producer->dynamic_bound ||
+            if (producer->opcode != IR_CHECK_INDEX || producer->dynamic_bound || producer->value_bound ||
                 producer->literal != array->length)
                 goto invalid;
         } else if (step.kind != PATH_FIXED || step.index >= array->length) goto invalid;
@@ -22443,7 +22452,7 @@ static bool verify_view(const IrFunction *fn, const ControlFlow *flow, size_t pc
             // The traversal checks this axis before entering the loop, even
             // when there are no planes. Native code relies on that check.
             const IrInstruction *check = &fn->instructions[flow->definitions[op->left].pc];
-            if (check->opcode != IR_CHECK_INDEX || check->dynamic_bound || check->literal != rank)
+            if (check->opcode != IR_CHECK_INDEX || check->dynamic_bound || check->value_bound || check->literal != rank)
                 return false;
         } else if (op->opcode != IR_VIEW_STEP && op->opcode != IR_VIEW_REVERSE) return false;
     }
@@ -22491,6 +22500,11 @@ static bool verify_instructions(const IrFunction *program, const ControlFlow *fl
             if (op != IR_CHECK_INDEX) continue;
         }
         if (op == IR_CHECK_INDEX) {
+            if (instruction.value_bound && (instruction.dynamic_bound || instruction.guarded ||
+                !verify_operand(flow, pc, instruction.right, TYPE_USIZE))) {
+                fputs("invalid index limit\n", stderr);
+                return false;
+            }
             if (instruction.guarded && !proved_index(program, flow, pc)) {
                 fputs("invalid array proof\n", stderr);
                 return false;
@@ -24241,6 +24255,7 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
         case IR_CHECK_INDEX:
             bits = values[instruction.operand].bits;
             if (instruction.guarded) break;
+            if (instruction.value_bound) instruction.literal = values[instruction.right].bits;
             if (instruction.dynamic_bound) {
                 const View *view = read_view(vm, values[instruction.right]);
                 if (!view) return false;
@@ -26274,6 +26289,12 @@ static bool lower_call(Lowering *lowering, const Expression *node, size_t *resul
         const IrFunction *fn = &caller->owner->functions[call.function_index];
         IntrinsicKind k = fn->intrinsic_kind;
         size_t data = call.arguments[0].index;
+        if (k == MEMORY_INDEX) {
+            IrInstruction check = {.opcode = IR_CHECK_INDEX, .type = TYPE_USIZE, .token = node->token,
+                                   .operand = data, .value_bound = true, .right = call.arguments[1].index};
+            free(call.arguments);
+            return emit_result(caller, check, result);
+        }
         if (k == MEMORY_INIT || k == MEMORY_TAKE) {
             TypeId t = pointer_for(caller->owner->types, fn->parameters[0].type_kind)->referent;
             IrInstruction access = {.opcode = k == MEMORY_INIT ? IR_STORE : IR_LOAD, .type = t,
@@ -31042,7 +31063,8 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
             if (!emit2(machine, X64_MOV, rax, value_slot(function, instruction.operand))) return false;
             if (!instruction.guarded) {
                 MachineOperand bound = imm(instruction.literal);
-                if (instruction.literal > INT32_MAX) {
+                if (instruction.value_bound) bound = value_slot(function, instruction.right);
+                if (instruction.value_bound || instruction.literal > INT32_MAX) {
                     if (!emit2(machine, X64_MOV, rcx, bound)) return false;
                     bound = rcx;
                 }
@@ -32658,12 +32680,14 @@ static bool verify_function_address(const MachineProgram *program,
 static bool verify_index(const MachineProgram *p, const MachineFunction *fn,
                          const IrInstruction *op, size_t i, size_t end) {
     const MachineInstruction *code = p->instructions;
-    bool wide = op->literal > INT32_MAX;
+    bool wide = op->value_bound || op->literal > INT32_MAX;
     if (end - i != (op->guarded ? 2u : wide ? 5u : 4u) ||
         !moves_slot(fn, code[i++], X64_RAX, op->operand, true) ||
         !moves_slot(fn, code[end - 1], X64_RAX, op->result, false)) return false;
     if (op->guarded) return true;
-    if (wide) {
+    if (op->value_bound) {
+        if (!moves_slot(fn, code[i++], X64_RCX, op->right, true)) return false;
+    } else if (wide) {
         MachineInstruction bound = code[i++];
         if (bound.opcode != X64_MOV || !is_register64(bound.first, X64_RCX) ||
             bound.second.kind != OPERAND_IMMEDIATE || bound.second.immediate != op->literal)
@@ -39174,14 +39198,24 @@ typedef struct { OriginSet invalidates, grows; } ProviderEffects;
 typedef struct {
     TypeId type;
     OriginSet place;        // Where a reference points, independently of its contents.
-    OriginPart retained;    // A request capability points on to the actual provider.
+    size_t start;           // First path in the current state, one-based, for a loan or local.
+    size_t span;            // Number of affected paths.
+    bool partial;           // An unknown element cannot overwrite the whole collection.
     size_t function;        // Known direct function value, one-based.
     size_t count;
     OriginPart *parts;       // Logical owner paths, including individual variant fields.
 } Origins;
 
 typedef struct {
+    Origins input, after;   // Symbolic contents at entry and at a normal return.
+    size_t index;           // Slot of the referred state within an activation.
+    bool writable;
+} ProviderInput;
+
+typedef struct {
     Origins result;
+    ProviderInput *inputs;
+    size_t count;
     ProviderEffects effects;
     bool trusted;
 } ProviderSummary;
@@ -39218,7 +39252,8 @@ static size_t origin_width(ProviderAnalysis *a, TypeId t) {
     size_t n = 0;
     const ArrayType *arr = array_for(types, t);
     const AggregateType *shape = aggregate_for(types, t);
-    if (origin_leaf(a, t)) n = 1;
+    if (memory_type(a, t, "Buffer")) n = 2; // Retained source and residents.
+    else if (origin_leaf(a, t)) n = 1;
     else if (arr) n = origin_width(a, arr->element);
     else if (shape) {
         for (size_t i = 0; i < shape->count; i++) {
@@ -39271,8 +39306,7 @@ static bool merge_origins(Origins dst, Origins src) {
 
 static bool conflicts_with_provider(Origins v, ProviderEffects effects) {
     OriginPart part = combined_origins(v);
-    return ((part.roots | v.retained.roots) & effects.invalidates) ||
-           ((part.tails | v.retained.tails) & effects.grows);
+    return (part.roots & effects.invalidates) || (part.tails & effects.grows);
 }
 
 static Origins origin_part(ProviderAnalysis *a, Origins v, size_t i) {
@@ -39299,45 +39333,121 @@ static bool provider_error(const IrFunction *f, const IrInstruction *op, const c
     return declaration_error(&f->owner->sources->items[at.source_id], at, reason);
 }
 
-// Replace each symbolic source by the actual place or by the dependencies
-// transferred in a by-value argument. Unknown targets require full authority.
-static bool provider_call(ProviderAnalysis *a, const IrFunction *f, const IrInstruction *op,
+// Give different inputs different symbolic origins. Preserve the original
+// number for an address or the first path of a by-value argument. Additional
+// bits distinguish fields and the contents reached through a reference.
+static bool provider_inputs(ProviderAnalysis *a, const IrFunction *f, ProviderSummary *s) {
+    s->count = f->parameter_count;
+    if (!s->count) return true;
+    s->inputs = calloc(s->count, sizeof *s->inputs);
+    if (!s->inputs) return false;
+    size_t next = s->count;
+    for (size_t j = 0; j < s->count; j++) {
+        TypeId type = f->parameters[j].type_kind;
+        const TypeEntry *ref = ir_ref(f->owner, type);
+        ProviderInput *item = &s->inputs[j];
+        item->writable = ref && ref->exclusive;
+        if (ref) type = ref->referent;
+        if (!init_origins(a, &item->input, type)) return false;
+        for (size_t k = 0; k < item->input.count; k++)
+            item->input.parts[k].roots = origin_bit(ref || k ? next++ : j, false);
+        if (item->writable && !init_origins(a, &item->after, type)) return false;
+    }
+    return true;
+}
+
+static Origins pointed_at(Origins loan, OriginPart *state, TypeId type) {
+    return (Origins){.type = type, .parts = loan.start ? state + loan.start - 1 : NULL,
+                     .count = loan.span};
+}
+
+// A strong write replaces every old dependency of the selected place.
+// A dynamic element is only one of the residents represented by that path.
+static void install_origins(Origins dest, Origins src, bool partial) {
+    if (!partial && dest.count) memset(dest.parts, 0, dest.count * sizeof *dest.parts);
+    merge_origins(dest, src);
+}
+
+static OriginPart instantiate_origins(OriginPart source, const OriginPart *actual) {
+    OriginPart result = {0};
+    for (size_t b = 0; b < ORIGIN_HALF && source.roots; b++) {
+        OriginSet bit = origin_bit(b, false);
+        if (!(source.roots & bit)) continue;
+        source.roots &= ~bit;
+        merge_part(&result, actual[b]);
+        if (source.tails & bit) result.tails |= actual[b].roots;
+    }
+    return result;
+}
+
+static void substitute_origins(Origins dest, Origins formal, const OriginPart *actual, bool partial) {
+    if (!partial && dest.count) memset(dest.parts, 0, dest.count * sizeof *dest.parts);
+    for (size_t i = 0; i < formal.count; i++) {
+        OriginPart part = instantiate_origins(formal.parts[i], actual);
+        if (dest.count == formal.count) merge_part(&dest.parts[i], part);
+        else add_origins(dest, part);
+    }
+}
+
+// Snapshot all arguments before applying any postcondition. This matters
+// when a moved item comes from a different provider than its destination.
+static bool provider_call(const IrFunction *f, const IrInstruction *op,
                           const ProviderSummary *callee, Origins *slots, Origins out,
-                          ProviderEffects *effects) {
+                          OriginPart *state, ProviderEffects *effects) {
+    OriginPart actual[ORIGIN_HALF] = {0};
     bool changed = false;
     for (size_t j = 0; j < op->argument_count; j++) {
         if (op->arguments[j].kind != IR_ARGUMENT_VALUE) continue;
         Origins arg = slots[op->arguments[j].index];
-        OriginSet bit = origin_bit(j, false);
         const TypeEntry *ref = ir_ref(f->owner, arg.type);
-        // A grant outlives the temporary handle which requested it. Growth
-        // also competes with any outstanding scratch loan of that provider.
-        bool retained = ref && memory_type(a, ref->referent, "ReservationSource");
-        OriginSet provider = retained ? arg.retained.roots : arg.place;
-        // Reusing an existing byte view as a call argument can bypass the
-        // instruction which originally took the loan.
         if (ref && (view_element(f->owner->types, ref->referent) ||
                     array_for(f->owner->types, ref->referent))) effects->invalidates |= arg.place;
-        if (ref && ref->exclusive && (!callee || (callee->effects.invalidates & bit)))
-            effects->invalidates |= arg.place;
-        if (ref && ref->exclusive && callee && (callee->effects.grows & bit))
-            effects->grows |= provider;
-        OriginPart actual = retained ? arg.retained :
-                            ref ? (OriginPart){.roots = arg.place} : combined_origins(arg);
-        if (!actual.roots) continue;
+        Origins value = ref ? pointed_at(arg, state, ref->referent) : arg;
         if (!callee) {
-            // An unknown callee may return an exclusive suffix.
-            if (ref && ref->exclusive) actual.tails |= actual.roots;
-            changed |= add_origins(out, actual);
-        } else for (size_t i = 0; i < out.count; i++) {
-            OriginPart source = callee->result.parts[i];
-            if (!(source.roots & bit)) continue;
-            OriginPart part = actual;
-            if (source.tails & bit) part.tails |= part.roots;
-            changed |= merge_part(&out.parts[i], part);
+            OriginPart unknown = combined_origins(value);
+            if (ref) unknown.roots |= arg.place;
+            if (ref && ref->exclusive) {
+                effects->invalidates |= arg.place;
+                unknown.tails |= arg.place;
+            }
+            changed |= add_origins(out, unknown);
+            continue;
+        }
+        if (ref) {
+            size_t b = j < ORIGIN_HALF ? j : ORIGIN_HALF - 1;
+            actual[b].roots |= arg.place;
+        }
+        if (j >= callee->count) continue;
+        Origins param = callee->inputs[j].input;
+        for (size_t k = 0; k < param.count; k++) {
+            OriginPart part = k < value.count && param.count == value.count
+                ? value.parts[k] : combined_origins(value);
+            for (size_t b = 0; b < ORIGIN_HALF; b++)
+                if (param.parts[k].roots & origin_bit(b, false)) merge_part(&actual[b], part);
         }
     }
+    if (!callee) return changed;
+    for (size_t i = 0; i < out.count; i++)
+        changed |= merge_part(&out.parts[i], instantiate_origins(callee->result.parts[i], actual));
+    effects->invalidates |= instantiate_origins((OriginPart){.roots = callee->effects.invalidates}, actual).roots;
+    effects->grows |= instantiate_origins((OriginPart){.roots = callee->effects.grows}, actual).roots;
+    for (size_t j = 0; j < op->argument_count && j < callee->count; j++) {
+        if (op->arguments[j].kind != IR_ARGUMENT_VALUE || !callee->inputs[j].writable) continue;
+        Origins arg = slots[op->arguments[j].index], after = callee->inputs[j].after;
+        if (!after.count) continue;
+        Origins dest = pointed_at(arg, state, after.type);
+        substitute_origins(dest, after, actual, arg.partial);
+    }
     return changed;
+}
+
+// Each program point has a row for the owner paths in local and borrowed
+// storage. SSA results have their own immutable summaries.
+typedef struct { OriginPart *rows; size_t width; } ProviderStates;
+
+static Origins at_point(Origins v, const ProviderStates *states, size_t pc) {
+    if (!v.start) return v;
+    return pointed_at(v, states->rows + pc * states->width, v.type);
 }
 
 static bool merge_place(Origins *dst, OriginSet place) {
@@ -39349,10 +39459,11 @@ static bool merge_place(Origins *dst, OriginSet place) {
 // A future use includes the load emitted for an implicit destructor. A
 // consumed value has no such load. Back edges and shared suffixes require a
 // fixed point. Kill a definition before looking for conflicts at its creation.
-static bool check_live_origins(const IrFunction *f, const Origins *v, const ProviderEffects *effects) {
+static bool check_live_origins(const IrFunction *f, const Origins *v, const ProviderEffects *effects,
+                               const ProviderStates *states) {
     size_t n = f->value_count + f->local_count;
     bool needed = false;
-    for (size_t i = 0; i < n; i++) if (all_origins(v[i])) needed = true;
+    for (size_t i = 0; i < n; i++) if (all_origins(v[i]) || v[i].start) needed = true;
     if (!needed) return true;
     size_t words = (n + 63) / 64;
     uint64_t *live = calloc(f->count + 1, words * sizeof *live);
@@ -39432,7 +39543,8 @@ static bool check_live_origins(const IrFunction *f, const Origins *v, const Prov
                     size_t slot = j - f->value_count;
                     size_t owner = j >= f->value_count ? guarded[slot] : 0;
                     if (owner && !(armed[pc * width + slot / 64] & (UINT64_C(1) << (slot % 64)))) continue;
-                    if (conflicts_with_provider(v[owner ? owner - 1 : j], effects[pc])) {
+                    Origins current = at_point(v[owner ? owner - 1 : j], states, pc);
+                    if (conflicts_with_provider(current, effects[pc])) {
                         ok = provider_error(f, op, "access would invalidate a live allocation or its backing storage");
                         break;
                     }
@@ -39448,7 +39560,7 @@ static bool check_live_origins(const IrFunction *f, const Origins *v, const Prov
                 IrArgument arg = op->arguments[j];
                 if (arg.kind != IR_ARGUMENT_VALUE) continue;
                 size_t id = arg.index;
-                if (conflicts_with_provider(v[id], effects[pc])) {
+                if (conflicts_with_provider(at_point(v[id], states, pc), effects[pc])) {
                     ok = provider_error(f, op, "call may invalidate an allocation passed to it");
                     break;
                 }
@@ -39487,23 +39599,51 @@ static bool analyse_provider(ProviderAnalysis *a, const IrFunction *f, ProviderS
         const IrInstruction *op = &f->instructions[pc];
         if (ir_result_type(op)) ok = init_origins(a, &v[op->result], ir_result_type(op));
     }
+    ProviderStates states = {0};
+    for (size_t j = 0; ok && j < summary->count; j++) {
+        ProviderInput *in = &summary->inputs[j];
+        if (!ir_ref(ir, f->parameters[j].type_kind) || !in->input.count) continue;
+        in->index = states.width + 1;
+        states.width += in->input.count;
+    }
+    for (size_t j = 0; ok && j < f->local_count; j++) {
+        Origins *local = &v[f->value_count + j];
+        if (!local->count) continue;
+        local->start = states.width + 1;
+        local->span = local->count;
+        states.width += local->count;
+    }
+    size_t width = states.width;
+    if (width > SIZE_MAX / (f->count + 2)) ok = false;
+    bool *reachable = calloc(f->count + 1, sizeof *reachable);
+    if (ok) states.rows = calloc(1 + (f->count + 2) * width, sizeof *states.rows);
+    if (!reachable || !states.rows) ok = false;
+    OriginPart *state = ok ? states.rows + (f->count + 1) * width : NULL;
+    if (ok) reachable[0] = true;
+    for (size_t j = 0; ok && j < summary->count; j++) {
+        ProviderInput in = summary->inputs[j];
+        if (in.index) memcpy(states.rows + in.index - 1, in.input.parts, in.input.count * sizeof *state);
+    }
     bool changed = true;
     while (ok && changed) {
         changed = false;
         for (size_t pc = 0; pc < f->count; pc++) {
+            if (!reachable[pc]) continue;
+            memcpy(state, states.rows + pc * width, width * sizeof *state);
             const IrInstruction *op = &f->instructions[pc];
             Origins *out = ir_result_type(op) ? &v[op->result] : &v[n];
             IrLocation loc = op->location;
             OriginSet harm = 0;
             switch (op->opcode) {
-            case IR_PARAM:
+            case IR_PARAM: {
+                ProviderInput *in = &summary->inputs[op->parameter_index];
                 if (ir_ref(ir, op->type)) {
                     out->place = origin_bit(op->parameter_index, false);
-                    if (memory_type(a, ir_ref(ir, op->type)->referent, "ReservationSource"))
-                        out->retained.roots = out->place;
-                }
-                else changed |= add_origins(*out, (OriginPart){.roots = origin_bit(op->parameter_index, false)});
+                    out->start = in->index;
+                    out->span = in->input.count;
+                } else changed |= merge_origins(*out, in->input);
                 break;
+            }
             case IR_FUNCTION_REF:
                 out->function = op->function_index + 1;
                 break;
@@ -39513,34 +39653,30 @@ static bool analyse_provider(ProviderAnalysis *a, const IrFunction *f, ProviderS
                 if (loc.through_pointer) break;
                 OriginSet root = loc.through_reference ? v[loc.slot].place : origin_bit(loc.slot, true);
                 TypeId t = loc.through_reference ? ir_ref(ir, v[loc.slot].type)->referent : f->local_types[loc.slot];
+                Origins base = v[loc.through_reference ? loc.slot : f->value_count + loc.slot];
+                Origins slot = pointed_at(base, state, t);
+                Origins selected = origin_path(a, slot, loc);
+                bool partial = base.partial;
+                for (size_t k = 0; k < loc.depth; k++)
+                    if (loc.steps[k].kind != PATH_FIELD) partial = true;
                 if (op->opcode == IR_BORROW) {
                     changed |= merge_place(out, root);
-                    if (memory_type(a, ir_ref(ir, op->type)->referent, "ReservationSource")) {
-                        OriginPart owner = loc.through_reference ? v[loc.slot].retained :
-                            combined_origins(origin_path(a, v[f->value_count + loc.slot], loc));
-                        changed |= merge_part(&out->retained, owner);
-                    }
-                    // An ordinary borrow of bytes is incompatible with a live arena.
+                    out->start = selected.count ? (size_t)(selected.parts - state) + 1 : 0;
+                    out->span = selected.count;
+                    out->partial = partial;
                     if (!origin_width(a, t)) harm |= root;
                 } else if (op->opcode == IR_STORE) {
-                    // A wrapper can maintain an independent scalar counter.
-                    // Replacing a provider or any of its backing still needs
-                    // unrestricted access.
                     if (!loc.depth || !origin_width(a, t) || origin_width(a, op->type) ||
                         stores_array(ir->types, t)) harm |= root;
                     if (op->operand == IR_NO_VALUE) break;
-                    if (loc.through_reference) {
-                        if (verify && all_origins(v[op->operand])) {
-                            ok = provider_error(f, op, "cannot store an allocation through a borrowed destination");
-                            goto done;
-                        }
-                    } else {
-                        Origins slot = v[f->value_count + loc.slot];
-                        changed |= merge_origins(origin_path(a, slot, loc), v[op->operand]);
+                    if (verify && loc.through_reference && all_origins(v[op->operand]) &&
+                        ((all_origins(v[op->operand]) & LOCAL_ORIGINS) || memory_type(a, t, "Arena"))) {
+                        ok = provider_error(f, op, "cannot store an allocation through a borrowed destination");
+                        goto done;
                     }
+                    install_origins(selected, v[op->operand], partial);
                 } else {
-                    if (!loc.through_reference)
-                        changed |= merge_origins(*out, origin_path(a, v[f->value_count + loc.slot], loc));
+                    changed |= merge_origins(*out, selected);
                     // Loading the provider by value relocates its policy record.
                     if (!origin_width(a, t) || origin_width(a, op->type)) harm |= root;
                 }
@@ -39579,7 +39715,7 @@ static bool analyse_provider(ProviderAnalysis *a, const IrFunction *f, ProviderS
                 size_t target = op->opcode == IR_CALL ? op->function_index + 1 : v[op->operand].function;
                 if (target && (ir->functions[target - 1].count || a->summaries[target - 1].trusted))
                     callee = &a->summaries[target - 1];
-                changed |= provider_call(a, f, op, callee, v, *out, &effects[pc]);
+                changed |= provider_call(f, op, callee, v, *out, state, &effects[pc]);
                 break;
             }
             case IR_JUMP:
@@ -39587,6 +39723,18 @@ static bool analyse_provider(ProviderAnalysis *a, const IrFunction *f, ProviderS
                     changed |= merge_origins(v[f->instructions[op->target].result], v[op->operand]);
                 break;
             case IR_RETURN:
+                for (size_t j = 0; j < summary->count; j++) {
+                    ProviderInput in = summary->inputs[j];
+                    if (!in.writable || !in.index) continue;
+                    Origins after = in.after;
+                    after.parts = state + in.index - 1;
+                    if (all_origins(after) & LOCAL_ORIGINS) {
+                        if (!verify) continue;
+                        ok = provider_error(f, op, "borrowed destination would retain a local allocation");
+                        goto done;
+                    }
+                    *updated |= merge_origins(in.after, after);
+                }
                 if (summary->result.count) {
                     Origins src = v[op->operand];
                     if (verify && (all_origins(src) & LOCAL_ORIGINS)) {
@@ -39606,10 +39754,22 @@ static bool analyse_provider(ProviderAnalysis *a, const IrFunction *f, ProviderS
                         (grows & ~summary->effects.grows) != 0;
             summary->effects.invalidates |= harm;
             summary->effects.grows |= grows;
+            if (op->opcode == IR_RETURN || op->opcode == IR_MATCH_FAIL ||
+                op->opcode == IR_INVALID_VARIANT || op->opcode == IR_RANGE_FAIL) continue;
+            size_t edges[] = {op->opcode == IR_BRANCH || op->opcode == IR_JUMP ? op->target : pc + 1,
+                              op->otherwise};
+            for (size_t j = 0; j < (op->opcode == IR_BRANCH ? 2u : 1u); j++) {
+                size_t dst = edges[j];
+                if (!reachable[dst]) changed = reachable[dst] = true;
+                for (size_t k = 0; k < width; k++)
+                    changed |= merge_part(&states.rows[dst * width + k], state[k]);
+            }
         }
     }
-    if (ok && verify) ok = check_live_origins(f, v, effects);
+    if (ok && verify) ok = check_live_origins(f, v, effects, &states);
 done:
+    free(reachable);
+    free(states.rows);
     if (v) for (size_t i = 0; i < n; i++) free(v[i].parts);
     free(v);
     free(effects);
@@ -39748,8 +39908,12 @@ static bool check_providers(Compilation *c, const IrProgram *ir) {
         Function *fn = &c->program.functions[i];
         if (!f->count && !f->external_ava) continue;
         ProviderSummary *s = &a.summaries[i];
-        ok = init_origins(&a, &s->result, f->result_kind);
+        ok = init_origins(&a, &s->result, f->result_kind) && provider_inputs(&a, f, s);
         if (!ok) break;
+        if (f->external_ava || fn->module_id == module) {
+            for (size_t j = 0; j < s->count; j++)
+                if (s->inputs[j].writable) merge_origins(s->inputs[j].after, s->inputs[j].input);
+        }
         if (f->external_ava) {
             ok = provider_contract(&a, fn, s);
             s->trusted = ok && fn->ownership != NULL;
@@ -39761,6 +39925,32 @@ static bool check_providers(Compilation *c, const IrProgram *ir) {
         s->trusted = true;
         const Source *src = &c->sources.items[f->name.source_id];
         if (spelling_equals(src, &f->name, "reset")) s->effects.invalidates = origin_bit(0, false);
+        // The trusted buffer exposes only a dense live prefix. Its
+        // constructor retains the request source, never the vacant slots.
+        if (memory_type(&a, f->result_kind, "Buffer") && s->result.count == 2) {
+            s->result.parts[0].roots = origin_bit(0, false);
+            continue;
+        }
+        const TypeEntry *receiver = s->count ? ir_ref(ir, f->parameters[0].type_kind) : NULL;
+        if (receiver && memory_type(&a, receiver->referent, "ReservationSource")) {
+            OriginPart provider = s->inputs[0].input.parts[0];
+            add_origins(s->result, provider);
+            s->effects.grows |= provider.roots;
+            continue;
+        }
+        if (receiver && memory_type(&a, receiver->referent, "Buffer")) {
+            ProviderInput buffer = s->inputs[0];
+            if (spelling_equals(src, &f->name, "reserve"))
+                s->effects.grows |= buffer.input.parts[0].roots;
+            else if (spelling_equals(src, &f->name, "clear"))
+                buffer.after.parts[1] = (OriginPart){0};
+            else {
+                add_origins(s->result, buffer.input.parts[1]);
+                if (buffer.writable) for (size_t j = 1; j < s->count; j++)
+                    merge_part(&buffer.after.parts[1], combined_origins(s->inputs[j].input));
+            }
+            continue;
+        }
         bool scratch = spelling_equals(src, &f->name, "scratch");
         for (size_t j = 0; s->result.count && j < f->parameter_count; j++) {
             OriginSet bit = origin_bit(j, false);
@@ -39795,7 +39985,15 @@ static bool check_providers(Compilation *c, const IrProgram *ir) {
             if (fn->ownership) c->interface_format = INTERFACE_OWNERS;
         }
     }
-    if (a.summaries) for (size_t i = 0; i < ir->function_count; i++) free(a.summaries[i].result.parts);
+    if (a.summaries) for (size_t i = 0; i < ir->function_count; i++) {
+        ProviderSummary *s = &a.summaries[i];
+        for (size_t j = 0; s->inputs && j < s->count; j++) {
+            free(s->inputs[j].input.parts);
+            free(s->inputs[j].after.parts);
+        }
+        free(s->inputs);
+        free(s->result.parts);
+    }
     free(a.summaries);
     free(a.widths);
     return ok;

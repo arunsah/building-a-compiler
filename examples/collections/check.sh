@@ -12,6 +12,7 @@ for path in "$dir"/*.ava; do
     name=$(basename "$path" .ava)
     case "$name" in
         reservations) continue ;;
+        reservation-cost) expected=124 ;;
         *) expected=42 ;;
     esac
     actual=$("$ava" run "$path")
@@ -37,7 +38,7 @@ for path in "$dir"/errors/*.ava; do
         raw-loan) message="cannot create a checked borrow" ;;
         handle-escape) message="returned value depends on a local allocator" ;;
         handle-call) message="call may invalidate" ;;
-        handle-*|grant-reset) message="access would invalidate" ;;
+        handle-*|grant-reset|element-reset|storage-reset) message="access would invalidate" ;;
         *) echo "Missing expected diagnostic for $path" >&2; exit 1 ;;
     esac
     status=0

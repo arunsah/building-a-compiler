@@ -1,0 +1,49 @@
+// Each row reserves real blocks in a fresh aligned bump arena. No in-place
+// extension. Count the elements that a growing implementation would move.
+// Constants keep all arithmetic in range. This is not a capacity algorithm.
+import "std/memory" { Arena, Traced, Allocator, AllocError, Inspect, repeated }
+import "std/testing" { assert_eq }
+
+enum Token { Invalid, Digit(i32), Plus }
+struct Entry { token: Token, offset: usize }
+struct Workspace { header: u64 = 0, bytes: [5024]u8 = 0 }
+
+fn plan(initial: usize, double: bool) -> Result[(usize, usize, usize, usize, usize), AllocError] {
+    var w = Workspace {}
+    var a = Traced[Arena].new(Arena.new(w.bytes))
+    var capacity = initial
+    var buffer = a.reserve(repeated[Entry](capacity)?)?
+    var moves = 0usize
+    for length in 0usize..100 {
+        if length == capacity {
+            let target = if double { capacity * 2 } else { capacity + (capacity + 1) / 2 }
+            let replacement = a.reserve(repeated[Entry](target)?)?
+            moves += length
+            buffer = replacement
+            capacity = target
+        }
+    }
+    let reserved = a.stats().reserved ?? 0usize
+    let live = buffer.layout().size()
+    Result.Ok((a.grants(), capacity, moves, reserved, live))
+}
+
+fn main() -> i32 {
+    let (grants, capacity, moves, reserved, live) = plan(4, true) catch _ { return -1 }
+    moves as i32
+}
+
+test "reserve one hundred before the walk" -> Result[void, AllocError] {
+    assert_eq(plan(100, true)?, (1usize, 100usize, 0usize, 1600usize, 1600usize))
+    Result.Ok(())
+}
+
+test "4 8 16 32 64 128" -> Result[void, AllocError] {
+    assert_eq(plan(4, true)?, (6usize, 128usize, 124usize, 4032usize, 2048usize))
+    Result.Ok(())
+}
+
+test "4 6 9 14 21 32 48 72 108" -> Result[void, AllocError] {
+    assert_eq(plan(4, false)?, (9usize, 108usize, 206usize, 5024usize, 1728usize))
+    Result.Ok(())
+}

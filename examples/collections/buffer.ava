@@ -1,0 +1,63 @@
+import "std/memory" { Arena, AllocError, Box, Buffer }
+import "std/testing" { assert_eq }
+
+struct Workspace { align: u64 = 0, bytes: [96]u8 = 0 }
+
+fn transfer(limit: usize) -> Result[(i32, usize, usize, usize), AllocError] {
+    var w = Workspace {}
+    var objects: [16]u8 = 0
+    var a = Arena.new(w.bytes[..limit])
+    var b = Arena.new(objects)
+    var buf = Buffer[Box[i32]].init(a)
+    buf.reserve(2)?
+    buf.push(Box[i32].new(19) with (allocator = b)?)
+    buf.push(Box[i32].new(23) with (allocator = b)?)
+    let attempted = buf.reserve(4)
+    if attempted.is_err() and buf.capacity() != 2 { return Result.Err(AllocError.WrongLayout) }
+    let last = buf.pop() ?? { return Result.Err(AllocError.WrongLayout) }
+    let first = buf.pop() ?? { return Result.Err(AllocError.WrongLayout) }
+    let result = first.value() * 100 + last.value()
+    let count = buf.len()
+    drop(buf)
+    let retired = b.retired()
+    Result.Ok((result, count, a.retired(), retired))
+}
+
+fn main() -> i32 {
+    let report = transfer(96) catch _ { return -1 }
+    if report != (1923, 0usize, 2usize, 0usize) { return -2 }
+    report.0 / 100 + report.0 % 100
+}
+
+test "success transfers and refusal preserves both owners" -> Result[void, AllocError] {
+    assert_eq(transfer(95)?, (1923, 0usize, 1usize, 0usize))
+    assert_eq(transfer(96)?, (1923, 0usize, 2usize, 0usize))
+    Result.Ok(())
+}
+
+test "initialised slots and capacity differ" -> Result[void, AllocError] {
+    var bytes: [16]u8 = 0
+    var a = Arena.new(bytes)
+    var buf = Buffer[i32].init(a)
+    buf.reserve(2)?
+    buf.push(42)
+    assert_eq(buf.get(1), Option[i32].None)
+    assert_eq(buf.pop(), Option.Some(42))
+    assert_eq(buf.pop(), Option[i32].None)
+    assert_eq(buf.capacity(), 2usize)
+    Result.Ok(())
+}
+
+test "zero byte elements still occupy logical slots" -> Result[void, AllocError] {
+    var bytes: [1]u8 = 0
+    var a = Arena.new(bytes)
+    var buf = Buffer[void].init(a)
+    buf.reserve(2)?
+    buf.push(())
+    buf.push(())
+    assert_eq(buf.len(), 2usize)
+    assert_eq(buf.pop(), Option[void].Some(()))
+    buf.clear()
+    assert_eq(buf.len(), 0usize)
+    Result.Ok(())
+}

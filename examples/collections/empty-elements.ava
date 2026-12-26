@@ -1,0 +1,26 @@
+import "std/collections" { InsertError }
+import "std/collections" { ArrayList }
+import "std/memory" { AllocError, Arena, Buffer }
+import "std/testing" { assert_eq }
+
+@move_only
+struct Marker { value: void }
+
+fn check() -> Result[i32, InsertError] {
+    var bytes: [1]u8 = 0
+    var a = Arena.new(bytes)
+    var markers = ArrayList[Marker].init() with (allocator = a)
+    for i in 0usize..5 { markers.append(Marker { value = () })? }
+    if markers.len() != 5 or markers.capacity() != 8 { return Result.Ok(-1) }
+    drop(markers)
+    var units = Buffer[void].init(a)
+    units.reserve(2).map_err(InsertError.Allocation)?
+    units.push(())
+    units.push(())
+    if units.pop().is_none() { return Result.Ok(-2) }
+    drop(units)
+    Result.Ok(39 + (a.retired() as i32))
+}
+
+fn main() -> i32 { check() catch _ { -3 } }
+test "unit and move-only markers retain their logical counts" { assert_eq(main(), 42) }

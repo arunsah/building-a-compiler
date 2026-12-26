@@ -1,0 +1,4 @@
+import "std/memory" { AllocError }
+
+@derive(Equal)
+pub enum InsertError { Full, Allocation(AllocError), SequenceExhausted }

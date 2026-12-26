@@ -1,0 +1,103 @@
+import "std/collections" { InsertError }
+import "std/collections" { ArrayList }
+import "std/memory" { Arena, Traced, AllocError, Inspect, Box, Resettable }
+import "std/testing" { assert_eq }
+
+@derive(Equal)
+enum Token { Invalid, Digit(i32), Plus }
+@derive(Equal)
+struct Entry { token: Token, offset: usize }
+struct Workspace { header: u64 = 0, bytes: [192]u8 = 0 }
+
+fn offer(entries: &mut ArrayList[Entry], item: Entry) -> Result[void, InsertError]
+    with (allocator: &mut Traced[Arena])
+{
+    entries.append(item)
+}
+
+fn five(limit: usize) -> Result[(i32, usize, usize, usize, usize), InsertError] {
+    var w = Workspace {}
+    var spare = Workspace {}
+    var a = Traced[Arena].new(Arena.new(w.bytes[..limit]))
+    var b = Traced[Arena].new(Arena.new(spare.bytes))
+    var entries = ArrayList[Entry].init() with (allocator = a)
+    let first = [
+        Entry { token = Token.Digit(1), offset = 0 },
+        Entry { token = Token.Digit(9), offset = 1 },
+        Entry { token = Token.Plus, offset = 3 },
+        Entry { token = Token.Digit(2), offset = 5 },
+    ]
+    for i in 0usize..4 { entries.append(first[i])? }
+    let last = Entry { token = Token.Digit(3), offset = 6 }
+    let result = offer(entries, last) with (allocator = b)
+    for i in 0usize..4 {
+        if entries.get(i) != Option.Some(first[i]) { return Result.Err(InsertError.Allocation(AllocError.WrongLayout)) }
+    }
+    if b.grants() != 0 { return Result.Err(InsertError.Allocation(AllocError.WrongLayout)) }
+    var total = 19
+    if result.is_ok() {
+        if entries.get(4) != Option.Some(last) { return Result.Err(InsertError.Allocation(AllocError.WrongLayout)) }
+        total += 23
+    } else if result.err() != Option.Some(InsertError.Allocation(AllocError.Full)) or entries.get(4).is_some() {
+        return Result.Err(InsertError.Allocation(AllocError.WrongLayout))
+    }
+    Result.Ok((total, entries.len(), entries.capacity(), a.live(), a.retired()))
+}
+
+fn main() -> i32 {
+    let report = five(192) catch _ { return -1 }
+    if report != (42, 5usize, 8usize, 128usize, 1usize) { return -2 }
+    let refused = five(191) catch _ { return -3 }
+    if refused != (19, 4usize, 4usize, 64usize, 0usize) { return -4 }
+    report.0
+}
+
+test "both grants must fit before moving any token" -> Result[void, InsertError] {
+    assert_eq(size_of[ArrayList[Entry]](), 48usize)
+    assert_eq(five(96)?, (19, 4usize, 4usize, 64usize, 0usize))
+    assert_eq(five(191)?, (19, 4usize, 4usize, 64usize, 0usize))
+    assert_eq(five(192)?, (42, 5usize, 8usize, 128usize, 1usize))
+    Result.Ok(())
+}
+
+test "exact reservation, checked total and extra room" -> Result[void, InsertError] {
+    var w = Workspace {}
+    var a = Arena.new(w.bytes[..96])
+    var items = ArrayList[Entry].with_capacity(5) with (allocator = a).map_err(InsertError.Allocation)?
+    for i in 0usize..5 { items.append(Entry { token = Token.Invalid, offset = i })? }
+    items.reserve(3).map_err(InsertError.Allocation)?
+    assert_eq(items.capacity(), 5usize)
+    assert_eq(items.reserve_additional(0usize - 1).err(), Option.Some(AllocError.Overflow))
+    assert_eq(items.reserve(0usize - 1).err(), Option.Some(AllocError.Overflow))
+    assert_eq(items.len(), 5usize)
+    assert_eq(a.stats().reserved, Option.Some(80usize))
+    Result.Ok(())
+}
+
+test "one hundred entries use six grants with doubling" -> Result[void, InsertError] {
+    var bytes: [4040]u8 = 0
+    var a = Traced[Arena].new(Arena.new(bytes))
+    var items = ArrayList[Entry].init() with (allocator = a)
+    for i in 0usize..100 { items.append(Entry { token = Token.Invalid, offset = i })? }
+    assert_eq(a.grants(), 6usize)
+    assert_eq(a.live(), 2048usize)
+    assert_eq(items.capacity(), 128usize)
+    for i in 0usize..100 { assert_eq(items.get(i), Option.Some(Entry { token = Token.Invalid, offset = i })) }
+    Result.Ok(())
+}
+
+test "relocation transfers every box without retiring its contents" -> Result[void, InsertError] {
+    var w = Workspace {}
+    var b: [64]u8 = 0
+    var a = Arena.new(w.bytes)
+    var objects = Arena.new(b)
+    var items = ArrayList[Box[i32]].init() with (allocator = a)
+    for i in 0i32..5 { items.append(Box[i32].new(i) with (allocator = objects).map_err(InsertError.Allocation)?)? }
+    assert_eq(a.retired(), 1usize)
+    assert_eq(objects.retired(), 0usize)
+    drop(items)
+    assert_eq(objects.retired(), 5usize)
+    assert_eq(a.retired(), 2usize)
+    objects.reset()
+    Result.Ok(())
+}

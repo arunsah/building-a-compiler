@@ -735,3 +735,111 @@ impl ReservationSource {
         request(self.state, layout)
     }
 }
+
+// This check has a scalar limit. The result cannot prove an unrelated array
+// or view subscript. The same fault as a required array access is reported.
+builtin "memory.index" fn checked_index(index: usize, length: usize) -> usize
+
+// Raw storage has no opinion about occupancy. Keep both its addresses and
+// its release route private. The enclosing owner chooses which slots live.
+struct Storage[T: Storable] {
+    data: *mut u8,
+    capacity: usize,
+    policy: *mut Route,
+}
+
+impl[T] Storage[T] {
+    fn fresh(source: &mut ReservationSource, n: usize) -> Result[Self, AllocError] {
+        let layout = repeated[T](n)?
+        if layout.size() > (0usize - 1) / 2 { return Result.Err(AllocError.Overflow) }
+        var block = source.reserve(layout)?
+        if block.layout != layout { return Result.Err(AllocError.WrongLayout) }
+        let policy = block.policy
+        block.policy = null
+        Result.Ok(Self { data = block.data, capacity = n, policy })
+    }
+
+    fn address(self: &Self, i: usize) -> *mut T {
+        // SAFETY: all callers have established i < capacity. Even the last
+        // byte offset fits isize. Empty values have one logical slot each.
+        let offset = i * size_of[T]()
+        unsafe { self.data.offset(offset as isize) as *mut T }
+    }
+}
+
+impl[T] Drop for Storage[T] {
+    fn drop(self: &mut Self) -> void {
+        if self.policy != null {
+            let _ = finish(self.data, self.policy, self.capacity * size_of[T]())
+        }
+    }
+}
+
+// Exactly [0, used) is initialised. There is no seed for spare capacity.
+// A buffer retains its source even before it owns its first grant.
+pub struct Buffer[T: Storable] {
+    source: ReservationSource,
+    storage: Storage[T],
+    used: usize,
+}
+
+impl[T] Buffer[T] {
+    pub fn init[A: Allocator](provider: &mut A) -> Self {
+        let storage = Storage[T] { data = null, capacity = 0, policy = null }
+        Self { source = ReservationSource.capture(provider), storage, used = 0 }
+    }
+
+    pub fn len(self: &Self) -> usize { self.used }
+    pub fn capacity(self: &Self) -> usize { self.storage.capacity }
+
+    pub fn reserve(self: &mut Self, n: usize) -> Result[void, AllocError] {
+        if n <= self.storage.capacity { return Result.Ok(()) }
+        var fresh = Storage[T].fresh(self.source, n)?
+        // There are no callbacks or fallible operations in this loop.
+        for i in 0usize..self.used {
+            initialise[T](fresh.address(i), take[T](self.storage.address(i)))
+        }
+        // Commit the new descriptor before retiring the old grant.
+        let old = self.storage.data
+        let policy = self.storage.policy
+        let bytes = self.storage.capacity * size_of[T]()
+        self.storage.data = fresh.data
+        self.storage.capacity = n
+        self.storage.policy = fresh.policy
+        fresh.policy = null
+        if policy != null { let _ = finish(old, policy, bytes) }
+        Result.Ok(())
+    }
+
+    pub fn push(self: &mut Self, item: T) -> void {
+        let slot = checked_index(self.used, self.storage.capacity)
+        initialise[T](self.storage.address(slot), item)
+        self.used += 1
+    }
+
+    pub fn pop(self: &mut Self) -> Option[T] {
+        if self.used == 0 { return Option.None }
+        self.used -= 1
+        Option.Some(take[T](self.storage.address(self.used)))
+    }
+
+    pub fn clear(self: &mut Self) -> void {
+        while self.used > 0 {
+            self.used -= 1
+            drop(take[T](self.storage.address(self.used)))
+        }
+    }
+}
+
+impl[T: Copy] Buffer[T] {
+    pub fn get(self: &Self, index: usize) -> Option[T] {
+        if index >= self.used { return Option.None }
+        let p = self.storage.address(index)
+        // SAFETY: the selected element lies in the initialised prefix.
+        Option.Some(unsafe { *p })
+    }
+}
+
+impl[T] Drop for Buffer[T] {
+    fn drop(self: &mut Self) -> void { self.clear() }
+}
