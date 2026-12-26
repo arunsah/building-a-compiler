@@ -1,3 +1,6 @@
+import "std/memory" { Allocator, ReservationSource }
+pub import "./insertion.ava" { InsertError }
+
 // Item includes the permission of the returned value. A cursor always
 // advances through an exclusive receiver, even on a shared traversal.
 pub trait Iterator[Item] {
@@ -13,4 +16,184 @@ impl[S: Iterator[Item], Item] Iter[S, Item] {
 
 impl[S: Iterator[Item], Item] Iterator[Item] for Iter[S, Item] {
     fn next(self: &mut Self) -> Option[Item] { self.source.next() }
+}
+
+// Each stage owns its upstream cursor. Construction never asks for an item.
+pub struct Filter[S, T] { source: Iter[S, T], keep: fn(&T) -> bool }
+pub struct Transform[S, T, U] { source: Iter[S, T], apply: fn(T) -> U }
+pub struct Select[S, T, U] { source: Iter[S, T], choose: fn(T) -> Option[U] }
+pub struct Take[S, T] { source: Iter[S, T], left: usize }
+pub struct Skip[S, T] { source: Iter[S, T], left: usize }
+pub struct Enumerate[S, T] { source: Iter[S, T], index: usize, done: bool = false }
+
+impl[S: Iterator[T], T] Iterator[T] for Filter[S, T] {
+    fn next(self: &mut Self) -> Option[T] {
+        loop {
+            let item = self.source.next()?
+            if self.keep(item) { return Option.Some(item) }
+        }
+    }
+}
+
+impl[S: Iterator[T], T, U: Storable] Iterator[U] for Transform[S, T, U] {
+    fn next(self: &mut Self) -> Option[U] {
+        let item = self.source.next()?
+        Option.Some(self.apply(item))
+    }
+}
+
+impl[S: Iterator[T], T, U: Storable] Iterator[U] for Select[S, T, U] {
+    fn next(self: &mut Self) -> Option[U] {
+        loop {
+            let item = self.source.next()?
+            let value = self.choose(item) ?? { continue }
+            return Option.Some(value)
+        }
+    }
+}
+
+impl[S: Iterator[T], T] Iterator[T] for Take[S, T] {
+    fn next(self: &mut Self) -> Option[T] {
+        if self.left == 0 { return Option.None }
+        self.left -= 1
+        self.source.next()
+    }
+}
+
+impl[S: Iterator[T], T] Iterator[T] for Skip[S, T] {
+    fn next(self: &mut Self) -> Option[T] {
+        while self.left > 0 {
+            let discarded = self.source.next()?
+            drop(discarded)
+            self.left -= 1
+        }
+        self.source.next()
+    }
+}
+
+impl[S: Iterator[T], T] Iterator[(usize, T)] for Enumerate[S, T] {
+    fn next(self: &mut Self) -> Option[(usize, T)] {
+        if self.done { return Option.None }
+        let i = self.index
+        self.done = i == 0usize - 1
+        self.index = i + 1
+        let item = self.source.next()?
+        Option.Some((i, item))
+    }
+}
+
+impl[S: Iterator[T], T] Iter[S, T] {
+    pub fn filter(self, keep: fn(&T) -> bool) -> Iter[Filter[S, T], T] {
+        Iter[Filter[S, T], T].new(Filter[S, T] { source = self, keep })
+    }
+    pub fn map[U: Storable](self, apply: fn(T) -> U) -> Iter[Transform[S, T, U], U] {
+        Iter[Transform[S, T, U], U].new(Transform[S, T, U] { source = self, apply })
+    }
+    pub fn filter_map[U: Storable](self, choose: fn(T) -> Option[U]) -> Iter[Select[S, T, U], U] {
+        Iter[Select[S, T, U], U].new(Select[S, T, U] { source = self, choose })
+    }
+    pub fn take(self, count: usize) -> Iter[Take[S, T], T] {
+        Iter[Take[S, T], T].new(Take[S, T] { source = self, left = count })
+    }
+    pub fn skip(self, count: usize) -> Iter[Skip[S, T], T] {
+        Iter[Skip[S, T], T].new(Skip[S, T] { source = self, left = count })
+    }
+    pub fn enumerate(self, start: usize = 0) -> Iter[Enumerate[S, T], (usize, T)] {
+        Iter[Enumerate[S, T], (usize, T)].new(Enumerate[S, T] { source = self, index = start })
+    }
+    pub fn find(self: &mut Self, predicate: fn(&T) -> bool) -> Option[T] {
+        loop {
+            let x = self.next()?
+            if predicate(x) { return Option.Some(x) }
+        }
+    }
+    pub fn any(self: &mut Self, predicate: fn(&T) -> bool) -> bool {
+        loop {
+            let x = self.next() ?? { return false }
+            if predicate(x) { return true }
+        }
+    }
+    pub fn all(self: &mut Self, predicate: fn(&T) -> bool) -> bool {
+        loop {
+            let x = self.next() ?? { return true }
+            if not predicate(x) { return false }
+        }
+    }
+    pub fn count(var self) -> usize {
+        var n = 0usize
+        for _ in self { n += 1 }
+        n
+    }
+    pub fn fold[A](var self, var seed: A, combine: fn(A, T) -> A) -> A {
+        for item in self { seed = combine(seed, item) }
+        seed
+    }
+    pub fn try_fold[A, E](self: &mut Self, var seed: A, combine: fn(A, T) -> Result[A, E]) -> Result[A, E] {
+        loop {
+            let item = self.next() ?? { break }
+            seed = combine(seed, item)?
+        }
+        Result.Ok(seed)
+    }
+}
+
+impl[S: Iterator[T], T: Storable] Iter[S, T] {
+    pub fn reduce(var self, combine: fn(T, T) -> T) -> Option[T] {
+        let first = self.next()?
+        Option.Some(self.fold(first, combine))
+    }
+}
+
+fn copy_value[T: Copy](x: &T) -> T { x }
+
+impl[S: Iterator[&T], T: Copy + Storable] Iter[S, &T] {
+    pub fn copied(self) -> Iter[Transform[S, &T, T], T] { self.map(copy_value[T]) }
+}
+
+// The source decides traversal order. The destination decides what a
+// duplicate means. A retained source is supplied only when constructing.
+// Accepting items does not require constructing or allocating a destination.
+pub trait Sink[Item] {
+    fn accept_item(self: &mut Self, item: Item) -> Result[void, InsertError]
+}
+
+pub trait Destination[Item] {
+    fn empty(source: ReservationSource) -> Self
+    fn accept(self: &mut Self, item: Item) -> Result[void, InsertError]
+}
+
+pub fn transfer[T: Storable, D: Destination[T], I: Iterator[T]](dst: &mut D, input: &mut I)
+    -> Result[void, InsertError]
+{
+    loop {
+        let item = input.next() ?? { break }
+        dst.accept(item)?
+    }
+    Result.Ok(())
+}
+
+pub fn build_from[T: Storable, D: Destination[T], I: Iterator[T], A: Allocator](var input: I)
+    -> Result[D, InsertError] with (allocator: &mut A)
+{
+    var dst = D.empty(ReservationSource.capture(allocator))
+    transfer[T, D, I](dst, input)?
+    Result.Ok(dst)
+}
+
+impl[S: Iterator[T], T: Storable] Iter[S, T] {
+    pub fn collect[D: Destination[T], A: Allocator](self) -> Result[D, InsertError]
+        with (allocator: &mut A)
+    {
+        build_from[T, D, Self, A](self)
+    }
+}
+
+impl[S: Iterator[T], T: Storable] Iter[S, T] {
+    pub fn collect_into[D: Sink[T]](var self, var dst: D) -> Result[D, InsertError] {
+        loop {
+            let item = self.next() ?? { break }
+            dst.accept_item(item)?
+        }
+        Result.Ok(dst)
+    }
 }

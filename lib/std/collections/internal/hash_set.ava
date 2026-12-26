@@ -1,9 +1,8 @@
-import "std/memory" { Allocator, AllocError }
-import "./hash_key.ava" { HashKey }
-import "./hash_map.ava" { HashMap, MapKeys, drain_next }
-import "./iterator.ava" { Iterator, Iter }
 import "../traits" as traits
-import "./insertion.ava" { InsertError }
+import "std/memory" { Allocator, ReservationSource }
+import "./hash_key.ava" { HashKey }
+import "./hash_map.ava" { HashMap, MapKeys, drain_next, empty_map }
+import "./iterator.ava" { Iterator, Iter, Destination, Sink, InsertError, transfer, build_from }
 
 // A set stores only keys. Optional unit still distinguishes replacement.
 pub struct HashSet[T: HashKey + Storable] { map: HashMap[T, void] }
@@ -48,6 +47,61 @@ impl[T] HashSet[T] {
     }
 }
 
+impl[T] Destination[T] for HashSet[T] {
+    fn empty(source: ReservationSource) -> Self {
+        Self { map = empty_map[T, void](source) }
+    }
+    fn accept(self: &mut Self, item: T) -> Result[void, InsertError] {
+        let _ = self.insert(item)?
+        Result.Ok(())
+    }
+}
+
+impl[T] HashSet[T] {
+    pub fn from_iter[I: Iterator[T], A: Allocator](input: I) -> Result[Self, InsertError]
+        with (allocator: &mut A)
+    {
+        build_from[T, Self, I, A](input)
+    }
+
+    pub fn extend[I: Iterator[T]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
+        transfer[T, Self, I](self, input)
+    }
+}
+
+impl[T] Sink[T] for HashSet[T] {
+    fn accept_item(self: &mut Self, item: T) -> Result[void, InsertError] {
+        let _ = self.insert(item)?
+        Result.Ok(())
+    }
+}
+
+impl[T] HashSet[T] {
+    pub fn extend_or_return[I: Iterator[T]](self: &mut Self, input: &mut I)
+        -> Result[void, (InsertError, T)]
+    {
+        loop {
+            let item = input.next() ?? { break }
+            let _ = self.insert_or_return(item)?
+        }
+        Result.Ok(())
+    }
+}
+
+impl[T: Copy + Storable + HashKey] HashSet[T] {
+    pub fn from_array[const N: usize, A: Allocator](items: [N]T)
+        -> Result[Self, InsertError] with (allocator: &mut A)
+    {
+        Self.from_slice(items)
+    }
+    pub fn from_slice[A: Allocator](items: &[?]T)
+        -> Result[Self, InsertError] with (allocator: &mut A)
+    {
+        var result = Self.init()
+        for j in 0usize..items.len() { let _ = result.insert(items[j])? }
+        Result.Ok(result)
+    }
+}
 
 impl[T] traits.Collection for HashSet[T] {
     fn len(self: &Self) -> usize { self.len() }

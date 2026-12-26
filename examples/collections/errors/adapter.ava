@@ -1,0 +1,8 @@
+import "std/collections" { ArrayList }
+fn test_loan(list: &mut ArrayList[i32]) -> i32 {
+    var selected = list.iter().filter(fn(n) { n > 0 }).take(2)
+    let n = selected.next() ?? { return 0 }
+    list.clear()
+    n
+}
+fn main() -> i32 { 0 }

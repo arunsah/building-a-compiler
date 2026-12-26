@@ -1,0 +1,43 @@
+import "std/collections" { InsertError }
+import "std/collections" { ArrayList }
+import "std/memory" { Arena, AllocError, Box }
+import "std/testing" { assert_eq }
+
+fn positive(x: &i32) -> bool { x > 0 }
+fn sum(x: i32, y: i32) -> i32 { x + y }
+
+fn run() -> Result[i32, InsertError] {
+    var bytes: [128]u8 = 0
+    var a = Arena.new(bytes)
+    var list = ArrayList[i32].init() with (allocator = a)
+    list.append(18)?
+    list.append(-1)?
+    list.append(22)?
+    for v in list.iter_mut().filter(positive) { v += 1 }
+    Result.Ok(list.iter().filter(positive).copied().fold(0, sum))
+}
+
+fn main() -> i32 { run() catch _ { -1 } }
+test "predicate borrows, surviving item keeps its permission" { assert_eq(main(), 42) }
+
+fn kept(x: &Box[i32]) -> bool { x.value() > 0 }
+
+test "rejection and early stop retire different owners" -> Result[void, InsertError] {
+    var data: [128]u8 = 0
+    var heap: [64]u8 = 0
+    var a = Arena.new(data)
+    var b = Arena.new(heap)
+    var list = ArrayList[Box[i32]].init() with (allocator = a)
+    let input = [-1, 42, 99]
+    for n in input { list.append(Box[i32].new(n) with (allocator = b).map_err(InsertError.Allocation)?)? }
+    var cursor = list.into_iter().filter(kept).take(1)
+    assert_eq(b.retired(), 0usize)
+    let kept_item = cursor.next() ?? { return Result.Err(InsertError.Allocation(AllocError.WrongLayout)) }
+    assert_eq(kept_item.value(), 42)
+    assert_eq(b.retired(), 1usize)
+    drop(cursor)
+    assert_eq(b.retired(), 2usize)
+    drop(kept_item)
+    assert_eq(b.retired(), 3usize)
+    Result.Ok(())
+}

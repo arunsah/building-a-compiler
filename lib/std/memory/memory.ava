@@ -1052,3 +1052,25 @@ impl[L, R] Slots[L, R] {
         unsafe { (& *a, &mut *b) }
     }
 }
+
+impl[T] Buffer[T] {
+    pub fn with_source(source: ReservationSource) -> Self {
+        let storage = Storage[T] { data = null, capacity = 0, policy = null }
+        Self { source, storage, used = 0 }
+    }
+}
+
+impl[T] Buffer[T] {
+    // As in reverse(), establish two live positions before either take.
+    pub fn swap(self: &mut Self, i: usize, j: usize) -> void {
+        let a = checked_index(i, self.used)
+        let b = checked_index(j, self.used)
+        if a != b {
+            let left = self.storage.address(a)
+            let right = self.storage.address(b)
+            let saved = take[T](left)
+            initialise[T](left, take[T](right))
+            initialise[T](right, saved)
+        }
+    }
+}

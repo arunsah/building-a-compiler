@@ -1,0 +1,67 @@
+import "std/collections" { InsertError }
+import "std/collections" { ArrayList, HashMap, HashSet, HashKey }
+import "std/memory" { AllocError, Arena, Box }
+import "std/testing" { assert_eq }
+
+struct Pair { key: i32, score: i32 }
+impl HashKey for Pair {
+    fn hash(self: &Self) -> usize { (self.key as usize) * 31 + self.score as usize }
+    fn same_key(self: &Self, other: &Self) -> bool {
+        self.key == other.key and self.score == other.score
+    }
+}
+fn pair(p: &Pair) -> (i32, i32) { (p.key, p.score) }
+
+fn convert() -> Result[i32, InsertError] {
+    var data: [2048]u8 = 0
+    var tables = Arena.new(data)
+    var input = ArrayList[Pair].init() with (allocator = tables)
+    input.append(Pair { key = 7, score = 19 })?
+    input.append(Pair { key = 15, score = 23 })?
+    input.append(Pair { key = 7, score = 42 })?
+    input.append(Pair { key = 15, score = 23 })?
+    let ordered = ArrayList[Pair].from_iter(input.iter().copied()) with (allocator = tables)?
+    let distinct = input.iter().copied().collect[HashSet[Pair]]() with (allocator = tables)?
+    let by_key: HashMap[i32, i32] = input.iter().map(pair).collect() with (allocator = tables)?
+    if ordered.len() != 4 or distinct.len() != 3 or by_key.len() != 2 { return Result.Ok(-1) }
+    if ordered[0].score != 19 or by_key[15] != 23 { return Result.Ok(-2) }
+    Result.Ok(by_key[7])
+}
+
+fn main() -> i32 { convert() catch _ { -3 } }
+test "the destination determines duplicate policy" { assert_eq(main(), 42) }
+
+struct Aligned { header: u64 = 0, bytes: [32]u8 = 0 }
+fn refusal(fresh: bool) -> Result[(usize, usize, i32, usize), InsertError] {
+    var data: [256]u8 = 0
+    var heap: [64]u8 = 0
+    var w = Aligned {}
+    var src = Arena.new(data)
+    var objects = Arena.new(heap)
+    var dst = Arena.new(w.bytes)
+    var list = ArrayList[Box[i32]].init() with (allocator = src)
+    let input = [19, 23, 7, 11]
+    for n in input {
+        list.append(Box[i32].new(n) with (allocator = objects).map_err(InsertError.Allocation)?)?
+    }
+    var cursor = list.into_iter()
+    if fresh {
+        let converted = ArrayList[Box[i32]].from_iter(cursor, capacity = 2) with (allocator = dst)
+        if converted.is_ok() { return Result.Err(InsertError.Allocation(AllocError.WrongLayout)) }
+        return Result.Ok((objects.retired(), dst.retired(), 0, dst.used()))
+    }
+    var target = ArrayList[Box[i32]].with_capacity(2) with (allocator = dst).map_err(InsertError.Allocation)?
+    let extended = target.extend(cursor)
+    if extended.err() != Option.Some(InsertError.Allocation(AllocError.Full)) { return Result.Err(InsertError.Allocation(AllocError.WrongLayout)) }
+    let suffix = cursor.next() ?? { return Result.Err(InsertError.Allocation(AllocError.WrongLayout)) }
+    let sum = target[0].value() + target[1].value()
+    if sum != 42 { return Result.Err(InsertError.Allocation(AllocError.WrongLayout)) }
+    Result.Ok((objects.retired(), dst.retired(), suffix.value(), dst.used()))
+}
+
+test "extend keeps the prefix and leaves the suffix with its caller" {
+    assert_eq(refusal(false), Result[(usize, usize, i32, usize), InsertError].Ok((1usize, 0usize, 11, 32usize)))
+}
+test "a failed fresh conversion releases every owner" {
+    assert_eq(refusal(true), Result[(usize, usize, i32, usize), InsertError].Ok((4usize, 1usize, 0, 32usize)))
+}

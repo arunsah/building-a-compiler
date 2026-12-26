@@ -1147,6 +1147,7 @@ typedef struct {
     TypeId body_result;
     bool is_indirect;      // A call through a value in callee_index.
     TypeId array_hint;
+    TypeId success_hint; // Expected payload just outside postfix ?.
     size_t implicit_shape; // One-based list of extent expressions from [rows?, cols?].
     bool dense_fill;
     TypeId fill_type; // A declaration may copy this seed into a complete array.
@@ -9916,8 +9917,18 @@ static bool check_tuple(const Source *source, Function *function, ActiveBindings
     for (size_t i = 0; i < count; i++) {
         size_t child = node->tuple.elements[i];
         TypeId hint = hints ? hints[i] : TYPE_UNKNOWN;
-        if (!visit_expected_expression(source, function, active, child, hint,
-                                       "a tuple element")) return false;
+        // A lending iterator can put its item in a tuple. Forward an
+        // existing loan only when the component expects exactly that type.
+        Expression *item = &function->expressions.nodes[child];
+        if (reference_for(active->compilation, hint) && item->kind == EXPR_LEAF &&
+            item->token.kind == TOKEN_IDENTIFIER) {
+            if (!visit_expression(source, function, active, child, hint)) return false;
+            if (item->is_binding && function->bindings.items[item->binding_index].type == hint)
+                item->type = hint;
+            if (!check_expected_type(active->compilation, item->token, hint, item->type,
+                                     "a tuple element")) return false;
+        } else if (!visit_expected_expression(source, function, active, child, hint,
+                                              "a tuple element")) return false;
         if (expression_flow(function, child) == FLOW_EXITS) exits = true;
     }
 
@@ -12014,6 +12025,7 @@ static bool visit_node(const Source *source, Function *function, ActiveBindings 
     case EXPR_PROPAGATE:
         if (active->in_cleanup)
             return declaration_error(source, node->token, "cannot propagate an error out of defer");
+        function->expressions.nodes[node->left].success_hint = expected;
         if (owned_view(&active->compilation->types, expected))
             function->expressions.nodes[node->left].array_hint = expected;
         return visit_expression(source, function, active, node->left, TYPE_UNKNOWN)
@@ -14319,8 +14331,17 @@ static bool resolve_input(Compilation *c, size_t module_id, TypeScope scope,
         return ok && intern_reference(&c->types, t, node->mut_start != 0, id);
     }
     TypeId referent;
-    return resolve_type(c, module_id, scope, node->child, &referent) &&
-           intern_reference(&c->types, referent, node->mut_start != 0, id);
+    if (!resolve_type(c, module_id, scope, node->child, &referent)) return false;
+    // A predicate over a lending cursor inspects its item through a
+    // shared reborrow. Substitution cannot create a stronger permission.
+    const TypeEntry *loan = reference_for(c, referent);
+    if (loan) {
+        if (node->mut_start && !loan->exclusive)
+            return declaration_error(&c->sources.items[node->first.source_id], node->first,
+                                     "cannot make a shared reference exclusive");
+        referent = loan->referent;
+    }
+    return intern_reference(&c->types, referent, node->mut_start != 0, id);
 }
 
 static bool resolve_use(Compilation *, size_t, TypeScope, TypeSyntaxIndex, TypeId *, bool);
@@ -16090,8 +16111,15 @@ static bool match_type(CallInference *m, TypeId formal, TypeId actual, Token at)
         actual_entry->kind == KIND_POINTER && formal_entry->writable == actual_entry->writable)
         return match_type(m, formal_entry->referent, actual_entry->referent, at);
     if (formal_entry && actual_entry && formal_entry->kind == KIND_REFERENCE &&
-        actual_entry->kind == KIND_REFERENCE && formal_entry->exclusive == actual_entry->exclusive)
-        return match_type(m, formal_entry->referent, actual_entry->referent, at);
+        actual_entry->kind == KIND_REFERENCE && formal_entry->exclusive == actual_entry->exclusive) {
+        TypeId target = formal_entry->referent;
+        if (inference_slot(m->scope, target)) {
+            TypeId known = m->scope.arguments[target - m->scope.first];
+            const TypeEntry *loan = reference_for(c, known);
+            if (loan && (!formal_entry->exclusive || loan->exclusive)) target = loan->referent;
+        }
+        return match_type(m, target, actual_entry->referent, at);
+    }
     if (formal_entry && actual_entry && formal_entry->kind == KIND_ARRAY &&
         actual_entry->kind == KIND_ARRAY) {
         ArrayType f = formal_entry->array, a = actual_entry->array;
@@ -16412,8 +16440,15 @@ static bool start_inference(CallInference *m, Compilation *c, const Function *ca
         return call_error(&c->sources, name->token, "missing receiver type for", name->token);
     if (name->member_owner != c->program.structures[owner->index].id) {
         for (size_t i = 0; i < fn->owner_count; i++) {
-            m->scope.arguments[i] = owner->arguments[i];
-            m->origins[i] = name->token;
+            const TypeEntry *pattern = type_entry(&c->types, fn->receiver_type);
+            if (pattern && pattern->argument_count == fn->owner_count &&
+                reference_for(c, pattern->arguments[i])) {
+                if (!match_type(m, pattern->arguments[i], owner->arguments[i], name->token))
+                    return false;
+            } else {
+                m->scope.arguments[i] = owner->arguments[i];
+                m->origins[i] = name->token;
+            }
         }
     }
     // Brackets on the method can only fill its own suffix.
@@ -16625,6 +16660,11 @@ static bool infer_value_input(CallInference *m, const Source *source, Function *
                 } else if (!visit_expression(source, caller, active, next->value, hint)) return false;
             }
         } else if (!visit_expression(source, caller, active, next->value, hint)) return false;
+        // Forward a lending item when a generic payload is already fixed
+        // to that exact loan type. Plain reads still see the referent.
+        if (node->kind == EXPR_LEAF && node->is_binding && reference_for(m->c, hint) &&
+            caller->bindings.items[node->binding_index].type == hint)
+            node->type = hint;
     }
     if (expression_flow(caller, next->value) == FLOW_EXITS) return true;
     // Without a result hint, *T can infer T from a *mut U argument. Make
@@ -16723,6 +16763,13 @@ static bool infer_call(const Source *source, Function *caller, ActiveBindings *a
         const TypeEntry *ref = reference_for(c, formal);
         ok = match_type(&m, ref ? ref->referent : formal,
                         caller->expressions.nodes[call->base_index].type, call->token);
+    }
+    // Only a recognised producer can use this fact. Keep the error
+    // parameter independent for check_destination, including aliases.
+    if (ok && call->success_hint && expected == TYPE_UNKNOWN) {
+        const TypeEntry *result = type_entry(&c->types, fn->result_kind);
+        if (has_role(result, c->types.option, 1) || has_role(result, c->types.result, 2))
+            ok = match_type(&m, result->arguments[0], call->success_hint, call->token);
     }
     if (ok && expected != TYPE_UNKNOWN &&
         expression_flow(caller, (size_t)(call - caller->expressions.nodes)) != FLOW_EXITS) {
@@ -18092,6 +18139,10 @@ static bool valid_owner(Compilation *c, ImplBlock *block, const TypeSyntax *targ
             TypeParameter *param = &block->parameters[j];
             TypeArgument arg = applied->arguments[j];
             const TypeSyntax *node = type_node(&program->types, arg.type);
+            // An inherent receiver may constrain one argument to a
+            // reference. The underlying parameter stays in declaration order.
+            if (block->trait_path == NO_TYPE_SYNTAX && node->kind == TYPE_SYNTAX_REFERENCE)
+                node = type_node(&program->types, node->child);
             if (param->value_type != decl->type_parameters[j].value_type || node->formula_op.length ||
                 arg.label.length || node->kind != TYPE_SYNTAX_NAME ||
                 !same_name(source, node->first, param->name) || param->default_type != NO_TYPE_SYNTAX)
@@ -27868,6 +27919,12 @@ static bool lower_value(Lowering *lowering, size_t index, size_t *result) {
     const Expression *node = &expressions->nodes[index];
     IrInstruction instruction = {.type = node->type, .token = node->token};
 
+    if (node->kind == EXPR_LEAF && node->is_binding && ir_ref(lowering->program->owner, node->type)) {
+        *result = lowering->locations[node->binding_index];
+        if (*result != SIZE_MAX) return true;
+        instruction.opcode = IR_UNAVAILABLE;
+        return emit_result(lowering->program, instruction, result);
+    }
     if (node->kind == EXPR_UNARY && node->token.kind == TOKEN_BIT_AND) {
         const Expression *place = &expressions->nodes[node->operand], *root;
         const Function *fn = lowering->function;
@@ -40727,7 +40784,7 @@ static bool check_providers(Compilation *c, const IrProgram *ir) {
         // The trusted buffer exposes only a dense live prefix. Its
         // constructor retains the request source, never the vacant slots.
         if (memory_type(&a, f->result_kind, "Buffer") && s->result.count == 2 &&
-            spelling_equals(src, &f->name, "init")) {
+            (spelling_equals(src, &f->name, "init") || spelling_equals(src, &f->name, "with_source"))) {
             s->result.parts[0].roots = origin_bit(0, false);
             continue;
         }

@@ -1,8 +1,7 @@
+import "../traits" as traits
 import "std/memory" { Allocator, AllocError, ReservationSource, Slots }
 import "./hash_key.ava" { HashKey }
-import "./iterator.ava" { Iterator, Iter }
-import "../traits" as traits
-import "./insertion.ava" { InsertError }
+import "./iterator.ava" { Iterator, Iter, Destination, Sink, InsertError, transfer, build_from }
 
 pub struct HashMap[K: HashKey + Storable, V: Storable] {
     source: ReservationSource,
@@ -286,6 +285,62 @@ impl[K, V] HashMap[K, V] {
     }
 }
 
+impl[K, V] Destination[(K, V)] for HashMap[K, V] {
+    fn empty(source: ReservationSource) -> Self { empty_map[K, V](source) }
+    fn accept(self: &mut Self, item: (K, V)) -> Result[void, InsertError] {
+        let (key, value) = item
+        drop(self.put(key, value)?)
+        Result.Ok(())
+    }
+}
+
+impl[K, V] HashMap[K, V] {
+    pub fn from_iter[I: Iterator[(K, V)], A: Allocator](input: I) -> Result[Self, InsertError]
+        with (allocator: &mut A)
+    {
+        build_from[(K, V), Self, I, A](input)
+    }
+
+    pub fn extend[I: Iterator[(K, V)]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
+        transfer[(K, V), Self, I](self, input)
+    }
+}
+
+impl[K, V] Sink[(K, V)] for HashMap[K, V] {
+    fn accept_item(self: &mut Self, item: (K, V)) -> Result[void, InsertError] {
+        let (key, value) = item
+        drop(self.put(key, value)?)
+        Result.Ok(())
+    }
+}
+
+impl[K, V] HashMap[K, V] {
+    pub fn extend_or_return[I: Iterator[(K, V)]](self: &mut Self, input: &mut I)
+        -> Result[void, (InsertError, K, V)]
+    {
+        loop {
+            let item = input.next() ?? { break }
+            let (key, value) = item
+            drop(self.put_or_return(key, value)?)
+        }
+        Result.Ok(())
+    }
+}
+
+impl[K: Copy + Storable + HashKey, V: Copy + Storable] HashMap[K, V] {
+    pub fn from_array[const N: usize, A: Allocator](items: [N](K, V))
+        -> Result[Self, InsertError] with (allocator: &mut A)
+    {
+        Self.from_slice(items)
+    }
+    pub fn from_slice[A: Allocator](items: &[?](K, V))
+        -> Result[Self, InsertError] with (allocator: &mut A)
+    {
+        var result = Self.init()
+        for j in 0usize..items.len() { let pair = items[j]; drop(result.put(pair.0, pair.1)?) }
+        Result.Ok(result)
+    }
+}
 
 impl[K, V] traits.Collection for HashMap[K, V] {
     fn len(self: &Self) -> usize { self.len() }

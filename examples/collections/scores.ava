@@ -1,0 +1,63 @@
+import "std/collections" { Iterator, Iter }
+import "std/testing" { assert_eq }
+
+struct Score { active: bool, points: i32 }
+struct Source { offset: usize = 0 }
+
+impl Iterator[Score] for Source {
+    fn next(self: &mut Self) -> Option[Score] {
+        let i = self.offset
+        if i == 5 { return Option.None }
+        self.offset += 1
+        let values = [19, 999, 23, -1, 17]
+        Option.Some(Score { active = i != 1, points = values[i] })
+    }
+}
+
+fn rows() -> Iter[Source, Score] { Iter[Source, Score].new(Source {}) }
+
+fn add(total: i32, points: i32) -> Result[i32, i32] {
+    if points < 0 { return Result.Err(points) }
+    Result.Ok(total + points)
+}
+
+fn main() -> i32 {
+    let active = rows().filter(fn(row) { row.active })
+    var scores = active.map(fn(row) { row.points }).take(2)
+    scores.try_fold(0, add) catch _ { -1 }
+}
+
+test "only the first two accepted rows" { assert_eq(main(), 42) }
+
+test "taking first changes which rejection uses up the quota" {
+    let early = rows().take(2).filter(fn(row) { row.active }).map(fn(row) { row.points })
+    assert_eq(early.fold(0, fn(total, n) { total + n }), 19)
+    var active = rows().filter(fn(row) { row.active }).map(fn(row) { row.points })
+    assert_eq(active.try_fold(0, add), Result[i32, i32].Err(-1))
+    assert_eq(active.next(), Option.Some(17))
+    assert_eq(active.next().is_none(), true)
+}
+
+fn points(row: Score) -> i32 { row.points }
+fn plus(x: i32, y: i32) -> i32 { x + y }
+fn positive(n: &i32) -> bool { n > 0 }
+test "empty reduction, skip and short circuits" {
+    assert_eq(rows().take(0).map(points).reduce(plus), Option[i32].None)
+    assert_eq(rows().skip(2).map(points).reduce(plus), Option.Some(39))
+    assert_eq(rows().skip(2).count(), 3usize)
+    var cursor = rows().map(points)
+    assert_eq(cursor.any(positive), true)
+    assert_eq(cursor.find(fn(n) { n == 23 }), Option.Some(23))
+    assert_eq(cursor.all(positive), false)
+    assert_eq(cursor.next(), Option.Some(17))
+}
+
+test "index before or after filtering and the last representable index" {
+    var input = rows().map(points).enumerate().skip(2)
+    assert_eq(input.next(), Option.Some((2usize, 23)))
+    var filtered = rows().filter(fn(row) { row.active }).map(points).enumerate().skip(1)
+    assert_eq(filtered.next(), Option.Some((1usize, 23)))
+    var tail = rows().map(points).enumerate(0usize - 1)
+    assert_eq(tail.next(), Option.Some((0usize - 1, 19)))
+    assert_eq(tail.next().is_none(), true)
+}

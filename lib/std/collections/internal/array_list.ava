@@ -1,7 +1,6 @@
-import "std/memory" { Allocator, AllocError, Buffer }
-import "./iterator.ava" { Iterator, Iter }
 import "../traits" as traits
-import "./insertion.ava" { InsertError }
+import "std/memory" { Allocator, AllocError, Buffer, ReservationSource }
+import "./iterator.ava" { Iterator, Iter, Destination, transfer, Sink, InsertError }
 
 // Length counts live values. Capacity counts places in the current grant.
 pub struct ArrayList[T: Storable] { buffer: Buffer[T] }
@@ -128,6 +127,30 @@ impl[T] ArrayList[T] {
     }
 }
 
+impl[T] Destination[T] for ArrayList[T] {
+    fn empty(source: ReservationSource) -> Self { Self { buffer = Buffer[T].with_source(source) } }
+    fn accept(self: &mut Self, item: T) -> Result[void, InsertError] { self.append(item) }
+}
+
+impl[T] ArrayList[T] {
+    pub fn from_iter[I: Iterator[T], A: Allocator](var input: I, capacity: usize = 0)
+        -> Result[Self, InsertError] with (allocator: &mut A)
+    {
+        var dst = Self.with_capacity(capacity).map_err(InsertError.Allocation)?
+        dst.extend(input)?
+        Result.Ok(dst)
+    }
+
+    pub fn extend[I: Iterator[T]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
+        transfer[T, Self, I](self, input)
+    }
+}
+
+impl[T] Sink[T] for ArrayList[T] {
+    fn accept_item(self: &mut Self, item: T) -> Result[void, InsertError] {
+        self.append(item)
+    }
+}
 
 impl[T: Copy + Storable] ArrayList[T] {
     pub fn from_array[const N: usize, A: Allocator](items: [N]T)
@@ -149,6 +172,23 @@ impl[T: Copy + Storable] ArrayList[T] {
     }
 }
 
+impl[T] ArrayList[T] {
+    pub fn extend_or_return[I: Iterator[T]](self: &mut Self, input: &mut I)
+        -> Result[void, (InsertError, T)]
+    {
+        loop {
+            let item = input.next() ?? { break }
+            self.append_or_return(item)?
+        }
+        Result.Ok(())
+    }
+}
+
+impl[T] ArrayList[T] {
+    pub fn swap(self: &mut Self, i: usize, j: usize) -> void {
+        self.buffer.swap(i, j)
+    }
+}
 
 impl[T] traits.Collection for ArrayList[T] {
     fn len(self: &Self) -> usize { self.len() }

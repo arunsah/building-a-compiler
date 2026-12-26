@@ -46,6 +46,10 @@ done
 rejections=0
 for path in "$dir"/errors/*.ava; do
     case $(basename "$path" .ava) in
+        adapter) message="owner access conflicts with a live borrow" ;;
+        destination) message="cannot infer type argument" ;;
+        wrong-error) message="the propagated error type" ;;
+        no-loans) message="does not satisfy 'Storable'" ;;
         key-write) message="cannot write through a shared reference" ;;
         ambiguous-result) message="ambiguous returned loan origin" ;;
         hidden-result|propagated-loan) message="cannot return a loan of local storage" ;;

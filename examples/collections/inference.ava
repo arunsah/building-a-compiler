@@ -1,0 +1,19 @@
+import "std/testing" { assert_eq }
+
+fn absent[T]() -> Option[T] { Option.None }
+fn refuse[T]() -> Result[T, u8] { Result.Err(23u8) }
+
+fn maybe() -> Option[i32] {
+    let x: u16 = absent()?
+    Option.Some(x as i32)
+}
+fn outcome() -> Result[i32, u8] {
+    let x: (i32, bool) = refuse()?
+    Result.Ok(x.0)
+}
+
+fn main() -> i32 {
+    let n = maybe() ?? 19
+    outcome() catch err { n + err as i32 }
+}
+test "success hints work without a collection package" { assert_eq(main(), 42) }

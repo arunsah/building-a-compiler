@@ -1,0 +1,9 @@
+import "std/collections" { InsertError }
+import "std/collections" { ArrayList }
+import "std/memory" { Arena, AllocError }
+fn run(input: ArrayList[i32]) -> Result[void, InsertError] with (allocator: &mut Arena) {
+    let dst: ArrayList[&i32] = input.iter().collect()?
+    drop(dst)
+    Result.Ok(())
+}
+fn main() -> i32 { 0 }
