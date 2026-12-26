@@ -1,0 +1,9 @@
+import "std/memory" { Arena, Traced, Box, Resettable }
+
+fn main() -> i32 {
+    var bytes: [32]u8 = 0
+    var t = Traced[Arena].new(Arena.new(bytes))
+    let item = Box[i32].new(42) with (allocator = t) catch _ { return -1 }
+    t.reset()
+    item.value()
+}

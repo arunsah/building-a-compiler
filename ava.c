@@ -38890,17 +38890,23 @@ static OriginSet origin_bit(size_t n, bool local) {
     return UINT64_C(1) << (n + (local ? ORIGIN_HALF : 0));
 }
 
+// Ordinary allocations allow disjoint growth. A scratch arena additionally
+// borrows the entire remaining suffix. Track that subset along the same
+// component paths, so moving a child through a Result preserves its loan.
+typedef struct { OriginSet roots, tails; } OriginPart;
+typedef struct { OriginSet invalidates, grows; } ProviderEffects;
+
 typedef struct {
     TypeId type;
     OriginSet place;        // Where a reference points, independently of its contents.
     size_t function;        // Known direct function value, one-based.
     size_t count;
-    OriginSet *parts;       // Logical owner paths, including individual variant fields.
+    OriginPart *parts;       // Logical owner paths, including individual variant fields.
 } Origins;
 
 typedef struct {
     Origins result;
-    OriginSet invalidates;  // Parameter positions requiring unrestricted access.
+    ProviderEffects effects;
     bool trusted;
 } ProviderSummary;
 
@@ -38928,7 +38934,7 @@ static size_t origin_width(ProviderAnalysis *a, TypeId t) {
     const ArrayType *arr = array_for(types, t);
     const AggregateType *shape = aggregate_for(types, t);
     if (owned_view(types, t) || memory_type(a, t, "Box") || memory_type(a, t, "MemoryBlock") ||
-        memory_type(a, t, "Arena")) n = 1;
+        memory_type(a, t, "Arena") || memory_type(a, t, "PageAllocator")) n = 1;
     else if (arr) n = origin_width(a, arr->element);
     else if (shape) {
         for (size_t i = 0; i < shape->count; i++) {
@@ -38946,30 +38952,42 @@ static bool init_origins(ProviderAnalysis *a, Origins *v, TypeId t) {
     return !v->count || (v->parts = calloc(v->count, sizeof *v->parts));
 }
 
-static OriginSet all_origins(Origins v) {
-    OriginSet s = 0;
-    for (size_t i = 0; i < v.count; i++) s |= v.parts[i];
-    return s;
+static OriginPart combined_origins(Origins v) {
+    OriginPart all = {0};
+    for (size_t i = 0; i < v.count; i++) {
+        all.roots |= v.parts[i].roots;
+        all.tails |= v.parts[i].tails;
+    }
+    return all;
 }
 
-static bool add_origins(Origins dst, OriginSet set) {
+static OriginSet all_origins(Origins v) {
+    return combined_origins(v).roots;
+}
+
+static bool merge_part(OriginPart *dst, OriginPart src) {
+    bool changed = (src.roots & ~dst->roots) || (src.tails & ~dst->tails);
+    dst->roots |= src.roots;
+    dst->tails |= src.tails;
+    return changed;
+}
+
+static bool add_origins(Origins dst, OriginPart part) {
     bool changed = false;
-    for (size_t i = 0; i < dst.count; i++) {
-        changed |= (set & ~dst.parts[i]) != 0;
-        dst.parts[i] |= set;
-    }
+    for (size_t i = 0; i < dst.count; i++) changed |= merge_part(&dst.parts[i], part);
     return changed;
 }
 
 static bool merge_origins(Origins dst, Origins src) {
-    if (!dst.count || !src.count) return false;
-    if (dst.count != src.count) return add_origins(dst, all_origins(src));
+    if (dst.count != src.count) return add_origins(dst, combined_origins(src));
     bool changed = false;
-    for (size_t i = 0; i < dst.count; i++) {
-        changed |= (src.parts[i] & ~dst.parts[i]) != 0;
-        dst.parts[i] |= src.parts[i];
-    }
+    for (size_t i = 0; i < dst.count; i++) changed |= merge_part(&dst.parts[i], src.parts[i]);
     return changed;
+}
+
+static bool conflicts_with_provider(Origins v, ProviderEffects effects) {
+    OriginPart part = combined_origins(v);
+    return (part.roots & effects.invalidates) || (part.tails & effects.grows);
 }
 
 static Origins origin_part(ProviderAnalysis *a, Origins v, size_t i) {
@@ -39000,7 +39018,7 @@ static bool provider_error(const IrFunction *f, const IrInstruction *op, const c
 // transferred in a by-value argument. Unknown targets require full authority.
 static bool provider_call(const IrFunction *f, const IrInstruction *op,
                           const ProviderSummary *callee, Origins *slots, Origins out,
-                          OriginSet *invalidates) {
+                          ProviderEffects *effects) {
     bool changed = false;
     for (size_t j = 0; j < op->argument_count; j++) {
         if (op->arguments[j].kind != IR_ARGUMENT_VALUE) continue;
@@ -39010,16 +39028,23 @@ static bool provider_call(const IrFunction *f, const IrInstruction *op,
         // Reusing an existing byte view as a call argument can bypass the
         // instruction which originally took the loan.
         if (ref && (view_element(f->owner->types, ref->referent) ||
-                    array_for(f->owner->types, ref->referent))) *invalidates |= arg.place;
-        if (ref && ref->exclusive && (!callee || (callee->invalidates & bit)))
-            *invalidates |= arg.place;
-        OriginSet actual = ref ? arg.place : all_origins(arg);
-        if (!actual) continue;
-        if (!callee) changed |= add_origins(out, actual);
-        else for (size_t i = 0; i < out.count; i++) {
-            if (!(callee->result.parts[i] & bit)) continue;
-            changed |= (actual & ~out.parts[i]) != 0;
-            out.parts[i] |= actual;
+                    array_for(f->owner->types, ref->referent))) effects->invalidates |= arg.place;
+        if (ref && ref->exclusive && (!callee || (callee->effects.invalidates & bit)))
+            effects->invalidates |= arg.place;
+        if (ref && ref->exclusive && callee && (callee->effects.grows & bit))
+            effects->grows |= arg.place;
+        OriginPart actual = ref ? (OriginPart){.roots = arg.place} : combined_origins(arg);
+        if (!actual.roots) continue;
+        if (!callee) {
+            // An unknown callee may return an exclusive suffix.
+            if (ref && ref->exclusive) actual.tails |= actual.roots;
+            changed |= add_origins(out, actual);
+        } else for (size_t i = 0; i < out.count; i++) {
+            OriginPart source = callee->result.parts[i];
+            if (!(source.roots & bit)) continue;
+            OriginPart part = actual;
+            if (source.tails & bit) part.tails |= part.roots;
+            changed |= merge_part(&out.parts[i], part);
         }
     }
     return changed;
@@ -39034,7 +39059,7 @@ static bool merge_place(Origins *dst, OriginSet place) {
 // A future use includes the load emitted for an implicit destructor. A
 // consumed value has no such load. Back edges and shared suffixes require a
 // fixed point. Kill a definition before looking for conflicts at its creation.
-static bool check_live_origins(const IrFunction *f, const Origins *v, const OriginSet *effects) {
+static bool check_live_origins(const IrFunction *f, const Origins *v, const ProviderEffects *effects) {
     size_t n = f->value_count + f->local_count;
     bool needed = false;
     for (size_t i = 0; i < n; i++) if (all_origins(v[i])) needed = true;
@@ -39111,13 +39136,13 @@ static bool check_live_origins(const IrFunction *f, const Origins *v, const Orig
             size_t kill = ir_result_type(op) ? op->result : IR_NO_VALUE;
             if (k == IR_STORE && !loc.through_pointer && !loc.through_reference && !loc.depth) kill = place;
             if (kill < n) row[kill / 64] &= ~(UINT64_C(1) << (kill % 64));
-            if (effects[pc]) {
+            if (effects[pc].invalidates || effects[pc].grows) {
                 for (size_t j = 0; j < n; j++) {
                     if (!(row[j / 64] & (UINT64_C(1) << (j % 64)))) continue;
                     size_t slot = j - f->value_count;
                     size_t owner = j >= f->value_count ? guarded[slot] : 0;
                     if (owner && !(armed[pc * width + slot / 64] & (UINT64_C(1) << (slot % 64)))) continue;
-                    if (all_origins(v[owner ? owner - 1 : j]) & effects[pc]) {
+                    if (conflicts_with_provider(v[owner ? owner - 1 : j], effects[pc])) {
                         ok = provider_error(f, op, "access would invalidate a live allocation or its backing storage");
                         break;
                     }
@@ -39133,7 +39158,7 @@ static bool check_live_origins(const IrFunction *f, const Origins *v, const Orig
                 IrArgument arg = op->arguments[j];
                 if (arg.kind != IR_ARGUMENT_VALUE) continue;
                 size_t id = arg.index;
-                if (all_origins(v[id]) & effects[pc]) {
+                if (conflicts_with_provider(v[id], effects[pc])) {
                     ok = provider_error(f, op, "call may invalidate an allocation passed to it");
                     break;
                 }
@@ -39164,7 +39189,7 @@ static bool analyse_provider(ProviderAnalysis *a, const IrFunction *f, ProviderS
     const IrProgram *ir = f->owner;
     size_t n = f->value_count + f->local_count;
     Origins *v = calloc(n + 1, sizeof *v);
-    OriginSet *effects = calloc(f->count, sizeof *effects);
+    ProviderEffects *effects = calloc(f->count, sizeof *effects);
     bool ok = v && effects;
     for (size_t j = 0; ok && j < f->local_count; j++)
         ok = init_origins(a, &v[f->value_count + j], f->local_types[j]);
@@ -39183,7 +39208,7 @@ static bool analyse_provider(ProviderAnalysis *a, const IrFunction *f, ProviderS
             switch (op->opcode) {
             case IR_PARAM:
                 if (ir_ref(ir, op->type)) out->place = origin_bit(op->parameter_index, false);
-                else changed |= add_origins(*out, origin_bit(op->parameter_index, false));
+                else changed |= add_origins(*out, (OriginPart){.roots = origin_bit(op->parameter_index, false)});
                 break;
             case IR_FUNCTION_REF:
                 out->function = op->function_index + 1;
@@ -39255,7 +39280,7 @@ static bool analyse_provider(ProviderAnalysis *a, const IrFunction *f, ProviderS
                 size_t target = op->opcode == IR_CALL ? op->function_index + 1 : v[op->operand].function;
                 if (target && ir->functions[target - 1].count)
                     callee = &a->summaries[target - 1];
-                changed |= provider_call(f, op, callee, v, *out, &harm);
+                changed |= provider_call(f, op, callee, v, *out, &effects[pc]);
                 break;
             }
             case IR_JUMP:
@@ -39275,10 +39300,13 @@ static bool analyse_provider(ProviderAnalysis *a, const IrFunction *f, ProviderS
                 break;
             default: break;
             }
-            effects[pc] |= harm;
-            harm &= ~LOCAL_ORIGINS;
-            *updated |= (harm & ~summary->invalidates) != 0;
-            summary->invalidates |= harm;
+            effects[pc].invalidates |= harm;
+            harm = effects[pc].invalidates & ~LOCAL_ORIGINS;
+            OriginSet grows = effects[pc].grows & ~LOCAL_ORIGINS;
+            *updated |= (harm & ~summary->effects.invalidates) != 0 ||
+                        (grows & ~summary->effects.grows) != 0;
+            summary->effects.invalidates |= harm;
+            summary->effects.grows |= grows;
         }
     }
     if (ok && verify) ok = check_live_origins(f, v, effects);
@@ -39311,9 +39339,16 @@ static bool check_providers(const Compilation *c, const IrProgram *ir) {
         // contract. Only its constructors retain actual arguments.
         s->trusted = true;
         const Source *src = &c->sources.items[f->name.source_id];
-        if (spelling_equals(src, &f->name, "reset")) s->invalidates = origin_bit(0, false);
-        if (s->result.count)
-            for (size_t j = 0; j < f->parameter_count; j++) add_origins(s->result, origin_bit(j, false));
+        if (spelling_equals(src, &f->name, "reset")) s->effects.invalidates = origin_bit(0, false);
+        bool scratch = spelling_equals(src, &f->name, "scratch");
+        for (size_t j = 0; s->result.count && j < f->parameter_count; j++) {
+            OriginSet bit = origin_bit(j, false);
+            add_origins(s->result, (OriginPart){.roots = bit, .tails = scratch ? bit : 0});
+            // A trusted constructor with an exclusive provider may consume
+            // capacity or lend the tail, even through a contextual argument.
+            const TypeEntry *ref = ir_ref(ir, f->instructions[j].type);
+            if (ref && ref->exclusive) s->effects.grows |= bit;
+        }
     }
     bool updated = true;
     while (ok && updated) {
@@ -39326,7 +39361,7 @@ static bool check_providers(const Compilation *c, const IrProgram *ir) {
         const Trait *trait = fn->impl_id ? c->program.impls[fn->impl_id - 1].trait : NULL;
         if (trait && trait->module_id == module &&
             spelling_equals(&c->sources.items[trait->name.source_id], &trait->name, "Allocator") &&
-            (a.summaries[i].invalidates & origin_bit(0, false))) {
+            (a.summaries[i].effects.invalidates & origin_bit(0, false))) {
             ok = declaration_error(&c->sources.items[fn->name.source_id], fn->name,
                                    "reserve must preserve existing allocations");
             break;

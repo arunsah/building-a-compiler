@@ -1,0 +1,8 @@
+import "std/memory" { PageAllocator, Box }
+
+fn main() -> i32 {
+    var pages = PageAllocator.new()
+    let item = Box[i32].new(42) with (allocator = pages) catch _ { return -1 }
+    let moved = pages
+    item.value()
+}

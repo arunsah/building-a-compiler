@@ -1,0 +1,30 @@
+import "std/memory" { Traced, Arena, Box, Inspect, Image }
+import "std/io" { Handle }
+
+struct Token { kind: u8, offset: u32 }
+struct Storage { header: u64 = 0, bytes: [24]u8 = 0 }
+
+fn offset(token: &Token) -> u32 { token.offset }
+
+fn main() -> i32 {
+    var storage = Storage {}
+    var t = Traced[Arena].new(Arena.new(storage.bytes), limit = 3)
+    let bytes: [3]u8 = [52, 43, 50]
+    let a = Box[[3]u8].new(bytes) with (allocator = t) catch _ { return 1 }
+    let b = Box[Token].new(Token { kind = 1, offset = 42 }) with (allocator = t) catch _ { return 2 }
+    let copy = b.value()
+    let answer = offset(copy)
+    let before = t.stats()
+    drop(a)
+    drop(b)
+    if before.live != 11 or t.stats().live != 0 { return 3 }
+
+    // Diagnostics and the explicitly authorised binary image go to different handles.
+    t.print(Handle.STDERR) catch _ { return 4 }
+    let image = Image[24].new([
+        52, 43, 50, 0, 1, 0, 0, 0, 42, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ])
+    image.dump(Handle.STDOUT) catch _ { return 5 }
+    answer as i32
+}

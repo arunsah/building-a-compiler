@@ -1,0 +1,91 @@
+import "std/memory" { Allocator, AllocError, Arena, PageAllocator, Traced, Inspect }
+import "std/array"
+import "std/testing" { assert_eq }
+
+enum Token { Invalid, Digit(i32), Plus }
+
+@derive(Equal)
+enum Problem { Storage(AllocError), WrongCount, Unexpected(usize) }
+
+struct Scan {
+    tokens: [?]Token,
+    offsets: [?]usize,
+}
+
+fn scan[A](source: &[?]u8) -> Result[Scan, AllocError]
+    with (allocator: &mut A)
+    where A: Allocator
+{
+    var count = 0usize
+    for byte in source {
+        if byte != 32 { count += 1 }
+    }
+
+    var tokens = array.filled([count], Token.Invalid)?
+    var offsets = array.filled([count], 0usize)?
+
+    var next = 0usize
+    for i in 0..source.len() {
+        let byte = source[i]
+        if byte == 32 { continue }
+        tokens[next] = match byte {
+            48..=57 -> Token.Digit((byte as i32) - 48),
+            43 -> Token.Plus,
+            _ -> Token.Invalid,
+        }
+        offsets[next] = i
+        next += 1
+    }
+    Result.Ok(Scan { tokens, offsets })
+}
+
+// Read two two-digit numbers separated by a plus sign.
+fn evaluate(s: &Scan) -> Result[i32, Problem] {
+    if s.tokens.len() != 5 { return Result.Err(Problem.WrongCount) }
+    var left = 0
+    var right = 0
+    for i in 0..5usize {
+        match s.tokens[i] {
+            Token.Digit(n) if i < 2 -> { left = left * 10 + n },
+            Token.Plus if i == 2 -> { continue },
+            Token.Digit(n) if i > 2 -> { right = right * 10 + n },
+            _ -> { return Result.Err(Problem.Unexpected(s.offsets[i])) },
+        }
+    }
+    Result.Ok(left + right)
+}
+
+// Keep scan and evaluate identical to Sections 10–12.
+fn once[A: Allocator](source: &[?]u8, provider: &mut A) -> Result[i32, Problem] {
+    let pending = scan(source) with (allocator = provider)
+    let s = pending.map_err(Problem.Storage)?
+    evaluate(s)
+}
+
+fn attempt(source: &[?]u8, parent: &mut Arena) -> Result[i32, Problem] {
+    var child = parent.scratch()
+    once(source, child)
+}
+
+fn shared(source: &[?]u8, pages: &mut PageAllocator) -> Result[i32, Problem] {
+    let pending = array.filled([96], 0u8) with (allocator = pages)
+    var bytes = pending.map_err(Problem.Storage)?
+    var workspace = Arena.new(bytes)
+    once(source, workspace)
+}
+
+fn main() -> i32 {
+    var storage: [4096]u8 = 0
+    var parent = Arena.new(storage)
+    let prefix = array.filled([1024], 7u8) with (allocator = parent) catch _ { return 1 }
+    var text: [7]u8 = [49, 57, 32, 43, 32, 50, 120]
+    if attempt(text, parent) != Result.Err(Problem.Unexpected(6)) { return 2 }
+    text[6] = 51
+    let answer = attempt(text, parent) catch _ { return 3 }
+    if prefix[1023] != 7 or parent.used() != 1024 { return 4 }
+    answer
+}
+
+test "the scanner can retry without resetting the parent" {
+    assert_eq(main(), 42)
+}

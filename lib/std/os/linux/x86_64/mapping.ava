@@ -1,0 +1,20 @@
+import "./numbers.ava" as numbers
+import "./raw.ava" as raw
+
+pub const PAGE: usize = 4096
+const READ_WRITE: usize = 3
+const PRIVATE_ANONYMOUS: usize = 34
+
+/// # Safety
+/// Check the raw reply before use and retain the original mapping coordinates.
+pub unsafe fn acquire(extent: usize) -> i64 {
+    unsafe {
+        raw.syscall(numbers.MMAP, 0usize, extent, READ_WRITE, PRIVATE_ANONYMOUS, -1i64, 0usize)
+    }
+}
+
+/// # Safety
+/// Consume the complete private mapping after its last use.
+pub unsafe fn release(base: usize, extent: usize) -> i64 {
+    unsafe { raw.syscall(numbers.MUNMAP, base, extent) }
+}

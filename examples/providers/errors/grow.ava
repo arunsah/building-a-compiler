@@ -1,0 +1,10 @@
+import "std/memory" { Arena, Box }
+
+fn main() -> i32 {
+    var bytes: [32]u8 = 0
+    var parent = Arena.new(bytes)
+    var child = parent.scratch()
+    let a = Box[i32].new(19) with (allocator = child) catch _ { return -1 }
+    let b = Box[i32].new(23) with (allocator = parent) catch _ { return -2 }
+    a.value() + b.value()
+}

@@ -1,0 +1,10 @@
+import "std/memory" { Arena, Resettable }
+
+fn main() -> i32 {
+    var bytes: [32]u8 = 0
+    var parent = Arena.new(bytes)
+    let child = parent.scratch()
+    let n = child.capacity()
+    parent.reset()
+    n as i32
+}

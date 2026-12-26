@@ -1,0 +1,8 @@
+import "std/memory" { Arena, Box, AllocError }
+
+fn leak(parent: &mut Arena) -> Result[Box[i32], AllocError] {
+    var child = parent.scratch()
+    Box[i32].new(42) with (allocator = child)
+}
+
+fn main() -> i32 { 0 }

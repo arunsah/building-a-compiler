@@ -1,4 +1,6 @@
 import "std/ptr"
+import "std/io"
+import "std/os/linux" { errors, mapping }
 
 // Only this module can issue a grant, initialise a fresh place or take its
 // last value. None of these operations allocates backing storage.
@@ -39,43 +41,91 @@ pub trait Allocator {
 }
 
 pub trait Deallocator {
-    fn deallocate(self: &mut Self, block: MemoryBlock) -> void
+    fn deallocate(self: &mut Self, block: MemoryBlock) -> Result[void, ReleaseError]
 }
 
 pub trait Resettable {
     fn reset(self: &mut Self) -> void
 }
 
-// One record per arena. The counter is the context of this release policy.
-// No self-reference is installed when the arena itself is constructed.
-struct Policy { retired: usize, release: fn(*mut Policy) -> void }
+// The shared record stays with its originating provider. The callback
+// receives the owner's original grant, even after a move or an override.
+@derive(Equal)
+pub struct ReleaseError { pub status: i64 }
 
-fn record_retirement(p: *mut Policy) -> void {
-    // SAFETY: the originating arena is stable until the last retirement.
-    unsafe { (*p).retired += 1 }
+// A provider can make private reservations before forwarding a grant.
+// Select the direct or observed path on the individual block. A failed
+// forwarding attempt must never detach an earlier owner's observer.
+struct Route { target: *mut Policy = null, observer: *mut Trace = null }
+
+struct Policy {
+    direct: Route = Route {},
+    observed: Route = Route {},
+    retired: usize = 0,
+    held: usize = 0,
+    live: usize = 0,
+    release: fn(*mut Policy, *mut u8, usize) -> i64,
+    attempts: usize = 0,
+    failed: usize = 0,
+    last_error: i64 = 0,
 }
 
-fn finish(data: *mut u8, policy: *mut Policy) -> void {
+fn retain(p: *mut Policy, data: *mut u8, bytes: usize) -> i64 {
+    unsafe { (*p).held += bytes }
+    0
+}
+
+fn finish(data: *mut u8, route: *mut Route, bytes: usize) -> Result[void, ReleaseError] {
+    // The VM invalidates the grant. Native release uses the provider's
+    // private prefix, outside the expired grant, while its mapping is live.
+    let p = unsafe { (*route).target }
+    let observer = unsafe { (*route).observer }
+    let release = unsafe { (*p).release }
     retire(data)
-    let release = unsafe { (*policy).release }
-    release(policy)
+    let status = release(p, data, bytes)
+    unsafe {
+        (*p).retired += 1
+    }
+    if observer != null { notify(observer, data, bytes, status) }
+    if status != 0 { return Result.Err(ReleaseError { status }) }
+    Result.Ok(())
 }
 
 pub struct MemoryBlock {
     data: *mut u8,
-    policy: *mut Policy,
+    policy: *mut Route,
     layout: Layout,
     start: usize,
+    observed: *mut Route,
+}
+
+// Install links only on demand. A provider cannot move while any block
+// depends on it. After a move the next reservation refreshes both links.
+fn reservation(owner: &mut Policy, data: *mut u8, layout: Layout, start: usize) -> MemoryBlock {
+    let target = ptr.from_mut(owner)
+    owner.direct.target = target
+    owner.observed.target = target
+    MemoryBlock {
+        data, layout, start,
+        policy = ptr.from_mut(owner.direct), observed = ptr.from_mut(owner.observed),
+    }
 }
 
 impl MemoryBlock {
+    // Explicit terminal release consumes the ticket on both outcomes.
+    pub fn release(var self) -> Result[void, ReleaseError] {
+        let p = self.policy
+        self.policy = null
+        finish(self.data, p, self.layout.bytes)
+    }
+
     pub fn offset(self: &Self) -> usize { self.start }
     pub fn layout(self: &Self) -> Layout { self.layout }
 }
 
 impl Drop for MemoryBlock {
     fn drop(self: &mut Self) -> void {
-        if self.policy != null { finish(self.data, self.policy) }
+        if self.policy != null { let _ = finish(self.data, self.policy, self.layout.bytes) }
     }
 }
 
@@ -85,17 +135,34 @@ pub struct Arena {
     capacity: usize,
     used: usize,
     contiguous: bool,
+    peak: usize = 0,
+    gaps: usize = 0,
+    failures: usize = 0,
+    generation: usize = 1,
     empty: u8 = 0,
     policy: Policy,
 }
 
 impl Arena {
     pub fn new(storage: &mut [?]u8) -> Self {
-        let policy = Policy { retired = 0, release = record_retirement }
+        let policy = Policy { release = retain }
         let (data, capacity) = ptr.data_mut(storage) catch _ {
             return Self { data = null, capacity = 0, used = 0, contiguous = false, policy }
         }
         Self { data, capacity, used = 0, contiguous = true, policy }
+    }
+
+    // The caller lends only the unused suffix. The parent never advances.
+    // No pointer arithmetic is necessary for an empty or strided input.
+    pub fn scratch(self: &mut Self) -> Self {
+        let left = self.capacity - self.used
+        let start = if left == 0 { self.data } else {
+            unsafe { self.data.offset(self.used as isize) }
+        }
+        Self {
+            data = start, capacity = left, used = 0, contiguous = self.contiguous,
+            policy = Policy { release = retain },
+        }
     }
 
     pub fn used(self: &Self) -> usize { self.used }
@@ -104,32 +171,43 @@ impl Arena {
 }
 
 impl Resettable for Arena {
-    fn reset(self: &mut Self) -> void { self.used = 0 }
+    fn reset(self: &mut Self) -> void {
+        self.used = 0
+        self.gaps = 0
+        self.policy.held = 0
+        self.generation += 1
+    }
 }
 
 impl Allocator for Arena {
     fn reserve(self: &mut Self, layout: Layout) -> Result[MemoryBlock, AllocError] {
-        if not self.contiguous { return Result.Err(AllocError.NotContiguous) }
-        let policy = ptr.from_mut(self.policy)
+        if not self.contiguous {
+            self.failures += 1
+            return Result.Err(AllocError.NotContiguous)
+        }
         if layout.bytes == 0 {
-            return Result.Ok(MemoryBlock { data = grant(ptr.from_mut(self.empty), 0), policy, layout, start = 0 })
+            let data = grant(ptr.from_mut(self.empty), 0)
+            return Result.Ok(reservation(self.policy, data, layout, 0))
         }
         let a = layout.alignment
         let residue = (base_address(self.data) % a + self.used % a) % a
         let padding = (a - residue) % a
         let left = self.capacity - self.used
         if padding > left or layout.bytes > left - padding {
+            self.failures += 1
             return Result.Err(AllocError.Full)
         }
         let start = self.used + padding
         // SAFETY: the entire grant lies in the exclusive contiguous suffix.
         let data = grant(unsafe { self.data.offset(start as isize) }, layout.bytes)
         self.used = start + layout.bytes
-        Result.Ok(MemoryBlock { data, policy, layout, start })
+        self.gaps += padding
+        if self.used > self.peak { self.peak = self.used }
+        Result.Ok(reservation(self.policy, data, layout, start))
     }
 }
 
-pub struct Box[T] { data: *mut T, policy: *mut Policy }
+pub struct Box[T] { data: *mut T, policy: *mut Route }
 
 impl[T] Box[T] {
     pub fn new[A](value: T) -> Result[Self, AllocError]
@@ -158,7 +236,7 @@ impl[T: Copy] Box[T] {
 impl[T] Drop for Box[T] {
     fn drop(self: &mut Self) -> void {
         drop(take[T](self.data))
-        finish(unsafe { self.data as *mut u8 }, self.policy)
+        let _ = finish(unsafe { self.data as *mut u8 }, self.policy, size_of[T]())
     }
 }
 
@@ -173,7 +251,7 @@ impl Drop for Arena {
 pub struct OwnedArray[T, const R: usize] {
     data: *mut T,
     dimensions: [R]usize,
-    policy: *mut Policy,
+    policy: *mut Route,
 }
 
 fn element_count[T, const R: usize](shape: [R]usize) -> Result[usize, AllocError] {
@@ -224,6 +302,409 @@ pub fn filled[T: Copy, const R: usize, A](shape: [R]usize, seed: T)
 
 impl[T, const R: usize] Drop for OwnedArray[T, R] {
     fn drop(self: &mut Self) -> void {
-        finish(unsafe { self.data as *mut u8 }, self.policy)
+        var bytes = size_of[T]()
+        for n in self.dimensions { bytes *= n }
+        let _ = finish(unsafe { self.data as *mut u8 }, self.policy, bytes)
+    }
+}
+
+// Independent Linux mappings. A private two-word prefix belongs to the
+// provider. Only the usable bytes are issued as an allocation.
+struct Receipt { base: usize, extent: usize }
+const HEADER: usize = size_of[Receipt]()
+
+fn checked_sum(x: usize, y: usize) -> Result[usize, AllocError] {
+    if y > (0usize - 1) - x { return Result.Err(AllocError.Overflow) }
+    Result.Ok(x + y)
+}
+
+fn receipt_alignment(layout: Layout) -> usize {
+    let a = align_of[Receipt]()
+    if layout.alignment < a { a } else { layout.alignment }
+}
+
+pub fn mapping_size(layout: Layout) -> Result[usize, AllocError] {
+    if layout.bytes == 0 { return Result.Ok(0usize) }
+    let prefix = checked_sum(HEADER, receipt_alignment(layout) - 1)?
+    let need = checked_sum(prefix, layout.bytes)?
+    checked_sum(need, (mapping.PAGE - need % mapping.PAGE) % mapping.PAGE)
+}
+
+fn unmap(p: *mut Policy, r: Receipt) -> i64 {
+    // SAFETY: the receipt was copied before giving up the mapping.
+    let status = unsafe { mapping.release(r.base, r.extent) }
+    unsafe { (*p).attempts += 1 }
+    if status != 0 {
+        unsafe {
+            (*p).failed += 1
+            (*p).last_error = status
+        }
+    }
+    status
+}
+
+fn return_pages(p: *mut Policy, data: *mut u8, bytes: usize) -> i64 {
+    if bytes == 0 { return 0 }
+    // SAFETY: reserve installed a complete, aligned receipt before this
+    // original grant. Never dereference anything in it after unmap.
+    unsafe { (*p).live -= bytes }
+    let r = unsafe { *((base_address(data) - HEADER) as *Receipt) }
+    unmap(p, r)
+}
+
+@move_only
+pub struct PageAllocator {
+    empty: u8 = 0,
+    policy: Policy,
+    failures: usize = 0,
+    peak: usize = 0,
+}
+
+impl PageAllocator {
+    pub fn new() -> Self { Self { policy = Policy { release = return_pages } } }
+    pub fn retired(self: &Self) -> usize { self.policy.retired }
+    pub fn attempts(self: &Self) -> usize { self.policy.attempts }
+    pub fn confirmed(self: &Self) -> usize { self.policy.attempts - self.policy.failed }
+    pub fn last_error(self: &Self) -> Option[ReleaseError] {
+        if self.policy.failed == 0 { return Option.None }
+        Option.Some(ReleaseError { status = self.policy.last_error })
+    }
+}
+
+impl Allocator for PageAllocator {
+    fn reserve(self: &mut Self, layout: Layout) -> Result[MemoryBlock, AllocError] {
+        let extent = mapping_size(layout) catch error {
+            self.failures += 1
+            return Result.Err(error)
+        }
+        if extent == 0 {
+            let data = grant(ptr.from_mut(self.empty), 0)
+            return Result.Ok(reservation(self.policy, data, layout, 0))
+        }
+        // SAFETY: request fresh private pages. Classify the signed reply
+        // before interpreting any part of it as an address.
+        let reply = unsafe { mapping.acquire(extent) }
+        if errors.is_error(reply) {
+            self.failures += 1
+            return Result.Err(AllocError.Full)
+        }
+        let base = reply as usize
+        let receipt = Receipt { base, extent }
+        if base == 0 {
+            let _ = unmap(ptr.from_mut(self.policy), receipt)
+            self.failures += 1
+            return Result.Err(AllocError.Full)
+        }
+        let a = receipt_alignment(layout)
+        let first = base + HEADER
+        let address = first + (a - first % a) % a
+        // SAFETY: mapping_size covers the header, worst-case gap and data.
+        unsafe { *((address - HEADER) as *mut Receipt) = receipt }
+        let data = grant(unsafe { address as *mut u8 }, layout.bytes)
+        self.policy.live += layout.bytes
+        if self.policy.live > self.peak { self.peak = self.policy.live }
+        Result.Ok(reservation(self.policy, data, layout, address - base))
+    }
+}
+
+impl Deallocator for PageAllocator {
+    fn deallocate(self: &mut Self, block: MemoryBlock) -> Result[void, ReleaseError] {
+        // As with implicit destruction the block selects its origin.
+        block.release()
+    }
+}
+
+// Bounded, opt-in history. The log lives in the wrapper, outside the
+// workspace. Its measurements remain independent of the event budget.
+@derive(Equal)
+pub enum EventKind { Granted, Refused, Retired, Reset }
+
+pub struct Event {
+    pub kind: EventKind,
+    pub generation: usize,
+    pub id: usize = 0,
+    pub offset: usize = 0,
+    pub bytes: usize = 0,
+    pub alignment: usize = 0,
+    pub status: i64 = 0,
+}
+
+const HISTORY: usize = 8
+struct Trace {
+    outer: *mut Trace = null,
+    limit: usize,
+    count: usize = 0,
+    missed: usize = 0,
+    generation: usize = 1,
+    grants: usize = 0,
+    failures: usize = 0,
+    retirements: usize = 0,
+    live: usize = 0,
+    events: [HISTORY]Event = Event { kind = EventKind.Reset, generation = 0 },
+    // Private identities for matching live, nonempty grants. Never read
+    // object bytes through a history entry or publish an address.
+    keys: [HISTORY]*mut u8 = null,
+}
+
+// SAFETY: the caller supplies a live trace in an unmoved wrapper.
+fn note(p: *mut Trace, event: Event, key: *mut u8) -> void {
+    unsafe {
+        let i = (*p).count
+        if i == (*p).limit {
+            (*p).missed += 1
+        } else {
+            (*p).events[i] = event
+            (*p).keys[i] = key
+            (*p).count += 1
+        }
+    }
+}
+
+fn notify(first: *mut Trace, data: *mut u8, bytes: usize, status: i64) -> void {
+    var p = first
+    while p != null {
+        // The grant has retired. Only compare its identity. Empty grants
+        // can share an address, so their retirements have no address ID.
+        unsafe {
+            (*p).retirements += 1
+            (*p).live -= bytes
+            var event = Event {
+                kind = EventKind.Retired, generation = (*p).generation, bytes, status,
+            }
+            if bytes != 0 {
+                for i in 0usize..(*p).count {
+                    if (*p).keys[i] == data {
+                        event.id = (*p).events[i].id
+                        event.offset = (*p).events[i].offset
+                        (*p).keys[i] = null
+                        break
+                    }
+                }
+            }
+            note(p, event, null)
+            p = (*p).outer
+        }
+    }
+}
+
+@move_only
+pub struct Traced[A] {
+    inner: A,
+    trace: Trace,
+}
+
+impl[A] Traced[A] {
+    pub fn new(inner: A, limit: usize = HISTORY) -> Self {
+        let capacity = if limit < HISTORY { limit } else { HISTORY }
+        Self { inner, trace = Trace { limit = capacity } }
+    }
+
+    pub fn count(self: &Self) -> usize { self.trace.count }
+    pub fn missed(self: &Self) -> usize { self.trace.missed }
+    pub fn grants(self: &Self) -> usize { self.trace.grants }
+    pub fn failures(self: &Self) -> usize { self.trace.failures }
+    pub fn retired(self: &Self) -> usize { self.trace.retirements }
+    pub fn live(self: &Self) -> usize { self.trace.live }
+
+    pub fn event(self: &Self, index: usize) -> Option[Event] {
+        if index >= self.trace.count { return Option.None }
+        Option.Some(self.trace.events[index])
+    }
+}
+
+impl[A: Allocator] Allocator for Traced[A] {
+    fn reserve(self: &mut Self, layout: Layout) -> Result[MemoryBlock, AllocError] {
+        let p = ptr.from_mut(self.trace)
+        var block = self.inner.reserve(layout) catch error {
+            self.trace.failures += 1
+            note(p, Event {
+                kind = EventKind.Refused, generation = self.trace.generation,
+                bytes = layout.bytes, alignment = layout.alignment,
+            }, null)
+            return Result.Err(error)
+        }
+        self.trace.grants += 1
+        self.trace.live += block.layout.bytes
+        note(p, Event {
+            kind = EventKind.Granted, generation = self.trace.generation,
+            id = self.trace.grants, bytes = block.layout.bytes,
+            alignment = block.layout.alignment, offset = block.start,
+        }, block.data)
+        // An inner trace has already selected the observed route.
+        // Otherwise this is the first observer of this grant.
+        let route = block.observed
+        self.trace.outer = null
+        if block.policy == route {
+            unsafe {
+                var tail = (*route).observer
+                while (*tail).outer != null { tail = (*tail).outer }
+                (*tail).outer = p
+            }
+        } else {
+            unsafe { (*route).observer = p }
+            block.policy = route
+        }
+        Result.Ok(block)
+    }
+}
+
+impl[A: Resettable] Resettable for Traced[A] {
+    fn reset(self: &mut Self) -> void {
+        self.inner.reset()
+        self.trace.generation += 1
+        let generation = self.trace.generation
+        note(ptr.from_mut(self.trace), Event { kind = EventKind.Reset, generation }, null)
+    }
+}
+
+// A copied report has no authority over a live object. None means that
+// the provider cannot establish that measurement.
+pub struct Stats {
+    pub live: usize,
+    pub failures: usize,
+    pub retirements: usize,
+    pub capacity: Option[usize] = Option.None,
+    pub reserved: Option[usize] = Option.None,
+    pub available: Option[usize] = Option.None,
+    pub retained: Option[usize] = Option.None,
+    pub gaps: Option[usize] = Option.None,
+    pub peak_reserved: Option[usize] = Option.None,
+    pub peak_live: Option[usize] = Option.None,
+    pub generation: Option[usize] = Option.None,
+    pub attempts: Option[usize] = Option.None,
+    pub confirmed: Option[usize] = Option.None,
+    pub missed: Option[usize] = Option.None,
+}
+
+pub trait Inspect {
+    fn stats(self: &Self) -> Stats
+    fn print(self: &Self, writer: io.Handle) -> Result[void, io.Error]
+}
+
+impl Inspect for Arena {
+    fn stats(self: &Self) -> Stats {
+        Stats {
+            live = self.used - self.gaps - self.policy.held,
+            failures = self.failures, retirements = self.policy.retired,
+            capacity = Option.Some(self.capacity), reserved = Option.Some(self.used),
+            available = Option.Some(self.capacity - self.used),
+            retained = Option.Some(self.policy.held), gaps = Option.Some(self.gaps),
+            peak_reserved = Option.Some(self.peak), generation = Option.Some(self.generation),
+        }
+    }
+
+    fn print(self: &Self, writer: io.Handle) -> Result[void, io.Error] {
+        self.stats().print(writer)
+    }
+}
+
+impl Inspect for PageAllocator {
+    fn stats(self: &Self) -> Stats {
+        Stats {
+            live = self.policy.live, failures = self.failures, retirements = self.retired(),
+            attempts = Option.Some(self.attempts()), confirmed = Option.Some(self.confirmed()),
+            peak_live = Option.Some(self.peak),
+        }
+    }
+
+    fn print(self: &Self, writer: io.Handle) -> Result[void, io.Error] {
+        self.stats().print(writer)
+    }
+}
+
+impl[A: Inspect] Inspect for Traced[A] {
+    fn stats(self: &Self) -> Stats {
+        var result = self.inner.stats()
+        result.missed = Option.Some(self.trace.missed)
+        result
+    }
+
+    fn print(self: &Self, writer: io.Handle) -> Result[void, io.Error] {
+        self.stats().print(writer)
+    }
+}
+
+// Fourteen bounded fields with at most 20 decimal digits each. Keep a
+// stable snapshot outside the observed arena for a short write and retry.
+pub struct Report { bytes: [512]u8 = 0, used: usize = 0 }
+
+impl Report {
+    fn push(self: &mut Self, b: u8) -> void {
+        self.bytes[self.used] = b
+        self.used += 1
+    }
+
+    fn field(self: &mut Self, label: &[?]u8, value: Option[usize]) -> void {
+        for b in label { self.push(b) }
+        self.push(61)
+        var n = value ?? { self.push(63); self.push(10); return () }
+        var digits: [20]u8 = 0
+        var start = 20usize
+        loop {
+            start -= 1
+            digits[start] = (48 + n % 10) as u8
+            n /= 10
+            if n == 0 { break }
+        }
+        for i in start..20usize { self.push(digits[i]) }
+        self.push(10)
+    }
+
+    pub fn len(self: &Self) -> usize { self.used }
+
+    // transferred is relative to this invocation, as in io.Handle.write_all.
+    pub fn write(self: &Self, writer: io.Handle, start: usize = 0) -> Result[void, io.Error] {
+        writer.write_all(self.bytes[start..self.used])
+    }
+}
+
+impl Stats {
+    pub fn format(self) -> Report {
+        var report = Report {}
+        let live = [108u8, 105, 118, 101]
+        report.field(live, Option.Some(self.live))
+        let failures = [102u8, 97, 105, 108, 117, 114, 101, 115]
+        report.field(failures, Option.Some(self.failures))
+        let retirements = [114u8, 101, 116, 105, 114, 101, 109, 101, 110, 116, 115]
+        report.field(retirements, Option.Some(self.retirements))
+        let capacity = [99u8, 97, 112, 97, 99, 105, 116, 121]
+        report.field(capacity, self.capacity)
+        let reserved = [114u8, 101, 115, 101, 114, 118, 101, 100]
+        report.field(reserved, self.reserved)
+        let available = [97u8, 118, 97, 105, 108, 97, 98, 108, 101]
+        report.field(available, self.available)
+        let retained = [114u8, 101, 116, 97, 105, 110, 101, 100]
+        report.field(retained, self.retained)
+        let gaps = [103u8, 97, 112, 115]
+        report.field(gaps, self.gaps)
+        let peak_reserved = [112u8, 101, 97, 107, 95, 114, 101, 115, 101, 114, 118, 101, 100]
+        report.field(peak_reserved, self.peak_reserved)
+        let peak_live = [112u8, 101, 97, 107, 95, 108, 105, 118, 101]
+        report.field(peak_live, self.peak_live)
+        let generation = [103u8, 101, 110, 101, 114, 97, 116, 105, 111, 110]
+        report.field(generation, self.generation)
+        let attempts = [97u8, 116, 116, 101, 109, 112, 116, 115]
+        report.field(attempts, self.attempts)
+        let confirmed = [99u8, 111, 110, 102, 105, 114, 109, 101, 100]
+        report.field(confirmed, self.confirmed)
+        let missed = [109u8, 105, 115, 115, 101, 100]
+        report.field(missed, self.missed)
+        report
+    }
+
+    pub fn print(self, writer: io.Handle) -> Result[void, io.Error] {
+        let report = self.format()
+        report.write(writer)
+    }
+}
+
+// Only an explicitly supplied, initialised byte image may be dumped.
+// There is no implicit access to arena padding, expired grants or slack.
+pub struct Image[const N: usize] { bytes: [N]u8 }
+
+impl[const N: usize] Image[N] {
+    pub fn new(bytes: [N]u8) -> Self { Self { bytes } }
+    pub fn dump(self: &Self, writer: io.Handle, start: usize = 0) -> Result[void, io.Error] {
+        writer.write_all(self.bytes[start..])
     }
 }

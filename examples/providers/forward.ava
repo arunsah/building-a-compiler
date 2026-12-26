@@ -1,0 +1,27 @@
+import "std/memory" { Arena, Allocator, Traced, Box, Layout, MemoryBlock, AllocError }
+import "std/testing" { assert_eq }
+
+struct Selective { inner: Arena }
+impl Allocator for Selective {
+    fn reserve(self: &mut Self, layout: Layout) -> Result[MemoryBlock, AllocError] {
+        let block = self.inner.reserve(layout)?
+        if layout.size() == 1 { return Result.Err(AllocError.Full) }
+        Result.Ok(block)
+    }
+}
+
+fn main() -> i32 {
+    var bytes: [32]u8 = 0
+    var trace = Traced[Selective].new(Selective { inner = Arena.new(bytes) })
+    let a = Box[i32].new(42) with (allocator = trace) catch _ { return -1 }
+    let b = Box[u8].new(1u8) with (allocator = trace)
+    if b.err() != Option.Some(AllocError.Full) { return -2 }
+    if trace.retired() != 0 { return -3 }
+    drop(a)
+    if trace.retired() != 1 or trace.live() != 0 { return -4 }
+    42
+}
+
+test "a private retirement cannot detach a surviving owner's trace" {
+    assert_eq(main(), 42)
+}

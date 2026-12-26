@@ -1,0 +1,104 @@
+import "std/memory" { Arena, AllocError }
+import "std/array"
+import "std/testing" { assert_eq }
+
+fn phase(n: usize) -> Result[i32, AllocError]
+    with (allocator: &mut Arena)
+{
+    let a = array.filled([1024], 19u8)?
+    let b = array.filled([n], 23u8)?
+    if n == 0 { return Result.Ok(a[0] as i32) }
+    Result.Ok((a[0] as i32) + (b[n - 1] as i32))
+}
+
+fn temporary(parent: &mut Arena, n: usize) -> Result[i32, AllocError] {
+    var child = parent.scratch()
+    let sum = phase(n) with (allocator = child)?
+    Result.Ok(sum)
+}
+
+fn main() -> i32 {
+    var bytes: [4096]u8 = 0
+    var parent = Arena.new(bytes)
+    let older = array.filled([1024], 7u8) with (allocator = parent) catch _ { return -1 }
+    if temporary(parent, 2049) != Result.Err(AllocError.Full) { return -2 }
+    let sum = temporary(parent, 2048) catch _ { return -3 }
+    if parent.used() != 1024 or older[0] != 7 or older[1023] != 7 { return -4 }
+    sum
+}
+
+test "a failed scratch phase leaves the complete suffix for another try" {
+    assert_eq(main(), 42)
+}
+test "sharing the parent's cursor makes an exact retry fail" -> Result[void, AllocError] {
+    var bytes: [4096]u8 = 0
+    var parent = Arena.new(bytes)
+    let older = array.filled([1024], 7u8) with (allocator = parent)?
+    assert_eq(phase(2049) with (allocator = parent), Result.Err(AllocError.Full))
+    assert_eq(parent.used(), 2048usize)
+    assert_eq(phase(2048) with (allocator = parent), Result.Err(AllocError.Full))
+    assert_eq(parent.used(), 3072usize)
+    assert_eq(older[0], 7u8)
+    Result.Ok(())
+}
+
+test "dedicated backing permits growth and remains charged after retirement" -> Result[void, AllocError] {
+    var bytes: [4096]u8 = 0
+    var parent = Arena.new(bytes)
+    let older = array.filled([1024], 7u8) with (allocator = parent)?
+    {
+        var chunk = array.filled([2048], 0u8) with (allocator = parent)?
+        var child = Arena.new(chunk)
+        let a = array.filled([1024], 19u8) with (allocator = child)?
+        let next = array.filled([512], 23u8) with (allocator = parent)?
+        assert_eq(a[0] + next[0], 42u8)
+        assert_eq(child.used(), 1024usize)
+        assert_eq(parent.used(), 3584usize)
+    }
+    assert_eq(parent.used(), 3584usize)
+    assert_eq(parent.retired(), 2usize)
+    assert_eq(older[0], 7u8)
+    Result.Ok(())
+}
+
+test "nested children preserve earlier allocations and return the same suffix" -> Result[void, AllocError] {
+    var bytes: [32]u8 = 0
+    var parent = Arena.new(bytes)
+    let prefix = array.filled([3], 7u8) with (allocator = parent)?
+    {
+        var child = parent.scratch()
+        let a = array.filled([2], 19u32) with (allocator = child)?
+        assert_eq(child.used(), 9usize)
+        var inner = child.scratch()
+        let b = array.filled([20], 23u8) with (allocator = inner)?
+        assert_eq(a[0] + (b[19] as u32), 42u32)
+        assert_eq(prefix[2], 7u8)
+    }
+    assert_eq(parent.used(), 3usize)
+    let last = array.filled([29], 5u8) with (allocator = parent)?
+    assert_eq(last[28], 5u8)
+    {
+        var none = parent.scratch()
+        assert_eq(none.capacity(), 0usize)
+        let empty = array.filled([0], 42) with (allocator = none)?
+        assert_eq(empty.len(), 0usize)
+    }
+    Result.Ok(())
+}
+
+fn lend(parent: &mut Arena) -> Arena { parent.scratch() }
+
+test "a helper may return the borrowed suffix until its last dependent retires" -> Result[void, AllocError] {
+    var bytes: [32]u8 = 0
+    var parent = Arena.new(bytes)
+    let old = array.filled([8], 7u8) with (allocator = parent)?
+    {
+        var child = lend(parent)
+        let a = array.filled([24], 19u8) with (allocator = child)?
+        assert_eq(a[23], 19u8)
+    }
+    let b = array.filled([24], 23u8) with (allocator = parent)?
+    assert_eq(b[23], 23u8)
+    assert_eq(old[7], 7u8)
+    Result.Ok(())
+}

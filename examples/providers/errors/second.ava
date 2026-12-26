@@ -1,0 +1,11 @@
+import "std/memory" { Arena }
+
+fn lend(a: &mut Arena) -> Arena { a.scratch() }
+
+fn main() -> i32 {
+    var bytes: [32]u8 = 0
+    var parent = Arena.new(bytes)
+    let child = lend(parent)
+    let sibling = lend(parent)
+    (child.capacity() + sibling.capacity()) as i32
+}
