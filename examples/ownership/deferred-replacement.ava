@@ -1,0 +1,70 @@
+import "std/ptr"
+import "std/testing" { assert_eq }
+
+// Each ticket appends its digit to the caller's live trace on destruction.
+struct Ticket { trace: *mut i32, id: i32 }
+
+impl Drop for Ticket {
+    fn drop(self: &mut Self) -> void {
+        let p = self.trace
+        unsafe { *p = *p * 10 + self.id }
+    }
+}
+
+fn change(trace: *mut i32) -> void {
+    var t = Ticket { trace, id = 1 }
+    defer { t = Ticket { trace, id = 2 } }
+}
+
+fn nested(trace: *mut i32) -> void {
+    var t = Ticket { trace, id = 1 }
+    { defer { t = Ticket { trace, id = 2 } } }
+}
+
+fn main() -> i32 {
+    var n = 0
+    change(ptr.from_mut(n))
+    n
+}
+
+test "replacement at the end of a nested block retires both tickets" {
+    var n = 0
+    nested(ptr.from_mut(n))
+    assert_eq(n, 12)
+}
+
+test "replacement on the return path also retires both tickets" {
+    assert_eq(main(), 12)
+}
+
+fn reinstall(trace: *mut i32) -> void {
+    var t = Ticket { trace, id = 1 }
+    defer { t = Ticket { trace, id = 2 } }
+    drop(t)
+}
+
+test "a deferred store installs a new owner even after an explicit drop" {
+    var n = 0
+    reinstall(ptr.from_mut(n))
+    assert_eq(n, 12)
+}
+
+// A second binding separates the two defers. Both returns share the same
+// cleanup tail and both must replace the original binding, not its neighbour.
+fn paired(trace: *mut i32, early: bool) -> i32 {
+    var t = Ticket { trace, id = 1 }
+    defer { t = Ticket { trace, id = 2 } }
+    let neighbour = Ticket { trace, id = 3 }
+    defer { t = Ticket { trace, id = 4 } }
+    if early { return 19 }
+    23
+}
+
+test "two deferred replacements preserve the binding across another cleanup" {
+    var a = 0
+    var b = 0
+    assert_eq(paired(ptr.from_mut(a), true), 19)
+    assert_eq(paired(ptr.from_mut(b), false), 23)
+    assert_eq(a, 1342)
+    assert_eq(b, 1342)
+}

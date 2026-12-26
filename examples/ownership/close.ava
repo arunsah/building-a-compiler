@@ -1,0 +1,96 @@
+import "std/ptr"
+import "std/testing" { assert_eq }
+
+// Tests retain the counter until every ticket has been retired.
+struct Ticket { attempts: *mut i32, active: bool = true, fail: bool }
+
+fn attempt(t: &mut Ticket) -> Result[void, u8] {
+    let counter = t.attempts
+    unsafe { *counter += 1 }
+    if t.fail { return Result.Err(7u8) }
+    Result.Ok(())
+}
+
+impl Drop for Ticket {
+    fn drop(self: &mut Self) -> void {
+        if self.active {
+            self.active = false
+            let _ = attempt(self)
+        }
+    }
+}
+
+fn close(var t: Ticket) -> Result[void, u8] {
+    t.active = false
+    attempt(t)
+}
+
+fn work(t: Ticket, fail: bool) -> (Result[i32, u8], Result[void, u8]) {
+    let result: Result[i32, u8] = if fail { Result.Err(8u8) } else { Result.Ok(42) }
+    (result, close(t))
+}
+
+enum Issue { Pending(Ticket), Terminal(u8) }
+
+fn finish(t: Ticket, blocked: bool) -> Result[void, Issue] {
+    if blocked { return Result.Err(Issue.Pending(t)) }
+    close(t) catch code { return Result.Err(Issue.Terminal(code)) }
+    Result.Ok(())
+}
+
+fn forward(t: Ticket) -> Result[i32, Issue] {
+    finish(t, true)?
+    Result.Ok(42)
+}
+
+fn main() -> i32 {
+    var attempts = 0
+    let p = ptr.from_mut(attempts)
+    let both = work(Ticket { attempts = p, fail = true }, true)
+    if both.0 != Result.Err(8u8) or both.1 != Result.Err(7u8) { return -1 }
+    if attempts != 1 { return -2 }
+    let issue = forward(Ticket { attempts = p, fail = false }) catch error {
+        if attempts != 1 { return -3 }
+        match error {
+            Issue.Pending(t) -> {
+                close(t) catch _ { return -4 }
+                40
+            },
+            Issue.Terminal(_) -> 0,
+        }
+    }
+    issue + attempts
+}
+
+test "both failures survive, and the owner in an error can be resumed" {
+    assert_eq(main(), 42)
+}
+
+fn abandon(attempts: *mut i32) -> void {
+    let t = Ticket { attempts, fail = true }
+}
+
+test "fallthrough and explicit release each make one terminal attempt" {
+    var count = 0
+    let p = ptr.from_mut(count)
+    abandon(p)
+    assert_eq(count, 1)
+    drop(Ticket { attempts = p, fail = true })
+    assert_eq(count, 2)
+    let failed = close(Ticket { attempts = p, fail = true })
+    assert_eq(failed, Result.Err(7u8))
+    assert_eq(count, 3)
+    let success = close(Ticket { attempts = p, fail = false })
+    assert_eq(success, Result.Ok(()))
+    assert_eq(count, 4)
+}
+
+test "ignoring an owning error retires its payload" {
+    var count = 0
+    let p = ptr.from_mut(count)
+    let _ = forward(Ticket { attempts = p, fail = false })
+    assert_eq(count, 1)
+    let result = forward(Ticket { attempts = p, fail = false }) catch _ { 42 }
+    assert_eq(result, 42)
+    assert_eq(count, 2)
+}

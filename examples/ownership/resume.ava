@@ -1,0 +1,168 @@
+import "std/testing" { assert_eq }
+
+// A scripted sink and a move-only writer. All operations are explicit.
+struct Sink {
+    bytes: [4]u8 = 0,
+    used: usize = 0,
+    quota: usize,
+    closes: i32 = 0,
+    fail_close: bool = false,
+}
+
+@move_only
+struct Writer {
+    data: [4]u8 = [52, 43, 50, 10],
+    sent: usize = 0,
+}
+
+@derive(Equal)
+enum Issue { WouldBlock, Close, AlreadyClosed }
+
+enum FinishError { Pending(Writer), Close }
+
+// A. Once attempted, the owner cannot be retried in the proposed API.
+fn close() -> Result[void, Issue] with (sink: &mut Sink) {
+    sink.closes += 1
+    if sink.fail_close { return Result.Err(Issue.Close) }
+    Result.Ok(())
+}
+
+// C. A progress operation borrows the writer and keeps its cursor.
+fn flush(writer: &mut Writer) -> Result[void, Issue] with (sink: &mut Sink) {
+    while writer.sent < writer.data.len() {
+        if sink.quota == 0 { return Result.Err(Issue.WouldBlock) }
+        sink.bytes[sink.used] = writer.data[writer.sent]
+        sink.used += 1
+        writer.sent += 1
+        sink.quota -= 1
+    }
+    Result.Ok(())
+}
+
+// B for pending output, A for terminal failure. close is a simulated sink
+// operation. There is no actual file in this control.
+fn finish(var writer: Writer) -> Result[void, FinishError] with (sink: &mut Sink) {
+    flush(writer) catch _ { return Result.Err(FinishError.Pending(writer)) }
+    close() catch _ { return Result.Err(FinishError.Close) }
+    Result.Ok(())
+}
+
+fn forward(writer: Writer) -> Result[void, FinishError] with (sink: &mut Sink) {
+    finish(writer)?
+    Result.Ok(())
+}
+
+// A borrowed close needs to express the terminal state even on failure.
+struct Session { active: bool = true }
+
+fn close_session(session: &mut Session) -> Result[void, Issue] with (sink: &mut Sink) {
+    if not session.active { return Result.Err(Issue.AlreadyClosed) }
+    session.active = false
+    close()
+}
+
+fn main() -> i32 {
+    var s = Sink { quota = 2 }
+    let outcome = forward(Writer {}) with (sink = s)
+    match outcome {
+        Result.Err(e) -> match e {
+            FinishError.Pending(w) -> {
+                s.quota = 2
+                let previous = w.sent
+                finish(w) with (sink = s) catch _ { return -1 }
+                (s.used as i32) * 10 + (previous as i32)
+            },
+            _ -> -2,
+        },
+        _ -> -2,
+    }
+}
+
+test "propagation retains the partially written writer" {
+    var s = Sink { quota = 2 }
+    let outcome = forward(Writer {}) with (sink = s)
+    assert_eq(s.closes, 0)
+    assert_eq(s.used, 2usize)
+    match outcome {
+        Result.Err(e) -> match e {
+            FinishError.Pending(w) -> {
+                assert_eq(w.sent, 2usize)
+                s.quota = 2
+                let done = finish(w) with (sink = s)
+                assert_eq(done.is_ok(), true)
+            },
+            _ -> { assert_eq(0, 1) },
+        },
+        _ -> { assert_eq(0, 1) },
+    }
+    assert_eq(s.bytes, [52u8, 43u8, 50u8, 10u8])
+    assert_eq(s.closes, 1)
+}
+
+test "terminal close failure supplies no writer" {
+    var s = Sink { quota = 4, fail_close = true }
+    let outcome = forward(Writer {}) with (sink = s)
+    let terminal = match outcome {
+        Result.Err(e) -> match e {
+            FinishError.Close -> true,
+            _ -> false,
+        },
+        _ -> false,
+    }
+    assert_eq(terminal, true)
+    assert_eq(s.used, 4usize)
+    assert_eq(s.closes, 1)
+}
+
+test "a borrowed flush can resume on the same binding" {
+    var s = Sink { quota = 2 }
+    var w = Writer {}
+    let first = flush(w) with (sink = s)
+    assert_eq(first, Result.Err(Issue.WouldBlock))
+    assert_eq(w.sent, 2usize)
+    s.quota = 2
+    let second = flush(w) with (sink = s)
+    assert_eq(second, Result.Ok(()))
+    assert_eq(w.sent, 4usize)
+    assert_eq(s.bytes, w.data)
+    assert_eq(s.closes, 0)
+}
+
+test "a borrowed close leaves a binding requiring a state check" {
+    var s = Sink { quota = 0, fail_close = true }
+    var file = Session {}
+    let first = close_session(file) with (sink = s)
+    assert_eq(first, Result.Err(Issue.Close))
+    let again = close_session(file) with (sink = s)
+    assert_eq(again, Result.Err(Issue.AlreadyClosed))
+    assert_eq(s.closes, 1)
+}
+
+test "resuming can still fail at the terminal step" {
+    var s = Sink { quota = 1, fail_close = true }
+    let outcome = forward(Writer {}) with (sink = s)
+    assert_eq(s.closes, 0)
+    assert_eq(s.used, 1usize)
+    match outcome {
+        Result.Err(e) -> match e {
+            FinishError.Pending(w) -> {
+                assert_eq(w.sent, 1usize)
+                s.quota = 3
+                let done = finish(w) with (sink = s)
+                let terminal = match done {
+                    Result.Err(error) -> match error {
+                        FinishError.Close -> true,
+                        _ -> false,
+                    },
+                    _ -> false,
+                }
+                assert_eq(terminal, true)
+            },
+            _ -> { assert_eq(0, 1) },
+        },
+        _ -> { assert_eq(0, 1) },
+    }
+    assert_eq(s.used, 4usize)
+    assert_eq(s.bytes, [52u8, 43u8, 50u8, 10u8])
+    assert_eq(s.closes, 1)
+}

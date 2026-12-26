@@ -1,0 +1,156 @@
+import "std/ptr"
+import "std/testing" { assert_eq }
+
+// The trace belongs to the caller and outlives every ticket in these tests.
+struct Ticket { id: i32, trace: *mut i32 }
+
+fn record(trace: *mut i32, digit: i32) -> void {
+    unsafe { *trace = *trace * 10 + digit }
+}
+
+impl Drop for Ticket {
+    fn drop(self: &mut Self) -> void { record(self.trace, self.id) }
+}
+
+struct Pair { a: Ticket, b: Ticket }
+struct Envelope[T] { item: T, trace: *mut i32 }
+impl[T] Drop for Envelope[T] {
+    fn drop(self: &mut Self) -> void { record(self.trace, 8) }
+}
+
+fn make(id: i32, fail: i32, trace: *mut i32) -> Result[Ticket, i32] {
+    if id == fail { return Result.Err(id) }
+    Result.Ok(Ticket { id, trace })
+}
+
+fn consume(a: Ticket, b: Ticket, trace: *mut i32) -> void {
+    record(trace, 9)
+}
+
+fn prepare(fail: i32, trace: *mut i32) -> Result[void, i32] {
+    consume(make(1, fail, trace)?, make(2, fail, trace)?, trace)
+    Result.Ok(())
+}
+
+fn reversed(fail: i32, trace: *mut i32) -> Result[void, i32] {
+    consume(b = make(2, fail, trace)?, a = make(1, fail, trace)?, trace = trace)
+    Result.Ok(())
+}
+
+fn build_pair(fail: i32, trace: *mut i32) -> Result[void, i32] {
+    let pair = Pair { b = make(2, fail, trace)?, a = make(1, fail, trace)? }
+    let wrapped = Envelope { item = pair, trace }
+    Result.Ok(())
+}
+
+fn main() -> i32 {
+    var trace = 0
+    let p = ptr.from_mut(trace)
+    let x = prepare(2, p)
+    if x != Result.Err(2) or trace != 1 { return -1 }
+    trace = 0
+    let y = reversed(1, p)
+    if y != Result.Err(1) or trace != 2 { return -2 }
+    trace = 0
+    let z = reversed(0, p)
+    if z != Result.Ok(()) or trace != 921 { return -3 }
+    trace = 0
+    let failed = build_pair(1, p)
+    if failed != Result.Err(1) or trace != 2 { return -4 }
+    trace = 0
+    let done = build_pair(0, p)
+    if done != Result.Ok(()) or trace != 821 { return -5 }
+    42
+}
+
+test "written acquisition order, formal slots and reverse field order" {
+    const saved = main()
+    assert_eq(saved, 42)
+    assert_eq(main(), 42)
+}
+
+fn nested(trace: *mut i32) -> void {
+    let array = [Ticket { id = 1, trace }, Ticket { id = 2, trace }]
+    let error: Result[Ticket, Ticket] = Result.Err(Ticket { id = 3, trace })
+    let pair = (array, error)
+}
+
+test "only the active payload, then array elements in reverse" {
+    var trace = 0
+    nested(ptr.from_mut(trace))
+    assert_eq(trace, 321)
+}
+
+fn replace(fail: i32, trace: *mut i32) -> Result[void, i32] {
+    var t = Ticket { id = 1, trace }
+    t = make(2, fail, trace)?
+    record(trace, 9)
+    Result.Ok(())
+}
+
+test "a failed replacement leaves the original owner live" {
+    var trace = 0
+    let p = ptr.from_mut(trace)
+    let failed = replace(2, p)
+    assert_eq(failed, Result.Err(2))
+    assert_eq(trace, 1)
+    trace = 0
+    let done = replace(0, p)
+    assert_eq(done, Result.Ok(()))
+    assert_eq(trace, 192)
+}
+
+enum Delivery { Both(Ticket, Ticket), Empty }
+
+fn select(trace: *mut i32) -> i32 {
+    let package = Delivery.Both(Ticket { id = 1, trace }, Ticket { id = 2, trace })
+    match package {
+        Delivery.Both(a, _) if a.id == 0 -> 0,
+        Delivery.Both(a, _) -> a.id,
+        Delivery.Empty -> -1,
+    }
+}
+
+test "a missed guard leaves the payload for the next arm" {
+    var trace = 0
+    assert_eq(select(ptr.from_mut(trace)), 1)
+    assert_eq(trace, 21)
+}
+
+fn observe(trace: *mut i32) -> i32 {
+    let pair = Pair { a = Ticket { id = 1, trace }, b = Ticket { id = 2, trace } }
+    let id = pair.a.id
+    drop(pair)
+    id
+}
+
+test "observing a nested field leaves the owner intact" {
+    var trace = 0
+    assert_eq(observe(ptr.from_mut(trace)), 1)
+    assert_eq(trace, 21)
+}
+
+test "a temporary field read retires the temporary, length leaves a binding live" {
+    var trace = 0
+    let p = ptr.from_mut(trace)
+    let id = (Ticket { id = 4, trace = p }).id
+    assert_eq(id, 4)
+    assert_eq(trace, 4)
+    let array = [Ticket { id = 2, trace = p }]
+    assert_eq(array.len(), 1usize)
+    assert_eq(trace, 4)
+    drop(array)
+    assert_eq(trace, 42)
+}
+
+fn fail_last(trace: *mut i32) -> Result[void, i32] {
+    let items = [make(1, 3, trace)?, make(2, 3, trace)?, make(3, 3, trace)?]
+    Result.Ok(())
+}
+
+test "an incomplete array retires its completed prefix backwards" {
+    var trace = 0
+    let result = fail_last(ptr.from_mut(trace))
+    assert_eq(result, Result.Err(3))
+    assert_eq(trace, 21)
+}

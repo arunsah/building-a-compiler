@@ -1,0 +1,51 @@
+import "std/testing" { assert_eq }
+
+// Leave recognisable values in the two ordinary result registers.
+fn record(trace: &mut i32, digit: i32) -> (i32, i32) {
+    trace = trace * 10 + digit
+    (77, 88)
+}
+
+fn release(trace: &mut i32) -> void {
+    let _ = record(trace, 1)
+}
+
+fn read_value(fail: bool) -> Result[i32, u8] {
+    if fail { return Result.Err(8u8) }
+    Result.Ok(42)
+}
+
+fn small(fail: bool, trace: &mut i32) -> Result[i32, u8] {
+    defer release(trace)
+    let value = read_value(fail)?
+    Result.Ok(value)
+}
+
+fn read_pair(fail: bool) -> Result[(i32, i32), u8] {
+    if fail { return Result.Err(8u8) }
+    Result.Ok((19, 23))
+}
+
+fn wide(fail: bool, trace: &mut i32) -> Result[(i32, i32), u8] {
+    defer release(trace)
+    let value = read_pair(fail)?
+    Result.Ok(value)
+}
+
+fn main() -> i32 {
+    var trace = 0
+    let a = wide(false, trace) catch _ { return -1 }
+    let b = wide(true, trace)
+    if b != Result.Err(8u8) { return -2 }
+    let c = small(false, trace) catch _ { return -3 }
+    let d = small(true, trace)
+    if d != Result.Err(8u8) { return -4 }
+    if a.0 + a.1 != c or trace != 1111 { return -5 }
+    c
+}
+
+test "both results survive a release on success and failure" {
+    assert_eq(main(), 42)
+    const evaluated = main()
+    assert_eq(evaluated, 42)
+}

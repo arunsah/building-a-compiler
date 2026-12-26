@@ -1,0 +1,59 @@
+import "std/testing" { assert_eq }
+
+@move_only
+struct Ticket {
+    active: bool = true,
+    attempts: i32 = 0,
+    fail: bool,
+}
+
+fn attempt(t: &mut Ticket) -> Result[void, u8] {
+    t.attempts += 1
+    if t.fail { return Result.Err(7u8) }
+    Result.Ok(())
+}
+
+fn fallback(t: &mut Ticket) -> void {
+    if t.active {
+        t.active = false
+        let _ = attempt(t)
+    }
+}
+
+fn observe(var t: Ticket, early: bool) -> (Result[void, u8], i32) {
+    if early { t.active = false }
+    let outcome = attempt(t)
+    if outcome.is_ok() { t.active = false }
+    fallback(t)
+    (outcome, t.attempts)
+}
+
+fn main() -> i32 {
+    let late = observe(Ticket { fail = true }, false)
+    let early = observe(Ticket { fail = true }, true)
+    late.1 * 10 + early.1
+}
+
+test "success hides the difference" {
+    for early in [false, true] {
+        let result = observe(Ticket { fail = false }, early)
+        assert_eq(result.0, Result.Ok(()))
+        assert_eq(result.1, 1)
+    }
+}
+
+test "failure exposes a second attempt" {
+    let late = observe(Ticket { fail = true }, false)
+    let early = observe(Ticket { fail = true }, true)
+    assert_eq(late.0, Result.Err(7u8))
+    assert_eq(early.0, Result.Err(7u8))
+    assert_eq(late.1, 2)
+    assert_eq(early.1, 1)
+}
+
+test "an unused ticket still needs one attempt" {
+    var t = Ticket { fail = true }
+    fallback(t)
+    assert_eq(t.attempts, 1)
+    assert_eq(t.active, false)
+}

@@ -1,0 +1,7 @@
+struct Wrapper[T] { value: T }
+
+impl Drop for Wrapper[i32] {
+    fn drop(self: &mut Self) -> void {}
+}
+
+fn main() -> i32 { 0 }

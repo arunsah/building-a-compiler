@@ -1,0 +1,7 @@
+struct Ticket { id: i32 }
+
+impl Drop for Ticket {
+    fn drop(self: &Self) -> void { () }
+}
+
+fn main() -> i32 { 0 }

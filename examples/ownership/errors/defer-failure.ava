@@ -1,0 +1,18 @@
+struct Ticket { id: i32 }
+
+impl Drop for Ticket {
+    fn drop(self: &mut Self) -> void { self.id = 0 }
+}
+
+fn read() -> Result[i32, u8] { Result.Err(1u8) }
+
+fn run() -> Result[i32, u8] {
+    var t = Ticket { id = 1 }
+    defer { let _ = t.id }
+    drop(t)
+    let id = read()?
+    t = Ticket { id }
+    Result.Ok(id)
+}
+
+fn main() -> i32 { 0 }

@@ -1,0 +1,6 @@
+fn main() -> i32 {
+    loop {
+        defer { break }
+        break 42
+    }
+}

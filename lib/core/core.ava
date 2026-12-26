@@ -6,3 +6,11 @@ pub builtin "ops.equal" trait Equal {
 
 // The checker derives this permission from the complete stored value.
 pub builtin "ops.copy" trait Copy {}
+
+// Only the compiler invokes this hook, before destroying the fields.
+pub builtin "ops.drop" trait Drop {
+    fn drop(self: &mut Self) -> void
+}
+
+// Moving a value into this scope ends its lifetime on return.
+pub fn drop[T](value: T) -> void {}

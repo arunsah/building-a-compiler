@@ -1,0 +1,7 @@
+struct Wrapper[T] { value: T }
+
+impl[T: Copy] Drop for Wrapper[T] {
+    fn drop(self: &mut Self) -> void {}
+}
+
+fn main() -> i32 { 0 }

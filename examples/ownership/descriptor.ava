@@ -1,0 +1,41 @@
+import "std/os/linux" { raw }
+import "std/ptr"
+
+// Linux x86-64. Own only the new descriptor returned by dup.
+const DUP: usize = 32
+const CLOSE: usize = 3
+const FCNTL: usize = 72
+const GETFD: usize = 1
+const BAD_FD: i64 = -9
+
+struct File { fd: i64, attempts: *mut i32 }
+
+impl Drop for File {
+    fn drop(self: &mut Self) -> void {
+        let count = self.attempts
+        // main keeps count alive. This is the sole owner of the duplicate.
+        unsafe {
+            *count += 1
+            let _ = raw.syscall(CLOSE, self.fd)
+        }
+    }
+}
+
+fn process(file: File) -> Result[i32, u8] {
+    if file.fd < 0 { return Result.Err(1u8) }
+    Result.Ok(42)
+}
+
+fn main() -> i32 {
+    var attempts = 0
+    // Borrow standard output. No descriptor is opened between the
+    // release and the observation of the descriptor table.
+    let fd = unsafe { raw.syscall(DUP, 1) }
+    if fd < 0 { return 1 }
+    let saved = process(File { fd, attempts = ptr.from_mut(attempts) }) catch _ { return 2 }
+    if attempts != 1 { return 3 }
+    let closed = unsafe { raw.syscall(FCNTL, fd, GETFD) }
+    let original = unsafe { raw.syscall(FCNTL, 1, GETFD) }
+    if closed != BAD_FD or original < 0 { return 4 }
+    saved
+}

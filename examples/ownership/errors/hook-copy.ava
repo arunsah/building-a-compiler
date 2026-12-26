@@ -1,0 +1,12 @@
+struct Ticket { id: i32 }
+
+impl Drop for Ticket {
+    fn drop(self: &mut Self) -> void {}
+}
+
+fn duplicate[T: Copy](value: T) -> (T, T) { (value, value) }
+
+fn main() -> i32 {
+    let pair = duplicate(Ticket { id = 21 })
+    pair.0.id + pair.1.id
+}

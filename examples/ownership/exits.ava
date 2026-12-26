@@ -1,0 +1,116 @@
+import "std/testing" { assert_eq }
+
+// Tickets are integers in ordinary copyable records. Nothing is released by
+// the language here. Each explicit call appends one digit to the trace.
+struct Ticket { digit: i32 }
+
+fn release(t: Ticket, trace: &mut i32) -> void {
+    trace = trace * 10 + t.digit
+}
+
+fn read_value(mode: i32) -> Result[i32, u8] {
+    if mode == 2 { return Result.Err(8u8) }
+    Result.Ok(42)
+}
+
+// A trailing cleanup misses both early returns.
+fn trailing(mode: i32, trace: &mut i32) -> Result[i32, u8] {
+    let outer = Ticket { digit = 1 }
+    if mode == 1 { return Result.Err(7u8) }
+    let inner = Ticket { digit = 2 }
+    let n = read_value(mode)?
+    release(inner, trace)
+    release(outer, trace)
+    Result.Ok(n)
+}
+
+// Model one expansion at each exit, including the failure arm of '?'.
+fn split(mode: i32, trace: &mut i32) -> Result[i32, u8] {
+    let outer = Ticket { digit = 1 }
+    if mode == 1 {
+        let failure: Result[i32, u8] = Result.Err(7u8)
+        release(outer, trace)
+        return failure
+    }
+    let inner = Ticket { digit = 2 }
+    let n = read_value(mode) catch code {
+        let failure: Result[i32, u8] = Result.Err(code)
+        release(inner, trace)
+        release(outer, trace)
+        return failure
+    }
+    let success: Result[i32, u8] = Result.Ok(n)
+    release(inner, trace)
+    release(outer, trace)
+    success
+}
+
+// Both payload types already agree. Forward the whole saved Result.
+fn shared(mode: i32, trace: &mut i32) -> Result[i32, u8] {
+    let outer = Ticket { digit = 1 }
+    let outcome: Result[i32, u8] = if mode == 1 {
+        Result.Err(7u8)
+    } else {
+        let inner = Ticket { digit = 2 }
+        let saved = read_value(mode)
+        release(inner, trace)
+        saved
+    }
+    release(outer, trace)
+    outcome
+}
+
+fn main() -> i32 {
+    var a = 0
+    var b = 0
+    let x = split(0, a)
+    let y = shared(0, b)
+    if x != y { return -1 }
+    a + b
+}
+
+test "an inline expansion and shared exits retain both failure payloads" {
+    for mode in 0i32..3i32 {
+        var a = 0
+        var b = 0
+        var c = 0
+        let x = split(mode, a)
+        let y = shared(mode, b)
+        let z = trailing(mode, c)
+        let expected: Result[i32, u8] = match mode {
+            1 -> Result.Err(7u8),
+            2 -> Result.Err(8u8),
+            _ -> Result.Ok(42),
+        }
+        assert_eq(x, expected)
+        assert_eq(y, expected)
+        assert_eq(z, expected)
+        assert_eq(a, if mode == 1 { 1 } else { 21 })
+        assert_eq(a, b)
+        assert_eq(c, if mode == 0 { 21 } else { 0 })
+    }
+}
+
+// Model a join where only one path has already consumed the ticket.
+// The observer marks the point at which the two paths meet.
+fn conditional(early: bool) -> i32 {
+    var trace = 0
+    let ticket = Ticket { digit = 1 }
+    var live = true
+    if early {
+        release(ticket, trace)
+        live = false
+    }
+    trace = trace * 10 + 9
+    if live { release(ticket, trace) }
+    trace
+}
+
+test "the remaining obligation differs across the join" {
+    const first = conditional(true)
+    const last = conditional(false)
+    assert_eq(first, 19)
+    assert_eq(last, 91)
+    assert_eq(conditional(true), first)
+    assert_eq(conditional(false), last)
+}

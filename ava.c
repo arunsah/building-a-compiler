@@ -307,6 +307,7 @@ typedef enum {
     TOKEN_UNSAFE,
     TOKEN_IMPORT,
     TOKEN_PUB,
+    TOKEN_DEFER,
     TOKEN_RETURN,
     TOKEN_CONST,
     TOKEN_LET,
@@ -465,6 +466,7 @@ static const FixedSpelling keywords[] = {
     {"unsafe",   TOKEN_UNSAFE},
     {"import",   TOKEN_IMPORT},
     {"pub",      TOKEN_PUB},
+    {"defer",    TOKEN_DEFER},
     {"return",   TOKEN_RETURN},
     {"const",    TOKEN_CONST},
     {"let",      TOKEN_LET},
@@ -940,6 +942,7 @@ static const TypeSyntax *type_node(const TypeNodes *types, TypeSyntaxIndex index
 typedef enum {
     STMT_DECLARATION,
     STMT_ASSIGNMENT,
+    STMT_DEFER,
     STMT_RETURN,
     STMT_DISCARD,
     STMT_RESULT,
@@ -1420,6 +1423,7 @@ typedef enum { AVA_RECORD, C_OPAQUE, C_RECORD } RecordKind;
 typedef struct Structure {
     Token name;
     RecordKind record_kind;
+    bool has_drop;
     bool move_only;
     TypeParameter *type_parameters;
     size_t type_parameter_count;
@@ -1870,6 +1874,8 @@ typedef struct {
     uint64_t bits;
     uint32_t index; // Position in the description array for this kind.
     const TypeParameter *parameter; // Borrowed from the declaration for KIND_PARAMETER.
+    size_t drop_slot; // One-based hook. A wrapper may need only its children.
+    bool drop_checked, needs_drop;
     size_t equal_slot; // One plus the selected concrete function index, zero until requested.
     TypeId *arguments; // Owned for KIND_STRUCTURE, in parameter order.
     size_t argument_count;
@@ -1900,6 +1906,7 @@ typedef struct {
 typedef struct {
     OutcomeRole option, result;
     const Trait *equal_trait; // Borrowed after all sources have been parsed.
+    const Trait *drop_trait;
     const Trait *copy_trait;
     TypeEntry *entries;
     size_t count;
@@ -4391,6 +4398,18 @@ static bool parse_statement(Parser *parser, Statement *statement) {
     case TOKEN_BREAK:
     case TOKEN_CONTINUE:
         return parse_transfer(parser, statement);
+    case TOKEN_DEFER: {
+        statement->kind = STMT_DEFER;
+        statement->keyword = token;
+        if (!advance_token(parser)) return false;
+        if (parser->current.kind == TOKEN_LEFT_BRACE)
+            return parse_block_expression(parser, &statement->value_index);
+        if (!parse_expression(parser, PREC_LOWEST, &statement->value_index,
+                              "expected a call or block after 'defer'")) return false;
+        if (parser->expressions->nodes[statement->value_index].kind != EXPR_CALL)
+            return declaration_error(parser->lexer.source, token, "expected a call or block after 'defer'");
+        return true;
+    }
     case TOKEN_RETURN:
         statement->kind = STMT_RETURN;
         statement->keyword = token;
@@ -6448,6 +6467,7 @@ typedef struct LoopScope {
 } LoopScope;
 
 typedef struct ActiveBindings {
+    bool in_cleanup;
     bool *needs_flow; // Shared by nested scopes of this checked body.
     Loan *loans;
     const Expression *selection_base;
@@ -7011,6 +7031,8 @@ static ValueFlow block_flow(const Function *function, const Block *block) {
         const Statement *statement = &block->statements[i];
 
         switch (statement->kind) {
+        case STMT_DEFER:
+            break;
         case STMT_RETURN:
         case STMT_BREAK:
         case STMT_CONTINUE:
@@ -10173,6 +10195,9 @@ static const Trait *selected_bound(const Program *p, const Function *fn,
 
 static bool select_bound(Compilation *c, Function *fn, Expression *node, Expression *call,
                          const Trait *trait, TypeId self) {
+    if (trait == c->types.drop_trait)
+        return declaration_error(&c->sources.items[node->token.source_id], node->token,
+                                 "cannot use a Drop hook directly, use drop(value)");
     const TypeEntry *entry = type_entry(&c->types, self);
     if (!satisfies(c, self, trait)) {
         call_error(&c->sources, node->token, entry && entry->kind == KIND_PARAMETER
@@ -10769,6 +10794,8 @@ static bool payload_pattern(const Source *source, Function *fn, ActiveBindings *
             return declaration_error(source, part->token, "expected a binding name or '_'");
         part->type = shape ? shape->elements[slot] : owner->fields[slot].type_kind;
         if (is_discard(source, part)) continue;
+        if (owner->has_drop && !can_copy(c, part->type))
+            return declaration_error(source, part->token, "cannot move a payload out of an enum with Drop");
         if (shared) return declaration_error(source, part->token, "alternatives cannot introduce bindings");
         if (!check_declaration_name(source, &fn->bindings, active, start, part->token)) return false;
         bind_payload_name(fn, active, part);
@@ -11494,6 +11521,8 @@ static bool visit_node(const Source *source, Function *function, ActiveBindings 
         return true;
     }
     case EXPR_PROPAGATE:
+        if (active->in_cleanup)
+            return declaration_error(source, node->token, "cannot propagate an error out of defer");
         return visit_expression(source, function, active, node->left, TYPE_UNKNOWN)
             && check_propagation(source, function, active, node);
     case EXPR_CATCH:
@@ -11925,7 +11954,10 @@ static bool check_declaration(const Source *source, Function *function, ActiveBi
     // A bare wildcard cannot supply a later const. Keep its expression
     // in the enclosing block without scheduling a separate let probe.
     if (statement->has_pattern &&
-        is_discard(source, &function->expressions.nodes[statement->target_index])) return true;
+        is_discard(source, &function->expressions.nodes[statement->target_index])) {
+        function->expressions.nodes[statement->target_index].type = type;
+        return true;
+    }
 
     // A declaration can have several names or none. Schedule its calculation once.
     if (statement->keyword.kind != TOKEN_VAR && !in_required_initialiser(active)) {
@@ -12661,6 +12693,11 @@ static bool visit_block(const Source *source, Function *function,
 
     for (size_t i = 0; i < block->count && ok; i++) {
         Statement *statement = &block->statements[i];
+        if (active->in_cleanup && (statement->kind == STMT_DEFER || statement->kind == STMT_RETURN)) {
+            ok = declaration_error(source, statement->keyword, statement->kind == STMT_DEFER ?
+                "cannot register a nested defer" : "cannot return from defer");
+            break;
+        }
         bool loop_exit = statement->kind == STMT_BREAK || statement->kind == STMT_CONTINUE;
         bool leaves_initialiser = statement->kind == STMT_RETURN
                                 || (loop_exit && !active->loop);
@@ -12701,6 +12738,19 @@ static bool visit_block(const Source *source, Function *function,
                 ok = check_shift(source, function, active, op, target->type,
                                  statement->value_index);
             }
+            break;
+        }
+        case STMT_DEFER: {
+            // Resolve names now. Only loops local to this action can be targets.
+            LoopScope *outer = active->loop;
+            active->loop = NULL;
+            active->in_cleanup = true;
+            statement->binding_index = function->bindings.count;
+            ok = visit_expected_expression(source, function, active, statement->value_index,
+                                           TYPE_UNIT, "a deferred operation");
+            active->in_cleanup = false;
+            active->loop = outer;
+            if (active->needs_flow) *active->needs_flow = true;
             break;
         }
         case STMT_RETURN:
@@ -16182,7 +16232,8 @@ static bool collect_requirements(Compilation *c) {
             }
             fn->type_scope = scope;
             if (!check_signature(c, fn, NULL)) return false;
-            if (fn->is_method && fn->parameters[0].type_kind != scope.first)
+            const TypeEntry *receiver = fn->is_method ? reference_for(c, fn->parameters[0].type_kind) : NULL;
+            if (fn->is_method && (receiver ? receiver->referent : fn->parameters[0].type_kind) != scope.first)
                 return call_error(&c->sources, fn->name, "expected a Self receiver in", fn->name);
             if (!record_signature(c, fn)) return false;
         }
@@ -16210,6 +16261,8 @@ static bool select_trait_function(const Source *source, Function *caller, Active
         if (!resolve_module_name(caller, active, base, USE_PREFIX, &entry)) return false;
         trait = &c->program.traits[entry->target];
     }
+    if (trait == c->types.drop_trait)
+        return declaration_error(source, node->token, "cannot use a Drop hook directly, use drop(value)");
     Function *decl = trait_requirement(&c->sources, trait, node->token);
     if (!decl) return call_error(&c->sources, node->token, "unknown trait function", node->token);
     Token origin = {0};
@@ -17101,6 +17154,12 @@ static bool collect_trait_roles(Compilation *c) {
         Token role = trait->role;
         role.start++;
         role.length -= 2;
+        if (spelling_equals(source, &role, "ops.drop")) {
+            if (!trait->is_public || !is_core_source(c, trait->module_id) || c->types.drop_trait)
+                return declaration_error(source, trait->role, "expected one public ops.drop trait in core");
+            c->types.drop_trait = trait;
+            continue;
+        }
         if (spelling_equals(source, &role, "ops.copy")) {
             if (!trait->is_public || !is_core_source(c, trait->module_id))
                 return declaration_error(source, trait->role,
@@ -17236,6 +17295,21 @@ static bool collect_outcome_roles(Compilation *c) {
     return true;
 }
 
+static bool check_drop_requirement(const Compilation *c) {
+    const Trait *trait = c->types.drop_trait;
+    if (!trait) return true;
+    const Source *src = &c->sources.items[trait->name.source_id];
+    const Function *fn = trait->requirements;
+    if (trait->count == 1 && spelling_equals(src, &fn->name, "drop") && fn->is_method &&
+        fn->parameter_count == 1 && fn->ordinary_parameter_count == 1 &&
+        !fn->parameters[0].has_default && !fn->parameters[0].is_mutable &&
+        !fn->is_unsafe && fn->abi == ABI_AVA && fn->result_kind == TYPE_UNIT) {
+        const TypeEntry *ref = reference_for(c, fn->parameters[0].type_kind);
+        if (ref && ref->exclusive && ref->referent == fn->type_scope.first) return true;
+    }
+    return declaration_error(src, trait->role, "ops.drop requires fn drop(self: &mut Self) -> void");
+}
+
 static bool check_equal_requirement(const Compilation *c) {
     const Trait *trait = c->types.equal_trait;
     if (!trait) return true;
@@ -17341,6 +17415,12 @@ static bool bind_trait_impl(Compilation *c, size_t index) {
     Function head = {.module_id = block->module_id};
     for (size_t i = 0; i < block->count; i++)
         if (!resolve_bounds(c, &head, &block->parameters[i])) return false;
+    if (block->trait == c->types.drop_trait) {
+        if (!decl || !owns_type || block->count != decl->type_parameter_count)
+            return declaration_error(source, target->last, "Drop must cover every instance of a local type");
+        program->structures[block->owner->target].has_drop = true;
+        program->structures[block->owner->target].move_only = true;
+    }
     return true;
 }
 
@@ -17351,6 +17431,19 @@ static bool check_overlap(Compilation *c) {
     for (size_t i = 0; i < p->impl_count; i++) {
         const ImplBlock *block = &p->impls[i];
         if (!block->trait) continue;
+        if (block->trait == c->types.drop_trait) {
+            const Structure *owner = &p->structures[block->owner->target];
+            for (size_t k = 0; k < block->count; k++) {
+                const TypeParameter *a = &block->parameters[k], *b = &owner->type_parameters[k];
+                for (size_t n = 0; n < a->bound_count; n++) {
+                    size_t j = 0;
+                    while (j < b->bound_count && a->bounds[n].trait != b->bounds[j].trait) j++;
+                    if (j == b->bound_count)
+                        return declaration_error(&c->sources.items[a->name.source_id], a->name,
+                                                 "Drop cannot require an additional bound");
+                }
+            }
+        }
         for (size_t j = 0; j < i; j++) {
             const ImplBlock *other = &p->impls[j];
             if (other->trait != block->trait ||
@@ -17705,12 +17798,19 @@ typedef struct {
     OwnerAction action;
 } Access;
 
+typedef struct ExitScope {
+    struct ExitScope *outer;
+    const Block *block;
+    size_t reached, first;
+} ExitScope;
+
 typedef struct {
     const Compilation *c;
     const Function *fn;
     const Expression *nodes;
     Access *events;
     size_t count, capacity;
+    ExitScope *exits;
     struct AccessLoop *loop;
     size_t owners;      // Bindings followed by temporary slots.
     bool tracks_owners;
@@ -17885,6 +17985,7 @@ static size_t access_call(BorrowFlow *g, const Expression *x, size_t next) {
 typedef struct AccessLoop {
     struct AccessLoop *outer;
     size_t body, leave, repeat;
+    ExitScope *boundary;
 } AccessLoop;
 
 // If a guard fails, another arm may bind the very same payload. Inspect
@@ -17905,13 +18006,35 @@ static bool guard_keeps_payload(const BorrowFlow *g, size_t first, const Express
     return true;
 }
 
+// Build the graph backwards. Prepending actions in source order makes the
+// last registration execute first. Nested exits use only the reached prefix.
+static size_t exit_access(BorrowFlow *g, ExitScope *scope, ExitScope *stop, size_t next) {
+    if (scope == stop) return next;
+    next = exit_access(g, scope->outer, stop, next);
+    for (size_t i = scope->first; i < scope->reached && !g->failed; i++) {
+        const Statement *s = &scope->block->statements[i];
+        if (s->kind != STMT_DEFER) continue;
+        size_t first = g->count;
+        next = access_expr(g, s->value_index, next);
+        for (size_t k = first; k < g->count; k++) {
+            Access *event = &g->events[k];
+            if (event->action != OWNER_TAKE || !event->root || event->root > s->binding_index)
+                continue;
+            name_location(&g->c->sources, event->at, "error: defer cannot consume an enclosing owner\n");
+            g->failed = true;
+            return 0;
+        }
+    }
+    return next;
+}
+
 static size_t access_expr(BorrowFlow *g, size_t index, size_t next) {
     const Expression *x = &g->nodes[index];
     switch (x->kind) {
     case EXPR_BLOCK: {
         if (!x->block.repeats) return access_block(g, &x->block, next);
         size_t head = add_access(g, (Access){0});
-        AccessLoop loop = {g->loop, index, next, head};
+        AccessLoop loop = {g->loop, index, next, head, g->exits};
         g->loop = &loop;
         size_t body = access_block(g, &x->block, head);
         g->loop = loop.outer;
@@ -17994,8 +18117,9 @@ static size_t access_expr(BorrowFlow *g, size_t index, size_t next) {
             next = add_access(g, (Access){.validation = &g->nodes[x->left], .next = next});
         // The error edge leaves the function with any earlier arguments
         // still pending. It cannot reach the successful invocation.
-        if (g->tracks_owners) {
-            size_t failure = add_access(g, (Access){.at = x->token});
+        if (g->tracks_owners || g->exits) {
+            size_t failure = exit_access(g, g->exits, NULL, 0);
+            failure = add_access(g, (Access){.at = x->token, .next = failure});
             next = add_access(g, (Access){.next = next, .other = failure});
         }
         return access_expr(g, x->left, next);
@@ -18013,14 +18137,20 @@ static size_t access_expr(BorrowFlow *g, size_t index, size_t next) {
 }
 
 static size_t access_block(BorrowFlow *g, const Block *block, size_t next) {
+    ExitScope scope = {g->exits, block, block->count, 0};
+    while (scope.first < block->count && block->statements[scope.first].kind != STMT_DEFER)
+        scope.first++;
+    if (scope.first != block->count) g->exits = &scope;
+    next = exit_access(g, g->exits, scope.outer, next);
     for (size_t i = block->count; i-- > 0;) {
+        scope.reached = i;
         const Statement *s = &block->statements[i];
         switch (s->kind) {
         case STMT_FOR:
         case STMT_WHILE: {
             size_t head = add_access(g, (Access){.at = s->keyword});
             size_t resume = s->update ? access_expr(g, s->update - 1, head) : head;
-            AccessLoop loop = {g->loop, s->body_index, next, resume};
+            AccessLoop loop = {g->loop, s->body_index, next, resume, g->exits};
             g->loop = &loop;
             size_t body = access_expr(g, s->body_index, resume);
             g->loop = loop.outer;
@@ -18063,6 +18193,7 @@ static size_t access_block(BorrowFlow *g, const Block *block, size_t next) {
             while (loop && loop->body != s->loop_body) loop = loop->outer;
             if (!loop) { g->failed = true; return 0; }
             next = s->kind == STMT_BREAK ? loop->leave : loop->repeat;
+            next = exit_access(g, g->exits, loop->boundary, next);
             if (s->has_value) next = access_expr(g, s->value_index, next);
             break;
         }
@@ -18090,12 +18221,16 @@ static size_t access_block(BorrowFlow *g, const Block *block, size_t next) {
             next = coordinates(g, place, next);
             break;
         }
-        case STMT_RETURN: next = access_expr(g, s->value_index, 0); break;
+        case STMT_DEFER: break;
+        case STMT_RETURN:
+            next = access_expr(g, s->value_index, exit_access(g, g->exits, NULL, 0));
+            break;
         case STMT_RESULT:
         case STMT_DISCARD:
         case STMT_EXPRESSION: next = access_expr(g, s->value_index, next); break;
         }
     }
+    g->exits = scope.outer;
     return next;
 }
 
@@ -18915,11 +19050,66 @@ static bool check_anonymous_function(const Function *parent, const ActiveBinding
     return true;
 }
 
+// Only executable specialisations request hooks. A plan owns no storage
+// per element and is independent of a type's permission to be copied.
+static bool prepare_destruction(Compilation *c, TypeId id) {
+    TypeTable *types = &c->types;
+    const TypeEntry *e = type_entry(types, id);
+    if (!e || e->drop_checked) return true;
+    if (e->kind != KIND_STRUCTURE && e->kind != KIND_TUPLE && e->kind != KIND_ARRAY) return true;
+    TypeEntry *item = &types->entries[id - FIRST_DYNAMIC];
+    const AggregateType *shape = aggregate_for(types, id);
+    if (e->kind != KIND_ARRAY && !shape) return true;
+    item->drop_checked = true;
+    bool needed = false;
+    size_t hook = 0;
+    if (e->kind == KIND_ARRAY) {
+        TypeId child = e->array.element;
+        if (e->array.length && !e->array.symbolic) {
+            if (!prepare_destruction(c, child)) return false;
+            const TypeEntry *part = type_entry(types, child);
+            needed = part && part->needs_drop;
+        }
+    } else {
+        const Structure *decl = structure_for(c, id);
+        if (decl && decl->has_drop) {
+            const Trait *trait = types->drop_trait;
+            size_t index;
+            if (!concrete_method(c, id, trait, trait->requirements[0].name, &index)) return false;
+            hook = index + 1;
+            needed = true;
+        }
+        for (size_t i = 0; i < aggregate_for(types, id)->count; i++) {
+            TypeId child = aggregate_for(types, id)->elements[i];
+            if (!prepare_destruction(c, child)) return false;
+            const TypeEntry *part = type_entry(types, child);
+            if (part && part->needs_drop) needed = true;
+        }
+    }
+    item = &types->entries[id - FIRST_DYNAMIC];
+    item->drop_slot = hook;
+    item->needs_drop = needed;
+    return true;
+}
+
+static bool prepare_scope_drops(Compilation *c, const Function *f) {
+    if (is_template(f) || f->is_requirement || f->implementation != IMPL_SOURCE) return true;
+    for (size_t i = 0; i < f->bindings.count; i++)
+        if (!prepare_destruction(c, f->bindings.items[i].type)) return false;
+    for (size_t i = 0; i < f->expressions.count; i++) {
+        const Expression *x = &f->expressions.nodes[i];
+        if (!prepare_destruction(c, x->type) || !prepare_destruction(c, x->fill_type)) return false;
+    }
+    return true;
+}
+
 // A request can append further requests. Keep the cursor and the stable
 // body pointer across a check, never a pointer into the growable queue.
 static bool complete_instances(Compilation *c) {
     Program *p = &c->program;
     size_t next = 0, defaults = 0;
+    for (size_t i = 0; i < p->count; i++)
+        if (!prepare_scope_drops(c, &p->functions[i])) return false;
     while (next < p->instance_count || defaults < c->types.default_count) {
         if (next == p->instance_count) {
             TypeId id = c->types.default_owners[defaults++];
@@ -18930,10 +19120,14 @@ static bool complete_instances(Compilation *c) {
         Function *body = p->instances[i].body;
         if (body->constructor) continue; // Its definition is generated during lowering.
         if (body->intrinsic_kind == INTRINSIC_EQUAL) continue; // No source body.
-        if (body->is_anonymous) continue; // Already checked in its enclosing scope.
+        if (body->is_anonymous) {
+            if (!prepare_scope_drops(c, body)) return false;
+            continue; // Already checked in its enclosing scope.
+        }
         p->checking_instance = i + 1;
         bool ok = (!body->requirement || check_function(c, body->requirement, NULL)) &&
                   check_function(c, body, NULL);
+        if (ok) ok = prepare_scope_drops(c, body);
         if (!ok) trace_requests(c);
         p->checking_instance = 0;
         if (!ok) return false;
@@ -19971,6 +20165,10 @@ static void print_statement(const TreePrinter *printer, const Statement *stateme
             print_expression(printer, statement->target_index, depth + 1);
         }
         break;
+    case STMT_DEFER:
+        print_indent(depth);
+        puts("defer");
+        break;
     case STMT_RETURN:
         print_indent(depth);
         puts("return");
@@ -20073,6 +20271,7 @@ typedef enum {
     IR_BLOCK,
     IR_BRANCH,
     IR_JUMP,
+    IR_MOVE, IR_DROP, // Ownership IR only. Erased or expanded after flow verification.
     IR_RETURN
 } IrOpcode;
 
@@ -20736,6 +20935,11 @@ static void print_ir(const Compilation *c, size_t index, const IrFunction *progr
         // Only scalar-only instructions use the short spelling below.
         const char *type = instruction.type < FIRST_DYNAMIC ? type_names[instruction.type] : NULL;
         switch (instruction.opcode) {
+        case IR_MOVE:
+        case IR_DROP:
+            printf("    %s owner.%zu\n", instruction.opcode == IR_MOVE ? "move" : "drop",
+                   instruction.position);
+            break;
         case IR_BLOCK:
             printf("\nblock%zu", i);
             if (instruction.type != TYPE_UNKNOWN) {
@@ -24010,6 +24214,7 @@ static bool emit_ir(IrFunction *program, IrInstruction instruction) {
 
 typedef struct Loop {
     struct Loop *outer;
+    size_t cleanup_depth;
     size_t body, last_break, last_continue;
     TypeId type;
 } Loop;
@@ -24023,6 +24228,25 @@ typedef enum {
 } LoweringPurpose;
 
 typedef struct {
+    const Statement *defer;
+    size_t serial, binding, value;
+    bool stored; // An anonymous iterator or cursor slot.
+    TypeId type;
+    Token site;
+} CleanupAction;
+
+typedef struct {
+    CleanupAction action;
+    size_t parent, jumps;
+} ReturnTail;
+
+typedef struct {
+    const IrFunction *checked;
+    size_t cursor;
+    size_t *flags; // One-based local slots only for conditional retirement.
+} Expansion;
+
+typedef struct {
     const Source *source;
     const Function *function;
     LoweringPurpose purpose;
@@ -24032,6 +24256,12 @@ typedef struct {
     const SavedValue *constants;
     // Indexed by binding ID. A let names a result, a var names a slot.
     size_t *locations;
+    CleanupAction *actions;
+    size_t action_count, action_capacity, serial;
+    ReturnTail *tails;
+    size_t tail_count, tail_capacity;
+    size_t local_capacity;
+    Expansion *expansion;
     bool terminated; // No path falls through the expression being lowered.
 } Lowering;
 
@@ -24173,6 +24403,306 @@ static bool jump_to_join(Lowering *lowering, TypeId type, size_t value, size_t *
     return emit_ir(lowering->program, instruction);
 }
 
+// Verify the ownership instructions before expanding them. An incoming
+// state is a set: 1 = transferred or not yet installed, 2 = live.
+// A scope-end DROP requests retirement only on edges still owning it.
+enum { TAKE_OWNER, INSTALL_OWNER, END_OWNER };
+static bool verify_ownership(IrFunction *ir, size_t owners, size_t *flags) {
+    size_t n = ir->count;
+    if (!n || n > (SIZE_MAX - 1) / 2) return false;
+    unsigned char *state = calloc(n, 1);
+    size_t *work = calloc(2 * n + 1, sizeof *work);
+    if (!state || !work) { free(state); free(work); return false; }
+    size_t pc = 0;
+    for (; pc < n; pc++) {
+        IrInstruction *op = &ir->instructions[pc];
+        if (op->opcode != IR_MOVE && op->opcode != IR_DROP) continue;
+        if (!op->position || op->position > owners || !op->type ||
+            (op->opcode == IR_DROP ? op->variant != END_OWNER : op->variant > INSTALL_OWNER))
+            goto invalid;
+    }
+    for (size_t id = 1; id <= owners; id++) {
+        memset(state, 0, n);
+        size_t count = 1;
+        work[0] = 0;
+        state[0] = 1;
+        TypeId type = TYPE_UNKNOWN;
+        size_t identity = SIZE_MAX;
+        while (count) {
+            pc = work[--count];
+            IrInstruction *op = &ir->instructions[pc];
+            unsigned out = state[pc];
+            if ((op->opcode == IR_MOVE || op->opcode == IR_DROP) && op->position == id) {
+                // The operand identifies the original registration, even
+                // after a mutable binding has received a replacement.
+                if (type && (type != op->type || identity != op->operand)) goto invalid;
+                type = op->type;
+                identity = op->operand;
+                if (op->opcode == IR_DROP) {
+                    op->literal = out;
+                    if (out == 3) flags[id] = SIZE_MAX;
+                    out = 1;
+                } else if (op->variant == INSTALL_OWNER) {
+                    if (out != 1) goto invalid;
+                    out = 2;
+                } else {
+                    if (out != 2) goto invalid;
+                    out = 1;
+                }
+            }
+            if (op->opcode == IR_UNAVAILABLE && probing_let(ir)) continue;
+            if (op->opcode == IR_RETURN) {
+                if (out != 1) goto invalid;
+                continue;
+            }
+            if (op->opcode == IR_INVALID_VARIANT || op->opcode == IR_MATCH_FAIL ||
+                op->opcode == IR_RANGE_FAIL) continue;
+            bool branch = op->opcode == IR_BRANCH;
+            size_t edges[2] = {branch || op->opcode == IR_JUMP ? op->target : pc + 1, op->otherwise};
+            for (size_t j = 0; j < (branch ? 2u : 1u); j++) {
+                size_t edge = edges[j];
+                if (edge >= n) goto invalid;
+                if ((state[edge] | out) == state[edge]) continue;
+                state[edge] |= out;
+                work[count++] = edge;
+            }
+        }
+    }
+    free(state);
+    free(work);
+    return true;
+invalid:
+    fprintf(stderr, "IR error at instruction %zu: invalid ownership transfer or incomplete cleanup\n", pc);
+    free(state);
+    free(work);
+    return false;
+}
+
+// Additional storage for a live flag, an exclusive receiver or a deferred
+// block emitted on a second exit. Keep space for later ordinary locals.
+static bool reserve_cleanup_slots(Lowering *l, size_t additional) {
+    IrFunction *ir = l->program;
+    if (additional > SIZE_MAX - ir->local_count) return false;
+    size_t needed = ir->local_count + additional;
+    if (needed <= l->local_capacity) return true;
+    if (needed > SIZE_MAX / sizeof(TypeId) / 2) return false;
+    size_t capacity = 2 * needed;
+    TypeId *types = realloc(ir->local_types, capacity * sizeof *types);
+    if (!types) return false;
+    ir->local_types = types;
+    bool *readonly = realloc(ir->local_readonly, capacity * sizeof *readonly);
+    if (!readonly) return false;
+    ir->local_readonly = readonly;
+    memset(readonly + l->local_capacity, 0, (capacity - l->local_capacity) * sizeof *readonly);
+    l->local_capacity = capacity;
+    return true;
+}
+
+static bool cleanup_slot(Lowering *l, TypeId type, size_t *slot) {
+    if (!reserve_cleanup_slots(l, l->function->bindings.count +
+                                   l->function->bindings.iteration_slots + 1)) return false;
+    *slot = l->program->local_count++;
+    l->program->local_types[*slot] = type;
+    return true;
+}
+
+static bool needs_drop(const IrFunction *ir, TypeId type) {
+    const TypeEntry *e = type_entry(ir->owner->types, type);
+    return e && e->needs_drop;
+}
+
+static bool emit_store(IrFunction *, size_t, size_t, Token);
+static bool lower_binding_read(Lowering *, size_t, Token, size_t *);
+static bool expand_drop(Lowering *, TypeId, size_t, Token);
+static bool emit_return(Lowering *, size_t);
+static void patch_edges(IrFunction *, size_t, size_t);
+
+static bool begin_when(Lowering *l, Token at, size_t cond, size_t *branch) {
+    *branch = l->program->count;
+    IrInstruction test = {.opcode = IR_BRANCH, .token = at, .operand = cond, .target = *branch + 1};
+    return emit_ir(l->program, test) && start_block(l, TYPE_UNKNOWN, NULL);
+}
+
+static bool end_when(Lowering *l, size_t branch) {
+    IrFunction *ir = l->program;
+    IrInstruction jump = {.opcode = IR_JUMP, .operand = IR_NO_VALUE, .target = ir->count + 1};
+    if (!emit_ir(ir, jump)) return false;
+    ir->instructions[branch].otherwise = ir->count;
+    return start_block(l, TYPE_UNKNOWN, NULL);
+}
+
+// Replay the same lexical sites after verification. Expansion may introduce
+// new SSA values, so compare stable action IDs rather than old value numbers.
+static bool ownership_step(Lowering *l, CleanupAction a, size_t action) {
+    IrFunction *ir = l->program;
+    IrOpcode opcode = action == END_OWNER ? IR_DROP : IR_MOVE;
+    if (!l->expansion) {
+        IrInstruction op = {.opcode = opcode, .position = a.serial, .variant = action,
+            .type = a.type, .operand = a.value, .token = a.site, .result = IR_NO_VALUE};
+        return emit_ir(ir, op);
+    }
+    Expansion *x = l->expansion;
+    while (x->cursor < x->checked->count) {
+        const IrInstruction *op = &x->checked->instructions[x->cursor++];
+        if (op->opcode != IR_MOVE && op->opcode != IR_DROP) continue;
+        if (op->position != a.serial || op->opcode != opcode ||
+            op->variant != action || op->type != a.type) return false;
+        size_t *flag = &x->flags[a.serial];
+        if (*flag == SIZE_MAX) {
+            size_t slot;
+            if (!cleanup_slot(l, TYPE_BOOL, &slot)) return false;
+            *flag = slot + 1;
+        }
+        size_t branch = SIZE_MAX, value;
+        if (action == END_OWNER) {
+            if (op->literal == 1) return true;
+            if (op->literal == 3) {
+                IrInstruction load = {.opcode = IR_LOAD, .type = TYPE_BOOL,
+                                      .location.slot = *flag - 1, .token = a.site};
+                if (!emit_result(ir, load, &value) || !begin_when(l, a.site, value, &branch))
+                    return false;
+            }
+            value = a.value;
+            if (a.stored) {
+                IrInstruction load = {.opcode = IR_LOAD, .type = a.type, .token = a.site,
+                                      .location.slot = a.value};
+                if (!emit_result(ir, load, &value)) return false;
+            } else if (a.binding != SIZE_MAX &&
+                       !lower_binding_read(l, a.binding, a.site, &value)) return false;
+            if (!expand_drop(l, a.type, value, a.site)) return false;
+            if (branch != SIZE_MAX && !end_when(l, branch)) return false;
+        }
+        if (!*flag) return true;
+        IrInstruction bit = {.opcode = IR_CONST, .token = a.site, .type = TYPE_BOOL,
+                             .literal = action == INSTALL_OWNER};
+        return emit_result(ir, bit, &value) && emit_store(ir, *flag - 1, value, a.site);
+    }
+    return false;
+}
+
+static bool register_action(Lowering *l, CleanupAction action) {
+    if (l->action_count == l->action_capacity) {
+        CleanupAction *more = grow_type_array(l->actions, &l->action_capacity, sizeof *more);
+        if (!more) return false;
+        l->actions = more;
+    }
+    action.serial = ++l->serial;
+    l->actions[l->action_count++] = action;
+    return action.defer || ownership_step(l, action, INSTALL_OWNER);
+}
+
+static bool pending_owner(Lowering *l, TypeId type, size_t value, Token at) {
+    return !needs_drop(l->program, type) || register_action(l, (CleanupAction){
+        .type = type, .binding = SIZE_MAX, .value = value, .site = at});
+}
+
+static bool pending_slot(Lowering *l, TypeId type, size_t slot, Token at) {
+    return !needs_drop(l->program, type) || register_action(l, (CleanupAction){
+        .type = type, .binding = SIZE_MAX, .stored = true, .value = slot, .site = at});
+}
+
+static bool binding_step(Lowering *l, size_t index, size_t step) {
+    for (size_t i = l->action_count; i-- > 0;) {
+        CleanupAction a = l->actions[i];
+        if (!a.defer && a.binding == index) return ownership_step(l, a, step);
+    }
+    return true;
+}
+
+static bool run_action(Lowering *l, CleanupAction a) {
+    if (!a.defer) return ownership_step(l, a, END_OWNER);
+    size_t unused;
+    if (!reserve_cleanup_slots(l, l->function->bindings.count +
+                                  l->function->bindings.iteration_slots)) return false;
+    return lower_expression(l, a.defer->value_index, &unused) && !l->terminated;
+}
+
+// A jump out of one arm must not cancel the sibling's registrations.
+static bool leave_scope(Lowering *l, size_t depth) {
+    for (size_t i = l->action_count; i > depth; i--)
+        if (!run_action(l, l->actions[i - 1])) return false;
+    return true;
+}
+
+static bool finish_scope(Lowering *l, size_t depth, bool ok) {
+    if (ok && !l->terminated) ok = leave_scope(l, depth);
+    l->action_count = depth;
+    return ok;
+}
+
+static bool pass_result(Lowering *l, size_t tail, size_t result) {
+    if (!tail) return emit_return(l, result);
+    TypeId t = l->program->result_kind;
+    size_t pc;
+    if (!jump_to_join(l, t == TYPE_UNIT ? TYPE_UNKNOWN : t, result, &pc)) return false;
+    l->program->instructions[pc].target = l->tails[tail - 1].jumps;
+    l->tails[tail - 1].jumps = pc;
+    l->terminated = true;
+    return true;
+}
+
+// Intern the remaining suffix of each return by registration identity.
+// Two equal types or two equal spellings need not name the same owner.
+static bool return_through_cleanup(Lowering *l, size_t result) {
+    size_t parent = 0;
+    for (size_t i = 0; i < l->action_count; i++) {
+        CleanupAction a = l->actions[i];
+        size_t j = 0;
+        while (j < l->tail_count && (l->tails[j].action.serial != a.serial ||
+                                    l->tails[j].parent != parent)) j++;
+        if (j == l->tail_count) {
+            if (j == l->tail_capacity) {
+                ReturnTail *more = grow_type_array(l->tails, &l->tail_capacity, sizeof *more);
+                if (!more) return false;
+                l->tails = more;
+            }
+            l->tails[l->tail_count++] = (ReturnTail){a, parent, SIZE_MAX};
+        }
+        parent = j + 1;
+    }
+    return pass_result(l, parent, result);
+}
+
+static bool emit_return_tails(Lowering *l) {
+    for (size_t i = l->tail_count; i-- > 0;) {
+        ReturnTail tail = l->tails[i];
+        // A deferred block may replace an earlier owner. Restore the enclosing
+        // registrations for binding_step without installing any owner twice.
+        // This prefix fit in actions when we first recorded the return.
+        l->action_count = 0;
+        if (tail.action.defer) {
+            for (size_t k = tail.parent; k; k = l->tails[k - 1].parent)
+                l->action_count++;
+            size_t depth = l->action_count;
+            for (size_t k = tail.parent; k; k = l->tails[k - 1].parent)
+                l->actions[--depth] = l->tails[k - 1].action;
+        }
+        patch_edges(l->program, tail.jumps, l->program->count);
+        TypeId t = l->program->result_kind;
+        size_t saved = LOWERED_UNIT;
+        if (!start_block(l, t == TYPE_UNIT ? TYPE_UNKNOWN : t, t == TYPE_UNIT ? NULL : &saved) ||
+            !run_action(l, tail.action) || !pass_result(l, tail.parent, saved)) return false;
+    }
+    l->action_count = 0;
+    return true;
+}
+
+// Until invocation (or complete construction), earlier operands still
+// belong to this scope. An intervening exit sees them on the cleanup stack.
+static bool commit_pending(Lowering *l, size_t depth) {
+    while (l->action_count > depth) {
+        CleanupAction a = l->actions[--l->action_count];
+        if (a.defer || a.binding != SIZE_MAX || !ownership_step(l, a, TAKE_OWNER)) return false;
+    }
+    return true;
+}
+
+static bool discard_value(Lowering *l, TypeId type, size_t value, Token at) {
+    if (!needs_drop(l->program, type)) return true;
+    size_t depth = l->action_count;
+    return pending_owner(l, type, value, at) && finish_scope(l, depth, true);
+}
+
 // Each branch that falls through jumps to the same continuation. When the
 // if produces a value, that jump supplies the continuation's parameter.
 static bool lower_if (Lowering *lowering, size_t index, size_t *result) {
@@ -24312,13 +24842,17 @@ static bool extract_bindings(Lowering *l, const Expression *p, TypeId owner, siz
     for (size_t i = 0; i < p->argument_count; i++) {
         const Argument *arg = &p->arguments[i];
         const Expression *part = &l->function->expressions.nodes[arg->value_index];
-        if (is_discard(l->source, part)) continue;
+        bool ignored = is_discard(l->source, part);
+        if (ignored && type_entry(l->program->owner->types, owner)->drop_slot) continue;
+        if (ignored && !needs_drop(l->program, part->type)) continue;
         IrInstruction get = {.opcode = IR_PAYLOAD, .type = part->type, .token = part->token,
                              .operand = subject, .enum_type = owner, .variant = p->alternative - 1,
                              .position = arg->parameter_index - v->first};
         size_t value;
-        if (!emit_result(l->program, get, &value) ||
-            !lower_binding(l, part->binding_index, value)) return false;
+        if (!emit_result(l->program, get, &value)) return false;
+        if (ignored) {
+            if (!pending_owner(l, part->type, value, part->token)) return false;
+        } else if (!lower_binding(l, part->binding_index, value)) return false;
     }
     return true;
 }
@@ -24366,7 +24900,7 @@ static bool propagate_failure(Lowering *l, Token at, size_t variant, bool carrie
     if (l->program->initialiser) return probe_exit(l, at);
     size_t failure;
     return make_failure(l->program, at, variant, carries_error, error, &failure)
-        && emit_return(l, failure);
+        && return_through_cleanup(l, failure);
 }
 
 // All three operators continue with the success payload. Only a named
@@ -24393,15 +24927,18 @@ static bool lower_outcome(Lowering *l, const Expression *node, size_t *result) {
     ir->instructions[branch].otherwise = ir->count;
     if (!start_block(l, TYPE_UNKNOWN, NULL)) return false;
     bool binds = name && !is_discard(l->source, name);
-    bool reads_error = binds || (propagate && is_result);
+    bool reads_error = binds || (is_result && (propagate || needs_drop(ir, input->arguments[1])));
     size_t error = LOWERED_UNIT;
     if (reads_error && !enter_payload(l, binds ? name->token : node->token, owner, subject,
                                       role.failure, input->arguments[1], &branch, &error)) return false;
     if (propagate) {
         if (!propagate_failure(l, node->token, role.failure, is_result, error)) return false;
     } else {
+        size_t depth = l->action_count;
         if (binds && !lower_binding(l, name->binding_index, error)) return false;
-        if (!lower_expression(l, node->right, &value)) return false;
+        if (!binds && reads_error && !pending_owner(l, input->arguments[1], error, node->token))
+            return false;
+        if (!finish_scope(l, depth, lower_expression(l, node->right, &value))) return false;
         if (!l->terminated && !jump_to_join(l, join, value, &recovery)) return false;
     }
 
@@ -24419,7 +24956,7 @@ static bool lower_outcome(Lowering *l, const Expression *node, size_t *result) {
 
 static bool lower_match(Lowering *l, const Expression *node, size_t *result) {
     TypeId owner = TYPE_UNKNOWN, tag = TYPE_UNKNOWN;
-    size_t key = 0;
+    size_t key = 0, original = 0;
     IrFunction *ir = l->program;
     const Expression *nodes = l->function->expressions.nodes;
     if (node->operand != SIZE_MAX) {
@@ -24427,7 +24964,7 @@ static bool lower_match(Lowering *l, const Expression *node, size_t *result) {
         if (!lower_expression(l, node->operand, &subject)) return false;
         if (l->terminated) return true;
         owner = nodes[node->operand].type;
-        key = subject;
+        key = original = subject;
         if (owner != TYPE_BOOL && !is_integer(owner)) {
             const AggregateType *shape = aggregate_for(ir->owner->types, owner);
             if (!shape->alternatives) {
@@ -24441,6 +24978,7 @@ static bool lower_match(Lowering *l, const Expression *node, size_t *result) {
     bool ok = false;
     size_t count = 0;
     TypeId join = node->type == TYPE_UNIT ? TYPE_UNKNOWN : node->type;
+    const TypeEntry *entry = type_entry(ir->owner->types, owner);
     for (size_t i = 0; i < node->arm_count; i++) {
         MatchArm arm = node->arms[i];
         size_t failure = SIZE_MAX, guard = SIZE_MAX;
@@ -24460,7 +24998,11 @@ static bool lower_match(Lowering *l, const Expression *node, size_t *result) {
             }
             if (!start_block(l, TYPE_UNKNOWN, NULL)) goto done;
         }
+        size_t arm_depth = l->action_count;
         if (binds && !extract_bindings(l, p, owner, key)) goto done;
+        if ((!binds || (entry && entry->drop_slot)) && owner &&
+            !pending_owner(l, owner, original, p->token)) goto done;
+        size_t payload_end = l->action_count;
         if (arm.guard != SIZE_MAX) {
             size_t condition;
             if (!lower_expression(l, arm.guard, &condition)) goto done;
@@ -24473,10 +25015,22 @@ static bool lower_match(Lowering *l, const Expression *node, size_t *result) {
         }
         if (!l->terminated) {
             size_t value;
-            if (!lower_expression(l, arm.body, &value)) goto done;
+            if (!finish_scope(l, arm_depth, lower_expression(l, arm.body, &value))) goto done;
             if (!l->terminated && !jump_to_join(l, join, value, &jumps[count++])) goto done;
         }
+        l->action_count = arm_depth;
         if (failure == SIZE_MAX && guard == SIZE_MAX) break;
+        // On a guard miss the subject still owns its payload. Undo the
+        // provisional bindings without running their hooks.
+        if (guard != SIZE_MAX && payload_end != arm_depth) {
+            ir->instructions[guard].otherwise = ir->count;
+            if (!start_block(l, TYPE_UNKNOWN, NULL)) goto done;
+            for (size_t j = arm_depth; j < payload_end; j++)
+                if (!ownership_step(l, l->actions[j], TAKE_OWNER)) goto done;
+            IrInstruction jump = {.opcode = IR_JUMP, .operand = IR_NO_VALUE, .target = ir->count + 1};
+            if (!emit_ir(ir, jump)) goto done;
+            guard = SIZE_MAX;
+        }
         patch_misses(ir, &failure);
         if (guard != SIZE_MAX) ir->instructions[guard].otherwise = ir->count;
         if (!start_block(l, TYPE_UNKNOWN, NULL)) goto done;
@@ -24905,7 +25459,7 @@ static bool shape_failure(IrFunction *ir, const Expression *node, DimensionUse d
 // Arguments are already evaluated and in parameter order. All failure edges
 // supply an Err to the same expression join. Only the final true edge calls.
 static bool lower_checked_call(Lowering *l, const Expression *node,
-                               IrInstruction call, size_t *result) {
+                               IrInstruction call, size_t depth, size_t *result) {
     IrFunction *ir = l->program;
     const IrProgram *owner = ir->owner;
     const Signature *s = ir_signature(owner, owner->functions[call.function_index].signature_id);
@@ -24923,6 +25477,7 @@ static bool lower_checked_call(Lowering *l, const Expression *node,
         size_t pc = ir->count, error;
         branch.otherwise = pc + 1;
         if (!emit_ir(ir, branch) || !start_block(l, TYPE_UNKNOWN, NULL) ||
+            !leave_scope(l, depth) ||
             !shape_failure(ir, node, d, eq.left, eq.right, &error) ||
             !jump_to_join(l, node->type, error, &jumps[failures++])) goto fail;
         ir->instructions[pc].target = ir->count;
@@ -24930,7 +25485,7 @@ static bool lower_checked_call(Lowering *l, const Expression *node,
     }
     size_t value, success;
     call.type = node->body_result;
-    if (!emit_result(ir, call, &value)) goto fail;
+    if (!commit_pending(l, depth) || !emit_result(ir, call, &value)) goto fail;
     call.arguments = NULL; // The instruction now owns the operands.
     if (!wrap_variant(ir, node->token, node->type, owner->types->result.success,
                       value, result)) goto fail;
@@ -24949,6 +25504,7 @@ fail:
 }
 
 static bool lower_call(Lowering *lowering, const Expression *node, size_t *result) {
+    size_t depth_at_entry = lowering->action_count;
     IrFunction *caller = lowering->program;
     // A later const cannot force an earlier ordinary let call.
     if (probing_let(caller)) {
@@ -25010,7 +25566,11 @@ static bool lower_call(Lowering *lowering, const Expression *node, size_t *resul
                 if (ref->exclusive) pending = op;
                 else if (!(ok = emit_result(caller, op, &receiver))) free(op.location.steps);
             }
-        } else ok = lower_expression(lowering, node->base_index, &receiver);
+        } else {
+            const Expression *base = &lowering->function->expressions.nodes[node->base_index];
+            ok = lower_expression(lowering, node->base_index, &receiver);
+            if (ok && !lowering->terminated) ok = pending_owner(lowering, base->type, receiver, base->token);
+        }
         if (!ok || lowering->terminated) {
             free(call.arguments);
             return ok;
@@ -25056,6 +25616,8 @@ static bool lower_call(Lowering *lowering, const Expression *node, size_t *resul
             }
         } else {
             ok = lower_expression(lowering, argument->value_index, &value);
+            const Expression *arg = &lowering->function->expressions.nodes[argument->value_index];
+            if (ok && !lowering->terminated) ok = pending_owner(lowering, arg->type, value, arg->token);
         }
         if (!ok || lowering->terminated) {
             free(pending.location.steps); free(call.arguments);
@@ -25087,7 +25649,12 @@ static bool lower_call(Lowering *lowering, const Expression *node, size_t *resul
                 return emit_result(caller, missing, result);
             }
             ok = emit_result(caller, borrow, &value);
-        } else ok = lower_binding_read(lowering, pair.binding_index, provider, &value);
+        } else {
+            TypeId type = lowering->function->bindings.items[pair.binding_index].type;
+            ok = lower_binding_read(lowering, pair.binding_index, provider, &value) &&
+                 binding_step(lowering, pair.binding_index, TAKE_OWNER) &&
+                 pending_owner(lowering, type, value, provider);
+        }
         if (!ok) {
             free(pending.location.steps);
             free(call.arguments);
@@ -25138,7 +25705,9 @@ static bool lower_call(Lowering *lowering, const Expression *node, size_t *resul
         call.arguments = NULL;
         call.argument_count = 0;
     }
-    if (node->checked_invocation) return lower_checked_call(lowering, node, call, result);
+    if (node->checked_invocation)
+        return lower_checked_call(lowering, node, call, depth_at_entry, result);
+    if (!commit_pending(lowering, depth_at_entry)) { free(call.arguments); return false; }
     // Successful emission transfers the operand array to the caller's IR.
     if (emit_result(caller, call, result)) return true;
     free(call.arguments);
@@ -25146,6 +25715,7 @@ static bool lower_call(Lowering *lowering, const Expression *node, size_t *resul
 }
 
 static bool lower_aggregate(Lowering *lowering, const Expression *node, size_t *result) {
+    size_t depth_at_entry = lowering->action_count;
     bool named = node->kind == EXPR_STRUCT || node->alternative;
     size_t first = 0;
     size_t supplied_count = named ? node->argument_count : node->tuple.count;
@@ -25189,6 +25759,8 @@ static bool lower_aggregate(Lowering *lowering, const Expression *node, size_t *
         size_t position = named ? node->arguments[i].parameter_index - first : i;
         size_t value;
         bool ok = lower_expression(lowering, child, &value);
+        const Expression *part = &lowering->function->expressions.nodes[child];
+        if (ok && !lowering->terminated) ok = pending_owner(lowering, part->type, value, part->token);
         if (!ok || lowering->terminated) {
             free(op.arguments);
             return ok;
@@ -25213,6 +25785,7 @@ static bool lower_aggregate(Lowering *lowering, const Expression *node, size_t *
         }
     }
 
+    if (!commit_pending(lowering, depth_at_entry)) { free(op.arguments); return false; }
     if (emit_result(lowering->program, op, result)) return true;
     free(op.arguments);
     return false;
@@ -25380,6 +25953,14 @@ static size_t stored_root(const Lowering *l, const Expression *node, const Expre
         ? l->locations[node->binding_index] : SIZE_MAX;
 }
 
+static bool observe_receiver(Lowering *l, size_t index, size_t *value) {
+    const Expression *x = &l->function->expressions.nodes[index];
+    if (!needs_drop(l->program, x->type)) return lower_expression(l, index, value);
+    if (x->is_binding) return lower_binding_read(l, x->binding_index, x->token, value);
+    if (!lower_expression(l, index, value)) return false;
+    return l->terminated || pending_owner(l, x->type, *value, x->token);
+}
+
 // Evaluate the receiver once. The final arm is exhaustive because only
 // declared variants can construct a value. No table indexed by sparse codes.
 static bool lower_property(Lowering *l, const Expression *node, size_t *result) {
@@ -25390,7 +25971,7 @@ static bool lower_property(Lowering *l, const Expression *node, size_t *result) 
     IrFunction *body = l->program;
     TypeId tag = aggregate_for(body->owner->types, owner)->elements[0];
     size_t value, key;
-    if (!lower_expression(l, index, &value)) return false;
+    if (!observe_receiver(l, index, &value)) return false;
     if (l->terminated) return true;
     if (cast || node->position == e->tag_index)
         return emit_projection(body, value, 0, tag, node->token, result);
@@ -25438,7 +26019,16 @@ done:
 static bool lower_loop_expression(Lowering *, size_t, size_t *);
 static bool lower_value(Lowering *lowering, size_t index, size_t *result);
 
+static bool lower_operand(Lowering *, size_t, size_t *);
+
 static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
+    size_t depth = lowering->action_count;
+    bool ok = lower_operand(lowering, index, result);
+    if (lowering->terminated) lowering->action_count = depth;
+    return ok;
+}
+
+static bool lower_operand(Lowering *lowering, size_t index, size_t *result) {
     Expression *node = &lowering->function->expressions.nodes[index];
     if (node->pointer_source) {
         // Loads and calls have to produce the declared type. Restore the
@@ -25725,7 +26315,7 @@ static bool lower_array_call(Lowering *l, const Expression *node, size_t *result
         if (loc.depth && !prepare_path(l, receiver, base, &loc)) return false;
     } else {
         loc.depth = 0;
-        if (!lower_expression(l, node->base_index, &value)) return false;
+        if (!observe_receiver(l, node->base_index, &value)) return false;
     }
     if (l->terminated) return true;
     if (node->array_role == ARRAY_GET) return lower_get(l, node, receiver->type, loc, value, result);
@@ -25804,6 +26394,32 @@ static bool lower_selection(Lowering *l, size_t index, size_t *result) {
     bool stored = loc.slot != SIZE_MAX;
     IrInstruction op = {.opcode = stored ? IR_LOAD : IR_PROJECT, .type = node->type,
                         .token = node->token};
+    if (!stored && loc.depth && needs_drop(body, base->type)) {
+        size_t depth = l->action_count;
+        if (!observe_receiver(l, (size_t)(base - nodes), &op.operand)) return false;
+        if (l->terminated) return true;
+        if (node->kind == EXPR_PROJECT && loc.depth == 1) {
+            bool ok = emit_projection(body, op.operand, node->position, node->type, node->token, result);
+            return finish_scope(l, depth, ok);
+        }
+        // Mixed field and index paths use the same checked location as
+        // a stored aggregate. The slot is a snapshot without a second owner.
+        if (!cleanup_slot(l, base->type, &loc.slot) ||
+            !emit_store(body, loc.slot, op.operand, base->token)) return false;
+        loc.root_type = base->type;
+        op.opcode = IR_LOAD;
+        if (!prepare_path(l, node, base, &loc)) return false;
+        if (l->terminated) return true;
+        op.location = loc;
+        if (node->type == TYPE_UNIT) {
+            *result = LOWERED_UNIT;
+            free(loc.steps);
+        } else if (!emit_result(body, op, result)) {
+            free(loc.steps);
+            return false;
+        }
+        return finish_scope(l, depth, true);
+    }
     if (!stored) {
         size_t root = index;
         loc.depth = 0;
@@ -25857,7 +26473,10 @@ static bool lower_value(Lowering *lowering, size_t index, size_t *result) {
         return lowering->terminated || emit_result(lowering->program, instruction, result);
     }
     if (node->alternative) return lower_aggregate(lowering, node, result);
-    if (node->property_owner) return lower_property(lowering, node, result);
+    if (node->property_owner) {
+        size_t depth = lowering->action_count;
+        return finish_scope(lowering, depth, lower_property(lowering, node, result));
+    }
 
     if (node->kind == EXPR_ARRAY || node->kind == EXPR_TUPLE || node->kind == EXPR_STRUCT)
         return lower_aggregate(lowering, node, result);
@@ -25892,7 +26511,10 @@ static bool lower_value(Lowering *lowering, size_t index, size_t *result) {
     }
 
     if (node->kind == EXPR_CALL) {
-        if (node->array_role) return lower_array_call(lowering, node, result);
+        if (node->array_role) {
+            size_t depth = lowering->action_count;
+            return finish_scope(lowering, depth, lower_array_call(lowering, node, result));
+        }
         if (node->layout_type) {
             if (!node->has_magnitude)
                 return declaration_error(source, node->token, "unresolved layout query reached lowering");
@@ -25925,7 +26547,8 @@ static bool lower_value(Lowering *lowering, size_t index, size_t *result) {
     }
 
     if (node->kind == EXPR_LEAF && node->token.kind == TOKEN_IDENTIFIER) {
-        return lower_binding_read(lowering, node->binding_index, node->token, result);
+        return lower_binding_read(lowering, node->binding_index, node->token, result) &&
+               binding_step(lowering, node->binding_index, TAKE_OWNER);
     }
 
     if (node->kind == EXPR_LEAF && node->token.kind == TOKEN_INTEGER) {
@@ -26024,7 +26647,7 @@ static bool emit_store(IrFunction *program, size_t slot, size_t value, Token tok
     return emit_ir(program, store);
 }
 
-static bool lower_binding(Lowering *lowering, size_t index, size_t value) {
+static bool install_storage(Lowering *lowering, size_t index, size_t value) {
     const Binding *binding = &lowering->function->bindings.items[index];
     if (!binding->address_taken && (!binding->is_mutable || binding->type == TYPE_UNIT)) {
         lowering->locations[index] = value;
@@ -26037,6 +26660,14 @@ static bool lower_binding(Lowering *lowering, size_t index, size_t value) {
     lowering->locations[index] = slot;
     if (binding->type == TYPE_UNIT) return true;
     return emit_store(program, slot, value, binding->is_parameter ? binding->name : binding->keyword);
+}
+
+static bool lower_binding(Lowering *lowering, size_t index, size_t value) {
+    if (!install_storage(lowering, index, value)) return false;
+    const Binding *b = &lowering->function->bindings.items[index];
+    return !needs_drop(lowering->program, b->type) ||
+           register_action(lowering, (CleanupAction){.binding = index, .type = b->type,
+                                                      .value = value, .site = b->name});
 }
 
 // In a required calculation the assignment must have access to every
@@ -26056,7 +26687,8 @@ static bool pattern_available(const Lowering *lowering, size_t index) {
 static bool lower_pattern(Lowering *lowering, size_t index, size_t value, bool assign) {
     const Expression *nodes = lowering->function->expressions.nodes;
     const Expression *node = &nodes[index];
-    if (is_discard(lowering->source, node)) return true;
+    if (is_discard(lowering->source, node))
+        return discard_value(lowering, node->type, value, node->token);
     if (node->kind == EXPR_LEAF) {
         size_t binding = node->binding_index;
         if (!assign) return lower_binding(lowering, binding, value);
@@ -26067,13 +26699,15 @@ static bool lower_pattern(Lowering *lowering, size_t index, size_t value, bool a
             .location = {.slot = lowering->locations[binding],
                          .through_reference = ir_ref(lowering->program->owner, target->type) != NULL}
         };
-        return emit_ir(lowering->program, store);
+        return binding_step(lowering, binding, END_OWNER) &&
+               emit_ir(lowering->program, store) &&
+               binding_step(lowering, binding, INSTALL_OWNER);
     }
 
     for (size_t i = 0; i < node->tuple.count; i++) {
         size_t child = node->tuple.elements[i];
         const Expression *part = &nodes[child];
-        if (is_discard(lowering->source, part)) continue;
+        if (is_discard(lowering->source, part) && !needs_drop(lowering->program, part->type)) continue;
         size_t field = LOWERED_UNIT;
         IrFunction *ir = lowering->program;
         const TypeEntry *loan = ir_ref(ir->owner, node->type);
@@ -26200,7 +26834,21 @@ static bool lower_assignment(Lowering *lowering, const Statement *statement) {
         if (!emit_result(body, operation, &value)) goto fail;
     }
     if (!loc.depth && !loc.through_reference && !loc.through_pointer)
-        return emit_store(body, loc.slot, value, op);
+        return binding_step(lowering, root->binding_index, END_OWNER) &&
+               emit_store(body, loc.slot, value, op) &&
+               binding_step(lowering, root->binding_index, INSTALL_OWNER);
+    if (needs_drop(body, target->type)) {
+        size_t old;
+        IrInstruction load = {.opcode = IR_LOAD, .location = loc, .token = op, .type = target->type};
+        if (loc.depth) {
+            size_t bytes = loc.depth * sizeof *loc.steps;
+            load.location.steps = malloc(bytes);
+            if (!load.location.steps) goto fail;
+            memcpy(load.location.steps, loc.steps, bytes);
+        }
+        if (!emit_result(body, load, &old)) { free(load.location.steps); goto fail; }
+        if (!discard_value(lowering, target->type, old, op)) goto fail;
+    }
     IrInstruction store = {.opcode = IR_STORE, .location = loc, .token = target->token,
                            .type = target->type, .operand = target->type == TYPE_UNIT ? IR_NO_VALUE : value};
     if (emit_ir(body, store)) return true;
@@ -26256,6 +26904,7 @@ static bool lower_transfer(Lowering *l, const Statement *s) {
     size_t value = LOWERED_UNIT;
     if (s->has_value && !lower_expression(l, s->value_index, &value)) return false;
     if (l->terminated) return true; // The operand itself left the loop or function.
+    if (!leave_scope(l, loop->cleanup_depth)) return false;
     bool leave = s->kind == STMT_BREAK;
     size_t *chain = leave ? &loop->last_break : &loop->last_continue;
     size_t jump;
@@ -26269,7 +26918,7 @@ static bool lower_transfer(Lowering *l, const Statement *s) {
 static bool lower_loop_expression(Lowering *l, size_t index, size_t *result) {
     IrFunction *ir = l->program;
     const Expression *x = &l->function->expressions.nodes[index];
-    Loop loop = {.body = index, .outer = l->loop, .last_break = SIZE_MAX,
+    Loop loop = {.cleanup_depth = l->action_count, .body = index, .outer = l->loop, .last_break = SIZE_MAX,
                  .last_continue = SIZE_MAX, .type = x->type == TYPE_UNIT ? TYPE_UNKNOWN : x->type};
     if (!emit_jump(ir, ir->count + 1)) return false;
     size_t head = ir->count, unused;
@@ -26299,7 +26948,7 @@ static bool lower_conditional_loop(Lowering *l, const Statement *s) {
     IrInstruction test = {.opcode = IR_BRANCH, .operand = condition, .target = branch + 1};
     if (!emit_ir(ir, test) || !start_block(l, TYPE_UNKNOWN, NULL)) return false;
 
-    Loop loop = {.body = s->body_index, .outer = l->loop, .last_break = SIZE_MAX,
+    Loop loop = {.cleanup_depth = l->action_count, .body = s->body_index, .outer = l->loop, .last_break = SIZE_MAX,
                  .last_continue = SIZE_MAX};
     l->loop = &loop;
     bool ok = lower_expression(l, s->body_index, &unused);
@@ -26337,6 +26986,7 @@ static bool lower_owner(Lowering *l, const Statement *s, size_t *owner) {
         ir->local_readonly[slot] = !p->writable;
         if (!emit_store(ir, slot, value, x->token)) return false;
         loan.location.slot = slot;
+        if (!pending_slot(l, x->type, slot, x->token)) return false;
     } else {
         loan.location.depth = path_depth(nodes, x, &root);
         loan.location.slot = l->locations[root->binding_index];
@@ -26461,12 +27111,14 @@ static bool lower_cursor(Lowering *l, const Statement *s, size_t receiver) {
                               .location.slot = slot};
         if (!emit_cursor_call(ir, at, p->factory - 1, p->cursor, receiver, &cursor) ||
             !emit_store(ir, slot, cursor, at) || !emit_result(ir, loan, &receiver)) return false;
+        if (!pending_slot(l, p->cursor, slot, at)) return false;
     }
     size_t zero, one = 0, slot = 0, ordinal = 0;
     if (p->ordinal && (!emit_literal(l, TYPE_USIZE, 0, &zero) ||
                        !emit_literal(l, TYPE_USIZE, 1, &one) ||
                        !start_ordinal(l, s, zero, &slot))) return false;
 
+    size_t depth = l->action_count;
     // Only the request repeats. Extract from the exact value tested by
     // the successful edge, including when the payload itself is unit.
     size_t header = ir->count + 1, outcome, branch, item, unused;
@@ -26477,10 +27129,10 @@ static bool lower_cursor(Lowering *l, const Statement *s, size_t receiver) {
         (p->ordinal && !read_ordinal(l, s, slot, &ordinal)) ||
         !lower_pattern(l, p->pattern, item, false)) return false;
 
-    Loop loop = {.body = s->body_index, .outer = l->loop, .last_break = SIZE_MAX,
+    Loop loop = {.cleanup_depth = depth, .body = s->body_index, .outer = l->loop, .last_break = SIZE_MAX,
                  .last_continue = SIZE_MAX};
     l->loop = &loop;
-    bool ok = lower_expression(l, s->body_index, &unused);
+    bool ok = finish_scope(l, depth, lower_expression(l, s->body_index, &unused));
     l->loop = loop.outer;
     if (!ok) return false;
     if (p->ordinal && (!l->terminated || loop.last_continue != SIZE_MAX)) {
@@ -26557,7 +27209,7 @@ static bool lower_walk(Lowering *l, const Statement *s) {
         if (!lower_walk_item(l, s, owner, runtime, n, axes, &item) ||
             !lower_pattern(l, p->pattern, item, false)) goto done;
     }
-    Loop loop = {.body = s->body_index, .outer = l->loop, .last_break = SIZE_MAX,
+    Loop loop = {.cleanup_depth = l->action_count, .body = s->body_index, .outer = l->loop, .last_break = SIZE_MAX,
                  .last_continue = SIZE_MAX};
     size_t unused;
     l->loop = &loop;
@@ -26591,11 +27243,14 @@ done:
 
 static bool lower_range(Lowering *, const Statement *);
 
-static bool lower_block(Lowering *lowering, const Block *block, size_t *result) {
+static bool lower_statements(Lowering *lowering, const Block *block, size_t *result) {
     for (size_t i = 0; i < block->count; i++) {
         const Statement *statement = &block->statements[i];
         size_t value;
         switch (statement->kind) {
+        case STMT_DEFER:
+            if (!register_action(lowering, (CleanupAction){.defer = statement})) return false;
+            break;
         case STMT_DECLARATION:
             if (!lower_declaration(lowering, statement)) return false;
             break;
@@ -26607,7 +27262,10 @@ static bool lower_block(Lowering *lowering, const Block *block, size_t *result) 
             if (statement->iterates) {
                 if (statement->walk.kind == WALK_RANGE) {
                     if (!lower_range(lowering, statement)) return false;
-                } else if (!lower_walk(lowering, statement)) return false;
+                } else {
+                    size_t depth = lowering->action_count;
+                    if (!finish_scope(lowering, depth, lower_walk(lowering, statement))) return false;
+                }
             } else if (!lower_conditional_loop(lowering, statement)) return false;
             break;
         case STMT_BREAK:
@@ -26616,6 +27274,9 @@ static bool lower_block(Lowering *lowering, const Block *block, size_t *result) 
         case STMT_EXPRESSION:
         case STMT_DISCARD:
             if (!lower_expression(lowering, statement->value_index, &value)) return false;
+            if (!lowering->terminated && !discard_value(lowering,
+                    lowering->function->expressions.nodes[statement->value_index].type,
+                    value, statement->keyword)) return false;
             break;
         case STMT_RESULT:
             // A final expression supplies a value to the enclosing expression.
@@ -26624,7 +27285,7 @@ static bool lower_block(Lowering *lowering, const Block *block, size_t *result) 
             if (lowering->program->initialiser) return probe_exit(lowering, statement->keyword);
             if (!lower_expression(lowering, statement->value_index, &value)) return false;
             if (lowering->terminated) return true;
-            return emit_return(lowering, value);
+            return return_through_cleanup(lowering, value);
         default:
             fprintf(stderr, "%s:%zu:%zu: statement not supported by IR generation yet\n",
                     lowering->source->path, statement->keyword.line, statement->keyword.column);
@@ -26636,6 +27297,13 @@ static bool lower_block(Lowering *lowering, const Block *block, size_t *result) 
     // Reaching the end without a final expression supplies unit.
     *result = LOWERED_UNIT;
     return true;
+}
+
+static bool lower_block(Lowering *lowering, const Block *block, size_t *result) {
+    size_t depth = lowering->action_count;
+    bool ok = lower_statements(lowering, block, result);
+    if (block == &lowering->function->body) return ok;
+    return finish_scope(lowering, depth, ok);
 }
 
 static bool emit_parameters(Lowering *lowering) {
@@ -26917,7 +27585,7 @@ static bool lower_range(Lowering *l, const Statement *s) {
     if (p->ordinal && !read_ordinal(l, s, slot, &ordinal)) return false;
     if (p->item_count && (!emit_cast(l, current, plan.element, &item) ||
                           !lower_pattern(l, p->pattern, item, false))) return false;
-    Loop loop = {.body = s->body_index, .outer = l->loop, .last_break = SIZE_MAX,
+    Loop loop = {.cleanup_depth = l->action_count, .body = s->body_index, .outer = l->loop, .last_break = SIZE_MAX,
                  .last_continue = SIZE_MAX};
     l->loop = &loop;
     bool ok = lower_expression(l, s->body_index, &unused);
@@ -27166,9 +27834,94 @@ fail:
 
 // Lower either a single initialiser or the entire function. The caller owns
 // the instruction and local-type arrays even if lowering stops with an error.
-static bool lower_function(const Source *source, const Function *function,
+// A fixed array has one element recipe, even when its length is large.
+static bool drop_array(Lowering *l, const ArrayType *a, size_t base, Token at) {
+    IrFunction *ir = l->program;
+    if (!a->length) return true;
+    size_t length, one, zero, enter, head, remaining, more, branch, i, checked, element, back;
+    if (!emit_literal(l, TYPE_USIZE, a->length, &length) ||
+        !emit_literal(l, TYPE_USIZE, 1, &one) || !emit_literal(l, TYPE_USIZE, 0, &zero) ||
+        !jump_to_join(l, TYPE_USIZE, length, &enter)) return false;
+    head = ir->count;
+    ir->instructions[enter].target = head;
+    if (!start_block(l, TYPE_USIZE, &remaining) ||
+        !emit_binary(l, IR_NE, TYPE_USIZE, remaining, zero, &more) ||
+        !begin_when(l, at, more, &branch) ||
+        !emit_binary(l, IR_SUB, TYPE_USIZE, remaining, one, &i)) return false;
+    IrInstruction test = {.opcode = IR_CHECK_INDEX, .type = TYPE_USIZE,
+                          .operand = i, .literal = a->length, .token = at};
+    if (!emit_result(ir, test, &checked)) return false;
+    IrStep *step = malloc(sizeof *step);
+    if (!step) return false;
+    *step = (IrStep){PATH_CHECKED, checked};
+    IrInstruction read = {.opcode = IR_PROJECT, .type = a->element, .token = at,
+        .operand = base, .location = {.depth = 1, .steps = step, .slot = SIZE_MAX}};
+    if (!emit_result(ir, read, &element)) { free(step); return false; }
+    if (!expand_drop(l, a->element, element, at) || !jump_to_join(l, TYPE_USIZE, i, &back)) return false;
+    ir->instructions[back].target = head;
+    ir->instructions[branch].otherwise = ir->count;
+    return start_block(l, TYPE_UNKNOWN, NULL);
+}
+
+static bool expand_drop(Lowering *l, TypeId type, size_t value, Token at) {
+    IrFunction *ir = l->program;
+    const TypeEntry *e = type_entry(ir->owner->types, type);
+    if (!e || !e->needs_drop) return true;
+    if (e->kind == KIND_ARRAY) return drop_array(l, &e->array, value, at);
+    const AggregateType *shape = ir_aggregate(ir->owner, type);
+    if (!shape) return false;
+    if (e->drop_slot) {
+        size_t slot, ref, unused, method = e->drop_slot - 1;
+        if (method >= ir->owner->function_count || !cleanup_slot(l, type, &slot) ||
+            !emit_store(ir, slot, value, at)) return false;
+        TypeId receiver = ir->owner->functions[method].parameters[0].type_kind;
+        IrInstruction loan = {.opcode = IR_BORROW, .token = at, .type = receiver,
+                              .location = {.slot = slot, .root_type = type}};
+        if (!emit_result(ir, loan, &ref) ||
+            !emit_cursor_call(ir, at, method, TYPE_UNIT, ref, &unused)) return false;
+        size_t child = 0;
+        while (child < shape->count && !needs_drop(ir, shape->elements[child])) child++;
+        if (child == shape->count) return true;
+        // The hook may have updated fields which themselves need destruction.
+        IrInstruction load = {.opcode = IR_LOAD, .type = type, .token = at, .location.slot = slot};
+        if (!emit_result(ir, load, &value)) return false;
+    }
+    if (shape->alternatives) {
+        const Enumeration *choices = shape->alternatives;
+        for (size_t k = 0; k < choices->length; k++) {
+            const Variant *v = &choices->variants[k];
+            size_t branch = SIZE_MAX;
+            for (size_t j = v->count; j-- > 0;) {
+                TypeId child = shape->elements[v->first + j];
+                if (!needs_drop(ir, child)) continue;
+                if (branch == SIZE_MAX) {
+                    IrInstruction test = {.opcode = IR_IS_VARIANT, .token = at, .type = TYPE_BOOL,
+                                          .operand = value, .enum_type = type, .variant = k};
+                    size_t condition;
+                    if (!emit_result(ir, test, &condition) || !begin_when(l, at, condition, &branch))
+                        return false;
+                }
+                size_t part;
+                IrInstruction get = {.opcode = IR_PAYLOAD, .type = child, .token = at,
+                                     .operand = value, .enum_type = type, .variant = k, .position = j};
+                if (!emit_result(ir, get, &part) || !expand_drop(l, child, part, at)) return false;
+            }
+            if (branch != SIZE_MAX && !end_when(l, branch)) return false;
+        }
+    } else for (size_t i = shape->count; i-- > 0;) {
+        TypeId child = shape->elements[i];
+        if (!needs_drop(ir, child)) continue;
+        size_t part;
+        if (!emit_projection(ir, value, i, child, at, &part) || !expand_drop(l, child, part, at))
+            return false;
+    }
+    return true;
+}
+
+static bool lower_pass(const Source *source, const Function *function,
                            LoweringPurpose purpose, const IrProgram *resolved,
-                           const SavedValue *constants, IrFunction *program) {
+                           const SavedValue *constants, IrFunction *program,
+                           Expansion *expansion, size_t *owners) {
     Lowering lowering = {
         .source = source, .function = function, .program = program,
         .purpose = purpose, .resolved = resolved, .constants = constants
@@ -27178,6 +27931,8 @@ static bool lower_function(const Source *source, const Function *function,
 
     size_t count = function->bindings.count;
     size_t slots = count + function->bindings.iteration_slots;
+    lowering.local_capacity = slots;
+    lowering.expansion = expansion;
     if (slots < count) return false;
     if (slots > 0) {
         lowering.locations = calloc(count ? count : 1, sizeof *lowering.locations);
@@ -27205,9 +27960,46 @@ static bool lower_function(const Source *source, const Function *function,
     }
     if (ok && !lowering.terminated) {
         // The checker guarantees a final value when the function falls through.
-        ok = emit_return(&lowering, result);
+        ok = return_through_cleanup(&lowering, result);
     }
+    if (ok) ok = emit_return_tails(&lowering);
+    *owners = lowering.serial;
+    free(lowering.actions);
+    free(lowering.tails);
     free(lowering.locations);
+    return ok;
+}
+
+static bool lower_function(const Source *source, const Function *function,
+                           LoweringPurpose purpose, const IrProgram *resolved,
+                           const SavedValue *constants, IrFunction *program) {
+    IrFunction header = *program;
+    size_t owners = 0;
+    if (!lower_pass(source, function, purpose, resolved, constants, program, NULL, &owners))
+        return false;
+    if (!owners) return true;
+    size_t i = 0;
+    while (i < program->count && program->instructions[i].opcode != IR_MOVE) i++;
+    if (i == program->count) return true;
+
+    // Keep the signature and constant tables on the final function. Only
+    // the intermediate instructions and their local slots are temporary.
+    IrFunction checked = *program;
+    *program = header;
+    checked.defaults = NULL;
+    checked.constants = NULL;
+    checked.constant_count = 0;
+    Expansion x = {.checked = &checked, .flags = calloc(owners + 1, sizeof *x.flags)};
+    size_t replayed = 0;
+    bool ok = x.flags && verify_ownership(&checked, owners, x.flags) &&
+              lower_pass(source, function, purpose, resolved, constants, program, &x, &replayed) &&
+              replayed == owners;
+    while (ok && x.cursor < checked.count) {
+        IrOpcode opcode = checked.instructions[x.cursor++].opcode;
+        if (opcode == IR_DROP || opcode == IR_MOVE) ok = false;
+    }
+    free(x.flags);
+    free_ir_function(&checked);
     return ok;
 }
 
@@ -36171,6 +36963,9 @@ static bool describable_comparison(Compilation *c, TypeId type, Token at) {
 }
 
 static bool include_description(Compilation *c, const Structure *decl) {
+    if (decl->has_drop)
+        return declaration_error(&c->sources.items[decl->name.source_id], decl->name,
+                                 "cannot publish a type with a private destruction hook");
     for (size_t i = 0; i < decl->type_parameter_count; i++) {
         const TypeParameter *p = &decl->type_parameters[i];
         for (size_t j = 0; j < p->bound_count; j++)
@@ -37745,7 +38540,7 @@ static int process_program(Compilation *compilation, ParsedAction action,
         if (!bind_members(compilation) || !check_overlap(compilation) ||
             !check_field_bounds(compilation)) return 1;
         if (!collect_requirements(compilation)) return 1;
-        if (!check_equal_requirement(compilation)) return 1;
+        if (!check_drop_requirement(compilation) || !check_equal_requirement(compilation)) return 1;
         if (!collect_signatures(compilation) || !check_external_members(compilation)) return 1;
         if (!generate_equal_methods(compilation)) return 1;
         if (!check_implementations(compilation)) return 1;

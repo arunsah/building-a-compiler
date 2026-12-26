@@ -1,0 +1,97 @@
+import "std/testing" { assert_eq }
+
+fn digit(number: &mut i32, value: i32) -> void {
+    number = number * 10 + value
+}
+
+fn finish(number: &mut i32) -> i32 {
+    defer digit(number, 2)
+    var last = 0
+    defer { digit(number, last) }
+    last = 4
+    return number
+}
+
+fn main() -> i32 {
+    var number = 0
+    let before = finish(number)
+    100 * before + number
+}
+
+fn walk(trace: &mut i32) -> i32 {
+    defer digit(trace, 9)
+    outer: for i in 1i32..=3i32 {
+        defer digit(trace, i)
+        for j in [4, 5] {
+            if i == 2 { continue :outer }
+            defer digit(trace, j)
+        }
+    }
+    return trace
+}
+
+fn choose(trace: &mut i32) -> i32 {
+    defer digit(trace, 9)
+    let value: i32 = loop {
+        defer digit(trace, 2)
+        digit(trace, 4)
+        break trace
+    }
+    value
+}
+
+test "return before both actions" {
+    var number = 0
+    let before = finish(number)
+    assert_eq(before, 0)
+    assert_eq(number, 42)
+}
+
+test "continue leaves both bodies" {
+    var trace = 0
+    let saved = walk(trace)
+    assert_eq(saved, 4512453)
+    assert_eq(trace, 45124539)
+}
+
+test "save the value of break before leaving the loop" {
+    var trace = 0
+    let saved = choose(trace)
+    assert_eq(saved, 4)
+    assert_eq(trace, 429)
+}
+
+fn calculate(number: &mut i32) -> i32 {
+    defer digit(number, 9)
+    let result: i32 = loop {
+        var last = 2
+        defer digit(number, last)
+        digit(number, 4)
+        last = 3
+        break number
+    }
+    digit(number, result)
+    result
+}
+
+test "a break operand is saved before the deferred operation" {
+    var number = 0
+    let result = calculate(number)
+    assert_eq(result * 10000 + number, 44349)
+}
+
+fn stop_early(trace: &mut i32, stop: bool) -> i32 {
+    defer digit(trace, 1)
+    if stop { return 7 }
+    defer digit(trace, 2)
+    42
+}
+
+test "only statements reached on the selected path register actions" {
+    var trace = 0
+    assert_eq(stop_early(trace, true), 7)
+    assert_eq(trace, 1)
+    trace = 0
+    assert_eq(stop_early(trace, false), 42)
+    assert_eq(trace, 21)
+}

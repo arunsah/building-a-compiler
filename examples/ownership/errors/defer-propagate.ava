@@ -1,0 +1,8 @@
+fn work() -> Result[void, u8] { Result.Err(1u8) }
+
+fn run() -> Result[void, u8] {
+    defer { work()? }
+    Result.Ok(())
+}
+
+fn main() -> i32 { 0 }

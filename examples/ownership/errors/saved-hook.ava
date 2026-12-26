@@ -1,0 +1,10 @@
+struct Ticket { id: i32 }
+
+impl Drop for Ticket {
+    fn drop(self: &mut Self) -> void { self.id = 0 }
+}
+
+fn main() -> i32 {
+    let f: fn(&mut Ticket) -> void = Ticket.drop
+    0
+}

@@ -1,0 +1,130 @@
+import "std/ptr"
+import "std/testing" { assert_eq }
+
+// Each test owns its trace. All tickets retire before that integer leaves
+// scope. The hook is the only writer while record is executing.
+struct Ticket { trace: *mut i32, id: i32 }
+
+fn record(trace: *mut i32, digit: i32) -> void {
+    unsafe { *trace = *trace * 10 + digit }
+}
+
+impl Drop for Ticket {
+    fn drop(self: &mut Self) -> void {
+        record(self.trace, self.id)
+    }
+}
+
+fn read_value(mode: i32) -> Result[i32, u8] {
+    if mode == 2 { return Result.Err(8u8) }
+    Result.Ok(42)
+}
+
+fn work(mode: i32, trace: *mut i32) -> Result[i32, u8] {
+    let outer = Ticket { trace, id = 1 }
+    if mode == 1 { return Result.Err(7u8) }
+    let inner = Ticket { trace, id = 2 }
+    let n = read_value(mode)?
+    Result.Ok(n)
+}
+
+fn conditional(early: bool, trace: *mut i32) -> void {
+    let ticket = Ticket { trace, id = 1 }
+    if early { drop(ticket) }
+    record(trace, 9)
+}
+
+fn main() -> i32 {
+    var trace = 0
+    let p = ptr.from_mut(trace)
+    let first = work(1, p)
+    if first != Result.Err(7u8) or trace != 1 { return -1 }
+    trace = 0
+    let second = work(2, p)
+    if second != Result.Err(8u8) or trace != 21 { return -2 }
+    trace = 0
+    let n = work(0, p) catch _ { return -3 }
+    if trace != 21 { return -4 }
+    trace = 0
+    conditional(true, p)
+    if trace != 19 { return -5 }
+    trace = 0
+    conditional(false, p)
+    if trace != 91 { return -6 }
+    n
+}
+
+test "ordinary return, propagation and conditional transfer" {
+    const answer = main()
+    assert_eq(answer, 42)
+    assert_eq(main(), answer)
+}
+
+fn audit(t: &Ticket) -> void { record(t.trace, t.id) }
+
+fn order(trace: *mut i32) -> void {
+    defer record(trace, 9)
+    var t = Ticket { trace, id = 1 }
+    defer audit(t)
+    t.id = 4
+    let second = Ticket { trace, id = 2 }
+}
+
+test "an audit observes the final value before destruction" {
+    var trace = 0
+    order(ptr.from_mut(trace))
+    assert_eq(trace, 2449)
+}
+
+fn loop_exits(trace: *mut i32) -> i32 {
+    outer: for i in 1i32..=3i32 {
+        let a = Ticket { trace, id = i }
+        for j in [4, 5] {
+            if i == 2 { continue :outer }
+            let b = Ticket { trace, id = j }
+            if i == 3 { break :outer }
+        }
+    }
+    42
+}
+
+test "each loop exit retires exactly the owners it leaves" {
+    var trace = 0
+    assert_eq(loop_exits(ptr.from_mut(trace)), 42)
+    assert_eq(trace, 451243)
+}
+
+fn replace_after_move(trace: *mut i32) -> void {
+    var t = Ticket { trace, id = 1 }
+    defer audit(t)
+    drop(t)
+    t = Ticket { trace, id = 2 }
+}
+
+test "an audit may read a replacement live on every exit" {
+    var trace = 0
+    replace_after_move(ptr.from_mut(trace))
+    assert_eq(trace, 122)
+}
+
+struct Queue { trace: *mut i32, next_id: i32 = 1 }
+
+impl Queue {
+    fn next(self: &mut Self) -> Option[Ticket] {
+        if self.next_id > 3 { return Option.None }
+        let id = self.next_id
+        self.next_id += 1
+        Option.Some(Ticket { trace = self.trace, id })
+    }
+}
+
+test "a cursor transfers one owner per iteration" {
+    var trace = 0
+    var queue = Queue { trace = ptr.from_mut(trace) }
+    for ticket in queue {
+        if ticket.id == 1 { continue }
+        if ticket.id == 3 { break }
+        drop(ticket)
+    }
+    assert_eq(trace, 123)
+}
