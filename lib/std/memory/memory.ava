@@ -882,3 +882,18 @@ impl[T] Buffer[T] {
         Option.Some(old)
     }
 }
+
+impl[T] Buffer[T] {
+    pub fn get_ref(self: &Self, i: usize) -> Option[&T] {
+        if i >= self.used { return Option.None }
+        let p = self.storage.address(i)
+        // The buffer lends one initialised slot, for at most this borrow.
+        unsafe { Option.Some(& *p) }
+    }
+
+    pub fn get_mut(self: &mut Self, i: usize) -> Option[&mut T] {
+        if i >= self.used { return Option.None }
+        let p = self.storage.address(i)
+        unsafe { Option.Some(&mut *p) }
+    }
+}

@@ -1,0 +1,7 @@
+fn fail() -> Result[void, &i32] {
+    let n = 42
+    let error: Result[void, &i32] = Result.Err(&n)
+    error?
+    Result.Ok(())
+}
+fn main() -> i32 { 0 }

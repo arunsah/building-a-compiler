@@ -1157,6 +1157,8 @@ typedef struct {
     const Trait *bound_trait; // Choice made in the abstract body, before substitution.
     bool forms_address;    // Address formation is independent of the import name.
     TypeId exposure;       // Reference to the first leaf for nonempty data queries.
+    size_t projection[2]; // One-based shared and mutable index methods.
+    bool write_index, key_place;
     bool pointer_index;  // p[i] starts a new place, independent of the binding holding p.
     bool pointer_offset;
     TypeId pointer_source; // Before a conversion that removes outer write permission.
@@ -1472,6 +1474,10 @@ struct Trait {
     Token role; // Empty for ordinary traits.
     size_t first_lambda, lambda_count; // Nested in parameter defaults.
     TypeParameter self;
+    TypeParameter *parameters;
+    size_t arity;
+    Trait *declaration, *next_application;
+    TypeId *arguments;
     Function *requirements;
     size_t count;
     size_t capacity;
@@ -1484,6 +1490,7 @@ typedef struct {
     TypeSyntaxIndex trait_path; // NO_TYPE_SYNTAX for an inherent impl.
     TypeParameter *parameters;
     size_t count;
+    TypeScope scope; // Rigid arguments of a uniform head.
     TypeId closed; // Exact owner, or zero for a uniform implementation.
     Token derive; // Location of @ on a generated implementation.
     size_t *methods; // Concrete function indices in trait declaration order.
@@ -1924,6 +1931,7 @@ typedef struct {
     const Trait *drop_trait;
     const Trait *copy_trait;
     const Trait *storable_trait;
+    const Trait *index_trait[2];
     TypeEntry *entries;
     size_t count;
     size_t capacity;
@@ -2376,6 +2384,14 @@ static void free_program(Program *program) {
         Trait *trait = &program->traits[i];
         for (size_t j = 0; j < trait->count; j++) free_function(&trait->requirements[j]);
         free(trait->requirements);
+        for (size_t j = 0; j < trait->arity; j++) free(trait->parameters[j].bounds);
+        free(trait->parameters);
+        while (trait->next_application) {
+            Trait *app = trait->next_application;
+            trait->next_application = app->next_application;
+            free(app->arguments);
+            free(app);
+        }
     }
     free(program->traits);
     for (size_t i = 0; i < program->impl_count; i++) {
@@ -3157,7 +3173,7 @@ static bool parse_slot(Parser *p, TypeSyntaxIndex *out) {
         truncate_types(types, mark);
     }
     if (k == TOKEN_LEFT_BRACKET || k == TOKEN_FN || k == TOKEN_UNSAFE ||
-        k == TOKEN_STAR)
+        k == TOKEN_STAR || k == TOKEN_BIT_AND)
         return parse_type(p, TYPE_INDEPENDENT, "expected a type argument", out);
     return parse_value_argument(p, PREC_LOWEST, out);
 }
@@ -6182,6 +6198,8 @@ static bool parse_trait(Parser *parser, bool is_public, Token role) {
                      .first_lambda = program->count};
     if (!advance_token(parser) ||
         !take_token(parser, TOKEN_IDENTIFIER, "expected a trait name", &trait->name) ||
+        (parser->current.kind == TOKEN_LEFT_BRACKET &&
+         !parse_type_parameter_list(parser, &trait->parameters, &trait->arity)) ||
         !expect_token(parser, TOKEN_LEFT_BRACE, "expected '{' after the trait name")) return false;
     while (parser->current.kind != TOKEN_RIGHT_BRACE) {
         if (parser->current.kind == TOKEN_EOF)
@@ -6484,7 +6502,7 @@ static void free_inference(ResultInference *results) {
     free(results->pending);
 }
 
-typedef enum { PATH_FIELD, PATH_FIXED, PATH_CHECKED } PathKind;
+typedef enum { PATH_FIELD, PATH_FIXED, PATH_CHECKED, PATH_KEY } PathKind;
 
 typedef struct {
     PathKind kind;
@@ -6518,6 +6536,11 @@ static void collect_steps(const Expression *nodes, const Expression *node,
             steps[--end] = (IrStep){PATH_FIELD, x->position};
             continue;
         }
+        if (x->projection[0]) {
+            // Different user keys need not designate different places.
+            steps[--end] = (IrStep){PATH_KEY, x->tuple.elements[0]};
+            continue;
+        }
         if (x->vector_width) {
             for (size_t i = 0; i < x->vector_width; i++)
                 steps[--end] = (IrStep){PATH_CHECKED, x->tuple.elements[0]};
@@ -6538,6 +6561,7 @@ typedef enum { SEPARATE, OVERLAP, UNPROVED } Relation;
 static Relation compare_paths(const IrStep *a, size_t na, const IrStep *b, size_t nb) {
     bool unknown = false;
     for (size_t i = 0; i < na && i < nb; i++) {
+        if (a[i].kind == PATH_KEY || b[i].kind == PATH_KEY) return OVERLAP;
         if (a[i].kind == PATH_CHECKED || b[i].kind == PATH_CHECKED) {
             unknown = true;
             continue;
@@ -7760,7 +7784,7 @@ static bool plan_components(TypeTable *table, AggregateType *shape) {
             if (entry->array.symbolic) return true; // Wait for the concrete length.
             entry = type_entry(table, entry->array.element);
         }
-        if (!entry || entry->kind == KIND_FUNCTION || entry->kind == KIND_POINTER) continue;
+        if (!entry || entry->kind == KIND_FUNCTION || entry->kind == KIND_POINTER || entry->kind == KIND_REFERENCE) continue;
         if (entry->kind == KIND_PARAMETER) return true; // Shape awaits substitution.
         if (entry->kind == KIND_STRUCTURE && !table->structure_shapes) return true;
         AggregateType *child = entry->kind == KIND_TUPLE ? &table->tuples[entry->index]
@@ -8655,6 +8679,7 @@ static bool infer_view(Compilation *, const ViewPlan *, TypeId, TypeId, size_t, 
 typedef enum { INPUT_EXACT, INPUT_INFER, INPUT_REGION } InputMode;
 
 static bool check_dereference(const Source *, Function *, ActiveBindings *, Expression *, bool);
+static bool writable_indices(const Source *, Function *, const Expression *);
 
 static bool check_input(const Source *source, Function *fn, ActiveBindings *active,
                         Argument *arg, TypeId expected, InputMode mode) {
@@ -8719,6 +8744,7 @@ static bool check_input(const Source *source, Function *fn, ActiveBindings *acti
             return declaration_error(source, value->token, "cannot use a shared borrow for an exclusive argument");
         if (!parent && !b->is_mutable)
             return declaration_error(source, place->token, "cannot borrow an immutable binding exclusively");
+        if (!writable_indices(source, fn, place)) return false;
     }
     Loan *loan = calloc(1, sizeof *loan + depth * sizeof *loan->steps);
     if (!loan) return false;
@@ -8874,7 +8900,7 @@ static bool check_direct_call(const Source *source, Function *caller,
         }
         TypeId type = is_template(callee) ? applied.parameters[slot]
                                           : callee->parameters[slot].type_kind;
-        if (arg == checked) continue; // Already matched to infer the trait's Self.
+        if (arg == checked && !reference_for(c, type)) continue; // Already matched to infer the trait's Self.
         if (!check_argument(source, caller, active, arg, type)) return false;
     }
 
@@ -9483,6 +9509,21 @@ static bool borrow_dense(const Source *source, Function *fn, ActiveBindings *act
     return plan_view(source, fn, active->compilation, base, writable, 0, &actual);
 }
 
+static bool check_subscript(const Source *, Function *, ActiveBindings *, Expression *);
+
+static bool writable_indices(const Source *source, Function *fn, const Expression *place) {
+    const Expression *x = place;
+    while (x->kind == EXPR_BRACKETS || x->kind == EXPR_PROJECT) {
+        if (x->projection[0]) {
+            if (!x->projection[1])
+                return declaration_error(source, x->token, "indexed place needs IndexMut");
+            fn->expressions.nodes[x - fn->expressions.nodes].write_index = true;
+        }
+        x = &fn->expressions.nodes[x->base_index];
+    }
+    return true;
+}
+
 static bool check_indices(const Source *source, Function *fn, ActiveBindings *active,
                           Expression *node, bool borrowing) {
     TypeTable *types = &active->compilation->types;
@@ -9504,6 +9545,8 @@ static bool check_indices(const Source *source, Function *fn, ActiveBindings *ac
                check_selection(fn, active, base, false) &&
                visit_expected_expression(source, fn, active, index, TYPE_USIZE, "a pointer index");
     }
+    if (!array_for(types, type) && !view_element(types, type))
+        return check_subscript(source, fn, active, node);
     if (base->slice || view_transform(base))
         return declaration_error(source, node->token, "bind the view before indexing it");
     for (size_t i = 0; i < node->tuple.count; i++) {
@@ -9630,6 +9673,7 @@ static bool check_call(const Source *source, Function *caller,
             const TypeEntry *parent = reference_for(c, b->type);
             if (ref->exclusive && !(parent ? parent->exclusive : b->is_mutable))
                 return declaration_error(source, base->token, "receiver requires write access");
+            if (ref->exclusive && !writable_indices(source, caller, base)) return false;
             Loan *self = calloc(1, sizeof *self + depth * sizeof *self->steps);
             if (!self) return false;
             self->binding = root->binding_index;
@@ -10144,6 +10188,7 @@ static bool check_structure_literal(const Source *source, Function *scope,
 // A short call needs a visible trait. Two spellings of one trait
 // still select the same implementation.
 static bool active_trait(const Compilation *c, size_t module, const Trait *trait) {
+    if (trait->declaration) trait = trait->declaration;
     const Module *scope = &c->modules.items[module];
     for (size_t i = 0; i < scope->name_count; i++) {
         const ModuleName *name = &scope->names[i];
@@ -10158,22 +10203,140 @@ static bool active_trait(const Compilation *c, size_t module, const Trait *trait
 
 enum { MAX_INLINE_DEPTH = 128, MAX_APPLICATION_DEPTH = 256 };
 
-// A closed head matches one canonical type. A uniform head matches the
-// declaration with its arguments in declaration order.
+// The receiver is separate. The application owns just its argument IDs.
+// Aliases lead to the same declaration, and binder IDs distinguish open types.
+static const Trait *trait_base(const Trait *trait) {
+    return trait && trait->declaration ? trait->declaration : trait;
+}
+
+static const Trait *intern_trait(Trait *base, TypeId *args) {
+    if (!base->arity) { free(args); return base; }
+    for (Trait *it = base->next_application; it; it = it->next_application) {
+        if (!memcmp(it->arguments, args, base->arity * sizeof *args)) {
+            free(args);
+            return it;
+        }
+    }
+    Trait *app = malloc(sizeof *app);
+    if (!app) { free(args); return NULL; }
+    *app = *base;
+    app->arguments = args;
+    app->declaration = base;
+    base->next_application = app;
+    return app;
+}
+
+static const Trait *trait_arguments(Compilation *c, size_t module, TypeScope scope,
+                                    Trait *base, const TypeArgument *args, size_t count, Token at) {
+    const Source *src = &c->sources.items[at.source_id];
+    if (count != base->arity) {
+        declaration_error(src, at, "wrong number of trait arguments");
+        return NULL;
+    }
+    if (!count) return base;
+    TypeId *types = calloc(count, sizeof *types);
+    if (!types) return NULL;
+    bool named = false;
+    for (size_t i = 0; i < count; i++) {
+        size_t slot = i;
+        if (args[i].label.length) {
+            named = true;
+            for (slot = 0; slot < count; slot++)
+                if (same_spelling(&c->sources, args[i].label, base->parameters[slot].name)) break;
+        } else if (named) slot = count;
+        if (slot == count || types[slot]) {
+            declaration_error(src, at, "invalid or duplicate trait argument");
+            free(types);
+            return NULL;
+        }
+        if (!resolve_type(c, module, scope, args[i].type, &types[slot])) {
+            free(types);
+            return NULL;
+        }
+    }
+    return intern_trait(base, types);
+}
+
+static const Trait *resolve_trait(Compilation *c, size_t module, TypeScope scope, TypeSyntaxIndex index) {
+    const TypeSyntax *node = type_node(&c->program.types, index);
+    const TypeSyntax *application = node->kind == TYPE_SYNTAX_APPLY ? node : NULL;
+    if (application) node = type_node(&c->program.types, application->child);
+    if (node->kind != TYPE_SYNTAX_NAME && node->kind != TYPE_SYNTAX_QUALIFIED) {
+        declaration_error(&c->sources.items[node->first.source_id], node->first, "expected a trait path");
+        return NULL;
+    }
+    const ModuleName *entry = type_path(c, module, node);
+    if (!entry) return NULL;
+    if (entry->kind != NAME_TRAIT) {
+        call_error(&c->sources, node->last, "expected a trait, found", node->last);
+        return NULL;
+    }
+    return trait_arguments(c, module, scope, &c->program.traits[entry->target],
+                           application ? application->arguments : NULL,
+                           application ? application->argument_count : 0, node->last);
+}
+
+// Match a previously resolved head without changing the type table during a proof.
+static bool matches_argument(const TypeTable *table, TypeScope scope, TypeId pattern, TypeId actual) {
+    if (pattern == actual) return true;
+    if (pattern >= scope.first && pattern - scope.first < scope.count)
+        return scope.arguments && scope.arguments[pattern - scope.first] == actual;
+    const TypeEntry *a = type_entry(table, pattern), *b = type_entry(table, actual);
+    if (!a || !b || a->kind != b->kind) return false;
+    if (a->kind == KIND_REFERENCE || a->kind == KIND_POINTER || a->kind == KIND_VIEW)
+        return a->exclusive == b->exclusive && a->writable == b->writable &&
+               a->index == b->index && a->bits == b->bits &&
+               matches_argument(table, scope, a->referent, b->referent);
+    if (a->kind == KIND_ARRAY)
+        return a->array.length == b->array.length && a->array.symbolic == b->array.symbolic &&
+               matches_argument(table, scope, a->array.element, b->array.element);
+    if (a->kind == KIND_STRUCTURE && a->index == b->index && a->argument_count == b->argument_count) {
+        for (size_t i = 0; i < a->argument_count; i++)
+            if (!matches_argument(table, scope, a->arguments[i], b->arguments[i])) return false;
+        return true;
+    }
+    const AggregateType *x = tuple_for(table, pattern), *y = tuple_for(table, actual);
+    if (x && y && x->count == y->count) {
+        for (size_t i = 0; i < x->count; i++)
+            if (!matches_argument(table, scope, x->elements[i], y->elements[i])) return false;
+        return true;
+    }
+    return false;
+}
+
+static bool matches_owner(const Compilation *c, const ImplBlock *block, TypeId type) {
+    if (!block->trait || !block->owner) return false;
+    if (block->closed) return block->closed == type;
+    if (!block->count && !block->derive.length) return owner_type(c, block->owner) == type;
+    const TypeEntry *entry = type_entry(&c->types, type);
+    return entry && entry->kind == KIND_STRUCTURE && entry->argument_count >= block->count &&
+           owner_type(c, block->owner) == c->program.structures[entry->index].id;
+}
+
 static const ImplBlock *implementation_for(const Compilation *c, TypeId type, const Trait *trait) {
     const TypeEntry *entry = type_entry(&c->types, type);
     for (size_t i = 0; i < c->program.impl_count; i++) {
         const ImplBlock *block = &c->program.impls[i];
-        if (!block->trait || block->trait != trait || !block->owner) continue;
-        if (block->closed) {
-            if (block->closed == type) return block;
-        } else if (block->count || block->derive.length) {
-            if (entry && entry->kind == KIND_STRUCTURE &&
-                owner_type(c, block->owner) == c->program.structures[entry->index].id)
-                return block;
-        } else if (owner_type(c, block->owner) == type) return block;
+        if (trait_base(block->trait) != trait_base(trait) || !matches_owner(c, block, type)) continue;
+        if (!block->count || !trait->arity) {
+            if (block->trait == trait) return block;
+            continue;
+        }
+        TypeScope scope = block->scope;
+        scope.arguments = entry->arguments;
+        size_t k = 0;
+        while (k < trait->arity && matches_argument(&c->types, scope, block->trait->arguments[k],
+                                                     trait->arguments[k])) k++;
+        if (k == trait->arity) return block;
     }
     return NULL;
+}
+
+static const Trait *owner_trait(Compilation *c, const ImplBlock *block, TypeId type) {
+    if (!block->count || !block->trait->arity) return block->trait;
+    TypeScope scope = block->scope;
+    scope.arguments = type_entry(&c->types, type)->arguments;
+    return resolve_trait(c, block->module_id, scope, block->trait_path);
 }
 
 typedef struct {
@@ -10349,13 +10512,66 @@ static bool concrete_method(Compilation *c, TypeId type, const Trait *trait, Tok
                             size_t *index);
 static bool prepare_comparisons(Compilation *c, TypeId type);
 
+// The language knows only the two roles. A package chooses the key, the
+// element and the code which must establish the element's existence.
+static bool check_subscript(const Source *src, Function *fn, ActiveBindings *a, Expression *x) {
+    Compilation *c = a->compilation;
+    Expression *nodes = fn->expressions.nodes, *base = &nodes[x->base_index];
+    const TypeTable *types = &c->types;
+    const Trait *selected[2] = {0};
+    for (size_t i = 0; i < c->program.impl_count; i++) {
+        const ImplBlock *b = &c->program.impls[i];
+        if (!b->trait || !matches_owner(c, b, base->type)) continue;
+        const Trait *role = trait_base(b->trait);
+        if (role != types->index_trait[0] && role != types->index_trait[1]) continue;
+        size_t k = role == types->index_trait[1];
+        const Trait *app = owner_trait(c, b, base->type);
+        if (!app) return false;
+        if (!satisfies(c, base->type, app)) continue;
+        if (selected[k]) return declaration_error(src, x->token, "ambiguous indexing contract");
+        selected[k] = app;
+    }
+    if (!selected[0]) return declaration_error(src, x->token, "expected an array to index");
+    if (selected[1] && memcmp(selected[0]->arguments, selected[1]->arguments, 2 * sizeof(TypeId)))
+        return declaration_error(src, x->token, "Index and IndexMut must agree on key and element");
+    if (x->tuple.count != 1) return declaration_error(src, x->token, "expected one key");
+    const Expression *root;
+    path_depth(nodes, base, &root);
+    if (!root->is_binding || fn->bindings.items[root->binding_index].constant_decl)
+        return declaration_error(src, x->token, "bind the collection before indexing it");
+    Binding *b = &fn->bindings.items[root->binding_index];
+    if (!reference_for(c, b->type)) b->address_taken = true;
+    x->binding_index = root->binding_index;
+    TypeId key = selected[0]->arguments[0];
+    x->type = selected[0]->arguments[1];
+    for (size_t k = 0; k < 2; k++) if (selected[k]) {
+        size_t index = 0;
+        if (!is_template(fn) && !concrete_method(c, base->type, selected[k],
+                                               selected[k]->requirements[0].name, &index)) return false;
+        x->projection[k] = index + 1;
+    }
+    size_t pos = x->tuple.elements[0];
+    if (!visit_expected_expression(src, fn, a, pos, key, "the lookup key")) return false;
+    const Expression *arg = &nodes[pos];
+    if (arg->is_binding && arg->kind == EXPR_LEAF &&
+        !fn->bindings.items[arg->binding_index].constant_decl) {
+        x->key_place = true;
+        Binding *key_binding = &fn->bindings.items[arg->binding_index];
+        if (!reference_for(c, key_binding->type)) key_binding->address_taken = true;
+    } else if (!require_copy(c, key, arg->token, "a computed key, bind the key first")) return false;
+    return true;
+}
+
 // Check ambiguity before reserving any bodies.
 static bool visible_method(Compilation *c, size_t module, TypeId type, Token name,
                            const Trait **chosen) {
     *chosen = NULL;
     const Trait *unmet = NULL;
-    for (size_t i = 0; i < c->program.trait_count; i++) {
-        const Trait *trait = &c->program.traits[i];
+    for (size_t i = 0; i < c->program.impl_count; i++) {
+        const ImplBlock *block = &c->program.impls[i];
+        if (!matches_owner(c, block, type)) continue;
+        const Trait *trait = owner_trait(c, block, type);
+        if (!trait) return false;
         const Function *decl = trait_requirement(&c->sources, trait, name);
         if (!decl || !decl->is_method || !active_trait(c, module, trait)) continue;
         if (!satisfies(c, type, trait)) {
@@ -10409,13 +10625,23 @@ static const Trait *bound_member(const Compilation *c, const TypeParameter *p,
 
 // The function and all of its checked views use the same expression indices.
 // Recover the original requirement before looking at concrete members.
-static const Trait *selected_bound(const Program *p, const Function *fn,
+static const Trait *selected_bound(Compilation *c, const Function *fn,
                                    const Expression *node) {
     if (!fn->type_scope.arguments || fn->is_requirement) return NULL;
+    const Program *p = &c->program;
     const Function *pattern = fn->field_template ? fn->field_template
                                                  : &p->functions[fn->template_index];
     size_t i = (size_t)(node - fn->expressions.nodes);
-    return pattern->expressions.nodes[i].bound_trait;
+    const Trait *trait = pattern->expressions.nodes[i].bound_trait;
+    if (trait && trait->arity) {
+        for (size_t j = 0; j < pattern->type_parameter_count; j++) {
+            const TypeParameter *param = &pattern->type_parameters[j];
+            for (size_t k = 0; k < param->bound_count; k++)
+                if (param->bounds[k].trait == trait)
+                    return resolve_trait(c, pattern->module_id, fn->type_scope, param->bounds[k].path);
+        }
+    }
+    return trait;
 }
 
 static bool select_bound(Compilation *c, Function *fn, Expression *node, Expression *call,
@@ -10432,7 +10658,13 @@ static bool select_bound(Compilation *c, Function *fn, Expression *node, Express
     }
     if (is_template(fn)) {
         const Function *decl = trait_requirement(&c->sources, trait, node->token);
-        if (!abstract_signature(c, decl, &self, &node->type)) return false;
+        TypeId *args = malloc((trait->arity + 1) * sizeof *args);
+        if (!args) return false;
+        args[0] = self;
+        if (trait->arity) memcpy(args + 1, trait->arguments, trait->arity * sizeof *args);
+        bool ok = abstract_signature(c, decl, args, &node->type);
+        free(args);
+        if (!ok) return false;
         node->bound_trait = trait;
         if (call) call->bound_trait = trait;
     } else {
@@ -10665,7 +10897,7 @@ static bool check_projection(const Source *source, Function *function,
         !c->program.functions[entry->target].type_parameter_count))
         return reject_type_arguments(source, node);
     if (call && node->kind == EXPR_MEMBER) {
-        const Trait *trait = selected_bound(&c->program, function, node);
+        const Trait *trait = selected_bound(active->compilation, function, node);
         const TypeEntry *entry = type_entry(&c->types, type);
         if (entry && entry->kind == KIND_PARAMETER) {
             trait = bound_member(c, entry->parameter, node->token, true);
@@ -10853,7 +11085,8 @@ static bool check_place(const Source *source, Function *function, ActiveBindings
 
 static bool check_assignment_target(const Source *source, Function *function,
                                     ActiveBindings *active, size_t index) {
-    if (!check_place(source, function, active, index, false)) return false;
+    if (!check_place(source, function, active, index, false) ||
+        !writable_indices(source, function, &function->expressions.nodes[index])) return false;
     if (view_element(&active->compilation->types, function->expressions.nodes[index].type))
         return declaration_error(source, function->expressions.nodes[index].token, "assign a view element");
     return check_selection(function, active, &function->expressions.nodes[index], true);
@@ -11549,8 +11782,21 @@ static bool visit_node(const Source *source, Function *function, ActiveBindings 
         Token op = node->token;
         if (op.kind == TOKEN_STAR)
             return check_dereference(source, function, active, node, false);
-        if (op.kind == TOKEN_BIT_AND)
-            return declaration_error(source, op, "a borrow must be passed to a reference parameter");
+        if (op.kind == TOKEN_BIT_AND) {
+            if (!active->needs_flow || in_required_initialiser(active))
+                return declaration_error(source, op, "a borrow requires a live local scope");
+            *active->needs_flow = true;
+            Argument arg = {.value_index = index};
+            bool exact = reference_for(active->compilation, expected) != NULL;
+            Loan *saved = active->loans;
+            if (!check_input(source, function, active, &arg, expected, exact ? INPUT_EXACT : INPUT_INFER))
+                return false;
+            if (active->loans != saved) {
+                free(active->loans);
+                active->loans = saved;
+            }
+            return true;
+        }
         if (op.kind == TOKEN_NOT) {
             if (!visit_expected_expression(source, function, active, node->operand,
                                            TYPE_BOOL, "the operand of 'not'")) {
@@ -12225,6 +12471,11 @@ static bool check_declaration(const Source *source, Function *function, ActiveBi
         !resolve_type(active->compilation, function->module_id, visible, statement->type, &type))
         return false;
     if (!check_initialiser(source, function, active, statement, &type)) return false;
+    if (!can_store(active->compilation, type) && active->needs_flow) {
+        *active->needs_flow = true;
+        if (reference_for(active->compilation, type) && statement->keyword.kind != TOKEN_LET)
+            return declaration_error(source, init->token, "a local borrow requires a simple let binding");
+    }
     statement->declared_type = type;
 
     // A bare wildcard cannot supply a later const. Keep its expression
@@ -13398,7 +13649,7 @@ static bool is_c_result(const Compilation *c, TypeId type) {
     return type == TYPE_UNIT || is_c_value(c, type);
 }
 
-static bool check_bounds(const Compilation *c, const TypeParameter *p, TypeId type, Token at);
+static bool check_bounds(Compilation *c, const TypeParameter *p, TypeId type, Token at);
 static bool resolve_bounds(Compilation *c, Function *fn, TypeParameter *parameter);
 static bool check_type_defaults(Compilation *c, Function *fn);
 
@@ -14083,7 +14334,7 @@ static bool resolve_use(Compilation *c, size_t module_id, TypeScope scope,
                intern_pointer(&c->types, referent, node->mut_start != 0, id);
     }
     if (node->kind == TYPE_SYNTAX_REFERENCE)
-        return declaration_error(source, node->first, "expected a value type here");
+        return resolve_input(c, module_id, scope, index, id);
     if (node->kind == TYPE_SYNTAX_RUNTIME_AXIS) {
         if (!c->types.array_owner)
             return declaration_error(source, node->first, "import std/array for owned runtime arrays");
@@ -14231,7 +14482,7 @@ static bool inline_limit(void) {
 static bool follow_field(Compilation *c, size_t owner, size_t start, TypeId id,
                          InlineWalk *walk) {
     const TypeEntry *entry = type_entry(&c->types, id);
-    if (!entry || entry->kind == KIND_FUNCTION || entry->kind == KIND_POINTER) return true;
+    if (!entry || entry->kind == KIND_FUNCTION || entry->kind == KIND_POINTER || entry->kind == KIND_REFERENCE) return true;
     if (entry->kind == KIND_ARRAY)
         return follow_field(c, owner, start, entry->array.element, walk);
     Structure *decl = &c->program.structures[owner];
@@ -14305,7 +14556,7 @@ static bool summarise(Compilation *c, size_t owner, InlineWalk *walk) {
 // Type arguments are visible to callers, even when the fields are private.
 static bool public_value_type(const Compilation *c, TypeId id, Token at, const char *message) {
     const TypeEntry *pointer = type_entry(&c->types, id);
-    if (pointer && pointer->kind == KIND_POINTER)
+    if (pointer && (pointer->kind == KIND_POINTER || pointer->kind == KIND_REFERENCE || pointer->kind == KIND_VIEW))
         return public_value_type(c, pointer->referent, at, message);
     const ArrayType *array = array_for(&c->types, id);
     if (array) return public_value_type(c, array->element, at, message);
@@ -14645,7 +14896,7 @@ static bool layout_of(Compilation *c, TypeId id, ObjectLayout *out) {
     }
     const TypeEntry *t = type_entry(&c->types, id);
     bool word = id == TYPE_USIZE || id == TYPE_ISIZE ||
-                (t && (t->kind == KIND_FUNCTION || t->kind == KIND_POINTER));
+                (t && (t->kind == KIND_FUNCTION || t->kind == KIND_POINTER || t->kind == KIND_REFERENCE));
     if (word || id == TYPE_BOOL || is_integer(id)) {
         uint64_t bytes;
         if (id == TYPE_BOOL) bytes = 1;
@@ -14984,14 +15235,8 @@ static bool resolve_bounds(Compilation *c, Function *fn, TypeParameter *paramete
     for (size_t i = 0; i < parameter->bound_count; i++) {
         Bound *bound = &parameter->bounds[i];
         const TypeSyntax *path = type_node(&c->program.types, bound->path);
-        if (path->kind != TYPE_SYNTAX_NAME && path->kind != TYPE_SYNTAX_QUALIFIED)
-            return declaration_error(&c->sources.items[path->first.source_id], path->first,
-                                     "expected a trait path");
-        const ModuleName *entry = type_path(c, fn->module_id, path);
-        if (!entry) return false;
-        if (entry->kind != NAME_TRAIT)
-            return call_error(&c->sources, path->last, "expected a trait, found", path->last);
-        bound->trait = &c->program.traits[entry->target];
+        bound->trait = resolve_trait(c, fn->module_id, fn->type_scope, bound->path);
+        if (!bound->trait) return false;
         for (size_t j = 0; j < i; j++) {
             if (parameter->bounds[j].trait != bound->trait) continue;
             call_error(&c->sources, path->last, "duplicate bound", path->last);
@@ -15017,7 +15262,6 @@ static bool declare_type_parameters(Compilation *c, Function *fn) {
     TypeScope scope = {.count = fn->type_parameter_count};
     for (size_t i = 0; i < scope.count; i++) {
         TypeParameter *parameter = &fn->type_parameters[i];
-        if (!resolve_bounds(c, fn, parameter)) return false;
         Token name = parameter->name;
         if (fn->impl_id && spelling_equals(source, &name, "Self"))
             return declaration_error(source, name, "a type parameter cannot shadow Self");
@@ -15035,6 +15279,9 @@ static bool declare_type_parameters(Compilation *c, Function *fn) {
         if (i == 0) scope.first = FIRST_DYNAMIC + (TypeId)table->count;
         table->entries[table->count++] = (TypeEntry){.kind = KIND_PARAMETER, .parameter = parameter};
     }
+    fn->type_scope = scope;
+    for (size_t i = 0; i < scope.count; i++)
+        if (!resolve_bounds(c, fn, &fn->type_parameters[i])) return false;
     return begin_abstract_check(fn, scope);
 }
 
@@ -15385,9 +15632,14 @@ static bool check_layout_query(Compilation *c, Function *caller, Expression *cal
 
 // A caller can prove a bound with a promise of its own or with a
 // concrete implementation. Neither proof depends on short method lookup.
-static bool check_bounds(const Compilation *c, const TypeParameter *p, TypeId type, Token at) {
+static bool check_scoped_bounds(Compilation *c, const TypeParameter *p, TypeId type, Token at,
+                                size_t module, TypeScope scope) {
     for (size_t i = 0; i < p->bound_count; i++) {
         Bound bound = p->bounds[i];
+        if (bound.trait && bound.trait->arity && scope.arguments) {
+            bound.trait = resolve_trait(c, module, scope, bound.path);
+            if (!bound.trait) return false;
+        }
         if (satisfies(c, type, bound.trait)) continue;
         name_location(&c->sources, at, "error: type '");
         write_checked_type(stderr, c, type);
@@ -15402,6 +15654,10 @@ static bool check_bounds(const Compilation *c, const TypeParameter *p, TypeId ty
     return true;
 }
 
+static bool check_bounds(Compilation *c, const TypeParameter *p, TypeId type, Token at) {
+    return check_scoped_bounds(c, p, type, at, 0, (TypeScope){0});
+}
+
 // Both written and inferred arguments arrive in declaration order.
 // This function consumes the array on every path.
 static bool specialise_at(Compilation *c, const Function *caller, Expression *site, Token at,
@@ -15410,14 +15666,14 @@ static bool specialise_at(Compilation *c, const Function *caller, Expression *si
     const Function *fn = &p->functions[declaration];
     size_t count = fn->type_parameter_count;
     const Source *source = &c->sources.items[at.source_id];
+    TypeScope resolved = fn->type_scope;
+    resolved.arguments = arguments;
     for (size_t i = 0; i < count; i++) {
-        if (!check_bounds(c, &fn->type_parameters[i], arguments[i], at)) {
+        if (!check_scoped_bounds(c, &fn->type_parameters[i], arguments[i], at, fn->module_id, resolved)) {
             free(arguments);
             return false;
         }
     }
-    TypeScope resolved = fn->type_scope;
-    resolved.arguments = arguments;
     if (!validate_defaults(c, resolved, at)) {
         free(arguments);
         return false;
@@ -16573,6 +16829,22 @@ static bool collect_requirements(Compilation *c) {
         TypeScope scope = {.first = FIRST_DYNAMIC + (TypeId)c->types.count, .count = 1};
         c->types.entries[c->types.count++] =
             (TypeEntry){.kind = KIND_PARAMETER, .parameter = &trait->self};
+        for (size_t j = 0; j < trait->arity; j++) {
+            TypeParameter *p = &trait->parameters[j];
+            const Source *src = &c->sources.items[p->name.source_id];
+            if (p->value_type || p->default_type != NO_TYPE_SYNTAX ||
+                spelling_equals(src, &p->name, "Self") || lookup_type(src, p->name))
+                return declaration_error(src, p->name, "expected a trait type parameter");
+            for (size_t k = 0; k < j; k++)
+                if (same_name(src, p->name, trait->parameters[k].name))
+                    return duplicate_name(src, "type parameter", p->name, trait->parameters[k].name);
+            if (!reserve_type(&c->types, KIND_PARAMETER)) return false;
+            c->types.entries[c->types.count++] = (TypeEntry){.kind = KIND_PARAMETER, .parameter = p};
+            scope.count++;
+        }
+        Function header = {.module_id = trait->module_id, .type_scope = scope};
+        for (size_t j = 0; j < trait->arity; j++)
+            if (!resolve_bounds(c, &header, &trait->parameters[j])) return false;
         // A default may never receive a concrete Self. Keep its anonymous
         // bodies out of executable IR until an implementation needs them.
         for (size_t j = 0; j < trait->lambda_count; j++) {
@@ -16610,13 +16882,17 @@ static bool select_trait_function(const Source *source, Function *caller, Active
     const Trait *trait;
     if (p) {
         if (base->type_argument_count) return reject_type_arguments(source, base);
-        trait = selected_bound(&c->program, caller, node);
+        trait = selected_bound(c, caller, node);
         if (!trait) trait = bound_member(c, p, node->token, false);
         if (!trait) return false;
     } else {
         const ModuleName *entry;
         if (!resolve_module_name(caller, active, base, USE_PREFIX, &entry)) return false;
-        trait = &c->program.traits[entry->target];
+        size_t n = base->type_argument_count;
+        if (n && spelling_equals(source, &base->type_arguments[n - 1].label, "Self")) n--;
+        trait = trait_arguments(c, caller->module_id, caller->type_scope,
+                                &c->program.traits[entry->target], base->type_arguments, n, base->token);
+        if (!trait) return false;
     }
     if (trait == c->types.drop_trait)
         return declaration_error(source, node->token, "cannot use a Drop hook directly, use drop(value)");
@@ -16625,9 +16901,10 @@ static bool select_trait_function(const Source *source, Function *caller, Active
     Token origin = {0};
     CallInference m = {.c = c, .fn = decl, .scope = decl->type_scope, .origins = &origin};
     m.scope.arguments = &self;
-    if (base->type_argument_count) {
-        TypeArgument arg = base->type_arguments[0];
-        if (base->type_argument_count != 1 || !spelling_equals(source, &arg.label, "Self"))
+    m.scope.count = 1;
+    if (!p && base->type_argument_count > trait->arity) {
+        TypeArgument arg = base->type_arguments[trait->arity];
+        if (base->type_argument_count != trait->arity + 1 || !spelling_equals(source, &arg.label, "Self"))
             return declaration_error(source, base->token, "expected [Self = Type] on the trait");
         if (!resolve_type(c, caller->module_id, caller->type_scope, arg.type, &self)) return false;
         origin = base->token;
@@ -16641,7 +16918,9 @@ static bool select_trait_function(const Source *source, Function *caller, Active
         if (!match_ordinary_arguments(caller, c, call, decl)) return false;
         for (size_t i = 0; i < call->ordinary_argument_count; i++) {
             const Argument *arg = &call->arguments[i];
-            if (decl->parameters[arg->parameter_index].type_kind != m.scope.first) continue;
+            TypeId formal = decl->parameters[arg->parameter_index].type_kind;
+            const TypeEntry *loan = reference_for(c, formal);
+            if ((loan ? loan->referent : formal) != m.scope.first) continue;
             if (!visit_expected_expression(source, caller, active, arg->value_index,
                                            TYPE_UNKNOWN, "the Self argument")) return false;
             self = caller->expressions.nodes[arg->value_index].type;
@@ -16665,12 +16944,16 @@ static bool match_requirement(Compilation *c, Function *fn, Function *decl, Type
     const Sources *sources = &c->sources;
     const Source *source = &sources->items[fn->name.source_id];
     TypeScope scope = decl->type_scope;
-    scope.arguments = malloc(sizeof *scope.arguments);
+    const ImplBlock *impl = &c->program.impls[fn->impl_id - 1];
+    const Trait *trait = owner_trait(c, impl, self);
+    if (!trait) return false;
+    scope.arguments = malloc(scope.count * sizeof *scope.arguments);
     if (!scope.arguments) {
         perror("malloc");
         return false;
     }
     scope.arguments[0] = self;
+    if (trait->arity) memcpy(scope.arguments + 1, trait->arguments, trait->arity * sizeof *scope.arguments);
     Function *header = fn->requirement = malloc(sizeof *header);
     if (!header) {
         free(scope.arguments);
@@ -17511,6 +17794,15 @@ static bool collect_trait_roles(Compilation *c) {
         Token role = trait->role;
         role.start++;
         role.length -= 2;
+        bool writable = spelling_equals(source, &role, "ops.index_mut");
+        if (writable || spelling_equals(source, &role, "ops.index")) {
+            if (!trait->is_public || !is_core_source(c, trait->module_id) ||
+                c->types.index_trait[writable] || trait->arity != 2 || trait->count != 1)
+                return declaration_error(source, trait->role, "expected one public indexing trait in core");
+            c->types.index_trait[writable] = trait;
+            continue;
+        }
+        if (trait->arity) return declaration_error(source, trait->role, "a builtin role has a fixed signature");
         if (spelling_equals(source, &role, "ops.drop")) {
             if (!trait->is_public || !is_core_source(c, trait->module_id) || c->types.drop_trait)
                 return declaration_error(source, trait->role, "expected one public ops.drop trait in core");
@@ -17659,6 +17951,25 @@ static bool collect_outcome_roles(Compilation *c) {
     return true;
 }
 
+static bool check_index_requirements(const Compilation *c) {
+    for (size_t write = 0; write < 2; write++) {
+        const Trait *t = c->types.index_trait[write];
+        if (!t) continue;
+        const Function *f = t->requirements;
+        const TypeEntry *out = type_entry(&c->types, f->result_kind);
+        const TypeEntry *item = out && out->kind == KIND_STRUCTURE && out->argument_count == 1 &&
+            out->index + 1 == c->types.option.owner ? reference_for(c, out->arguments[0]) : NULL;
+        const TypeEntry *self = f->parameter_count == 2 ? reference_for(c, f->parameters[0].type_kind) : NULL;
+        const TypeEntry *key = self ? reference_for(c, f->parameters[1].type_kind) : NULL;
+        if (!f->is_method || f->is_unsafe || f->abi != ABI_AVA || f->ordinary_parameter_count != 2 ||
+            !self || !key || !item || self->exclusive != write || item->exclusive != write ||
+            key->exclusive || key->referent != f->type_scope.first + 1 ||
+            item->referent != f->type_scope.first + 2)
+            return declaration_error(&c->sources.items[t->name.source_id], f->name, "invalid indexing signature");
+    }
+    return true;
+}
+
 static bool check_drop_requirement(const Compilation *c) {
     const Trait *trait = c->types.drop_trait;
     if (!trait) return true;
@@ -17734,13 +18045,17 @@ static bool bind_trait_impl(Compilation *c, size_t index) {
     const TypeSyntax *applied = target->kind == TYPE_SYNTAX_APPLY ? target : NULL;
     if (applied) target = type_node(&program->types, applied->child);
     const Source *source = &c->sources.items[path->first.source_id];
-    if (path->kind != TYPE_SYNTAX_NAME && path->kind != TYPE_SYNTAX_QUALIFIED)
-        return declaration_error(source, path->first, "expected a trait name");
-    const ModuleName *entry = type_path(c, block->module_id, path);
-    if (!entry) return false;
-    if (entry->kind != NAME_TRAIT)
-        return call_error(&c->sources, path->last, "expected a trait, found", path->last);
-    block->trait = &program->traits[entry->target];
+    if (block->count && path->kind == TYPE_SYNTAX_APPLY) {
+        block->scope = (TypeScope){.first = FIRST_DYNAMIC + (TypeId)c->types.count,
+                                  .count = block->count};
+        for (size_t j = 0; j < block->count; j++) {
+            if (!reserve_type(&c->types, KIND_PARAMETER)) return false;
+            c->types.entries[c->types.count++] = (TypeEntry){
+                .kind = KIND_PARAMETER, .parameter = &block->parameters[j]};
+        }
+    }
+    block->trait = resolve_trait(c, block->module_id, block->scope, block->trait_path);
+    if (!block->trait) return false;
     if (block->trait == c->types.storable_trait)
         return declaration_error(source, path->last, "Storable is inferred and cannot be implemented explicitly");
     if (block->trait == c->types.copy_trait)
@@ -17778,7 +18093,7 @@ static bool bind_trait_impl(Compilation *c, size_t index) {
         return false;
     }
     // Resolve the conditions before a field type asks whether a bound holds.
-    Function head = {.module_id = block->module_id};
+    Function head = {.module_id = block->module_id, .type_scope = block->scope};
     for (size_t i = 0; i < block->count; i++)
         if (!resolve_bounds(c, &head, &block->parameters[i])) return false;
     if (block->trait == c->types.drop_trait) {
@@ -17812,9 +18127,18 @@ static bool check_overlap(Compilation *c) {
         }
         for (size_t j = 0; j < i; j++) {
             const ImplBlock *other = &p->impls[j];
-            if (other->trait != block->trait ||
+            if (trait_base(other->trait) != trait_base(block->trait) ||
                 owner_type(c, other->owner) != owner_type(c, block->owner)) continue;
             if (block->closed && other->closed && block->closed != other->closed) continue;
+            // Two distinct closed arguments cannot unify. Open arguments may.
+            bool disjoint = false;
+            for (size_t k = 0; k < block->trait->arity; k++) {
+                TypeId x = block->trait->arguments[k], y = other->trait->arguments[k];
+                if (x != y && !mentions_parameters(c, x, block->scope.first, block->scope.count) &&
+                    !mentions_parameters(c, y, other->scope.first, other->scope.count))
+                    disjoint = true;
+            }
+            if (disjoint) continue;
             if (block->derive.length && other->derive.length &&
                 block->owner->target != other->owner->target &&
                 p->structures[block->owner->target].external_module.length) continue;
@@ -18155,9 +18479,11 @@ typedef struct {
     size_t next, other;
     size_t root;        // Binding plus one, or zero for a control point.
     size_t local;       // First binding of a loan, plus one.
+    size_t keep_until;  // The consuming call of a temporary borrowed result.
     size_t siblings;    // Additional names in the same iteration pattern.
     size_t until;       // A temporary argument lasts through its call.
     bool cursor;        // Exclusive through every path in the loop body.
+    bool pending_store; // A lookup has selected the address for a later store.
     size_t guard;       // Comparison expression plus one on a separating edge.
     const Expression *validation; // Only on successful validation edges.
     const Expression *place;
@@ -18166,6 +18492,13 @@ typedef struct {
     size_t owner;       // One-based binding, then anonymous pending arguments.
     OwnerAction action;
 } Access;
+
+typedef struct {
+    size_t source, dest; // One-based binding. The extra destination denotes the result.
+    Token at;
+    bool address;       // A loan of the slot, as opposed to its stored dependencies.
+    bool descriptor;    // The current frame owns the constructed descriptor.
+} Retention;
 
 typedef struct ExitScope {
     struct ExitScope *outer;
@@ -18178,6 +18511,8 @@ typedef struct {
     const Function *fn;
     const Expression *nodes;
     Access *events;
+    Retention *links;
+    size_t link_count, link_capacity;
     size_t count, capacity;
     ExitScope *exits;
     struct AccessLoop *loop;
@@ -18235,13 +18570,23 @@ static size_t access_test(BorrowFlow *g, size_t index, size_t yes, size_t no) {
 
 // Visit indices in evaluation order, without treating a projection as a
 // simultaneous read of every enclosing aggregate.
+static size_t access_place(BorrowFlow *, const Expression *, Access);
 static size_t coordinates(BorrowFlow *g, const Expression *x, size_t next) {
+    size_t use = next;
     while ((x->kind == EXPR_PROJECT || x->kind == EXPR_BRACKETS || view_transform(x)) && !x->property_owner) {
         if (view_transform(x))
             for (size_t i = x->argument_count; i-- > 0;)
                 next = access_expr(g, x->arguments[i].value_index, next);
         if (x->kind == EXPR_BRACKETS) {
-            for (size_t i = x->tuple.count; i-- > 0;)
+            // A later key is evaluated after this prefix has already
+            // returned a location. Protect the prefix until its use.
+            if (x->projection[0] && next != use && use)
+                next = access_place(g, x, (Access){.next = next, .until = use, .pending_store = true});
+            if (x->key_place) {
+                const Expression *key = &g->nodes[x->tuple.elements[0]];
+                next = add_access(g, (Access){.root = key->binding_index + 1,
+                    .place = key, .at = key->token, .next = next});
+            } else for (size_t i = x->tuple.count; i-- > 0;)
                 next = access_expr(g, x->tuple.elements[i], next);
             if (x->pointer_index) return access_expr(g, x->base_index, next);
         }
@@ -18262,6 +18607,191 @@ static size_t access_place(BorrowFlow *g, const Expression *x, Access event) {
     event.place = x;
     if (!event.at.length) event.at = x->token;
     return add_access(g, event);
+}
+
+// Count separate retained components. Alternatives share a position. At
+// most two are needed to distinguish a single origin from a group.
+static unsigned borrowed_parts(const Compilation *c, TypeId type) {
+    if (reference_for(c, type)) return 1;
+    const ArrayType *a = array_for(&c->types, type);
+    if (a) return borrowed_parts(c, a->element);
+    const AggregateType *shape = aggregate_for(&c->types, type);
+    if (!shape) return 0;
+    unsigned parts = 0, current = 0;
+    const Enumeration *e = shape->alternatives;
+    if (e) {
+        for (size_t i = 0; i < e->length; i++) {
+            const Variant *v = &e->variants[i];
+            current = 0;
+            for (size_t j = 0; j < v->count && current < 2; j++)
+                current += borrowed_parts(c, shape->elements[v->first + j]);
+            if (current > parts) parts = current;
+        }
+        return parts;
+    }
+    for (size_t i = 0; i < shape->count && parts < 2; i++)
+        parts += borrowed_parts(c, shape->elements[i]);
+    return parts;
+}
+
+static void retention(BorrowFlow *g, size_t src, size_t dest, Token at, bool address) {
+    if (!src || !dest || g->failed) return;
+    if (g->link_count == g->link_capacity) {
+        Retention *p = grow_type_array(g->links, &g->link_capacity, sizeof *p);
+        if (!p) { g->failed = true; return; }
+        g->links = p;
+    }
+    g->links[g->link_count++] = (Retention){src, dest, at, address, false};
+}
+
+static void keep_place(BorrowFlow *g, const Expression *place, size_t dest, size_t until,
+                       bool address) {
+    const Expression *root;
+    path_depth(g->nodes, place, &root);
+    if (!root->is_binding) return;
+    size_t src = root->binding_index + 1;
+    retention(g, src, dest, place->token, address);
+    if (!g->failed && dest && place->plan && (root != place ||
+        g->fn->bindings.items[src - 1].type != place->plan->result))
+        g->links[g->link_count - 1].descriptor = true;
+    const TypeEntry *field = reference_for(g->c, place->type);
+    if (!address && !field) return;
+    // The activation, rather than the reservation, starts the returned
+    // exclusive loan. Preserve the original place and all its coordinates.
+    for (size_t i = 1; i < g->count; i++) {
+        Access *a = &g->events[i];
+        if (a->place != place || a->reserved) continue;
+        if (!address && field->exclusive) {
+            const TypeEntry *via = reference_for(g->c, g->fn->bindings.items[src - 1].type);
+            if (via && !via->exclusive) {
+                g->failed = true;
+                declaration_error(&g->c->sources.items[place->token.source_id], place->token,
+                                  "cannot lend an exclusive field through a shared receiver");
+                return;
+            }
+            a->write = true;
+        }
+        if (dest && !a->local) a->local = dest;
+        else if (dest && dest != a->local) retention(g, a->local, dest, place->token, false);
+        if (until) a->keep_until = until;
+    }
+}
+
+static void keep_result(BorrowFlow *g, size_t index, size_t dest, size_t until) {
+    const Expression *x = &g->nodes[index];
+    if (g->failed || !borrowed_parts(g->c, x->type)) return;
+    switch (x->kind) {
+    case EXPR_UNARY:
+        if (x->token.kind == TOKEN_BIT_AND) {
+            const Expression *place = &g->nodes[x->operand];
+            keep_place(g, place, dest, until, true);
+        }
+        break;
+    case EXPR_LEAF:
+    case EXPR_PROJECT:
+    case EXPR_BRACKETS:
+        keep_place(g, x, dest, until, false);
+        break;
+    case EXPR_IF:
+        keep_result(g, x->then_index, dest, until);
+        if (x->has_else) keep_result(g, x->else_index, dest, until);
+        break;
+    case EXPR_BLOCK: {
+        const Statement *end = block_result(&x->block);
+        if (end) keep_result(g, end->value_index, dest, until);
+        break;
+    }
+    case EXPR_MATCH:
+        for (size_t i = 0; i < x->arm_count; i++)
+            keep_result(g, x->arms[i].body, dest, until);
+        break;
+    case EXPR_FALLBACK:
+    case EXPR_CATCH:
+        keep_result(g, x->right, dest, until);
+        keep_result(g, x->left, dest, until);
+        break;
+    case EXPR_PROPAGATE:
+        keep_result(g, x->left, dest, until);
+        break;
+    case EXPR_TUPLE:
+    case EXPR_ARRAY:
+        for (size_t i = 0; i < x->tuple.count; i++)
+            keep_result(g, x->tuple.elements[i], dest, until);
+        break;
+    case EXPR_CALL:
+    case EXPR_STRUCT: {
+        if (x->has_receiver) {
+            if (x->receiver_borrow) {
+                keep_place(g, &g->nodes[x->base_index], dest, until, true);
+                return;
+            }
+            keep_result(g, x->base_index, dest, until);
+        }
+        for (size_t i = 0; i < x->argument_count; i++) {
+            const Argument *a = &x->arguments[i];
+            const Expression *arg = &g->nodes[a->value_index];
+            if (a->borrow_type) {
+                const Expression *place = arg->kind == EXPR_UNARY ? &g->nodes[arg->operand] : arg;
+                keep_place(g, place, dest, until, true);
+            } else keep_result(g, a->value_index, dest, until);
+        }
+        for (size_t i = 0; i < x->forwarded_count; i++) {
+            ForwardedArgument f = x->forwarded[i];
+            if (f.borrow_type) retention(g, f.binding_index + 1, dest, x->token, true);
+        }
+        break;
+    }
+    default: break;
+    }
+}
+
+static void keep_pattern(BorrowFlow *g, const Expression *p, size_t value) {
+    if (p->kind == EXPR_TUPLE) {
+        for (size_t i = 0; i < p->tuple.count; i++)
+            keep_pattern(g, &g->nodes[p->tuple.elements[i]], value);
+    } else if (borrowed_parts(g->c, p->type) &&
+               !is_discard(&g->c->sources.items[p->token.source_id], p))
+        keep_result(g, value, p->binding_index + 1, 0);
+}
+
+static bool check_retention(BorrowFlow *g) {
+    size_t result = g->fn->bindings.count + 1;
+    bool *reaches = calloc(result + 1, sizeof *reaches);
+    if (!reaches) return false;
+    reaches[result] = true;
+    bool changed, ok = true;
+    do {
+        changed = false;
+        for (size_t i = 0; i < g->link_count; i++) {
+            Retention r = g->links[i];
+            if (reaches[r.dest] && !reaches[r.source]) {
+                reaches[r.source] = true;
+                changed = true;
+            }
+        }
+    } while (changed);
+    size_t first = 0;
+    for (size_t i = 0; ok && i < g->link_count; i++) {
+        Retention r = g->links[i];
+        if (!reaches[r.dest] || r.source == result) continue;
+        const Binding *b = &g->fn->bindings.items[r.source - 1];
+        const Source *src = &g->c->sources.items[r.at.source_id];
+        if (r.descriptor)
+            ok = declaration_error(src, r.at, "cannot return a local view descriptor");
+        else if (r.address && !reference_for(g->c, b->type)) {
+            ok = declaration_error(src, r.at, "cannot return a loan of local storage");
+            name_location(&g->c->sources, b->name, "note: storage declared here\n");
+        } else if (b->is_parameter) {
+            if (g->fn->is_method && reference_for(g->c, g->fn->parameters[0].type_kind) &&
+                r.source != 1)
+                ok = declaration_error(src, r.at, "a returned loan must come from the receiver");
+            if (ok && first && first != r.source && borrowed_parts(g->c, g->fn->result_kind) == 1)
+                ok = declaration_error(src, r.at, "ambiguous returned loan origin");
+            first = r.source;
+        }
+    }
+    free(reaches);
+    return ok;
 }
 
 static size_t access_pattern(BorrowFlow *g, const Expression *p, size_t next) {
@@ -18332,6 +18862,7 @@ static size_t access_call(BorrowFlow *g, const Expression *x, size_t next) {
         if (!ref) {
             next = pending_argument(g, v->type, v->token, call, next);
             next = access_expr(g, arg.value_index, next);
+            keep_result(g, arg.value_index, 0, call);
             continue;
         }
         const Expression *place = v->kind == EXPR_UNARY ? &g->nodes[v->operand] : v;
@@ -18445,7 +18976,16 @@ static size_t access_expr(BorrowFlow *g, size_t index, size_t next) {
                 body = install_pattern(g, &g->nodes[pattern->arguments[j].value_index], body);
             rest = add_access(g, (Access){.next = body, .other = rest});
         }
-        return x->operand == SIZE_MAX ? rest : access_expr(g, x->operand, rest);
+        if (x->operand == SIZE_MAX) return rest;
+        size_t begin = access_expr(g, x->operand, rest);
+        if (borrowed_parts(g->c, g->nodes[x->operand].type)) {
+            for (size_t i = 0; i < x->arm_count; i++) {
+                const Expression *p = &g->nodes[x->arms[i].test];
+                for (size_t j = 0; j < p->argument_count; j++)
+                    keep_pattern(g, &g->nodes[p->arguments[j].value_index], x->operand);
+            }
+        }
+        return begin;
     }
     case EXPR_LEAF: {
         bool move = x->is_binding && owner_type_needed(g->c, x->type);
@@ -18486,7 +19026,7 @@ static size_t access_expr(BorrowFlow *g, size_t index, size_t next) {
             next = add_access(g, (Access){.validation = &g->nodes[x->left], .next = next});
         return access_expr(g, x->left, add_access(g, (Access){.next = next, .other = recover}));
     }
-    case EXPR_PROPAGATE:
+    case EXPR_PROPAGATE: {
         if (validating(g->nodes[x->left].array_role))
             next = add_access(g, (Access){.validation = &g->nodes[x->left], .next = next});
         // The error edge leaves the function with any earlier arguments
@@ -18496,8 +19036,20 @@ static size_t access_expr(BorrowFlow *g, size_t index, size_t next) {
             failure = add_access(g, (Access){.at = x->token, .next = failure});
             next = add_access(g, (Access){.next = next, .other = failure});
         }
-        return access_expr(g, x->left, next);
+        next = access_expr(g, x->left, next);
+        const TypeEntry *outcome = type_entry(&g->c->types, g->nodes[x->left].type);
+        if (has_role(outcome, g->c->types.result, 2) && borrowed_parts(g->c, outcome->arguments[1]))
+            keep_result(g, x->left, g->fn->bindings.count + 1, 0);
+        return next;
+    }
     case EXPR_UNARY:
+        if (x->token.kind == TOKEN_BIT_AND) {
+            const Expression *place = &g->nodes[x->operand];
+            if (place->kind == EXPR_UNARY && place->token.kind == TOKEN_STAR)
+                return access_expr(g, place->operand, next);
+            return coordinates(g, place, access_place(g, place, (Access){
+                .next = next, .write = x->mut_start != 0, .at = x->token}));
+        }
         if (x->token.kind == TOKEN_STAR &&
             !require_copy(g->c, x->type, x->token, "taking a value through a pointer")) g->failed = true;
         return access_expr(g, x->operand, next);
@@ -18574,18 +19126,40 @@ static size_t access_block(BorrowFlow *g, const Block *block, size_t next) {
         case STMT_ASSIGNMENT: {
             const Expression *p = &g->nodes[s->target_index];
             next = access_pattern(g, p, next);
+            size_t store = next;
             next = access_expr(g, s->value_index, next);
+            // A user-defined location can refer to a relocatable allocation.
+            // Its receiver must survive evaluation of the right operand.
+            const Expression *x = p;
+            while (x->kind == EXPR_PROJECT || x->kind == EXPR_BRACKETS) {
+                if (x->projection[0]) {
+                    next = access_place(g, x, (Access){.next = next, .until = store,
+                                                      .pending_store = true});
+                    break;
+                }
+                x = &g->nodes[x->base_index];
+            }
             if (s->assignment_operator.kind != TOKEN_ASSIGN)
                 next = access_place(g, p, (Access){.next = next});
+            if (borrowed_parts(g->c, p->type)) {
+                if (!p->is_binding || reference_for(g->c, g->fn->bindings.items[p->binding_index].type)) {
+                    declaration_error(&g->c->sources.items[p->token.source_id], p->token,
+                                      "cannot install a loan through borrowed or projected storage");
+                    g->failed = true;
+                } else keep_result(g, s->value_index, p->binding_index + 1, 0);
+            }
             if (!s->has_pattern) next = coordinates(g, p, next);
             break;
         }
         case STMT_DECLARATION: {
             const TypeEntry *ref = reference_for(g->c, s->declared_type);
-            if (!ref) {
+            if (!ref || g->nodes[s->value_index].kind != EXPR_UNARY ||
+                g->nodes[s->value_index].token.kind != TOKEN_BIT_AND) {
                 if (s->has_pattern) next = install_pattern(g, &g->nodes[s->target_index], next);
                 else next = install_binding(g, s->binding_index, next);
                 next = access_expr(g, s->value_index, next);
+                if (s->has_pattern) keep_pattern(g, &g->nodes[s->target_index], s->value_index);
+                else keep_result(g, s->value_index, s->binding_index + 1, 0);
                 break;
             }
             const Expression *init = &g->nodes[s->value_index];
@@ -18593,13 +19167,18 @@ static size_t access_block(BorrowFlow *g, const Block *block, size_t next) {
             next = access_place(g, place, (Access){.next = next, .local = s->binding_index + 1,
                                                    .at = init->token, .write = ref->exclusive});
             next = coordinates(g, place, next);
+            keep_result(g, s->value_index, s->binding_index + 1, 0);
             break;
         }
         case STMT_DEFER: break;
         case STMT_RETURN:
             next = access_expr(g, s->value_index, exit_access(g, g->exits, NULL, 0));
+            keep_result(g, s->value_index, g->fn->bindings.count + 1, 0);
             break;
         case STMT_RESULT:
+            next = access_expr(g, s->value_index, next);
+            if (block == &g->fn->body) keep_result(g, s->value_index, g->fn->bindings.count + 1, 0);
+            break;
         case STMT_DISCARD:
         case STMT_EXPRESSION: next = access_expr(g, s->value_index, next); break;
         }
@@ -18707,6 +19286,7 @@ static bool prove_axis(const BorrowFlow *g, size_t entry, size_t id, const Acces
                        bool *seen, size_t *work) {
     for (size_t i = 0; i < n && i < m; i++) {
         const Access *event = &g->events[id];
+        if (left[i].kind == PATH_KEY || right[i].kind == PATH_KEY) return false;
         if (apart(region_axis(g, loan, left[i]), region_axis(g, event, right[i]))) return true;
         if (left[i].kind != PATH_CHECKED || right[i].kind != PATH_CHECKED) continue;
         const Expression *x = &g->nodes[left[i].index], *y = &g->nodes[right[i].index];
@@ -18733,6 +19313,7 @@ static bool prove_axis(const BorrowFlow *g, size_t entry, size_t id, const Acces
 // every parent reborrow alive for that same interval.
 static void mark_loan_extent(const Access *loan, size_t def, size_t *use) {
     if (loan->until) use[loan->until] = def;
+    if (loan->keep_until) use[loan->keep_until] = def;
     if (loan->cursor)
         for (size_t i = loan->until + 1; i < def; i++) use[i] = def;
 }
@@ -18744,16 +19325,34 @@ static void live_uses(const BorrowFlow *g, size_t def, size_t *use) {
     memset(use, 0, g->count * sizeof *use);
     mark_loan_extent(loan, def, use);
     if (loan->local) {
+        // Propagate a dependency through moves, results and payload bindings.
+        size_t end = g->fn->bindings.count + 1;
+        bool *linked = calloc(end + 1, sizeof *linked);
+        if (!linked) { for (size_t j = 1; j < g->count; j++) use[j] = def; return; }
+        for (size_t i = 0; i <= loan->siblings && loan->local + i <= end; i++)
+            linked[loan->local + i] = true;
+        bool again;
+        do {
+            again = false;
+            for (size_t i = 0; i < g->link_count; i++) {
+                Retention r = g->links[i];
+                if (linked[r.source] && !linked[r.dest]) {
+                    linked[r.dest] = true;
+                    again = true;
+                }
+            }
+        } while (again);
         // A subview keeps the parent loan live through its own final use.
         for (size_t i = 1; i < g->count; i++) {
             const Access *e = &g->events[i];
             size_t root = e->root;
-            while (root && (root < loan->local || root - loan->local > loan->siblings))
+            while (root && !linked[root])
                 root = g->fn->bindings.items[root - 1].view_parent;
             if (!root) continue;
             use[i] = i;
             mark_loan_extent(e, i, use);
         }
+        free(linked);
     }
     bool changed;
     do {
@@ -18797,12 +19396,12 @@ static bool check_access_graph(const BorrowFlow *g, size_t entry) {
     }
     for (size_t def = g->count; ok && def-- > 1;) {
         const Access *loan = &g->events[def];
-        if (!reachable[def] || (!loan->local && !loan->until)) continue;
+        if (!reachable[def] || (!loan->local && !loan->until && !loan->keep_until)) continue;
         live_uses(g, def, use);
         size_t n = access_path(g, loan, left);
         for (size_t i = g->count; i-- > 1;) {
             const Access *event = &g->events[i];
-            if (!reachable[i] || !use[i] || i == loan->until || event->root != loan->root ||
+            if (!reachable[i] || !use[i] || i == def || i == loan->until || event->root != loan->root ||
                 (!loan->write && !event->write)) continue;
             size_t m = access_path(g, event, right);
             Relation relation = compare_paths(left, n, right, m);
@@ -18816,6 +19415,9 @@ static bool check_access_graph(const BorrowFlow *g, size_t entry) {
                 name_location(sources, loan->at, "note: borrow begins here\n");
                 if (loan->local)
                     name_location(sources, g->events[use[i]].at, "note: borrow still needed here\n");
+            } else if (loan->pending_store) {
+                name_location(sources, event->at, "error: write could invalidate a pending indexed location\n");
+                name_location(sources, loan->at, "note: selected the destination here\n");
             } else if (loan->cursor) {
                 name_location(sources, event->at, "error: access conflicts with cursor traversal\n");
                 name_location(sources, loan->at, "note: cursor borrowed here for the loop body\n");
@@ -18935,14 +19537,15 @@ static bool check_borrow_flow(const Compilation *c, const Function *fn, size_t e
     for (size_t i = 0; !owners && i < fn->bindings.count; i++) owners = owned_binding(&g, i);
     for (size_t i = 0; !owners && i < fn->expressions.count; i++)
         owners = owner_type_needed(c, g.nodes[i].type);
-    if (!loans && !owners) return true;
+    if (!loans && !owners && !borrowed_parts(c, fn->result_kind)) return true;
     g.tracks_owners = owners;
     add_access(&g, (Access){0});
     size_t entry = expr == SIZE_MAX ? access_block(&g, &fn->body, 0) : access_expr(&g, expr, 0);
     // A by-value argument can become an exclusive access here even if
     // the earlier type check saw only reads and a temporary shared loan.
     bool ok = !g.failed && (!owners || check_owner_flow(&g, entry)) &&
-              check_access_graph(&g, entry);
+              check_retention(&g) && check_access_graph(&g, entry);
+    free(g.links);
     free(g.events);
     return ok;
 }
@@ -19933,6 +20536,7 @@ static size_t byte_size(const TypeTable *types, TypeId id) {
     if (signature_for(types, id) || pointer_for(types, id)) return value_width(TYPE_USIZE) / 8;
     if (id < FIRST_DYNAMIC) return value_width(id) / 8;
     const TypeEntry *entry = type_entry(types, id);
+    if (entry && entry->kind == KIND_REFERENCE) return value_width(TYPE_USIZE) / 8;
     assert(entry && entry->layout.alignment);
     return entry->layout.size;
 }
@@ -20615,6 +21219,9 @@ static void print_statements(const TreePrinter *printer, const Block *block, int
 // Instructions refer to computed values by number. Loads and stores refer
 // to separate slots for mutable bindings. Tokens locate errors in the source.
 
+// A failed required lookup may have an arbitrary key and no numeric length.
+typedef enum { ACCESS_NO_END, ACCESS_BAD_STEP, ACCESS_ABSENT } AccessFailure;
+
 typedef enum {
     IR_UNSUPPORTED,
     IR_MATCH_FAIL, // Evaluation only, before proving integer coverage.
@@ -20632,7 +21239,7 @@ typedef enum {
     IR_VARIANT,
     IR_IS_VARIANT,
     IR_PAYLOAD,
-    IR_RANGE_FAIL, // Missing endpoint or invalid step at traversal entry.
+    IR_ACCESS_FAIL, // Terminal failure, literal is an AccessFailure.
     IR_INVALID_VARIANT, // No remaining variant of a well-formed value.
     IR_AGGREGATE,
     IR_ARRAY,
@@ -21417,8 +22024,9 @@ static void print_ir(const Compilation *c, size_t index, const IrFunction *progr
             putchar('\n');
             break;
         }
-        case IR_RANGE_FAIL:
-            puts(instruction.literal ? "    invalid_step" : "    missing_endpoint");
+        case IR_ACCESS_FAIL:
+            puts(instruction.literal == ACCESS_ABSENT ? "    missing_element" :
+                 instruction.literal == ACCESS_BAD_STEP ? "    invalid_step" : "    missing_endpoint");
             break;
         case IR_INVALID_VARIANT:
             puts("    invalid_variant");
@@ -21775,7 +22383,7 @@ static bool build_flow(const IrFunction *program, ControlFlow *flow) {
         }
         flow->block_at[pc] = block;
         terminated = op == IR_BRANCH || op == IR_JUMP || op == IR_RETURN ||
-                     op == IR_MATCH_FAIL || op == IR_RANGE_FAIL || op == IR_INVALID_VARIANT;
+                     op == IR_MATCH_FAIL || op == IR_ACCESS_FAIL || op == IR_INVALID_VARIANT;
         if (terminated) flow->blocks[block].end = pc;
 
         if (instruction.type == TYPE_UNIT && (op == IR_LOAD || op == IR_STORE)) {
@@ -21785,8 +22393,8 @@ static bool build_flow(const IrFunction *program, ControlFlow *flow) {
             if (!verify_unit_form(&instruction, pc)) return false;
             continue;
         }
-        if (op == IR_RANGE_FAIL || op == IR_INVALID_VARIANT) {
-            if (op == IR_RANGE_FAIL && instruction.literal > 1) return false;
+        if (op == IR_ACCESS_FAIL || op == IR_INVALID_VARIANT) {
+            if (op == IR_ACCESS_FAIL && instruction.literal > ACCESS_ABSENT) return false;
             if (instruction.type != TYPE_UNKNOWN || instruction.result != IR_NO_VALUE) return false;
             continue;
         }
@@ -21802,8 +22410,11 @@ static bool build_flow(const IrFunction *program, ControlFlow *flow) {
         const TypeEntry *loan = ir_ref(program->owner, instruction.type);
         bool makes_view = op >= IR_VIEW_SHARED && op <= IR_VIEW_AS;
         if (loan || op == IR_BORROW || makes_view) {
-            if (!loan || (op != IR_PARAM && op != IR_BORROW && op != IR_VIEW_FIXED && !makes_view) ||
-                (op != IR_PARAM && makes_view != view_reference(program->owner->types, instruction.type))) {
+            bool transport = op == IR_PARAM || op == IR_LOAD || op == IR_CALL ||
+                op == IR_CALL_INDIRECT || op == IR_PROJECT || op == IR_PAYLOAD ||
+                op == IR_BLOCK || op == IR_JUMP || op == IR_RETURN || op == IR_UNAVAILABLE;
+            if (!loan || (!transport && op != IR_BORROW && op != IR_VIEW_FIXED && !makes_view) ||
+                (!transport && makes_view != view_reference(program->owner->types, instruction.type))) {
                 fprintf(stderr, "IR error at instruction %zu: invalid reference operation\n", pc);
                 return false;
             }
@@ -21846,6 +22457,7 @@ static bool build_flow(const IrFunction *program, ControlFlow *flow) {
             return false;
         }
         if (op == IR_LOAD || op == IR_STORE || op == IR_BORROW) {
+            if (op != IR_BORROW) loan = NULL;
             IrLocation loc = instruction.location;
             ComponentRange actual = {0};
             TypeId selected;
@@ -22486,7 +23098,7 @@ static bool verify_instructions(const IrFunction *program, const ControlFlow *fl
             memcpy(initialised, block->initialised, program->local_count * sizeof *initialised);
         }
         if (op == IR_BLOCK || op == IR_PARAM) continue;
-        if (op == IR_RANGE_FAIL || op == IR_INVALID_VARIANT) continue;
+        if (op == IR_ACCESS_FAIL || op == IR_INVALID_VARIANT) continue;
         if (op == IR_VARIANT || op == IR_IS_VARIANT || op == IR_PAYLOAD) {
             if (!verify_variant(program, flow, pc)) return false;
             continue;
@@ -22619,7 +23231,7 @@ static bool verify_instructions(const IrFunction *program, const ControlFlow *fl
         if (op == IR_LOAD || op == IR_STORE || op == IR_BORROW) {
             size_t slot = instruction.location.slot;
             const TypeEntry *ref = ir_ref(program->owner, type);
-            TypeId part = ref ? ref->referent : type;
+            TypeId part = op == IR_BORROW && ref ? ref->referent : type;
             if (instruction.location.through_reference || instruction.location.through_pointer) {
                 if (instruction.location.depth &&
                     !verify_path(program, flow, pc, instruction.location.root_type,
@@ -23195,6 +23807,7 @@ static bool portable_value(const TypeTable *types, TypeId id, const Value *cells
     if (id == TYPE_UNIT) return true;
     const TypeEntry *type = type_entry(types, id);
     if (!type || type->kind == KIND_FUNCTION) return true;
+    if (type->kind == KIND_REFERENCE) return false;
     if (type->kind == KIND_POINTER) {
         uint64_t word = bytes ? read_bits(bytes, byte_size(types, id)) : cells->bits;
         return word == 0;
@@ -23396,6 +24009,19 @@ static void transfer_field(Frame *f, unsigned char *p, Value *v, TypeId id, bool
         return;
     }
     const AggregateType *shape = aggregate_for(types, id);
+    if (ir_ref(f->function->owner, id)) {
+        // A packed field gets one target word. Preserve the frame as well
+        // as the slot and offset. Never store a pointer into a growable frame.
+        if (load) {
+            uint64_t word = read_bits(p, n);
+            *v = (Value){.type = id, .owner = (uint32_t)(word >> 54),
+                         .ref = {.slot = (word >> 32) & 0x3fffff, .offset = (uint32_t)word}};
+        } else {
+            assert(v->owner < FRAME_LIMIT && v->ref.slot < (1u << 22) && v->ref.offset <= UINT32_MAX);
+            write_bits(p, n, (uint64_t)v->owner << 54 | (uint64_t)v->ref.slot << 32 | v->ref.offset);
+        }
+        return;
+    }
     if (!shape) {
         if (load) *v = (Value){.type = id, .bits = read_bits(p, n)};
         else write_bits(p, n, v->bits);
@@ -24210,10 +24836,13 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
             values[instruction.result] = make_value(TYPE_BOOL, tag == instruction.variant);
             continue;
         }
-        case IR_RANGE_FAIL:
+        case IR_ACCESS_FAIL:
+            vm->stop = TEST_FAULT;
             if (phase) fprintf(stderr, "%s:%zu:%zu: %s error: %s\n", source->path,
                     instruction.token.line, instruction.token.column, phase,
-                    instruction.literal ? "invalid step or stride" : "range iteration requires an upper endpoint");
+                    instruction.literal == ACCESS_ABSENT ? "required lookup found no element" :
+                    instruction.literal == ACCESS_BAD_STEP ? "invalid step or stride" :
+                    "range iteration requires an upper endpoint");
             return false;
         case IR_INVALID_VARIANT:
             if (phase) fputs("IR error: invalid variant in exhaustive match\n", stderr);
@@ -24581,7 +25210,7 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
         case IR_RETURN: {
             Value returned = {.type = TYPE_UNIT};
             if (type != TYPE_UNIT) returned = values[instruction.operand];
-            if (ir_ref(program->owner, returned.type)) return false;
+
             size_t destination = frame->return_destination;
             IrCalculation *entry = frame->pending;
 
@@ -25001,7 +25630,7 @@ static bool verify_ownership(IrFunction *ir, size_t owners, size_t *flags) {
                 continue;
             }
             if (op->opcode == IR_INVALID_VARIANT || op->opcode == IR_MATCH_FAIL ||
-                op->opcode == IR_RANGE_FAIL) continue;
+                op->opcode == IR_ACCESS_FAIL) continue;
             bool branch = op->opcode == IR_BRANCH;
             size_t edges[2] = {branch || op->opcode == IR_JUMP ? op->target : pc + 1, op->otherwise};
             for (size_t j = 0; j < (branch ? 2u : 1u); j++) {
@@ -26664,11 +27293,79 @@ static bool lower_operand(Lowering *lowering, size_t index, size_t *result) {
 
 // The caller owns the completed path. If an index exits the current
 // block, there is no load, right operand or store to prepare.
+// A required subscript is an ordinary two-argument call followed by
+// the same checked payload edge as a match. None has no continuation.
+static bool lower_subscript(Lowering *l, const Expression *x, IrLocation prefix, size_t *out) {
+    IrFunction *ir = l->program;
+    const Expression *nodes = l->function->expressions.nodes;
+    const Expression *key = &nodes[x->tuple.elements[0]];
+    size_t method = x->projection[x->write_index] - 1;
+    const IrFunction *f = &ir->owner->functions[method];
+    const Signature *sig = signature_for(ir->owner->types, f->signature_id);
+    if (!sig || sig->count != 2) { free(prefix.steps); return false; }
+    size_t left, right;
+    IrInstruction receiver = {.opcode = IR_BORROW, .type = sig->parameters[0],
+                              .location = prefix, .token = x->token};
+    IrInstruction query = {.opcode = IR_BORROW, .type = sig->parameters[1], .token = key->token};
+    if (x->key_place) {
+        TypeId type = l->function->bindings.items[key->binding_index].type;
+        query.location.through_reference = ir_ref(ir->owner, type) != NULL;
+        query.location.root_type = key->type;
+        query.location.slot = l->locations[key->binding_index];
+    } else {
+        size_t value;
+        if (!lower_expression(l, x->tuple.elements[0], &value) || l->terminated ||
+            !cleanup_slot(l, key->type, &query.location.slot) ||
+            !emit_store(ir, query.location.slot, value, key->token)) {
+            free(prefix.steps);
+            return l->terminated;
+        }
+    }
+    if (!emit_result(ir, receiver, &left)) { free(prefix.steps); return false; }
+    if (!emit_result(ir, query, &right)) return false;
+    IrInstruction call = {.opcode = IR_CALL, .type = sig->result, .token = x->token,
+                          .function_index = method, .argument_count = 2};
+    call.arguments = calloc(2, sizeof *call.arguments);
+    if (!call.arguments) return false;
+    call.arguments[0] = lowered_argument(left);
+    call.arguments[1] = lowered_argument(right);
+    size_t subject, branch, join;
+    if (!emit_result(ir, call, &subject)) { free(call.arguments); return false; }
+    TypeId loan = type_entry(ir->owner->types, call.type)->arguments[0];
+    if (!enter_payload(l, x->token, call.type, subject, ir->owner->types->option.success,
+                       loan, &branch, out) || !jump_to_join(l, TYPE_UNKNOWN, 0, &join)) return false;
+    ir->instructions[branch].otherwise = ir->count;
+    IrInstruction fail = {.opcode = IR_ACCESS_FAIL, .result = IR_NO_VALUE,
+                          .token = x->token, .literal = ACCESS_ABSENT};
+    if (!start_block(l, TYPE_UNKNOWN, NULL) || !emit_ir(ir, fail)) return false;
+    ir->instructions[join].target = ir->count;
+    return start_block(l, TYPE_UNKNOWN, NULL);
+}
+
 static bool prepare_path(Lowering *l, const Expression *node, const Expression *base,
                          IrLocation *out) {
     const Expression *nodes = l->function->expressions.nodes;
     IrLocation loc = *out;
     TypeId type = base->type;
+    size_t after = 0;
+    for (const Expression *x = node; x != base; x = &nodes[x->base_index]) {
+        if (x->projection[0]) {
+            const Expression *parent = &nodes[x->base_index];
+            IrLocation prefix = loc;
+            prefix.depth = path_depth(nodes, parent, &base);
+            if (prefix.depth && !prepare_path(l, parent, base, &prefix)) return false;
+            if (l->terminated) return true;
+            size_t slot;
+            if (!lower_subscript(l, x, prefix, &slot)) return false;
+            if (l->terminated) return true;
+            type = x->type;
+            loc = (IrLocation){.through_reference = true, .root_type = type, .slot = slot, .depth = after};
+            if (!after) { *out = loc; return true; }
+            base = x;
+            break;
+        }
+        after += x->kind == EXPR_PROJECT ? 1 : x->vector_width ? x->vector_width : x->tuple.count;
+    }
     // Split a path such as s.tokens[i].field at the owner. The prefix
     // selects the descriptor, the suffix indexes its borrowed storage.
     size_t suffix = 0;
@@ -27080,6 +27777,34 @@ static bool lower_value(Lowering *lowering, size_t index, size_t *result) {
     const Expression *node = &expressions->nodes[index];
     IrInstruction instruction = {.type = node->type, .token = node->token};
 
+    if (node->kind == EXPR_UNARY && node->token.kind == TOKEN_BIT_AND) {
+        const Expression *place = &expressions->nodes[node->operand], *root;
+        const Function *fn = lowering->function;
+        if (place->kind == EXPR_UNARY && place->token.kind == TOKEN_STAR) {
+            instruction.location.through_pointer = true;
+            instruction.location.root_type = place->type;
+            if (!lower_expression(lowering, place->operand, &instruction.location.slot)) return false;
+        } else {
+            instruction.location.depth = path_depth(expressions->nodes, place, &root);
+            size_t slot = lowering->locations[root->binding_index];
+            if (slot == SIZE_MAX) {
+                instruction.opcode = IR_UNAVAILABLE;
+                return emit_result(lowering->program, instruction, result);
+            }
+            TypeId base = fn->bindings.items[root->binding_index].type;
+            if (place->plan) {
+                if (root == place && base == node->type) { *result = slot; return true; }
+                return lower_view(lowering, place, node->type, result);
+            }
+            instruction.location.slot = slot;
+            instruction.location.root_type = root->type;
+            instruction.location.through_reference = ir_ref(lowering->program->owner, base) != NULL;
+            if (instruction.location.depth && !prepare_path(lowering, place, root, &instruction.location))
+                return false;
+        }
+        instruction.opcode = IR_BORROW;
+        return lowering->terminated || emit_result(lowering->program, instruction, result);
+    }
     if (node->kind == EXPR_UNARY && node->token.kind == TOKEN_STAR)
         return lower_selection(lowering, index, result);
     if (node->kind == EXPR_LEAF && node->token.kind == TOKEN_NULL) {
@@ -27353,32 +28078,9 @@ static bool lower_pattern(Lowering *lowering, size_t index, size_t value, bool a
 }
 
 static bool lower_declaration(Lowering *lowering, const Statement *statement) {
-    if (ir_ref(lowering->program->owner, statement->declared_type)) {
-        const Expression *nodes = lowering->function->expressions.nodes;
-        const Expression *init = &nodes[statement->value_index];
-        const Expression *place = &nodes[init->operand], *root;
-        if (place->plan)
-            return lower_view(lowering, place, statement->declared_type,
-                              &lowering->locations[statement->binding_index]);
-        IrInstruction op = {.opcode = IR_BORROW,
-                            .type = statement->declared_type, .token = init->token};
-        op.location.depth = path_depth(nodes, place, &root);
-        op.location.slot = lowering->locations[root->binding_index];
-        if (op.location.slot == SIZE_MAX) {
-            IrInstruction missing = {.opcode = IR_UNAVAILABLE, .type = TYPE_BOOL, .token = root->token};
-            size_t unused;
-            return emit_result(lowering->program, missing, &unused);
-        }
-        op.location.root_type = root->type;
-        op.location.through_reference = ir_ref(lowering->program->owner,
-            lowering->function->bindings.items[root->binding_index].type) != NULL;
-        if (op.location.depth && !prepare_path(lowering, place, root, &op.location)) return false;
-        if (lowering->terminated) return true;
-        if (emit_result(lowering->program, op, &lowering->locations[statement->binding_index]))
-            return true;
-        free(op.location.steps);
-        return false;
-    }
+    if (ir_ref(lowering->program->owner, statement->declared_type) && !statement->has_pattern)
+        return lower_expression(lowering, statement->value_index,
+                                &lowering->locations[statement->binding_index]);
     Token keyword = statement->keyword;
     // A nested const still runs when its enclosing calculation reaches it.
     if (lowering->purpose != LOWER_EVALUATION && !lowering->program->label_scope &&
@@ -28034,8 +28736,8 @@ typedef struct {
 } RangeLayer;
 
 static bool range_failure(Lowering *l, Token at, bool step) {
-    IrInstruction fail = {.opcode = IR_RANGE_FAIL, .result = IR_NO_VALUE,
-                          .token = at, .literal = step};
+    IrInstruction fail = {.opcode = IR_ACCESS_FAIL, .result = IR_NO_VALUE,
+                          .token = at, .literal = step ? ACCESS_BAD_STEP : ACCESS_NO_END};
     return emit_ir(l->program, fail);
 }
 
@@ -28816,10 +29518,11 @@ typedef enum {
     NULL_CALLBACK_ARGUMENT,
     NULL_CALLBACK_RESULT,
     INDEX_OUT_OF_BOUNDS, INVALID_RANGE, INVALID_STEP, MISSING_ENDPOINT,
-    RAW_NULL, RAW_ALIGNMENT, RAW_ADDRESS_OVERFLOW, FAULT_COUNT
+    RAW_NULL, RAW_ALIGNMENT, RAW_ADDRESS_OVERFLOW, MISSING_ELEMENT, FAULT_COUNT
 } RuntimeFault;
 
 static const char *const fault_text[FAULT_COUNT] = {
+    [MISSING_ELEMENT] = "required lookup found no element",
     [MISSING_ENDPOINT] = "range iteration requires an upper endpoint",
     [INVALID_RANGE] = "invalid range",
     [INVALID_STEP] = "invalid step or stride",
@@ -29325,6 +30028,7 @@ static bool emit_epilogue(MachineProgram *machine) {
 // For example, 255u8 + 1 must become zero before a later cast to i32.
 static bool normalise_result(MachineProgram *machine, TypeId type) {
     // Both data and code addresses occupy a full word.
+    if (type_entry(machine->types, type) && type_entry(machine->types, type)->kind == KIND_REFERENCE) return true;
     if (signature_for(machine->types, type) || pointer_for(machine->types, type)) return true;
     MachineOperand rax = reg(X64_RAX, WIDTH_64);
     MachineOperand eax = reg(X64_RAX, WIDTH_32);
@@ -31033,9 +31737,11 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
             continue;
         }
         switch (instruction.opcode) {
-        case IR_RANGE_FAIL:
-            if (!emit_fault_branch(machine, X64_JMP, instruction.literal ? INVALID_STEP : MISSING_ENDPOINT,
-                                   instruction.token)) return false;
+        case IR_ACCESS_FAIL:
+            if (!emit_fault_branch(machine, X64_JMP,
+                    instruction.literal == ACCESS_ABSENT ? MISSING_ELEMENT :
+                    instruction.literal == ACCESS_BAD_STEP ? INVALID_STEP : MISSING_ENDPOINT,
+                    instruction.token)) return false;
             continue;
         case IR_INVALID_VARIANT:
             // An exhaustive dispatch cannot reach this block with a valid tag.
@@ -39495,7 +40201,7 @@ static bool check_live_origins(const IrFunction *f, const Origins *v, const Prov
         for (size_t pc = 0; pc < f->count; pc++) {
             const IrInstruction *op = &f->instructions[pc];
             IrOpcode k = op->opcode;
-            if (k == IR_RETURN || k == IR_INVALID_VARIANT || k == IR_MATCH_FAIL || k == IR_RANGE_FAIL)
+            if (k == IR_RETURN || k == IR_INVALID_VARIANT || k == IR_MATCH_FAIL || k == IR_ACCESS_FAIL)
                 continue;
             memcpy(row, armed + pc * width, width * sizeof *row);
             size_t slot = op->location.slot;
@@ -39523,7 +40229,7 @@ static bool check_live_origins(const IrFunction *f, const Origins *v, const Prov
             IrOpcode k = op->opcode;
             size_t next = k == IR_JUMP || k == IR_BRANCH ? op->target : pc + 1;
             memcpy(row, live + next * words, words * sizeof *row);
-            if (k == IR_RETURN || k == IR_INVALID_VARIANT || k == IR_MATCH_FAIL || k == IR_RANGE_FAIL)
+            if (k == IR_RETURN || k == IR_INVALID_VARIANT || k == IR_MATCH_FAIL || k == IR_ACCESS_FAIL)
                 memset(row, 0, words * sizeof *row);
             if (k == IR_BRANCH) {
                 if (op->cleanup_flag) {
@@ -39755,7 +40461,7 @@ static bool analyse_provider(ProviderAnalysis *a, const IrFunction *f, ProviderS
             summary->effects.invalidates |= harm;
             summary->effects.grows |= grows;
             if (op->opcode == IR_RETURN || op->opcode == IR_MATCH_FAIL ||
-                op->opcode == IR_INVALID_VARIANT || op->opcode == IR_RANGE_FAIL) continue;
+                op->opcode == IR_INVALID_VARIANT || op->opcode == IR_ACCESS_FAIL) continue;
             size_t edges[] = {op->opcode == IR_BRANCH || op->opcode == IR_JUMP ? op->target : pc + 1,
                               op->otherwise};
             for (size_t j = 0; j < (op->opcode == IR_BRANCH ? 2u : 1u); j++) {
@@ -40110,7 +40816,7 @@ static int process_program(Compilation *compilation, ParsedAction action,
         if (!collect_outcome_roles(compilation)) return 1;
         if (!bind_members(compilation) || !check_overlap(compilation) ||
             !check_field_bounds(compilation)) return 1;
-        if (!collect_requirements(compilation)) return 1;
+        if (!collect_requirements(compilation) || !check_index_requirements(compilation)) return 1;
         if (!check_drop_requirement(compilation) || !check_equal_requirement(compilation)) return 1;
         if (!collect_signatures(compilation) || !check_external_members(compilation)) return 1;
         if (!generate_equal_methods(compilation)) return 1;

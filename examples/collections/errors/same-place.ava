@@ -1,0 +1,25 @@
+import "std/testing" { assert_eq }
+
+// Keys 0 and 2 intentionally select the same place.
+struct Pair { data: [2]i32 }
+
+impl Index[usize, i32] for Pair {
+    fn index(self: &Self, key: &usize) -> Option[&i32] {
+        Option.Some(&self.data[key % 2])
+    }
+}
+
+impl IndexMut[usize, i32] for Pair {
+    fn index_mut(self: &mut Self, key: &usize) -> Option[&mut i32] {
+        Option.Some(&mut self.data[key % 2])
+    }
+}
+
+fn main() -> i32 {
+    var p = Pair { data = [19, 23] }
+    let saved = &mut p[2]
+    p[0] = 4
+    saved += 1
+    p[0]
+}
+test "a user-defined key need not be a coordinate" { assert_eq(main(), 42) }

@@ -1,0 +1,52 @@
+import "std/testing" { assert_eq }
+
+struct Window { items: &[?]i32 }
+struct Pair { lhs: &[?]i32, rhs: &[?]i32 }
+
+fn window(a: &[?]i32) -> Window { Window { items = &a } }
+fn pair(a: &[?]i32, b: &[?]i32) -> Pair { Pair { lhs = &a, rhs = &b } }
+fn relay[T](x: T) -> T { x }
+
+fn first(values: &[?]i32) -> Option[&i32] {
+    if values.len() == 0 { return Option.None }
+    Option.Some(&values[0])
+}
+
+fn head(w: &Window) -> i32 {
+    let slice = w.items
+    match first(slice) {
+        Option.Some(x) -> x,
+        Option.None -> 0,
+    }
+}
+
+fn main() -> i32 {
+    var a = [19, 23]
+    let p = relay(pair(a[..1], a[1..]))
+    let left = p.lhs
+    let right = p.rhs
+    let sum = left[0] + right[0]
+    a[0] = sum
+    let w = window(a)
+    head(w)
+}
+
+test "two retained views with one owner" { assert_eq(main(), 42) }
+
+test "independent columns and an empty suffix" {
+    var m: [2, 2]i32 = [[19, 0], [23, 1]]
+    let w = window(m[.., 0])
+    m[0, 1] += 1
+    assert_eq(head(w), 19)
+    let empty = window(m[2.., 1])
+    assert_eq(head(empty), 0)
+}
+
+struct Packet { header: [2]u8, sample: &i32 }
+fn packed(a: &i32) -> Packet { Packet { header = [1, 2], sample = &a } }
+test "a packed field retains the original frame and offset" {
+    let a = [19, 42]
+    let packet = packed(a[1])
+    let n = packet.sample
+    assert_eq(n, 42)
+}

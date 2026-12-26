@@ -68,7 +68,7 @@ bad_record() {
     printf '%s\n' 'pub extern "c" type Counter' "$1" 'fn main() -> i32 { 0 }' > "$work/bad.ava"
     reject "$2" check "$work/bad.ava"
 }
-bad_record 'struct Box { item: &Counter }' 'expected a value type here'
+bad_record 'struct Box { item: &Counter }' 'opaque type requires a raw pointer'
 for type in Counter '*[4]Counter' 'Option[Counter]'; do
     bad_record "struct Box { item: $type }" 'opaque type requires a raw pointer'
 done
@@ -215,8 +215,8 @@ request() {
     fi
 }
 request 'unsafe { raw.syscall(0, 0, bytes[0], bytes.len()) }'
-request 'unsafe { raw.syscall(0, 0, &mut bytes[0], bytes.len()) }' 'a borrow must be passed to a reference parameter'
-request 'unsafe { raw.syscall(0, 0, &mut bytes[..], bytes.len()) }' 'a borrow must be passed to a reference parameter'
+request 'unsafe { raw.syscall(0, 0, &mut bytes[0], bytes.len()) }' 'expected an integer or raw data pointer as a system call argument'
+request 'unsafe { raw.syscall(0, 0, &mut bytes[..], bytes.len()) }' 'expected an integer or raw data pointer as a system call argument'
 request 'unsafe { raw.syscall(p, 0, p, bytes.len()) }' "expected 'usize'"
 request 'unsafe { raw.syscall(0, 0, false, bytes.len()) }' 'integer or raw data pointer'
 request 'unsafe { raw.syscall(0, 0, main, bytes.len()) }' 'integer or raw data pointer'

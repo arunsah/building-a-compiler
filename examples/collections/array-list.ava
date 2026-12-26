@@ -1,0 +1,46 @@
+import "std/collections" { InsertError }
+import "std/collections" { ArrayList }
+import "std/memory" { Arena, AllocError }
+import "std/testing" { assert_eq }
+
+// A late measurement belongs between the first and last readings.
+fn readings() -> Result[(i32, i32, i32), InsertError] {
+    var bytes: [64]u8 = 0
+    var arena = Arena.new(bytes)
+    var samples = ArrayList[i32].init() with (allocator = arena)
+    samples.append(11)?
+    samples.append(18)?
+    samples.insert(1, 10)?
+    samples[1] += 3
+    Result.Ok((samples[0], samples[1], samples[2]))
+}
+
+fn main() -> i32 {
+    let (a, b, c) = readings() catch _ { return -1 }
+    a + b + c
+}
+
+test "insert before an existing reading and correct it in place" {
+    assert_eq(readings(), Result[(i32, i32, i32), InsertError].Ok((11, 13, 18)))
+}
+
+test "remove closes a gap and clear leaves room for the next batch" -> Result[void, InsertError] {
+    var bytes: [64]u8 = 0
+    var arena = Arena.new(bytes)
+    var samples = ArrayList[i32].with_capacity(3) with (allocator = arena).map_err(InsertError.Allocation)?
+    assert_eq(samples.get(0), Option[i32].None)
+    samples.append(19)?
+    samples.append(-1)?
+    samples.append(23)?
+    assert_eq(samples.remove(1), Option.Some(-1))
+    assert_eq(samples[1], 23)
+    assert_eq(samples.get(2), Option[i32].None)
+    let charged = arena.used()
+    samples.clear()
+    assert_eq(samples.is_empty(), true)
+    samples.append(42)?
+    assert_eq(samples.pop(), Option.Some(42))
+    assert_eq(samples.pop(), Option[i32].None)
+    assert_eq(arena.used(), charged)
+    Result.Ok(())
+}

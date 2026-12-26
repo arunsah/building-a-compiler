@@ -1,0 +1,5 @@
+struct Table { x: i32 }
+impl Table {
+    fn lookup(self: &Self, key: &i32) -> Option[&i32] { Option.Some(&key) }
+}
+fn main() -> i32 { 0 }

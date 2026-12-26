@@ -1,0 +1,35 @@
+import "std/testing" { assert_eq }
+
+trait Append[T] {
+    fn append(self: &mut Self, x: T) -> void
+}
+
+struct Counter { bytes: usize = 0 }
+impl Append[u8] for Counter {
+    fn append(self: &mut Self, x: u8) -> void { self.bytes += 1 }
+}
+impl Append[u32] for Counter {
+    fn append(self: &mut Self, x: u32) -> void { self.bytes += 4 }
+}
+
+struct Bucket[T] { last: T }
+impl[T] Append[T] for Bucket[T] {
+    fn append(self: &mut Self, x: T) -> void { self.last = x }
+}
+
+fn add[T, C: Append[T]](container: &mut C, value: T) -> void {
+    container.append(value)
+}
+
+fn main() -> i32 {
+    var counter = Counter {}
+    counter.append(7u8)
+    Append[u32].append(counter, 7u32)
+    var bucket = Bucket { last = 0 }
+    add(bucket, 32)
+    add(counter, 7u32)
+    add(counter, 7u8)
+    bucket.last + (counter.bytes as i32)
+}
+
+test "bound and explicitly selected appends" { assert_eq(main(), 42) }

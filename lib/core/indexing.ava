@@ -1,0 +1,10 @@
+import "./outcomes.ava" { Option }
+
+// Ordinary packages supply the two lookup methods. Brackets require success.
+pub builtin "ops.index" trait Index[K, V] {
+    fn index(self: &Self, key: &K) -> Option[&V]
+}
+
+pub builtin "ops.index_mut" trait IndexMut[K, V] {
+    fn index_mut(self: &mut Self, key: &K) -> Option[&mut V]
+}

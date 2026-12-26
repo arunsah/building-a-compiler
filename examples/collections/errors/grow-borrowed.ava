@@ -1,0 +1,45 @@
+import "std/collections" { InsertError }
+import "std/collections" { ArrayList }
+import "std/memory" { AllocError, Arena }
+import "std/testing" { assert_eq }
+
+@move_only
+struct Ticket { id: i32 }
+fn bump(ticket: &mut Ticket) -> void { ticket.id += 1 }
+
+fn probe() -> Result[i32, InsertError] {
+    var data: [192]u8 = 0
+    var a = Arena.new(data)
+    var list = ArrayList[Ticket].init() with (allocator = a)
+    list.append(Ticket { id = 19 })?
+    list.append(Ticket { id = 21 })?
+    bump(list[1])
+    match list.get_mut(1) {
+        Option.Some(x) -> { x.id += 1 },
+        Option.None -> { return Result.Ok(-1) },
+    }
+    let saved = &list[0]
+    list.append(Ticket { id = 3 })?
+    let n = saved.id
+    let second = list.get_ref(1)
+    Result.Ok(match second { Option.Some(x) -> n + x.id, Option.None -> 0 })
+}
+
+fn main() -> i32 { probe() catch _ { return -2 } }
+
+test "an owner is never taken out by a subscript" { assert_eq(main(), 42) }
+
+test "select once before changing the old value" {
+    var data: [192]u8 = 0
+    var a = Arena.new(data)
+    var calls = 0
+    var list = ArrayList[i32].init() with (allocator = a)
+    list.append(19) catch _ { assert_eq(1, 0) }
+    list.append(23) catch _ { assert_eq(1, 0) }
+    list[{ calls += 1; 0usize }] += { list[0] = 100; list[1] }
+    assert_eq(calls, 1)
+    assert_eq(list[0], 42)
+    assert_eq(list.get(2).is_none(), true)
+    assert_eq(list.get_ref(2).is_none(), true)
+    assert_eq(list.get_mut(2).is_none(), true)
+}

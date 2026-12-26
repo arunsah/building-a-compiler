@@ -1,4 +1,5 @@
 import "std/memory" { Allocator, AllocError, Buffer }
+import "../traits" as traits
 import "./insertion.ava" { InsertError }
 
 // Length counts live values. Capacity counts places in the current grant.
@@ -69,6 +70,19 @@ impl[T] ArrayList[T] {
     pub fn clear(self: &mut Self) -> void { self.buffer.clear() }
 }
 
+impl[T] ArrayList[T] {
+    pub fn get_ref(self: &Self, i: usize) -> Option[&T] { self.buffer.get_ref(i) }
+    pub fn get_mut(self: &mut Self, i: usize) -> Option[&mut T] { self.buffer.get_mut(i) }
+}
+
+impl[T] Index[usize, T] for ArrayList[T] {
+    fn index(self: &Self, key: &usize) -> Option[&T] { self.get_ref(key) }
+}
+
+impl[T] IndexMut[usize, T] for ArrayList[T] {
+    fn index_mut(self: &mut Self, key: &usize) -> Option[&mut T] { self.get_mut(key) }
+}
+
 
 impl[T: Copy + Storable] ArrayList[T] {
     pub fn from_array[const N: usize, A: Allocator](items: [N]T)
@@ -85,7 +99,20 @@ impl[T: Copy + Storable] ArrayList[T] {
     }
     pub fn copy_into(self: &Self, out: &mut [?]T) -> Option[usize] {
         if out.len() < self.len() { return Option.None }
-        for i in 0usize..self.len() { out[i] = self.get(i) ?? { return Option.None } }
+        for i in 0usize..self.len() { out[i] = self[i] }
         Option.Some(self.len())
     }
+}
+
+
+impl[T] traits.Collection for ArrayList[T] {
+    fn len(self: &Self) -> usize { self.len() }
+    fn is_empty(self: &Self) -> bool { self.is_empty() }
+}
+
+impl[T] traits.List[T] for ArrayList[T] {
+    fn append(self: &mut Self, item: T) -> Result[void, InsertError] { self.append(item) }
+    fn get_ref(self: &Self, i: usize) -> Option[&T] { self.get_ref(i) }
+    fn insert(self: &mut Self, i: usize, item: T) -> Result[void, InsertError] { self.insert(i, item) }
+    fn remove(self: &mut Self, i: usize) -> Option[T] { self.remove(i) }
 }

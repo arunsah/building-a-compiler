@@ -1,0 +1,6 @@
+fn f() -> Result[void, &i32] {
+    let n = 42
+    let v: Result[void, &i32] = Result.Err(&n)
+    v
+}
+fn main() -> i32 { 0 }

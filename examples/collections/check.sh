@@ -8,6 +8,21 @@ trap 'rm -rf "$work"' EXIT
 native=false
 if [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ]; then native=true; fi
 "$ava" test "$dir"
+cp "$dir/absent.inc" "$work/absent.ava"
+absent() {
+    status=0
+    "$@" > "$work/failure" 2>&1 || status=$?
+    if [ "$status" -ne 1 ] || ! grep -Fq "required lookup found no element" "$work/failure"; then
+        cat "$work/failure" >&2
+        exit 1
+    fi
+}
+absent "$ava" run "$work/absent.ava"
+"$ava" build "$work/absent.ava" "$work/absent"
+if "$native"; then
+    chmod +x "$work/absent"
+    absent "$work/absent"
+fi
 for path in "$dir"/*.ava; do
     name=$(basename "$path" .ava)
     case "$name" in
@@ -31,9 +46,17 @@ done
 rejections=0
 for path in "$dir"/errors/*.ava; do
     case $(basename "$path" .ava) in
+        ambiguous-result) message="ambiguous returned loan origin" ;;
+        hidden-result|propagated-loan) message="cannot return a loan of local storage" ;;
+        wrong-source) message="must come from the receiver" ;;
+        grow-borrowed|same-place|window) message="owner access conflicts with a live borrow" ;;
+        hole) message="taking an indexed element requires Copy" ;;
+        ambiguous) message="ambiguous trait method" ;;
+        overlap) message="duplicate implementation" ;;
         claim) message="Storable is inferred" ;;
         append-move) message="used after being moved" ;;
         need-copy) message="requires Copy" ;;
+        pending|later-key) message="write could invalidate a pending indexed location" ;;
         need-storage) message="does not satisfy 'Storable'" ;;
         result-bound) message="does not satisfy 'Copy'" ;;
         raw-loan) message="cannot create a checked borrow" ;;

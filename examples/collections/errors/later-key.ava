@@ -1,0 +1,5 @@
+import "std/collections" { ArrayList }
+fn probe(list: &mut ArrayList[ArrayList[i32]]) -> void {
+    list[0][{ list.clear(); 0usize }] = 7
+}
+fn main() -> i32 { 0 }

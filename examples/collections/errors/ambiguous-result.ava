@@ -1,0 +1,4 @@
+fn choose(a: &i32, b: &i32, flag: bool) -> &i32 {
+    if flag { &a } else { &b }
+}
+fn main() -> i32 { 0 }

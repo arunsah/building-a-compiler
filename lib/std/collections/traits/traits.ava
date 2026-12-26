@@ -1,0 +1,14 @@
+// Bounds for algorithms. Import concrete types from the parent package.
+import "../internal/insertion.ava" { InsertError }
+
+pub trait Collection {
+    fn len(self: &Self) -> usize
+    fn is_empty(self: &Self) -> bool
+}
+
+pub trait List[T] {
+    fn append(self: &mut Self, item: T) -> Result[void, InsertError]
+    fn get_ref(self: &Self, i: usize) -> Option[&T]
+    fn insert(self: &mut Self, i: usize, item: T) -> Result[void, InsertError]
+    fn remove(self: &mut Self, i: usize) -> Option[T]
+}
