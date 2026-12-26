@@ -1,0 +1,10 @@
+fn update(left: &mut i32, right: &mut i32) -> void {
+    left += 1
+    right -= 1
+}
+
+fn main() -> i32 {
+    var row: [2]i32 = [19, 23]
+    update(row[0], row[0])
+    row[0] + row[1]
+}

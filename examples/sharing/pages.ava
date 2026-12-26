@@ -1,0 +1,42 @@
+import "std/memory" { Allocator, AllocError, Arena, Box, PageAllocator }
+import "std/testing" { assert_eq }
+
+fn make[A: Allocator](value: i32) -> Result[Box[i32], AllocError]
+    with (allocator: &mut A)
+{
+    Box[i32].new(value)
+}
+
+// Nothing in the returned integer needs this provider after the call.
+fn from_local_pages() -> Result[i32, AllocError] {
+    var local = PageAllocator.new()
+    let item = make(19) with (allocator = local)?
+    let saved = item.value()
+    drop(item)
+    if local.confirmed() != 1 { return Result.Ok(-100) }
+    Result.Ok(saved)
+}
+
+// The second box crosses the call boundary and still needs the parent.
+fn parent() -> Result[i32, AllocError] {
+    let saved = from_local_pages()?
+    var pages = PageAllocator.new()
+    let item = make(23) with (allocator = pages)?
+    if pages.confirmed() != 0 { return Result.Ok(-1) }
+    let answer = saved + item.value()
+    drop(item)
+    if pages.confirmed() != 1 { return Result.Ok(-2) }
+    Result.Ok(answer)
+}
+
+fn main() -> i32 { parent() catch _ { -3 } }
+
+test "the same generic constructor also works with a local byte buffer" -> Result[void, AllocError] {
+    var bytes: [32]u8 = 0
+    var arena = Arena.new(bytes)
+    let item = make(42) with (allocator = arena)?
+    assert_eq(item.value(), 42)
+    drop(item)
+    assert_eq(arena.retired(), 1usize)
+    Result.Ok(())
+}

@@ -1,0 +1,16 @@
+import "std/testing" { assert_eq }
+
+// The caller supplies the work. The temporary row stays in this frame.
+fn with_row(visit: fn(&[?]i32) -> i32) -> i32 {
+    let row: [2]i32 = [19, 23]
+    visit(row)
+}
+
+fn total(row: &[?]i32) -> i32 { row[0] + row[1] }
+
+fn main() -> i32 { with_row(total) }
+
+test "a visitor reads the child's row before the child returns" {
+    assert_eq(main(), 42)
+    assert_eq(with_row(fn(row) { row[1] - row[0] }), 4)
+}

@@ -1,0 +1,40 @@
+import "std/testing" { assert_eq }
+
+// Return the position. The caller decides when to borrow the row.
+fn best_row(m: &[?, ?]i32) -> Option[usize] {
+    if m.len() == 0 or m.shape()[1] == 0 { return Option.None }
+    var best = 0usize
+    for i in 1usize..m.len() {
+        if m[i, 0] > m[best, 0] { best = i }
+    }
+    Option.Some(best)
+}
+
+fn read_pair(left: &[?]i32, right: &[?]i32) -> i32 {
+    left[0] + right[1]
+}
+
+fn update(left: &mut i32, right: &mut i32) -> void {
+    left += 1
+    right -= 1
+}
+
+fn main() -> i32 {
+    var rows: [2, 2]i32 = [[1, 2], [19, 23]]
+    let i = best_row(rows) ?? { return -1 }
+    let row = &rows[i, ..]
+    let saved = read_pair(row, row)
+    // The shared loans end at the last read. These two cells are disjoint.
+    update(rows[1, 0], rows[1, 1])
+    if i != 1 or rows[1, 0] != 20 or rows[1, 1] != 22 { return -2 }
+    saved
+}
+
+test "two readers borrow the same row before a disjoint update" {
+    assert_eq(main(), 42)
+}
+
+test "there is no first column in a matrix with zero columns" {
+    let empty: [2, 0]i32 = 0
+    assert_eq(best_row(empty), Option[usize].None)
+}

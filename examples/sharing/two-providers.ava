@@ -1,0 +1,49 @@
+import "std/memory" { Arena, AllocError, Box, Resettable }
+import "std/testing" { assert_eq }
+
+// If the second request fails, the first owner still belongs to this call.
+fn build(output: &mut Arena, temporary: &mut Arena)
+    -> Result[(Box[i32], Box[i32]), AllocError]
+{
+    let a = Box[i32].new(19) with (allocator = output)?
+    let b = Box[i32].new(23) with (allocator = temporary)?
+    Result.Ok((a, b))
+}
+
+fn parent() -> Result[i32, AllocError] {
+    var x: [32]u8 = 0
+    var y: [32]u8 = 0
+    var output = Arena.new(x)
+    var scratch = Arena.new(y)
+    let (left, right) = build(output, scratch)?
+    let saved = right.value()
+    drop(right)
+    scratch.reset()
+    if scratch.retired() != 1 or output.retired() != 0 { return Result.Ok(-1) }
+    let answer = left.value() + saved
+    drop(left)
+    if output.retired() != 1 { return Result.Ok(-2) }
+    Result.Ok(answer)
+}
+
+fn main() -> i32 { parent() catch _ { -3 } }
+
+test "retiring the right box releases only its provider dependency" {
+    assert_eq(main(), 42)
+}
+
+test "a failed second allocation retires the first and preserves an older box" -> Result[void, AllocError] {
+    var x: [32]u8 = 0
+    var y: [3]u8 = 0
+    var output = Arena.new(x)
+    var tiny = Arena.new(y)
+    let older = Box[i32].new(42) with (allocator = output)?
+    let failure = build(output, tiny).err()
+    assert_eq(failure, Option.Some(AllocError.Full))
+    assert_eq(output.retired(), 1usize)
+    assert_eq(tiny.retired(), 0usize)
+    assert_eq(older.value(), 42)
+    drop(older)
+    assert_eq(output.retired(), 2usize)
+    Result.Ok(())
+}

@@ -1,0 +1,7 @@
+fn identity(input: &i32) -> &i32 { input }
+
+fn main() -> i32 {
+    let n = 42
+    let saved = identity(n)
+    saved
+}

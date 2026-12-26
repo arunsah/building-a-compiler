@@ -1,0 +1,12 @@
+import "std/memory" { AllocError, Box, PageAllocator }
+
+// The mapping alone cannot keep the child's release policy alive.
+fn make() -> Result[Box[i32], AllocError] {
+    var local = PageAllocator.new()
+    Box[i32].new(42) with (allocator = local)
+}
+
+fn main() -> i32 {
+    let item = make() catch _ { return -1 }
+    item.value()
+}

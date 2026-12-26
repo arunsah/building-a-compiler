@@ -1,0 +1,31 @@
+import "std/memory" { Arena, AllocError, Box, Resettable }
+import "std/testing" { assert_eq }
+
+fn relay(item: Box[i32]) -> Box[i32] { item }
+
+fn try_read(item: Box[i32], ready: bool) -> Result[i32, Box[i32]] {
+    if not ready { return Result.Err(item) }
+    Result.Ok(item.value())
+}
+
+fn parent() -> Result[i32, AllocError] {
+    var bytes: [32]u8 = 0
+    var arena = Arena.new(bytes)
+    let original = Box[i32].new(42) with (allocator = arena)?
+    let forwarded = relay(original)
+    let returned = match try_read(forwarded, false) {
+        Result.Err(pending) -> pending,
+        Result.Ok(_) -> { return Result.Ok(-1) },
+    }
+    if arena.retired() != 0 { return Result.Ok(-2) }
+    let answer = try_read(returned, true) catch _ { return Result.Ok(-3) }
+    if arena.retired() != 1 { return Result.Ok(-4) }
+    arena.reset()
+    Result.Ok(answer)
+}
+
+fn main() -> i32 { parent() catch _ { -5 } }
+
+test "the error returns ownership and success consumes it exactly once" {
+    assert_eq(main(), 42)
+}

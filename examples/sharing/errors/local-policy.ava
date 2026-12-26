@@ -1,0 +1,13 @@
+import "std/memory" { AllocError, Arena, Box }
+
+// The bytes outlive make. The release policy inside local does not.
+fn make(bytes: &mut [?]u8) -> Result[Box[i32], AllocError] {
+    var local = Arena.new(bytes)
+    Box[i32].new(42) with (allocator = local)
+}
+
+fn main() -> i32 {
+    var bytes: [32]u8 = 0
+    let item = make(bytes) catch _ { return -1 }
+    item.value()
+}

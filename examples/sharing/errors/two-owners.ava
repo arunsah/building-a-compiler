@@ -1,0 +1,11 @@
+import "std/memory" { Arena, Box }
+
+fn consume(item: Box[i32]) -> i32 { item.value() }
+
+fn main() -> i32 {
+    var bytes: [32]u8 = 0
+    var arena = Arena.new(bytes)
+    let image = Box[i32].new(21) with (allocator = arena) catch _ { return -1 }
+    let second = image
+    consume(image) + consume(second)
+}

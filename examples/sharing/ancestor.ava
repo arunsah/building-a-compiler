@@ -1,0 +1,45 @@
+import "std/memory" { Allocator, AllocError, Arena, Resettable }
+import "std/array"
+import "std/testing" { assert_eq }
+
+fn child[A: Allocator](n: usize) -> Result[[?]i32, AllocError]
+    with (allocator: &mut A)
+{
+    array.filled([n], 19)
+}
+
+fn parent[A: Allocator](n: usize) -> Result[[?]i32, AllocError]
+    with (allocator: &mut A)
+{
+    // The same contextual allocator reaches the child.
+    child(n)
+}
+
+fn fill(out: &mut [?]i32) -> void {
+    for i in 1usize..out.len() { out[i] = 23 }
+}
+
+fn sum(values: &[?]i32) -> i32 {
+    var total = 0
+    for value in values { total += value }
+    total
+}
+
+fn grandparent() -> Result[i32, AllocError] {
+    var bytes: [64]u8 = 0
+    var arena = Arena.new(bytes)
+    var numbers = parent(2) with (allocator = arena)?
+    if arena.used() != 8 or arena.retired() != 0 { return Result.Ok(-1) }
+    fill(numbers)
+    let answer = sum(numbers)
+    drop(numbers)
+    if arena.retired() != 1 { return Result.Ok(-2) }
+    arena.reset()
+    Result.Ok(answer)
+}
+
+fn main() -> i32 { grandparent() catch _ { -3 } }
+
+test "a runtime array crosses two returns and two helpers borrow it" {
+    assert_eq(main(), 42)
+}

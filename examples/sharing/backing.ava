@@ -1,0 +1,27 @@
+import "std/memory" { Arena, AllocError, Box }
+import "std/testing" { assert_eq }
+
+// A local provider can retire its own box before returning a copied value.
+fn read_value(bytes: &mut [?]u8) -> Result[i32, AllocError] {
+    var local = Arena.new(bytes)
+    let item = Box[i32].new(19) with (allocator = local)?
+    Result.Ok(item.value())
+}
+
+// Or return an unused arena and let the caller put it in its final place.
+fn prepare(bytes: &mut [?]u8) -> Arena { Arena.new(bytes) }
+
+fn parent() -> Result[i32, AllocError] {
+    var bytes: [32]u8 = 0
+    let saved = read_value(bytes)?
+    bytes[0] = 0
+    var arena = prepare(bytes)
+    let next = Box[i32].new(23) with (allocator = arena)?
+    Result.Ok(saved + next.value())
+}
+
+fn main() -> i32 { parent() catch _ { -1 } }
+
+test "a copied integer survives reuse of the caller's backing" {
+    assert_eq(main(), 42)
+}

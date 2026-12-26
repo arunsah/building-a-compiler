@@ -1,0 +1,27 @@
+import "std/testing" { assert_eq }
+
+// The child's fixed-size result survives the call as an ordinary value.
+fn pair() -> [2]i32 { [19, 0] }
+
+fn complete_copy(var numbers: [2]i32) -> [2]i32 {
+    numbers[1] = 23
+    numbers
+}
+
+fn complete_in_place(numbers: &mut [2]i32) -> void {
+    numbers[1] = 23
+}
+
+fn total(numbers: &[2]i32) -> i32 { numbers[0] + numbers[1] }
+
+fn main() -> i32 {
+    var original = pair()
+    let copy = complete_copy(original)
+    if total(original) != 19 or total(copy) != 42 { return -1 }
+    complete_in_place(original)
+    total(original)
+}
+
+test "var mutates a local copy and &mut writes to the caller" {
+    assert_eq(main(), 42)
+}

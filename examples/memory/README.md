@@ -12,6 +12,8 @@ sh examples/memory/check.sh
 
 The script checks every program's return value, builds each executable and checks the specific diagnostics in [errors](errors). On Linux x86-64 it also runs the executables. Compare the full result of `placement` with its eight-bit exit status of 187.
 
+For examples that cross function boundaries, see [Passing data between functions](../sharing/README.md). Compare a borrowed input, an owner returned on failure and a new array created two calls below its destination.
+
 ## Follow the bytes
 
 | Section | Program | `main` | Experiment |

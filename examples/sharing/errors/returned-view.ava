@@ -1,0 +1,10 @@
+// A borrow of the caller's input would need a checked return relationship.
+fn first_row(matrix: &[?, ?]i32) -> &[?]i32 {
+    &matrix[0, ..]
+}
+
+fn main() -> i32 {
+    let data: [1, 2]i32 = [[19, 23]]
+    let row = first_row(data)
+    row[0] + row[1]
+}

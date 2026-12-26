@@ -1,0 +1,7 @@
+// The local row disappears on return. Compare visitor.ava.
+fn first() -> &i32 {
+    let row: [2]i32 = [19, 23]
+    &row[0]
+}
+
+fn main() -> i32 { first() }

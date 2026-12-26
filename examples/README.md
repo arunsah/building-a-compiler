@@ -927,3 +927,10 @@ Start with the [guide to all three parts](views/README.md) for commands, expecte
 ## Raw pointers and byte I/O · Lesson 36
 
 [Compare the length of a read with the capacity of its buffer](pointers/prefix.ava). Then [check which object a pointer designates](pointers/README.md) and follow a selected cell through type inference, borrowing and [an indexed store](pointers/raw/put.ava). [The address tests](pointers/addresses.ava) exercise both compile-time and runtime updates.
+
+## Memory allocation and resource ownership · Lesson 37
+
+* [Follow a ticket through a call](ownership/README.md). Compare a move with a copy, replace an owner inside `defer` and follow its release through both return paths.
+* [Reserve space in an arena](memory/README.md) and [build the two-pass scanner](allocated/README.md). Change the capacity by one byte and see which array survives the failed request.
+* [Pass data between functions](sharing/README.md). Try a borrowed row, return an owner through two calls and recover a box from an error.
+* [Change providers](providers/README.md). Borrow a scratch region, inspect the event log and link one calculator against three implementations.
