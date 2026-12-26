@@ -167,3 +167,63 @@ impl[T] Drop for Box[T] {
 impl Drop for Arena {
     fn drop(self: &mut Self) -> void { self.used = 0 }
 }
+
+// The compiler spells this type [?]T, [?, ?]T, ... . A view borrows
+// the dense data and shape. Only the owner carries the release policy.
+pub struct OwnedArray[T, const R: usize] {
+    data: *mut T,
+    dimensions: [R]usize,
+    policy: *mut Policy,
+}
+
+fn element_count[T, const R: usize](shape: [R]usize) -> Result[usize, AllocError] {
+    for n in shape {
+        if n == 0 { return Result.Ok(0usize) }
+    }
+    let limit = 0usize - 1
+    var count = 1usize
+    var axis = R
+    while axis > 0 {
+        axis -= 1
+        let n = shape[axis]
+        if count > limit / n { return Result.Err(AllocError.Overflow) }
+        // A singleton axis has stride zero. Every other byte stride
+        // must fit the signed stride of a borrowed descriptor.
+        if n > 1 and size_of[T]() > (limit / 2) / count {
+            return Result.Err(AllocError.Overflow)
+        }
+        count *= n
+    }
+    Result.Ok(count)
+}
+
+pub fn filled[T: Copy, const R: usize, A](shape: [R]usize, seed: T)
+    -> Result[OwnedArray[T, R], AllocError]
+    with (allocator: &mut A)
+    where A: Allocator
+{
+    let count = element_count[T, R](shape)?
+    let layout = repeated[T](count)?
+    var block = allocator.reserve(layout)?
+    if block.layout != layout { return Result.Err(AllocError.WrongLayout) }
+    // SAFETY: the grant covers count aligned elements. Copy has no
+    // fallible initialiser. Zero-sized elements need no byte stores.
+    let data = unsafe { block.data as *mut T }
+    if layout.bytes != 0 {
+        var i = 0usize
+        while i < count {
+            let element = unsafe { block.data.offset((i * size_of[T]()) as isize) as *mut T }
+            initialise[T](element, seed)
+            i += 1
+        }
+    }
+    let policy = block.policy
+    block.policy = null
+    Result.Ok(OwnedArray[T, R] { data, dimensions = shape, policy })
+}
+
+impl[T, const R: usize] Drop for OwnedArray[T, R] {
+    fn drop(self: &mut Self) -> void {
+        finish(unsafe { self.data as *mut u8 }, self.policy)
+    }
+}

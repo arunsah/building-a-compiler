@@ -1,0 +1,101 @@
+import "std/array"
+import "std/memory" { AllocError, Arena, Resettable }
+import "std/testing" { assert_eq }
+
+struct Storage { header: u64 = 0, bytes: [64]u8 = 0 }
+
+fn first_of_second_row(a: &[rows?, cols?]i32) -> i32 { a[1, 0] }
+
+fn matrix(rows: usize, cols: usize, workspace: &mut Arena) -> Result[i32, AllocError] {
+    var a: [rows?, cols?]i32 = array.filled(0) with (allocator = workspace)?
+    var next = 10
+    for row in &mut a {
+        for item in &mut row {
+            item = next
+            next += 10
+        }
+    }
+    let saved = a
+    Result.Ok(first_of_second_row(saved))
+}
+
+fn solve() -> Result[i32, AllocError] {
+    var storage = Storage {}
+    var arena = Arena.new(storage.bytes)
+    let x = matrix(2, 3, arena)?
+    arena.reset()
+    let y = matrix(3, 2, arena)?
+    Result.Ok(x + y)
+}
+
+fn main() -> i32 { solve() catch _ { -1 } }
+
+fn clear(values: &mut [?]i32) -> void {
+    for item in &mut values { item = 0 }
+}
+
+fn consume[T: Copy](values: [?]T) -> T { values[0] }
+
+test "same address, different shapes" -> Result[void, AllocError] {
+    var storage = Storage {}
+    var arena = Arena.new(storage.bytes)
+    assert_eq(matrix(2, 3, arena)?, 40)
+    assert_eq(arena.used(), 24usize)
+    assert_eq(arena.retired(), 1usize)
+    arena.reset()
+    assert_eq(matrix(3, 2, arena)?, 30)
+    assert_eq(arena.used(), 24usize)
+    assert_eq(arena.retired(), 2usize)
+    const total = main()
+    assert_eq(total, 70)
+    Result.Ok(())
+}
+
+test "dense axes, a mutable column and a flat borrow" -> Result[void, AllocError] {
+    var storage = Storage {}
+    var arena = Arena.new(storage.bytes)
+    let dims = [2usize, 3usize]
+    var a = array.filled(dims, 10) with (allocator = arena)?
+    let column = &mut a[.., 1]
+    column[0] += 2
+    column[1] += 8
+    let flat = &a.flat()
+    assert_eq(flat[4], 18)
+    assert_eq(a.get(0, 1), Option.Some(12))
+    assert_eq(a.get(2, 0), Option[i32].None)
+    assert_eq(a.byte_strides(), [12isize, 4isize])
+    assert_eq(a.shape(), dims)
+    assert_eq(a.rank(), 2usize)
+    assert_eq(a.len(), 2usize)
+    assert_eq(a.element_count(), 6usize)
+    Result.Ok(())
+}
+
+test "three dimensions and scalar reborrowing" -> Result[void, AllocError] {
+    var storage = Storage {}
+    var arena = Arena.new(storage.bytes)
+    var a = array.filled([2, 2, 3], 4u16) with (allocator = arena)?
+    let k = [1usize, 0usize, 2usize]
+    let item = &mut a[k]
+    item += 38
+    assert_eq(a[1, 0, 2], 42u16)
+    assert_eq(a[0, 0, 2], 4u16)
+    assert_eq(a.byte_strides(), [12isize, 6isize, 2isize])
+    Result.Ok(())
+}
+
+test "a fixed row seed supplies the trailing extent" -> Result[void, AllocError] {
+    var storage = Storage {}
+    var arena = Arena.new(storage.bytes)
+    var a = array.filled([2], [10, 20, 30]) with (allocator = arena)?
+    a[1, 2] = 32
+    assert_eq(a.shape(), [2usize, 3usize])
+    assert_eq(a[1, 2] + a[0, 0], 42)
+    clear(a[1, ..])
+    assert_eq(a[1, 2], 0)
+    assert_eq(a[0, 2], 30)
+    let b = array.filled([3], 42) with (allocator = arena)?
+    assert_eq(consume(b), 42)
+    assert_eq(arena.retired(), 1usize)
+    Result.Ok(())
+}

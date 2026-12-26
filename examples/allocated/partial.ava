@@ -1,0 +1,41 @@
+import "std/ptr"
+import "std/testing" { assert_eq }
+
+struct Ticket { trace: *mut i32, id: i32 }
+
+impl Drop for Ticket {
+    fn drop(self: &mut Self) -> void {
+        let p = self.trace
+        // The caller keeps the trace alive until all tickets have been destroyed.
+        unsafe { *p = *p * 10 + self.id }
+    }
+}
+
+fn issue(id: i32, stop: i32, trace: *mut i32) -> Result[Ticket, u8] {
+    if id == stop { return Result.Err(7u8) }
+    Result.Ok(Ticket { trace, id })
+}
+
+fn build(stop: i32, trace: *mut i32) -> Result[void, u8] {
+    let tickets = [
+        issue(1, stop, trace)?,
+        issue(2, stop, trace)?,
+        issue(3, stop, trace)?,
+    ]
+    Result.Ok(())
+}
+
+fn run(stop: i32) -> i32 {
+    var trace = 0
+    let outcome = build(stop, ptr.from_mut(trace))
+    trace
+}
+
+fn main() -> i32 { run(3) }
+
+test "only completed tickets are destroyed" {
+    assert_eq(run(1), 0)
+    assert_eq(run(2), 1)
+    assert_eq(run(3), 21)
+    assert_eq(run(4), 321)
+}

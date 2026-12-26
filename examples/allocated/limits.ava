@@ -1,0 +1,68 @@
+import "std/array"
+import "std/memory" { Arena, AllocError }
+import "std/testing" { assert_eq }
+
+fn record(n: usize) -> (i32, usize, usize) {
+    var bytes: [32]u8 = 0
+    var arena = Arena.new(bytes)
+    var trace = 0
+    let a = array.filled([
+        { trace = trace * 10 + 1; 2usize },
+        { trace = trace * 10 + 2; n },
+    ], { trace = trace * 10 + 3; 7 }) with (allocator = arena) catch err {
+        if err != AllocError.Overflow { return (-1, 0usize, 0usize) }
+        return (trace, arena.used(), arena.retired())
+    }
+    drop(a)
+    (trace, arena.used(), arena.retired())
+}
+
+fn main() -> i32 {
+    let max = 0usize - 1
+    if record(max) != (123, 0usize, 0usize) { return -1 }
+    if record(0) != (123, 0usize, 1usize) { return -2 }
+    if record(3) != (123, 24usize, 1usize) { return -3 }
+    42
+}
+
+test "dimensions and seed run once before empty and overflow checks" {
+    assert_eq(main(), 42)
+}
+
+test "empty axes and zero-sized elements" -> Result[void, AllocError] {
+    var bytes: [0]u8 = []
+    var arena = Arena.new(bytes)
+    let empty = array.filled([2, 0], 42) with (allocator = arena)?
+    let units = array.filled([2, 3], ()) with (allocator = arena)?
+    var visits = 0
+    for row in empty { for value in row { visits += 100 } }
+    for row in units { for value in row { visits += 1 } }
+    assert_eq(visits, 6)
+    assert_eq(units[1, 2], ())
+    assert_eq(units.element_count(), 6usize)
+    assert_eq(empty.element_count(), 0usize)
+    assert_eq(arena.used(), 0usize)
+    drop(units)
+    drop(empty)
+    assert_eq(arena.retired(), 2usize)
+    Result.Ok(())
+}
+
+test "check product, byte size and stride before reservation" -> Result[void, AllocError] {
+    var bytes: [16]u8 = 0
+    var arena = Arena.new(bytes)
+    let max = 0usize - 1
+    let n = max / 2 + 1
+    let a = array.filled([n, 2, 0], 42) with (allocator = arena)?
+    assert_eq(a.shape(), [n, 2usize, 0usize])
+    drop(a)
+    let b = array.filled([max, 2], ()) with (allocator = arena)
+    let c = array.filled([max / 4 + 1], 1i32) with (allocator = arena)
+    let d = array.filled([2, n], 1u8) with (allocator = arena)
+    assert_eq(b.err(), Option.Some(AllocError.Overflow))
+    assert_eq(c.err(), Option.Some(AllocError.Overflow))
+    assert_eq(d.err(), Option.Some(AllocError.Overflow))
+    assert_eq(arena.retired(), 1usize)
+    assert_eq(arena.used(), 0usize)
+    Result.Ok(())
+}

@@ -1,0 +1,173 @@
+import "std/memory" { Allocator, AllocError, Arena, Resettable }
+import "std/array"
+import "std/testing" { assert_eq }
+
+enum Token { Invalid, Digit(i32), Plus }
+
+@derive(Equal)
+enum Problem { Storage(AllocError), WrongCount, Unexpected(usize) }
+
+struct Scan {
+    tokens: [?]Token,
+    offsets: [?]usize,
+}
+
+fn scan[A](source: &[?]u8) -> Result[Scan, AllocError]
+    with (allocator: &mut A)
+    where A: Allocator
+{
+    var count = 0usize
+    for byte in source {
+        if byte != 32 { count += 1 }
+    }
+
+    var tokens = array.filled([count], Token.Invalid)?
+    var offsets = array.filled([count], 0usize)?
+
+    var next = 0usize
+    for i in 0..source.len() {
+        let byte = source[i]
+        if byte == 32 { continue }
+        tokens[next] = match byte {
+            48..=57 -> Token.Digit((byte as i32) - 48),
+            43 -> Token.Plus,
+            _ -> Token.Invalid,
+        }
+        offsets[next] = i
+        next += 1
+    }
+    Result.Ok(Scan { tokens, offsets })
+}
+
+// Read two two-digit numbers separated by a plus sign.
+fn evaluate(s: &Scan) -> Result[i32, Problem] {
+    if s.tokens.len() != 5 { return Result.Err(Problem.WrongCount) }
+    var left = 0
+    var right = 0
+    for i in 0..5usize {
+        match s.tokens[i] {
+            Token.Digit(n) if i < 2 -> { left = left * 10 + n },
+            Token.Plus if i == 2 -> { continue },
+            Token.Digit(n) if i > 2 -> { right = right * 10 + n },
+            _ -> { return Result.Err(Problem.Unexpected(s.offsets[i])) },
+        }
+    }
+    Result.Ok(left + right)
+}
+
+fn attempt(source: &[?]u8, workspace: &mut Arena) -> Result[i32, Problem] {
+    defer workspace.reset()
+    let pending = scan(source) with (allocator = workspace)
+    let s = pending.map_err(Problem.Storage)?
+    evaluate(s)
+}
+
+fn main() -> i32 {
+    var storage: [96]u8 = 0
+    var workspace = Arena.new(storage)
+    var source: [7]u8 = [49, 57, 32, 43, 32, 50, 120]  // 19 + 2x
+
+    if attempt(source, workspace) != Result.Err(Problem.Unexpected(6)) {
+        return -1
+    }
+
+    source[6] = 51  // 19 + 23
+    attempt(source, workspace) catch _ { -2 }
+}
+
+struct Storage { header: u64 = 0, bytes: [104]u8 = 0 }
+
+
+// Observe the two counters immediately after scan and its owners leave scope.
+fn once(source: &[?]u8, workspace: &mut Arena) -> Result[i32, Problem] {
+    let pending = scan(source) with (allocator = workspace)
+    let s = pending.map_err(Problem.Storage)?
+    evaluate(s)
+}
+
+test "every aligned capacity from zero to ninety-six" {
+    let good: [7]u8 = [49, 57, 32, 43, 32, 50, 51]
+    assert_eq(size_of[Token](), 8usize)
+    assert_eq(align_of[Token](), 4usize)
+    assert_eq(size_of[usize](), 8usize)
+    for capacity in 0usize..=96usize {
+        var storage = Storage {}
+        var arena = Arena.new(storage.bytes[..capacity])
+        let answer = once(good, arena)
+        let completed = if capacity < 40 { 0usize } else {
+            if capacity < 80 { 1usize } else { 2usize }
+        }
+        if capacity < 80 {
+            assert_eq(answer, Result.Err(Problem.Storage(AllocError.Full)))
+        } else {
+            assert_eq(answer, Result.Ok(42))
+        }
+        assert_eq(arena.used(), completed * 40)
+        assert_eq(arena.retired(), completed)
+        arena.reset()
+        assert_eq(attempt(good, arena), answer)
+        assert_eq(arena.retired(), 2 * completed)
+        assert_eq(arena.used(), 0usize)
+    }
+}
+
+test "the second call fails when both blocks have retired without a reset" {
+    var source: [7]u8 = [49, 57, 32, 43, 32, 50, 120]
+    var storage = Storage {}
+    var arena = Arena.new(storage.bytes[..96])
+    assert_eq(once(source, arena), Result.Err(Problem.Unexpected(6)))
+    assert_eq(arena.used(), 80usize)
+    assert_eq(arena.retired(), 2usize)
+    source[6] = 51
+    assert_eq(once(source, arena), Result.Err(Problem.Storage(AllocError.Full)))
+    assert_eq(arena.retired(), 2usize)
+    arena.reset()
+    assert_eq(attempt(source, arena), Result.Ok(42))
+    assert_eq(arena.retired(), 4usize)
+    assert_eq(arena.used(), 0usize)
+}
+
+test "spaces, the wrong middle byte and empty input" {
+    var storage = Storage {}
+    var arena = Arena.new(storage.bytes[..96])
+    var source: [7]u8 = [49, 57, 32, 43, 32, 50, 120]
+    assert_eq(attempt(source, arena), Result.Err(Problem.Unexpected(6)))
+    source[6] = 51
+    assert_eq(attempt(source, arena), Result.Ok(42))
+    source[3] = 48
+    assert_eq(attempt(source, arena), Result.Err(Problem.Unexpected(3)))
+    assert_eq(attempt(source[..4], arena), Result.Err(Problem.WrongCount))
+    assert_eq(attempt(source[..0], arena), Result.Err(Problem.WrongCount))
+    assert_eq(attempt(source[2..3], arena), Result.Err(Problem.WrongCount))
+    assert_eq(arena.used(), 0usize)
+    assert_eq(arena.retired(), 12usize)
+}
+
+test "the base moves by one byte" {
+    let good: [7]u8 = [49, 57, 32, 43, 32, 50, 51]
+    for capacity in 80usize..=88usize {
+        var storage = Storage {}
+        var a = Arena.new(storage.bytes[1..1 + capacity])
+        let result = once(good, a)
+        if capacity < 87 {
+            assert_eq(result, Result.Err(Problem.Storage(AllocError.Full)))
+            assert_eq(a.used(), 43usize)
+            assert_eq(a.retired(), 1usize)
+        } else {
+            assert_eq(result, Result.Ok(42))
+            assert_eq(a.used(), 87usize)
+            assert_eq(a.retired(), 2usize)
+        }
+    }
+}
+
+test "source offsets survive the transfer into the result" -> Result[void, AllocError] {
+    var storage = Storage {}
+    var arena = Arena.new(storage.bytes[..96])
+    let source: [7]u8 = [49, 57, 32, 43, 32, 50, 120]
+    let s = scan(source) with (allocator = arena)?
+    let expected = [0usize, 1usize, 3usize, 5usize, 6usize]
+    for i in 0..5usize { assert_eq(s.offsets[i], expected[i]) }
+    assert_eq(evaluate(s), Result.Err(Problem.Unexpected(6)))
+    Result.Ok(())
+}

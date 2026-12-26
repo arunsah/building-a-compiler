@@ -1,0 +1,43 @@
+import "std/array"
+import "std/memory" { Allocator, AllocError, Arena }
+
+struct Measurements {
+    values: [?]i32,
+}
+
+fn collect[A](n: usize) -> Result[Measurements, AllocError]
+    with (allocator: &mut A)
+    where A: Allocator
+{
+    var values: [n?]i32 = array.filled(0)?
+
+    for i in 0..n {
+        values[i] = (i as i32) + 1
+    }
+
+    Result.Ok(Measurements { values })
+}
+
+fn sum(values: &[?]i32) -> i32 {
+    var total = 0
+    for value in values {
+        total += value
+    }
+    total
+}
+
+fn calculate[A]() -> Result[i32, AllocError]
+    with (allocator: &mut A)
+    where A: Allocator
+{
+    let measurements = collect(6)?
+    Result.Ok(sum(measurements.values) * 2)
+}
+
+fn main() -> i32 {
+    var storage: [64]u8 = 0
+    var arena = Arena.new(storage)
+    calculate() with (allocator = arena) catch _ {
+        -1
+    }
+}

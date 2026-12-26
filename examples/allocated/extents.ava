@@ -1,0 +1,36 @@
+import "std/array"
+import "std/memory" { Arena, AllocError }
+import "std/testing" { assert_eq }
+
+fn combine(a: &[n?]u8, b: &[n?]i32) -> i32 {
+    if n == 0 { return 0 }
+    (a[0] as i32) + b[0]
+}
+
+fn run(n: usize) -> Result[i32, AllocError] {
+    var data: [80]u8 = 0
+    var arena = Arena.new(data)
+    let a: [n?]u8 = array.filled(250 + 10) with (allocator = arena)?
+    let b = array.filled([n], 250 + 10) with (allocator = arena)?
+    let value = combine(a, b)
+    let pair = (a, b)
+    if n > 0 and value != (pair.0[0] as i32) + pair.1[0] { return Result.Ok(-2) }
+    drop(pair)
+    if arena.retired() != 2 { return Result.Ok(-3) }
+    Result.Ok(value)
+}
+
+fn main() -> i32 { run(6) catch _ { -1 } }
+
+test "one stable length, two element widths" {
+    assert_eq(run(6), Result.Ok(264))
+    assert_eq(run(0), Result.Ok(0))
+}
+
+test "explicit shape accepts the same result hint" -> Result[void, AllocError] {
+    var data: [8]u8 = 0
+    var arena = Arena.new(data)
+    let a: [?]u8 = array.filled([2], 250 + 10) with (allocator = arena)?
+    assert_eq(a[1], 4u8)
+    Result.Ok(())
+}

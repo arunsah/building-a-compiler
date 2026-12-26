@@ -1,0 +1,9 @@
+fn pair[const N: usize](x: i32) -> Result[[N]i32, u8] {
+    let items: [N]i32 = x
+    Result.Ok(items)
+}
+
+fn main() -> i32 {
+    let a = pair[2](21) catch _ { return -1 }
+    a[0] + a[1]
+}

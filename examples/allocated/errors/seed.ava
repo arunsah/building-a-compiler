@@ -1,0 +1,14 @@
+import "std/memory" { Arena, AllocError, Resettable }
+import "std/array"
+
+@move_only
+struct Ticket { id: i32 }
+
+fn run() -> Result[i32, AllocError] {
+    var bytes: [32]u8 = 0
+    var arena = Arena.new(bytes)
+    let a = array.filled([2], Ticket { id = 1 }) with (allocator = arena)?
+    Result.Ok(0)
+}
+
+fn main() -> i32 { 0 }

@@ -1,0 +1,8 @@
+import "std/array"
+
+fn main() -> i32 {
+    let grid = [[1, 2], [3, 4]]
+    let column = &grid[.., 1]
+    let a: [?]i32 = column
+    a[0]
+}

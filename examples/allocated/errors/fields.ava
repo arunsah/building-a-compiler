@@ -1,0 +1,15 @@
+import "std/memory" { Arena, AllocError, Resettable }
+import "std/array"
+
+fn compare(a: &[n?]i32, b: &[n?]i32) -> i32 { n as i32 }
+
+fn run() -> Result[i32, AllocError] {
+    var bytes: [32]u8 = 0
+    var arena = Arena.new(bytes)
+    let a = array.filled([2], 10) with (allocator = arena)?
+    let b = array.filled([3], 10) with (allocator = arena)?
+    let pair = (a, b)
+    Result.Ok(compare(pair.0, pair.1))
+}
+
+fn main() -> i32 { 0 }

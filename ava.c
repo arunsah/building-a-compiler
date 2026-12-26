@@ -1146,6 +1146,8 @@ typedef struct {
     TypeId body_result;
     bool is_indirect;      // A call through a value in callee_index.
     TypeId array_hint;
+    size_t implicit_shape; // One-based list of extent expressions from [rows?, cols?].
+    bool dense_fill;
     TypeId fill_type; // A declaration may copy this seed into a complete array.
     IntrinsicKind array_role; // Core member resolved through the array implementation.
     TypeId layout_type; // A query about a type, with no runtime arguments.
@@ -1867,6 +1869,7 @@ typedef struct ValueMemo {
 typedef struct {
     TypeKind kind;
     ArrayType array; // A view may also carry a symbolic fixed extent during inference.
+    TypeId owned_view; // Dense dynamic array, viewed without its release policy.
     TypeId referent; // Target of a reference or pointer, element of a view.
     bool exclusive;
     bool writable; // A raw address carries no exclusive loan.
@@ -1929,7 +1932,7 @@ typedef struct {
     FieldBound *pending_bounds;
     size_t bound_count, bound_capacity;
     bool resolving_fields; // Signatures can mention a type without demanding its layout.
-    size_t error_owner, layout_error_owner, traversal_owner;
+    size_t error_owner, layout_error_owner, traversal_owner, array_owner, alloc_error_owner;
     TypeId shape_error, precondition_error;
     size_t range_owner; // One-based declaration in the selected core.
     unsigned range_forms[6]; // Indexed by variant, independent of declaration order.
@@ -2016,6 +2019,11 @@ static TypeId view_element(const TypeTable *types, TypeId type) {
     return entry && entry->kind == KIND_VIEW ? entry->referent : TYPE_UNKNOWN;
 }
 
+static TypeId owned_view(const TypeTable *types, TypeId type) {
+    const TypeEntry *e = type_entry(types, type);
+    return e ? e->owned_view : TYPE_UNKNOWN;
+}
+
 static bool view_reference(const TypeTable *types, TypeId type) {
     const TypeEntry *entry = type_entry(types, type);
     return entry && entry->kind == KIND_REFERENCE && view_element(types, entry->referent);
@@ -2039,6 +2047,7 @@ static TypeId axis_tail(const TypeTable *types, TypeId type) {
 }
 
 static size_t view_rank(const TypeTable *types, TypeId type) {
+    if (owned_view(types, type)) type = owned_view(types, type);
     size_t n = 0;
     while ((type = axis_tail(types, type))) n++;
     return n;
@@ -4005,6 +4014,38 @@ static bool append_statement(Block *block, Statement statement) {
     return true;
 }
 
+// Reserve expression indices now. Only a resolved call to the library
+// constructor can consume these names as an implicit shape.
+static bool parse_extent_names(Parser *p, const Statement *s) {
+    if (!s->has_type) return true;
+    Expressions *list = p->expressions;
+    Expression *out = &list->nodes[s->value_index];
+    if (out->kind != EXPR_PROPAGATE) return true;
+    size_t call = out->left;
+    if (list->nodes[call].kind != EXPR_CALL || list->nodes[call].ordinary_argument_count != 1)
+        return true;
+    const TypeSyntax *axis = type_node(&p->program->types, s->type);
+    Expression shape = {.kind = EXPR_ARRAY, .token = axis->first};
+    size_t capacity = 0, index;
+    while (axis->kind == TYPE_SYNTAX_RUNTIME_AXIS) {
+        if (axis->first.kind != TOKEN_IDENTIFIER) {
+            free(shape.tuple.elements);
+            return true;
+        }
+        Expression name = {.kind = EXPR_LEAF, .token = axis->first};
+        if (!append_expression(list, name, &index) ||
+            !append_tuple_element(&shape.tuple, &capacity, index)) goto fail;
+        axis = type_node(&p->program->types, axis->child);
+    }
+    if (!shape.tuple.count) return true;
+    if (!append_expression(list, shape, &index)) goto fail;
+    list->nodes[call].implicit_shape = index + 1;
+    return true;
+fail:
+    free(shape.tuple.elements);
+    return false;
+}
+
 static bool parse_declaration(Parser *parser, Statement *statement, bool allow_pattern) {
     statement->kind = STMT_DECLARATION;
     statement->keyword = parser->current;
@@ -4041,7 +4082,8 @@ static bool parse_declaration(Parser *parser, Statement *statement, bool allow_p
 
     return expect_token(parser, TOKEN_ASSIGN, "expected '=' in declaration")
         && parse_expression(parser, PREC_LOWEST, &statement->value_index,
-                            "expected an initial value after '='");
+                            "expected an initial value after '='")
+        && parse_extent_names(parser, statement);
 }
 
 // Store the providers and body in one block, in declaration order.
@@ -7478,6 +7520,23 @@ static bool intern_structure(TypeTable *table, size_t declaration,
         }
         memcpy(copy, arguments, count * sizeof *copy);
     }
+    TypeId view = TYPE_UNKNOWN;
+    if (declaration + 1 == table->array_owner && count == 2) {
+        const TypeEntry *rank = type_entry(table, copy[1]);
+        if (rank && rank->kind == KIND_VALUE) {
+            uint64_t n = rank->bits;
+            if (!n || n > 1024) {
+                free(copy);
+                fputs("error: invalid runtime array rank\n", stderr);
+                return false;
+            }
+            view = copy[0];
+            while (n--) if (!intern_axis(table, view, false, 0, &view)) {
+                free(copy);
+                return false;
+            }
+        }
+    }
     if (!reserve_type(table, KIND_STRUCTURE)) {
         free(copy);
         return false;
@@ -7485,7 +7544,7 @@ static bool intern_structure(TypeTable *table, size_t declaration,
     *id = FIRST_DYNAMIC + (TypeId)table->count;
     table->entries[table->count++] = (TypeEntry){
         .kind = KIND_STRUCTURE, .index = (uint32_t)declaration,
-        .arguments = copy, .argument_count = count
+        .arguments = copy, .argument_count = count, .owned_view = view
     };
     return true;
 }
@@ -7494,11 +7553,17 @@ static bool duplicate_name(const Source *source, const char *kind,
                            Token name, Token previous);
 
 // A generic declaration has an open application over its own parameters.
+static bool standard_file(const Compilation *, size_t, const char *);
 static bool reserve_structures(Compilation *c) {
     TypeTable *table = &c->types;
     for (size_t i = 0; i < c->program.structure_count; i++) {
         Structure *decl = &c->program.structures[i];
         decl->representative = i;
+        const Source *src = &c->sources.items[decl->name.source_id];
+        if (standard_file(c, decl->module_id, "memory/memory.ava")) {
+            if (spelling_equals(src, &decl->name, "OwnedArray")) table->array_owner = i + 1;
+            if (spelling_equals(src, &decl->name, "AllocError")) table->alloc_error_owner = i + 1;
+        }
         if (decl->external_module.length) {
             for (size_t j = 0; j < i; j++) {
                 const Structure *older = &c->program.structures[j];
@@ -7633,6 +7698,7 @@ static bool plan_components(TypeTable *table, AggregateType *shape) {
         // An array has no per-element component table. Defer generic shapes.
         while (entry && entry->kind == KIND_ARRAY) {
             shape->contains_array = true;
+            if (entry->array.symbolic) return true; // Wait for the concrete length.
             entry = type_entry(table, entry->array.element);
         }
         if (!entry || entry->kind == KIND_FUNCTION || entry->kind == KIND_POINTER) continue;
@@ -7857,6 +7923,10 @@ static void write_resolved_type(FILE *out, const Compilation *c, TypeId id, cons
                     type_names[entry->value_type]);
         else
             fprintf(out, "%" PRIu64 "%s", entry->bits, type_names[entry->value_type]);
+        return;
+    }
+    if (entry && entry->owned_view && !alias) {
+        write_resolved_type(out, c, entry->owned_view, alias);
         return;
     }
     if (entry && entry->kind == KIND_ARRAY) {
@@ -8665,6 +8735,26 @@ static bool check_direct_call(const Source *source, Function *caller,
         return false;
     }
 
+    // A familiar spelling in another module is still an ordinary call.
+    if (c->types.array_owner &&
+        callee->module_id == c->program.structures[c->types.array_owner - 1].module_id &&
+        spelling_equals(&sources->items[callee->name.source_id], &callee->name, "filled")) {
+        call->dense_fill = true;
+        if (owned_view(&c->types, call->array_hint) &&
+            !region_result(c, call->array_hint, c->types.alloc_error_owner, &expected)) return false;
+        if (call->ordinary_argument_count == 1) {
+            if (!call->implicit_shape)
+                return declaration_error(source, call->token,
+                    "cannot determine the array shape, supply explicit extents or name each axis");
+            Argument *args = realloc(call->arguments, (call->argument_count + 1) * sizeof *args);
+            if (!args) return false;
+            call->arguments = args;
+            memmove(args + 1, args, call->argument_count * sizeof *args);
+            args[0] = (Argument){.value_index = call->implicit_shape - 1};
+            call->ordinary_argument_count++;
+            call->argument_count++;
+        }
+    }
     if (!match_ordinary_arguments(caller, c, call, call_header(callee))) return false;
     if (data_builtin(callee->intrinsic_kind))
         return check_data_call(source, caller, active, call, callee);
@@ -9139,7 +9229,8 @@ static bool plan_view(const Source *source, Function *fn, Compilation *c, Expres
     while (view_transform(x)) x = &nodes[x->base_index];
     Expression *base = x->slice ? &nodes[x->base_index] : x;
     TypeTable *types = &c->types;
-    TypeId input = base->type, tail = input;
+    TypeId owner = owned_view(types, base->type);
+    TypeId input = owner ? owner : base->type, tail = input;
     size_t rank = view_rank(types, input);
     if (!rank) return declaration_error(source, base->token, "expected an array or view");
     ViewPlan *p = calloc(1, sizeof *p + rank * sizeof *p->axes);
@@ -9152,11 +9243,12 @@ static bool plan_view(const Source *source, Function *fn, Compilation *c, Expres
     const Binding *b = &fn->bindings.items[base->binding_index];
     for (size_t i = 0; i < rank; i++) {
         AxisFact *a = &p->axes[i];
-        const AxisFact *parent = !fixed ? visible_axis(b->facts, i) : NULL;
+        const AxisFact *parent = !fixed && !array_for(types, tail) ? visible_axis(b->facts, i) : NULL;
         a->step = 1;
         a->known = fixed_extent(types, tail, &a->length);
         a->symbolic = type_entry(types, tail)->array.symbolic;
-        a->length_binding = base->binding_index + 1;
+        // Two owner fields under one record need independent evidence.
+        a->length_binding = owner && !base->is_binding ? 0 : base->binding_index + 1;
         a->length_axis = i;
         if (parent) {
             if (parent->length_binding) {
@@ -9171,7 +9263,7 @@ static bool plan_view(const Source *source, Function *fn, Compilation *c, Expres
         }
         tail = axis_tail(types, tail);
     }
-    if (fixed) {
+    if (fixed || owner) {
         uint64_t pitch = 1;
         bool known = true;
         for (size_t i = rank; i-- > 0;) {
@@ -9181,7 +9273,7 @@ static bool plan_view(const Source *source, Function *fn, Compilation *c, Expres
             if (!a->known || (a->length && pitch > UINT64_MAX / a->length)) known = false;
             else pitch *= a->length;
         }
-        if (!intern_reference(types, input, exclusive, &place->view_source)) return false;
+        if (!intern_reference(types, base->type, exclusive, &place->view_source)) return false;
     }
     // Intermediate descriptors erase extents. The last conversion can restore
     // an established fixed suffix or pass a single contiguous address.
@@ -9230,6 +9322,7 @@ static bool plan_view(const Source *source, Function *fn, Compilation *c, Expres
                 count *= a->length;
             }
         }
+        if (owner && source_view == base) p->needs_layout = false;
         if (p->needs_layout && !source_view->is_binding)
             return declaration_error(source, place->token, "bind the selection and check its contiguous layout first");
         p->flat = true;
@@ -9295,11 +9388,33 @@ static bool check_stride(const Source *source, Function *fn, ActiveBindings *act
            declaration_error(source, at, "pointer stepping requires a nonzero element size");
 }
 
+// Project the descriptor in place, including owners nested in a record.
+// A borrow keeps the entire path for conflict and lifetime analysis.
+static bool borrow_dense(const Source *source, Function *fn, ActiveBindings *active,
+                         Expression *base, bool indexed) {
+    const Expression *root;
+    path_depth(fn->expressions.nodes, base, &root);
+    if (!root->is_binding)
+        return declaration_error(source, base->token, "bind the owned array before borrowing it");
+    base->binding_index = root->binding_index;
+    Binding *b = &fn->bindings.items[root->binding_index];
+    const TypeEntry *ref = reference_for(active->compilation, b->type);
+    bool writable = indexed && (ref ? ref->exclusive : b->is_mutable);
+    if (!ref) b->address_taken = true;
+    TypeId actual = owned_view(&active->compilation->types, base->type);
+    return plan_view(source, fn, active->compilation, base, writable, 0, &actual);
+}
+
 static bool check_indices(const Source *source, Function *fn, ActiveBindings *active,
                           Expression *node, bool borrowing) {
     TypeTable *types = &active->compilation->types;
     Expression *base = &fn->expressions.nodes[node->base_index];
     TypeId type = base->type;
+    if (owned_view(types, type)) {
+        if (!borrow_dense(source, fn, active, base, true)) return false;
+        type = owned_view(types, type);
+        node->binding_index = base->binding_index;
+    }
     const TypeEntry *pointer = pointer_for(types, type);
     if (pointer) {
         if (node->tuple.count != 1)
@@ -9340,7 +9455,7 @@ static bool check_indices(const Source *source, Function *fn, ActiveBindings *ac
             index->magnitude >= length)
             return index_error(source, index->token, "", index->magnitude, length);
     }
-    if (borrowing && view_element(types, base->type) && axis_tail(types, type)) node->slice = true;
+    if (borrowing && (view_element(types, base->type) || owned_view(types, base->type)) && axis_tail(types, type)) node->slice = true;
     if (node->slice) {
         for (size_t i = node->tuple.count; i-- > 0;)
             if (selector_type(types, fn->expressions.nodes[node->tuple.elements[i]].type) && !intern_axis(types, type, false, 0, &type)) return false;
@@ -10289,6 +10404,10 @@ static bool check_view_call(const Source *src, Function *fn, ActiveBindings *act
     TypeTable *types = &c->types;
     Expression *v = &fn->expressions.nodes[base];
     TypeId t = v->type;
+    if (owned_view(types, t)) {
+        if (!borrow_dense(src, fn, active, v, false)) return false;
+        t = owned_view(types, t);
+    }
     size_t rank = view_rank(types, t), n = call->argument_count;
     if (fn->expressions.nodes[call->callee_index].type_argument_count ||
         n != call->ordinary_argument_count)
@@ -10420,7 +10539,7 @@ static bool check_projection(const Source *source, Function *function,
     }
     if (role && !check_selection(function, active, &function->expressions.nodes[base], false))
         return false;
-    if (role && (view_element(&c->types, type) ||
+    if (role && (view_element(&c->types, type) || owned_view(&c->types, type) ||
                  (array_for(&c->types, type) && (role >= VIEW_STRIDES || role == ARRAY_INDICES)))) {
         const Expression *receiver = &function->expressions.nodes[base];
         if (view_element(&c->types, type) && !receiver->is_binding)
@@ -11114,8 +11233,17 @@ static LengthFact argument_length(const Compilation *c, const Function *fn,
         if (arg->parameter_index != use.parameter) continue;
         const Expression *v = &fn->expressions.nodes[arg->value_index];
         if (v->kind == EXPR_UNARY) v = &fn->expressions.nodes[v->operand];
-        const AxisFact *a = visible_axis(v->plan, use.axis);
-        if (!a) return fact;
+        const ViewPlan *plan = v->plan;
+        if (v->is_binding && owned_view(&c->types, v->type) && !plan) {
+            const Binding *b = &fn->bindings.items[v->binding_index];
+            plan = b->facts;
+            if (!plan && !b->is_mutable) {
+                fact.binding = v->binding_index + 1;
+                fact.axis = use.axis;
+            }
+        }
+        const AxisFact *a = visible_axis(plan, use.axis);
+        if (!a) break;
         fact = (LengthFact){a->known, a->length, a->length_binding, a->length_axis};
         break;
     }
@@ -11528,6 +11656,8 @@ static bool visit_node(const Source *source, Function *function, ActiveBindings 
     case EXPR_PROPAGATE:
         if (active->in_cleanup)
             return declaration_error(source, node->token, "cannot propagate an error out of defer");
+        if (owned_view(&active->compilation->types, expected))
+            function->expressions.nodes[node->left].array_hint = expected;
         return visit_expression(source, function, active, node->left, TYPE_UNKNOWN)
             && check_propagation(source, function, active, node);
     case EXPR_CATCH:
@@ -11894,6 +12024,42 @@ static size_t local_address(const Compilation *c, const Function *fn, size_t ind
     return 0;
 }
 
+// Only a stable source of an extent can justify omitting a shape check.
+// Facts are attached to immutable owners, never to a replaceable descriptor.
+static bool owner_facts(const Source *src, Function *fn, Compilation *c, Statement *s) {
+    Expression *nodes = fn->expressions.nodes, *init = &nodes[s->value_index];
+    if (init->kind != EXPR_PROPAGATE || !nodes[init->left].dense_fill) return true;
+    const Expression *call = &nodes[init->left];
+    const Expression *shape = &nodes[call->arguments[call->arguments[0].parameter_index ? 1 : 0].value_index];
+    const TypeSyntax *axis = s->has_type ? ungroup_type(&c->program.types, s->type) : NULL;
+    size_t rank = view_rank(&c->types, s->declared_type);
+    ViewPlan *p = calloc(1, sizeof *p + rank * sizeof *p->axes);
+    if (!p) return false;
+    init->plan = p;
+    p->rank = rank;
+    for (size_t i = 0; i < rank; i++) {
+        AxisFact *a = &p->axes[i];
+        const Expression *n = shape->kind == EXPR_ARRAY && i < shape->tuple.count
+            ? &nodes[shape->tuple.elements[i]] : NULL;
+        if (n && n->is_binding) {
+            const Binding *b = &fn->bindings.items[n->binding_index];
+            if (!b->is_mutable && !reference_for(c, b->type)) {
+                a->length_binding = b->extent_of ? b->extent_of : n->binding_index + 1;
+                a->length_axis = b->extent_of ? b->extent_axis : SIZE_MAX;
+            }
+        } else if (n) a->known = literal_index(n, &a->length);
+        if (axis && axis->kind == TYPE_SYNTAX_RUNTIME_AXIS) {
+            if (axis->first.kind == TOKEN_IDENTIFIER &&
+                (!a->length_binding || !same_name(src, n->token, axis->first)))
+                return declaration_error(src, axis->first, "expected the same immutable extent in the array shape");
+            axis = type_node(&c->program.types, axis->child);
+        }
+    }
+    Binding *b = &fn->bindings.items[s->binding_index];
+    if (!b->is_mutable) b->facts = p;
+    return true;
+}
+
 static bool check_declaration(const Source *source, Function *function, ActiveBindings *active,
                               size_t scope_start, Statement *statement) {
     Bindings *bindings = &function->bindings;
@@ -11974,7 +12140,8 @@ static bool check_declaration(const Source *source, Function *function, ActiveBi
                                                   statement->name, type, 0);
         bindings->items[statement->binding_index].local_address =
             local_address(active->compilation, function, statement->value_index);
-        return true;
+        return !owned_view(&active->compilation->types, type) ||
+               owner_facts(source, function, active->compilation, statement);
     }
 
     // Share the index array, but publish its new length only after the last field.
@@ -12577,7 +12744,7 @@ static bool check_walk(const Source *src, Function *fn, ActiveBindings *a, State
         if (!parent) b->address_taken = true;
         if (a->needs_flow) *a->needs_flow = true;
     }
-    if (x->slice || view_transform(x) || view_element(t, x->type)) {
+    if (x->slice || view_transform(x) || view_element(t, x->type) || owned_view(t, x->type)) {
         TypeId actual = TYPE_UNKNOWN;
         if (!plan_view(src, fn, c, x, p->writable, 0, &actual)) return false;
         p->descriptor = x->plan->result;
@@ -12598,7 +12765,7 @@ static bool check_walk(const Source *src, Function *fn, ActiveBindings *a, State
     if (coords) { p->item = p->shape; return true; }
     TypeId item = flat ? axis_leaf(t, p->input) : axis_tail(t, p->input);
     if (!flat && p->descriptor && p->rank > 1 &&
-        !iteration_plane(t, p, x->plan, x->type, 0, &item)) return false;
+        !iteration_plane(t, p, x->plan, owned_view(t, x->type) ? p->input : x->type, 0, &item)) return false;
     return intern_reference(t, item, p->writable, &p->item);
 }
 
@@ -13671,8 +13838,7 @@ static bool resolve_application(Compilation *c, size_t module_id, TypeScope scop
 static Token axis_name(const TypeNodes *types, TypeSyntaxIndex input, size_t axis) {
     if (input == NO_TYPE_SYNTAX) return (Token){0};
     const TypeSyntax *t = ungroup_type(types, input);
-    if (t->kind != TYPE_SYNTAX_REFERENCE) return (Token){0};
-    t = ungroup_type(types, t->child);
+    if (t->kind == TYPE_SYNTAX_REFERENCE) t = ungroup_type(types, t->child);
     for (size_t i = 0; i < axis; i++) {
         if (t->kind != TYPE_SYNTAX_ARRAY && t->kind != TYPE_SYNTAX_RUNTIME_AXIS) return (Token){0};
         t = ungroup_type(types, t->child);
@@ -13686,7 +13852,7 @@ static bool collect_dimensions(Compilation *c, Signature *sig, const Parameter *
     size_t count = 0;
     for (size_t i = 0; i < sig->count; i++) {
         const TypeEntry *ref = reference_for(c, sig->parameters[i]);
-        for (TypeId t = ref ? ref->referent : 0; view_element(&c->types, t);
+        for (TypeId t = ref ? ref->referent : owned_view(&c->types, sig->parameters[i]); view_element(&c->types, t);
              t = view_element(&c->types, t))
             if (!type_entry(&c->types, t)->index) count++;
     }
@@ -13695,7 +13861,7 @@ static bool collect_dimensions(Compilation *c, Signature *sig, const Parameter *
     if (!sig->dimensions) return false;
     for (size_t i = 0; i < sig->count; i++) {
         const TypeEntry *ref = reference_for(c, sig->parameters[i]);
-        TypeId t = ref ? ref->referent : 0;
+        TypeId t = ref ? ref->referent : owned_view(&c->types, sig->parameters[i]);
         for (size_t j = 0; view_element(&c->types, t); j++, t = view_element(&c->types, t)) {
             if (type_entry(&c->types, t)->index) continue;
             Token name = axis_name(&c->program.types, params ? params[i].type : inputs[i].type, j);
@@ -13783,8 +13949,21 @@ static bool resolve_use(Compilation *c, size_t module_id, TypeScope scope,
     }
     if (node->kind == TYPE_SYNTAX_REFERENCE)
         return declaration_error(source, node->first, "expected a value type here");
-    if (node->kind == TYPE_SYNTAX_RUNTIME_AXIS)
-        return declaration_error(source, node->first, "a runtime dimension requires a view reference");
+    if (node->kind == TYPE_SYNTAX_RUNTIME_AXIS) {
+        if (!c->types.array_owner)
+            return declaration_error(source, node->first, "import std/array for owned runtime arrays");
+        size_t rank = 0;
+        do {
+            rank++;
+            index = node->child;
+            node = ungroup_type(types, index);
+        } while (node->kind == TYPE_SYNTAX_RUNTIME_AXIS);
+        TypeId args[2];
+        return resolve_type(c, module_id, scope, index, &args[0]) &&
+               intern_value(c, TYPE_USIZE, rank, &args[1]) &&
+               intern_structure(&c->types, c->types.array_owner - 1, args, 2, id) &&
+               (c->types.resolving_fields || prepare_shape(c, *id, 0));
+    }
     if (node->kind == TYPE_SYNTAX_ARRAY) {
         TypeId length, element;
         if (node->first.suffix_type && node->first.suffix_type != TYPE_USIZE)
@@ -17760,6 +17939,8 @@ static bool prepare_bindings(Function *scope, ActiveBindings *active) {
     for (size_t i = 0; i < scope->parameter_count; i++) {
         const TypeEntry *ref = reference_for(active->compilation, scope->parameters[i].type_kind);
         if (ref && view_element(types, ref->referent)) capacity += view_rank(types, ref->referent);
+        else if (owned_view(types, scope->parameters[i].type_kind))
+            capacity += view_rank(types, scope->parameters[i].type_kind);
     }
     if (capacity == 0) return true;
 
@@ -18990,7 +19171,7 @@ static bool bind_dimensions(Compilation *c, Function *fn, ActiveBindings *active
     for (size_t i = 0; i < fn->parameter_count; i++) {
         const Parameter *p = &fn->parameters[i];
         const TypeEntry *ref = reference_for(c, p->type_kind);
-        TypeId t = ref ? ref->referent : 0;
+        TypeId t = ref ? ref->referent : owned_view(&c->types, p->type_kind);
         for (size_t j = 0; view_element(&c->types, t); j++, t = view_element(&c->types, t)) {
             Token name = axis_name(&c->program.types, p->type, j);
             if (!name.length) continue;
@@ -22004,7 +22185,8 @@ static bool verify_view(const IrFunction *fn, const ControlFlow *flow, size_t pc
     size_t rank = view_rank(types, t);
     if (!rank || op->position >= rank) return false;
     if (op->opcode == IR_VIEW_SHARED) {
-        if (op->position || !array_for(types, t)) return false;
+        if (op->position || (!array_for(types, t) && !owned_view(types, t))) return false;
+        if (owned_view(types, t)) t = owned_view(types, t);
     } else if (!view_reference(types, input)) return false;
     if (op->opcode == IR_CHECK_INDEX) return op->type == TYPE_USIZE;
     if (op->opcode == IR_VIEW_QUERY) {
@@ -23245,6 +23427,46 @@ static bool check_descriptor(const TypeTable *types, TypeId type, const View *v,
     return true;
 }
 
+static const PointerRegion *live_region(const Interpreter *, uint64_t);
+
+// Decode the compact owner in its home frame. A grant is a checked place,
+// never a host address, and retirement invalidates its identity.
+static bool dense_view(Interpreter *vm, Value parent, TypeId owner, View *out, size_t rank) {
+    if (parent.owner >= vm->count) return false;
+    Frame *home = &vm->frames[parent.owner];
+    if (parent.ref.slot >= home->function->local_count) return false;
+    Value root = home->locals[parent.ref.slot];
+    const TypeTable *types = home->function->owner->types;
+    size_t capacity = byte_size(types, root.type);
+    if (!stores_array(types, root.type) || parent.ref.offset > capacity ||
+        byte_size(types, owner) > capacity - parent.ref.offset) return false;
+    const unsigned char *p = home->bytes + root.first + parent.ref.offset;
+    uint64_t word = read_bits(p, 8);
+    const PointerRegion *region = live_region(vm, word);
+    if (!region || !region->grant || (uint32_t)word) return false;
+    TypeId axis = owned_view(types, owner);
+    bool empty = false;
+    for (size_t i = 0; i < rank; i++) {
+        // A fixed-array seed contributes its own static suffix. Only
+        // the leading dynamic axes occupy words in the owner.
+        uint64_t length;
+        if (!fixed_extent(types, axis, &length))
+            length = read_bits(p + 8 * (i + 1), 8);
+        axis = axis_tail(types, axis);
+        out[i] = (View){.length = length};
+        if (!out[i].length) empty = true;
+    }
+    size_t stride = empty ? 0 : byte_size(types, axis_leaf(types, owned_view(types, owner)));
+    for (size_t i = rank; i--;) {
+        if (out[i].length > 1 && stride > INT64_MAX) return false;
+        out[i].stride = out[i].length > 1 ? (int64_t)stride : 0;
+        if (stride && out[i].length > region->extent / stride) return false;
+        stride *= out[i].length;
+    }
+    out->base = region->path;
+    return stride == region->extent;
+}
+
 static bool derive_view(Interpreter *vm, const IrInstruction *op, const Source *source,
                         const char *phase) {
     Frame *frame = current_frame(vm);
@@ -23277,7 +23499,9 @@ static bool derive_view(Interpreter *vm, const IrInstruction *op, const Source *
         handle->owner = (uint32_t)(vm->count - 1);
         return check_descriptor(types, dst, out, false);
     }
-    if (op->opcode == IR_VIEW_SHARED) {
+    if (op->opcode == IR_VIEW_SHARED && owned_view(types, t)) {
+        if (!dense_view(vm, parent, t, out, rank)) return false;
+    } else if (op->opcode == IR_VIEW_SHARED) {
         for (size_t i = 0; i < rank; i++) {
             const ArrayType *a = array_for(types, t);
             if (!a) return false;
@@ -25565,6 +25789,17 @@ static bool shape_failure(IrFunction *ir, const Expression *node, DimensionUse d
            wrap_variant(ir, at, node->type, types->result.failure, error, result);
 }
 
+// A by-value argument carries its own vector of extents. Read that
+// vector from the incoming snapshot before transferring the obligation.
+static bool parameter_extent(IrFunction *ir, TypeId type, size_t value,
+                             size_t axis, Token at, size_t *out) {
+    if (!owned_view(ir->owner->types, type)) return emit_extent(ir, value, axis, at, out);
+    const AggregateType *owner = ir_aggregate(ir->owner, type);
+    size_t shape;
+    return owner && emit_projection(ir, value, 1, owner->elements[1], at, &shape) &&
+           vector_part(ir, at, shape, axis, out);
+}
+
 // Arguments are already evaluated and in parameter order. All failure edges
 // supply an Err to the same expression join. Only the final true edge calls.
 static bool lower_checked_call(Lowering *l, const Expression *node,
@@ -25580,8 +25815,10 @@ static bool lower_checked_call(Lowering *l, const Expression *node,
         DimensionUse d = s->dimensions[i], first = s->dimensions[d.first];
         IrInstruction eq = {.opcode = IR_EQ, .type = TYPE_USIZE, .token = node->token};
         IrInstruction branch = {.opcode = IR_BRANCH, .token = node->token};
-        if (!emit_extent(ir, call.arguments[first.parameter].index, first.axis, node->token, &eq.left) ||
-            !emit_extent(ir, call.arguments[d.parameter].index, d.axis, node->token, &eq.right) ||
+        if (!parameter_extent(ir, s->parameters[first.parameter], call.arguments[first.parameter].index,
+                              first.axis, node->token, &eq.left) ||
+            !parameter_extent(ir, s->parameters[d.parameter], call.arguments[d.parameter].index,
+                              d.axis, node->token, &eq.right) ||
             !emit_result(ir, eq, &branch.operand)) goto fail;
         size_t pc = ir->count, error;
         branch.otherwise = pc + 1;
@@ -26196,11 +26433,26 @@ static bool prepare_path(Lowering *l, const Expression *node, const Expression *
                          IrLocation *out) {
     const Expression *nodes = l->function->expressions.nodes;
     IrLocation loc = *out;
+    TypeId type = base->type;
+    // Split a path such as s.tokens[i].field at the owner. The prefix
+    // selects the descriptor, the suffix indexes its borrowed storage.
+    size_t suffix = 0;
+    for (const Expression *x = node; x != base; x = &nodes[x->base_index]) {
+        suffix += x->kind == EXPR_PROJECT ? 1 : x->vector_width ? x->vector_width : x->tuple.count;
+        const Expression *parent = &nodes[x->base_index];
+        if (x->kind != EXPR_BRACKETS || !owned_view(l->program->owner->types, parent->type)) continue;
+        if (!parent->plan || !lower_view(l, parent, parent->plan->result, &loc.slot)) return false;
+        if (l->terminated) return true;
+        loc.through_reference = true;
+        type = loc.root_type = owned_view(l->program->owner->types, parent->type);
+        loc.depth = suffix;
+        base = parent;
+        break;
+    }
     loc.steps = calloc(loc.depth, sizeof *loc.steps);
     if (!loc.steps) { perror("calloc"); return false; }
     collect_steps(nodes, node, base, loc.steps, loc.depth);
     size_t vector = 0, component = 0, remaining = 0;
-    TypeId type = base->type;
     IrFunction *body = l->program;
     for (size_t i = 0; i < loc.depth; i++) {
         if (loc.steps[i].kind == PATH_FIELD) {
@@ -27469,8 +27721,9 @@ static bool lower_parameters(Lowering *lowering) {
         const Binding *b = &bindings->items[i];
         if (!b->extent_of) continue;
         size_t length;
-        if (!emit_extent(lowering->program, lowering->locations[b->extent_of - 1],
-                         b->extent_axis, b->name, &length) ||
+        const IrInstruction *input = &lowering->program->instructions[b->extent_of - 1];
+        if (!parameter_extent(lowering->program, input->type, input->result,
+                              b->extent_axis, b->name, &length) ||
             !lower_binding(lowering, i, length)) return false;
     }
     return true;
@@ -29933,7 +30186,45 @@ static bool emit_view_descriptor(MachineProgram *m, const IrInstruction *op) {
     }
     size_t home = fn->regions[op->result];
     if (op->opcode == IR_VIEW_FLAT) return emit_view_layout(m, op, from);
-    if (op->opcode == IR_VIEW_SHARED) {
+    if (op->opcode == IR_VIEW_SHARED && owned_view(t, from)) {
+        // Read only the data word and extents. The release policy belongs
+        // to the owner. Dense strides are derived from the innermost axis.
+        VMOV(dst64, input);
+        VIEW_EMIT(element_word(m, 0, 8, true));
+        VMOV(view_word(home, 0), acc64);
+        TypeId axis = owned_view(t, from);
+        VMOV(count64, imm(byte_size(t, axis_leaf(t, axis))));
+        for (size_t j = 0; j < rank; j++) {
+            MachineOperand nonempty = view_label(m);
+            uint64_t length;
+            if (fixed_extent(t, axis, &length)) {
+                VMOV(acc64, imm(length));
+            } else {
+                VIEW_EMIT(element_word(m, 8 * (1 + j), 8, true));
+            }
+            axis = axis_tail(t, axis);
+            VMOV(view_word(home, extent_offset(j)), acc64);
+            VCMP(acc64, imm(0));
+            VBR(X64_JNE, nonempty);
+            VMOV(count64, imm(0));
+            VBR(MACHINE_LABEL, nonempty);
+        }
+        for (size_t j = rank; j--;) {
+            MachineOperand singleton = view_label(m), done = view_label(m);
+            VMOV(acc64, view_word(home, extent_offset(j)));
+            VCMP(acc64, imm(2));
+            VBR(X64_JB, singleton);
+            if (j) VMOV(data64, acc64);
+            VMOV(acc64, count64);
+            VMOV(view_word(home, stride_offset(j)), acc64);
+            if (j) VIEW_EMIT(emit2(m, X64_IMUL, count64, data64));
+            VBR(X64_JMP, done);
+            VBR(MACHINE_LABEL, singleton);
+            VMOV(acc64, imm(0));
+            VMOV(view_word(home, stride_offset(j)), acc64);
+            VBR(MACHINE_LABEL, done);
+        }
+    } else if (op->opcode == IR_VIEW_SHARED) {
         VMOV(acc64, byte_size(t, from) ? input : imm(0));
         VMOV(view_word(home, 0), acc64);
         for (size_t j = 0; j < rank; j++) {
@@ -30132,7 +30423,10 @@ static bool emit_view_address(MachineProgram *m, const IrInstruction *op, size_t
     for (size_t j = 0; j < n; j++) {
         size_t index = get ? op->arguments[j].index : op->location.steps[j].index;
         VIEW_EMIT(element_word(m, stride_offset(j), 8, true));
-        VMOV(count64, value_slot(fn, index));
+        // A fixed suffix can fold its index even when the leading axis
+        // is dynamic. Its index is the coordinate itself, not an SSA slot.
+        bool fixed = !get && op->location.steps[j].kind == PATH_FIXED;
+        VMOV(count64, fixed ? imm(index) : value_slot(fn, index));
         VIEW_EMIT(emit2(m, X64_IMUL, acc64, count64));
         VIEW_EMIT(emit_fault_branch(m, X64_JO, INVALID_STEP, op->token));
         VIEW_EMIT(emit2(m, X64_ADD, src64, acc64));
@@ -32488,8 +32782,14 @@ static bool verify_native_view(const MachineProgram *p, const MachineFunction *f
                 !moves_slot(fn, code[0], X64_RDI, op->location.slot, true)) return false;
             for (size_t j = 0; j < n; j++) {
                 const MachineInstruction *axis = code + 2 + 6 * j;
-                if (axis[0].second.kind != OPERAND_ELEMENT || axis[0].second.offset != 16 + 16 * j ||
-                    !moves_slot(fn, axis[1], X64_RCX, op->location.steps[j].index, true)) return false;
+                IrStep step = op->location.steps[j];
+                if (axis[0].second.kind != OPERAND_ELEMENT || axis[0].second.offset != 16 + 16 * j)
+                    return false;
+                if (step.kind == PATH_FIXED) {
+                    if (axis[1].opcode != X64_MOV || !is_register64(axis[1].first, X64_RCX) ||
+                        axis[1].second.kind != OPERAND_IMMEDIATE || axis[1].second.immediate != step.index)
+                        return false;
+                } else if (!moves_slot(fn, axis[1], X64_RCX, step.index, true)) return false;
             }
         }
     }
@@ -38627,7 +38927,7 @@ static size_t origin_width(ProviderAnalysis *a, TypeId t) {
     size_t n = 0;
     const ArrayType *arr = array_for(types, t);
     const AggregateType *shape = aggregate_for(types, t);
-    if (memory_type(a, t, "Box") || memory_type(a, t, "MemoryBlock") ||
+    if (owned_view(types, t) || memory_type(a, t, "Box") || memory_type(a, t, "MemoryBlock") ||
         memory_type(a, t, "Arena")) n = 1;
     else if (arr) n = origin_width(a, arr->element);
     else if (shape) {

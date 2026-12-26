@@ -1,0 +1,7 @@
+import "std/array"
+
+fn main() -> i32 {
+    let n = 4usize
+    let a: [n?]i32 = 0
+    a[0]
+}

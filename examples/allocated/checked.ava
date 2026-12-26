@@ -1,0 +1,25 @@
+import "std/memory" { Arena, AllocError }
+import "std/array"
+import "std/testing" { assert_eq }
+
+fn add(a: [n?]i32, b: [n?]i32) -> i32 { a[1] + b[0] + (n as i32) }
+
+fn run(n: usize, m: usize) -> Result[i32, AllocError] {
+    var bytes: [64]u8 = 0
+    var arena = Arena.new(bytes)
+    let a = array.filled([n], 20) with (allocator = arena)?
+    let b = array.filled([m], 20) with (allocator = arena)?
+    let z = add.checked(a, b) catch _ { 0 }
+    if arena.retired() != 2 { return Result.Ok(-2) }
+    Result.Ok(z)
+}
+
+fn main() -> i32 {
+    if run(2, 3) != Result.Ok(0) { return -3 }
+    run(2, 2) catch _ { -1 }
+}
+
+test "pending arguments retire on failed entry and transfer on success" {
+    assert_eq(run(2, 3), Result.Ok(0))
+    assert_eq(run(2, 2), Result.Ok(42))
+}
