@@ -1,0 +1,36 @@
+import "std/encoding"
+import "std/bytes" { ByteSpan }
+import "std/encoding" { ByteReader, Compact, ReadError }
+import "std/strings" { from_utf8, TextError }
+
+@derive(Equal)
+pub enum Problem { Bytes(ReadError), Limit(usize), Text(TextError), Bounds }
+pub struct Fields { pub name: Range[usize], pub body: Range[usize] }
+pub struct EntryView { pub name: ByteSpan, pub body: ByteSpan }
+
+fn field(r: &mut ByteReader[Compact], limit: usize) -> Result[Range[usize], Problem] {
+    let n = r.read[u32]().map_err(Problem.Bytes)? as usize
+    if n > limit { return Result.Err(Problem.Limit(n)) }
+    r.take_range(n).map_err(Problem.Bytes)
+}
+
+pub fn fields(r: &mut ByteReader[Compact]) -> Result[Fields, Problem] {
+    let name = field(r, 32)?
+    let body = field(r, 64)?
+    Result.Ok(Fields { name, body })
+}
+
+pub fn entry_at(input: &[?]u8, start: usize) -> Result[(EntryView, usize), Problem] {
+    let (f, end) = layout_at(input, start)?
+    let name = ByteSpan.new(input, f.name).ok_or(Problem.Bounds)?
+    let body = ByteSpan.new(input, f.body).ok_or(Problem.Bounds)?
+    Result.Ok((EntryView { name, body }, end))
+}
+
+pub fn layout_at(input: &[?]u8, start: usize) -> Result[(Fields, usize), Problem] {
+    var r = encoding.reader(input)
+    r.seek(start).map_err(Problem.Bytes)?
+    let f = fields(r)?
+    let _ = from_utf8(input[f.name]).map_err(Problem.Text)?
+    Result.Ok((f, r.position()))
+}

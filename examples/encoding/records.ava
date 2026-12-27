@@ -1,0 +1,16 @@
+import "std/memory" { Arena, Buffer }
+struct Row { a: u8, b: i32, c: [2]u16 }
+fn main() -> i32 {
+    var store: [128]u8 = 0
+    var arena = Arena.new(store)
+    var buf = Buffer[Row].init(arena)
+    buf.reserve(4) catch _ { return 1 }
+    buf.push(Row { a = 9, b = 20, c = [1, 4] })
+    buf.push(Row { a = 8, b = 18, c = [3, 5] })
+    let entries = buf.as_view_mut()
+    entries[1].b += entries[0].c[1] as i32
+    let saved = entries[1].b
+    let after = buf.as_view()
+    if after[1].c[0] != 3 or after.len() != 2 { return 2 }
+    after[0].b + saved
+}
