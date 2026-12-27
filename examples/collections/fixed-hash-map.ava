@@ -65,6 +65,8 @@ test "the final physical bucket remains visible at usable capacity 32"
     for i in 0usize..32usize {
         let _ = map.put(42 + i * 43, i)?
     }
+    // Bucket 42 holds zero. Skipping it leaves the sum unchanged.
+    assert_eq(map.values().count(), 32usize)
     assert_eq(map.values().copied().fold(0usize, fn(a, b) { a + b }), 496usize)
     for i in 0usize..32usize {
         let key = 42 + i * 43
