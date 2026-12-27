@@ -934,3 +934,19 @@ Start with the [guide to all three parts](views/README.md) for commands, expecte
 * [Reserve space in an arena](memory/README.md) and [build the two-pass scanner](allocated/README.md). Change the capacity by one byte and see which array survives the failed request.
 * [Pass data between functions](sharing/README.md). Try a borrowed row, return an owner through two calls and recover a box from an error.
 * [Change providers](providers/README.md). Borrow a scratch region, inspect the event log and link one calculator against three implementations.
+
+## Growable collections · Lesson 38
+
+[Choose a collection](collections/README.md) or start with a complete program.
+
+| Collection | Everyday operation | Application |
+| --- | --- | --- |
+| ArrayList | [Insert and edit](collections/array-list.ava) | [Undo and redo](collections/array-list-history.ava) |
+| HashMap | [Check stock](collections/hash-map.ava) | [Find the busiest route](collections/hash-map-counts.ava) |
+| HashSet | [Deduplicate receipts](collections/hash-set.ava) | [Compare attendance](collections/hash-set-algebra.ava) |
+
+* [Follow the fifth token](collections/README.md). Grow a list, recover an owner from a refused insertion and decide when to reset its arena.
+* [Repair a collision across slot zero](collections/collisions.ava) and [read, edit or drain a table](collections/visits.ava).
+* [Compare three inputs that add to 42](collections/report.ava). Use the first repeated digit to distinguish the reports, then [link a separate client](collections/check-boundary.sh).
+
+* [Choose a stack, queue, deque, map, set or heap](collections/README.md#e--which-job-should-run-next) with growable or fixed storage. [Schedule work](collections/scheduler.ava) and [recover a refused box](collections/transfer-jobs.ava).
