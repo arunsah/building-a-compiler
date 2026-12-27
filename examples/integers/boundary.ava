@@ -1,0 +1,16 @@
+fn twice[const Bits: usize](n: UInt[Bits]) -> UInt[Bits] { n + n }
+const ANSWER = twice(21u128)
+
+fn main() -> i32 {
+    let a: UInt[192] = 1
+    let mask = (a << 191) | (a << 127) | (a << 63)
+    let low = ((mask << 1) as u128) >> 64
+    if low != 1 or (mask >> 191) != 1 { return 1 }
+    if ((-1i128) as u256) == (((-1i128) as u128) as u256) { return 2 }
+    if size_of[u128]() != 16 or size_of[UInt[192]]() != 24 { return 3 }
+    let n = 170141183460469231731687303715884105728u128
+    if (-170141183460469231731687303715884105728i128) as u128 != n { return 4 }
+    if twice(n) != 0 or twice(21u32) != 42 { return 5 }
+    if (1u4096 << 4095) >> 4095 != 1 { return 6 }
+    ANSWER as i32
+}

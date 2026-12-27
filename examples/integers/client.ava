@@ -1,0 +1,9 @@
+import "./arith.ava"
+
+fn main() -> i32 {
+    let n: UInt[128] = 0xffffffffffffffff
+    let extended = arith.inc(n) as UInt[192]
+    let x = arith.next(extended)
+    if x >> 64 != 1 { return 1 }
+    (x as i32) + 41
+}

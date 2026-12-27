@@ -1,0 +1,15 @@
+fn main() -> i32 {
+    let x = 0xffffffffffffffffu128
+    var y = x + 1
+    if y >> 64 != 1 { return 1 }
+    y *= 7
+    if y / 2 != 7u128 << 63 { return 2 }
+    if y % 5 != 2 { return 3 }
+    let z: Int[192] = -42
+    if z >> 128 != -1 { return 4 }
+    if z % 10 != -2 or z / 10 != -4 { return 5 }
+    if (z as i128) != -42 { return 6 }
+    if -8i8 as i128 != -8 { return 7 }
+    if z >= 0 or (y as u256) < 40 { return 8 }
+    (-z) as i32
+}

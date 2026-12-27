@@ -736,6 +736,8 @@ typedef enum {
 typedef struct {
     TokenKind kind;
     TypeId suffix_type;
+    int wide_suffix; // Negative for signed. Type IDs are assigned after imports.
+
     size_t source_id;
     size_t start;
     size_t length;
@@ -945,6 +947,22 @@ static bool is_digit_in_base(unsigned char byte, int base) {
                           (byte >= 'A' && byte <= 'F'));
 }
 
+enum { MAX_INTEGER_BITS = 4096 };
+
+// A short name is a spelling of a particular core application.
+static int integer_alias(const Source *src, Token name) {
+    if (name.length < 4 || name.length > 5) return 0;
+    const unsigned char *p = src->bytes + name.start;
+    if ((*p != 'i' && *p != 'u') || p[1] == '0') return 0;
+    int width = 0;
+    for (size_t i = 1; i < name.length; i++) {
+        if (!is_ascii_digit(p[i])) return 0;
+        width = 10 * width + p[i] - '0';
+    }
+    if (width < 128 || width > MAX_INTEGER_BITS || (width & (width - 1))) return 0;
+    return *p == 'i' ? -width : width;
+}
+
 static bool read_integer_suffix(Lexer *lexer, Token *integer) {
     const Source *source = lexer->source;
     Token suffix = {
@@ -957,6 +975,8 @@ static bool read_integer_suffix(Lexer *lexer, Token *integer) {
     consume_word(lexer);
     suffix.length = lexer->position - suffix.start;
 
+    integer->wide_suffix = integer_alias(source, suffix);
+    if (integer->wide_suffix) return true;
     TypeId kind = lookup_type(source, suffix);
     if (is_integer(kind)) {
         integer->suffix_type = kind;
@@ -1794,6 +1814,9 @@ typedef struct {
     IntrinsicKind array_role; // Core member resolved through the array implementation.
     TypeId layout_type; // A query about a type, with no runtime arguments.
     bool compares_with_calls; // A tuple comparison may also invoke methods.
+    const unsigned char *number;
+    TypeId cast_before, cast_after; // Scalar steps at either end of a library conversion.
+    size_t numeric_call; // One plus the selected core method index.
     bool calls_equality; // A structure comparison has a concrete call target.
     const Trait *bound_trait; // Choice made in the abstract body, before substitution.
     bool forms_address;    // Address formation is independent of the import name.
@@ -2647,6 +2670,7 @@ typedef struct {
     TypeId shape_error, precondition_error;
     TypeId text, static_text;
     TypeId owned_text;
+    size_t wide_owner[2]; // UInt and Int, one-based declaration IDs.
     size_t piece_owner, format_owner, shared_field_owner;
     TextConstant *strings;
     size_t string_count, string_capacity;
@@ -2818,6 +2842,7 @@ typedef struct {
     Sources sources;
     Modules modules;
     EarlyJob *early;
+    struct NumberBytes *numbers;
     char **queries;
     size_t query_count, query_capacity;
     CompilationKind kind;
@@ -6368,7 +6393,18 @@ static bool configure_libraries(Compilation *compilation) {
     return ok;
 }
 
+// IR constants borrow a stable byte sequence for the whole compilation.
+typedef struct NumberBytes {
+    struct NumberBytes *next;
+    unsigned char data[];
+} NumberBytes;
+
 static void free_compilation(Compilation *compilation) {
+    while (compilation->numbers) {
+        NumberBytes *item = compilation->numbers;
+        compilation->numbers = item->next;
+        free(item);
+    }
     for (size_t i = 0; i < compilation->query_count; i++) free(compilation->queries[i]);
     free(compilation->queries);
     free(compilation->schedule);
@@ -8234,7 +8270,7 @@ static bool check_integer_operands(const Source *source, Token op,
 static Expression *unsuffixed_integer(Function *function, size_t index) {
     Expression *node = &function->expressions.nodes[index];
     if (node->kind == EXPR_LEAF && node->token.kind == TOKEN_INTEGER &&
-        node->token.suffix_type == TYPE_UNKNOWN) {
+        !node->token.wide_suffix && node->token.suffix_type == TYPE_UNKNOWN) {
         return node;
     }
     return NULL;
@@ -8512,9 +8548,10 @@ static bool visit_expected_expression(const Source *source, Function *function,
                                       ActiveBindings *active, size_t index,
                                       TypeId expected, const char *role);
 
+static bool wide_integer(const TypeTable *, TypeId);
 static bool check_shift(const Source *source, Function *function, ActiveBindings *active,
                         Token op, TypeId value_type, size_t count_index) {
-    if (value_type != TYPE_UNKNOWN && !is_integer(value_type)) {
+    if (value_type != TYPE_UNKNOWN && !is_integer(value_type) && !wide_integer(&active->compilation->types, value_type)) {
         fprintf(stderr, "%s:%zu:%zu: error: shift requires an integer value\n",
                 source->path, op.line, op.column);
         return false;
@@ -8720,12 +8757,48 @@ static bool intern_reference(TypeTable *table, TypeId referent, bool exclusive, 
 
 // The caller resolves aliases and orders arguments. No fields are needed here.
 static void record_application(TypeTable *table, TypeId id, Token site) {
+    if (id < FIRST_DYNAMIC) return;
     TypeEntry *entry = &table->entries[id - FIRST_DYNAMIC];
     if (!entry->application_site.length) entry->application_site = site;
 }
 
+static bool wide_integer(const TypeTable *t, TypeId id) {
+    const TypeEntry *e = type_entry(t, id);
+    return e && e->kind == KIND_STRUCTURE &&
+           (e->index + 1 == t->wide_owner[0] || e->index + 1 == t->wide_owner[1]);
+}
+
+static bool integer_context(const TypeTable *t, TypeId id) {
+    return is_integer(id) || wide_integer(t, id);
+}
+
+static TypeId small_width(uint64_t width, bool negative) {
+    switch (width) {
+    case 8: return negative ? TYPE_I8 : TYPE_U8;
+    case 16: return negative ? TYPE_I16 : TYPE_U16;
+    case 32: return negative ? TYPE_I32 : TYPE_U32;
+    case 64: return negative ? TYPE_I64 : TYPE_U64;
+    default: return TYPE_UNKNOWN;
+    }
+}
+
 static bool intern_structure(TypeTable *table, size_t declaration,
                              const TypeId *arguments, size_t count, TypeId *id) {
+    if (count == 1 && (declaration + 1 == table->wide_owner[0] ||
+                       declaration + 1 == table->wide_owner[1])) {
+        const TypeEntry *width = type_entry(table, arguments[0]);
+        if (width && width->kind == KIND_VALUE) {
+            uint64_t bits = width->bits;
+            *id = small_width(bits, declaration + 1 == table->wide_owner[1]);
+            if (*id) return true;
+            if (bits < 128 || bits > MAX_INTEGER_BITS || bits % 64) {
+                fprintf(stderr, "error: unsupported integer width %" PRIu64
+                                " (use 8, 16, 32 or a multiple of 64 through %d)\n",
+                        bits, MAX_INTEGER_BITS);
+                return false;
+            }
+        }
+    }
     if (declaration > UINT32_MAX || count > SIZE_MAX / sizeof *arguments) {
         fputs("structure type is too large\n", stderr);
         return false;
@@ -8827,6 +8900,11 @@ static bool reserve_structures(Compilation *c) {
         const Source *src = &c->sources.items[decl->name.source_id];
         if (core_type(c, decl)) {
             const Enumeration *e = decl->enumeration;
+            if (!e && decl->field_count == 1 && decl->type_parameter_count == 1 &&
+                decl->type_parameters[0].value_type == TYPE_USIZE) {
+                if (spelling_equals(src, &decl->name, "UInt")) table->wide_owner[0] = i + 1;
+                if (spelling_equals(src, &decl->name, "Int")) table->wide_owner[1] = i + 1;
+            }
             if (!e && decl->field_count == 2 && !decl->type_parameter_count &&
                 spelling_equals(src, &decl->name, "TextPiece")) c->types.piece_owner = i + 1;
             if (!e && decl->field_count == 3 && decl->type_parameter_count == 2 &&
@@ -9400,6 +9478,11 @@ static const ModuleName *scope_name(const Compilation *c, const Function *scope,
 static const ModuleName *qualifier_name(const Compilation *c, const Function *scope, Token name) {
     const ModuleName *entry = scope_name(c, scope, name);
     if (entry) return entry;
+    int bits = integer_alias(&c->sources.items[name.source_id], name);
+    if (bits && c->has_core && c->types.wide_owner[bits < 0]) {
+        const Structure *owner = &c->program.structures[c->types.wide_owner[bits < 0] - 1];
+        return find_module_name(&c->sources, &c->modules.items[c->core_id], owner->name);
+    }
     TypeId type = lookup_type(&c->sources.items[name.source_id], name);
     return type == TYPE_UNKNOWN ? NULL : &c->primitives[type].qualifier;
 }
@@ -12479,6 +12562,149 @@ static bool has_tuple_literal(const Function *function, size_t index) {
     return node->kind == EXPR_TUPLE;
 }
 
+static bool resolve_integer_alias(Compilation *c, Token at, int bits, TypeId *out) {
+    size_t owner = c->types.wide_owner[bits < 0];
+    if (!owner)
+        return declaration_error(&c->sources.items[at.source_id], at, "missing core integer family");
+    TypeId width;
+    if (!intern_value(c, TYPE_USIZE, (uint64_t)abs(bits), &width) ||
+        !intern_structure(&c->types, owner - 1, &width, 1, out)) return false;
+    record_application(&c->types, *out, at);
+    return c->types.resolving_fields || prepare_shape(c, *out, 0);
+}
+
+static unsigned char *number_bytes(Compilation *c, Expression *x, size_t size) {
+    NumberBytes *item = calloc(1, sizeof *item + size);
+    if (!item) return NULL;
+    item->next = c->numbers;
+    c->numbers = item;
+    x->number = item->data;
+    return item->data;
+}
+
+// Multiply the little-endian byte sequence by the base and add the
+// next digit. At most 255 * 16 + 15 fits even in a 16-bit temporary.
+static bool check_number(Compilation *c, const Source *source, Expression *x, bool negative) {
+    Token at = x->token;
+    if (at.wide_suffix && !resolve_integer_alias(c, at, at.wide_suffix, &x->type)) return false;
+    if (!wide_integer(&c->types, x->type)) return check_integer_literal(source, x, negative);
+    const TypeEntry *entry = type_entry(&c->types, x->type);
+    const TypeEntry *width = type_entry(&c->types, entry->arguments[0]);
+    if (width->kind != KIND_VALUE) return true; // Check again after substitution.
+    size_t size = width->bits / 8;
+    bool sign = entry->index + 1 == c->types.wide_owner[1];
+    unsigned char *data = number_bytes(c, x, size);
+    if (!data) return false;
+    Lexer cursor = {.source = source, .position = at.start};
+    unsigned base = read_integer_base(&cursor);
+    for (size_t i = cursor.position; i < at.start + at.length; i++) {
+        unsigned char digit = source->bytes[i];
+        if (digit == '_') continue;
+        if (!is_digit_in_base(digit, base)) break;
+        unsigned carry = digit_value(digit);
+        for (size_t j = 0; j < size; j++) {
+            carry += data[j] * base;
+            data[j] = (unsigned char)carry;
+            carry >>= 8;
+        }
+        if (carry) goto overflow;
+    }
+    if (sign && data[size - 1] >= 128) {
+        if (!negative || data[size - 1] != 128) goto overflow;
+        for (size_t j = 0; j + 1 < size; j++) if (data[j]) goto overflow;
+    }
+    return true;
+overflow:
+    return declaration_error(source, at, "integer literal is out of range for its declared width");
+}
+
+static const ModuleName *walk_member(const Compilation *, TypeId, const char *);
+static bool specialise(Compilation *, const Function *, Expression *, size_t, size_t *, TypeId *);
+
+// These methods belong to the selected core declaration. Lookup never
+// depends on short names or on traits imported into the caller.
+static bool number_method(Compilation *c, const Function *fn, Expression *x, Token at,
+                          TypeId owner, const char *name, TypeId extra,
+                          TypeId first, TypeId second, TypeId result) {
+    const ModuleName *m = walk_member(c, owner, name);
+    if (!m || m->kind != NAME_FUNCTION ||
+        !is_core_source(c, c->program.functions[m->target].module_id)) goto missing;
+    if (is_template(fn)) return true;
+    const TypeEntry *entry = type_entry(&c->types, owner);
+    size_t count = entry->argument_count + !!extra;
+    size_t index = m->target;
+    if (c->program.functions[index].type_parameter_count != count) goto missing;
+    if (count) {
+        TypeId *args = calloc(count, sizeof *args);
+        if (!args) return false;
+        if (entry->argument_count)
+            memcpy(args, entry->arguments, entry->argument_count * sizeof *args);
+        if (extra) args[count - 1] = extra;
+        Function caller = {0};
+        Expression request = {.token = at};
+        if (!specialise(c, &caller, &request, m->target, &index, args)) return false;
+    }
+    const Function *body = checked_function(&c->program, index);
+    if (body->parameter_count != (second ? 2u : 1u) || body->is_unsafe ||
+        body->parameters[0].type_kind != first ||
+        (second && body->parameters[1].type_kind != second) || body->result_kind != result)
+        goto missing;
+    x->numeric_call = index + 1;
+    return true;
+missing:
+    name_location(&c->sources, at, "error: missing or invalid core numeric method ");
+    fprintf(stderr, "'%s'\n", name);
+    return false;
+}
+
+static bool number_operator(Compilation *c, const Function *fn, Expression *x,
+                            Token op, TypeId type, bool unary) {
+    const char *method;
+    TypeId result = type;
+    switch (op.kind) {
+    case TOKEN_PLUS: case TOKEN_PLUS_ASSIGN: method = "wrapping_add"; break;
+    case TOKEN_MINUS: case TOKEN_MINUS_ASSIGN: method = unary ? "negate" : "wrapping_sub"; break;
+    case TOKEN_STAR: case TOKEN_STAR_ASSIGN: method = "wrapping_mul"; break;
+    case TOKEN_SLASH: case TOKEN_SLASH_ASSIGN: method = "quotient"; break;
+    case TOKEN_PERCENT: case TOKEN_PERCENT_ASSIGN: method = "remainder"; break;
+    case TOKEN_BIT_AND: case TOKEN_BIT_AND_ASSIGN: method = "bit_and"; break;
+    case TOKEN_BIT_OR: case TOKEN_BIT_OR_ASSIGN: method = "bit_or"; break;
+    case TOKEN_BIT_XOR: case TOKEN_BIT_XOR_ASSIGN: method = "bit_xor"; break;
+    case TOKEN_BIT_NOT: method = "bit_not"; break;
+    case TOKEN_SHIFT_LEFT: case TOKEN_SHIFT_LEFT_ASSIGN: method = "shift_left"; break;
+    case TOKEN_SHIFT_RIGHT: case TOKEN_SHIFT_RIGHT_ASSIGN: method = "shift_right"; break;
+    case TOKEN_LESS: method = "less"; result = TYPE_BOOL; break;
+    case TOKEN_LESS_EQUAL: method = "less_equal"; result = TYPE_BOOL; break;
+    case TOKEN_GREATER: method = "greater"; result = TYPE_BOOL; break;
+    case TOKEN_GREATER_EQUAL: method = "greater_equal"; result = TYPE_BOOL; break;
+    default: return false;
+    }
+    x->type = result;
+    return number_method(c, fn, x, op, type, method, 0, type,
+                         unary ? TYPE_UNKNOWN : is_shift(op.kind) ? TYPE_USIZE : type, result);
+}
+
+static bool number_cast(Compilation *c, Function *fn, Expression *x, TypeId from, TypeId to) {
+    x->type = to;
+    if (!integer_context(&c->types, from) || !integer_context(&c->types, to))
+        return declaration_error(&c->sources.items[x->token.source_id], x->token,
+                                 "a wide conversion requires two integer types");
+    if (!wide_integer(&c->types, from)) {
+        bool sign = is_signed_integer(from);
+        x->cast_before = sign ? TYPE_I64 : TYPE_U64;
+        return number_method(c, fn, x, x->token, to, sign ? "from_signed" : "from_unsigned",
+                             0, x->cast_before, 0, to);
+    }
+    if (!wide_integer(&c->types, to)) {
+        x->cast_after = TYPE_U64;
+        return number_method(c, fn, x, x->token, from, "low", 0, from, 0, TYPE_U64);
+    }
+    const TypeEntry *target = type_entry(&c->types, to);
+    bool sign = target->index + 1 == c->types.wide_owner[1];
+    return number_method(c, fn, x, x->token, from, sign ? "to_signed" : "to_unsigned",
+                         target->arguments[0], from, 0, to);
+}
+
 static bool check_comparison(const Source *source, Function *function,
                              ActiveBindings *active, Expression *node) {
     Token op = node->token;
@@ -12517,6 +12743,8 @@ static bool check_comparison(const Source *source, Function *function,
             name_location(sources, c->types.equal_trait->name, "note: equality requires this trait bound\n");
         return false;
     }
+    if (!equality && wide_integer(types, type))
+        return number_operator(c, function, node, op, type, false);
     if (structure_for(c, type) || array_for(types, type)) {
         // Operator selection never performs short method lookup.
         if (!equality || !c->types.equal_trait)
@@ -13195,7 +13423,7 @@ static bool visit_node(const Source *source, Function *function, ActiveBindings 
         if (node->token.kind == TOKEN_TRUE || node->token.kind == TOKEN_FALSE) {
             node->type = TYPE_BOOL;
         } else if (node->token.kind == TOKEN_INTEGER) {
-            return check_integer_literal(source, node, false);
+            return check_number(active->compilation, source, node, false);
         }
         return true;
 
@@ -13233,7 +13461,7 @@ static bool visit_node(const Source *source, Function *function, ActiveBindings 
 
         if (op.kind == TOKEN_MINUS && is_integer_literal) {
             // The magnitude in -128i8 is valid only with this minus sign.
-            if (!check_integer_literal(source, operand, true)) {
+            if (!check_number(active->compilation, source, operand, true)) {
                 return false;
             }
         } else if (!visit_expected_expression(source, function, active, node->operand,
@@ -13243,6 +13471,11 @@ static bool visit_node(const Source *source, Function *function, ActiveBindings 
 
         if (expression_flow(function, node->operand) == FLOW_EXITS) {
             return true;
+        }
+        if (wide_integer(&active->compilation->types, operand->type)) {
+            node->type = operand->type;
+            if (op.kind == TOKEN_PLUS) return true;
+            return number_operator(active->compilation, function, node, op, operand->type, true);
         }
         if (!is_integer(operand->type)) {
             char symbol = (char)source->bytes[op.start];
@@ -13262,7 +13495,8 @@ static bool visit_node(const Source *source, Function *function, ActiveBindings 
         if (syntax->kind == TYPE_SYNTAX_FUNCTION || syntax->kind == TYPE_SYNTAX_TUPLE)
             return declaration_error(source, target, "'as' requires an integer target type");
         TypeId target_kind = type_from_syntax(source, syntax);
-        if (syntax->kind == TYPE_SYNTAX_POINTER &&
+        if ((syntax->kind == TYPE_SYNTAX_POINTER || syntax->kind == TYPE_SYNTAX_APPLY ||
+             integer_alias(source, target)) &&
             !resolve_type(active->compilation, function->module_id, function->type_scope,
                           node->target_type, &target_kind)) return false;
         if (syntax->kind == TYPE_SYNTAX_NAME && syntax->self_impl)
@@ -13280,7 +13514,8 @@ static bool visit_node(const Source *source, Function *function, ActiveBindings 
             fputs("' after 'as'\n", stderr);
             return false;
         }
-        if (!ordered_scalar(target_kind) && syntax->kind != TYPE_SYNTAX_POINTER) {
+        if (!ordered_scalar(target_kind) && syntax->kind != TYPE_SYNTAX_POINTER &&
+            !wide_integer(&active->compilation->types, target_kind)) {
             fprintf(stderr, "%s:%zu:%zu: error: 'as' requires an integer target type\n",
                     source->path, target.line, target.column);
             return false;
@@ -13312,6 +13547,8 @@ static bool visit_node(const Source *source, Function *function, ActiveBindings 
                 node->property_owner = owner->enumeration;
                 return true;
             }
+            if (wide_integer(types, operand->type) || wide_integer(types, target_kind))
+                return number_cast(active->compilation, function, node, operand->type, target_kind);
             if (!ordered_scalar(operand->type)) {
                 Token at = operand->token;
                 fprintf(stderr, "%s:%zu:%zu: error: 'as' requires an integer operand\n",
@@ -13347,6 +13584,8 @@ static bool visit_node(const Source *source, Function *function, ActiveBindings 
             if (!check_shift(source, function, active, node->token, value_type, node->right)) {
                 return false;
             }
+            if (wide_integer(&active->compilation->types, value_type))
+                return number_operator(active->compilation, function, node, node->token, value_type, false);
             node->type = value_type;
             return true;
         }
@@ -13364,7 +13603,7 @@ static bool visit_node(const Source *source, Function *function, ActiveBindings 
         }
 
         TypeId first_type = operand_value_type(function, first);
-        if (is_integer(first_type) && needs_integer_type(function, second)) {
+        if (integer_context(&active->compilation->types, first_type) && needs_integer_type(function, second)) {
             supply_integer_type(function, second, first_type);
         }
         if (!visit_expected_expression(source, function, active, second,
@@ -13374,6 +13613,9 @@ static bool visit_node(const Source *source, Function *function, ActiveBindings 
 
         TypeId left = operand_value_type(function, node->left);
         TypeId right = operand_value_type(function, node->right);
+        if (wide_integer(&active->compilation->types, left))
+            return check_expected_type(active->compilation, node->token, left, right, "right operand") &&
+                   number_operator(active->compilation, function, node, node->token, left, false);
         if (!check_integer_operands(source, node->token, left, right)) {
             return false;
         }
@@ -13527,7 +13769,7 @@ static bool visit_expected_expression(const Source *source, Function *function,
     Expression *value = &function->expressions.nodes[index];
     if (needs_integer_type(function, index)) {
         TypeId literal_type = TYPE_I32;
-        if (is_integer(expected)) {
+        if (integer_context(&active->compilation->types, expected)) {
             literal_type = expected;
         }
         supply_integer_type(function, index, literal_type);
@@ -13616,7 +13858,7 @@ static bool check_initial_value(const Source *source, Function *fn, ActiveBindin
         !needs_integer_type(fn, index))
         hint = TYPE_UNKNOWN;
     if (needs_integer_type(fn, index))
-        supply_integer_type(fn, index, is_integer(leaf) ? leaf : TYPE_I32);
+        supply_integer_type(fn, index, integer_context(&c->types, leaf) ? leaf : TYPE_I32);
     if (!visit_expression(source, fn, active, index, hint)) return false;
     if (expression_flow(fn, index) == FLOW_EXITS || value->type == expected) return true;
     if (fn->type_scope.arguments && fn->syntax && fn->template_index < c->program.count &&
@@ -14175,7 +14417,7 @@ static bool finish_position(const Source *source, ActiveBindings *active, size_t
         p->type = p->integer ? TYPE_I32 : TYPE_UNIT;
         if (p->integer) p->first = p->integer->token;
     }
-    if (p->integer && !is_integer(p->type)) {
+    if (p->integer && !integer_context(&active->compilation->types, p->type)) {
         name_location(&active->compilation->sources, p->integer->token,
                       "error: an integer expression cannot supply this result\n");
         note_position(active, index, p->first);
@@ -14185,7 +14427,7 @@ static bool finish_position(const Source *source, ActiveBindings *active, size_t
     for (PendingResult *item = p->pending; item; item = item->next) {
         item->node->type = p->type;
         if (item->node->kind == EXPR_LEAF &&
-            !check_integer_literal(source, item->node, item->directly_negated)) {
+            !check_number(active->compilation, source, item->node, item->directly_negated)) {
             if (fixed)
                 name_location(&active->compilation->sources, p->first,
                               "note: result type inferred here\n");
@@ -14673,7 +14915,7 @@ static bool visit_block(const Source *source, Function *function,
             }
 
             Token op = statement->assignment_operator;
-            const Expression *target = &function->expressions.nodes[statement->target_index];
+            Expression *target = &function->expressions.nodes[statement->target_index];
             if (op.kind == TOKEN_ASSIGN || takes_matching_integers(op.kind)) {
                 ok = visit_expected_expression(source, function, active, statement->value_index,
                                                target->type, "the assigned value");
@@ -14684,12 +14926,15 @@ static bool visit_block(const Source *source, Function *function,
                 }
                 if (ok && op.kind != TOKEN_ASSIGN) {
                     TypeId right = operand_value_type(function, statement->value_index);
-                    ok = check_integer_operands(source, op, target->type, right);
+                    if (!wide_integer(&active->compilation->types, target->type))
+                        ok = check_integer_operands(source, op, target->type, right);
                 }
             } else {
                 ok = check_shift(source, function, active, op, target->type,
                                  statement->value_index);
             }
+            if (ok && op.kind != TOKEN_ASSIGN && wide_integer(&active->compilation->types, target->type))
+                ok = number_operator(active->compilation, function, target, op, target->type, false);
             break;
         }
         case STMT_DEFER: {
@@ -15998,6 +16243,9 @@ static bool resolve_use(Compilation *c, size_t module_id, TypeScope scope,
     if (node->kind != TYPE_SYNTAX_FUNCTION) {
         *id = type_from_syntax(source, node);
         if (*id != TYPE_UNKNOWN) return true;
+        int width = integer_alias(source, node->first);
+        if (node->kind == TYPE_SYNTAX_NAME && width)
+            return resolve_integer_alias(c, node->first, width, id);
 
         const ModuleName *entry = type_path(c, module_id, node);
         if (!entry) return false;
@@ -17137,6 +17385,12 @@ static bool resolve_member_owner(Compilation *c, const Function *scope, const Mo
         *id = scope->receiver_type;
         return true;
     }
+    int width = integer_alias(&c->sources.items[path->token.source_id], path->token);
+    if (width && base->kind == NAME_STRUCTURE && base->target + 1 == c->types.wide_owner[width < 0]) {
+        if (path->type_argument_count)
+            return reject_type_arguments(&c->sources.items[path->token.source_id], path);
+        return resolve_integer_alias(c, path->token, width, id);
+    }
     if (!path->type_argument_count) return true;
     const Structure *decl = structure_for(c, *id);
     if (!decl || !decl->type_parameter_count)
@@ -17675,6 +17929,12 @@ static bool match_type(CallInference *m, TypeId formal, TypeId actual, Token at)
 
     const TypeEntry *formal_entry = type_entry(&c->types, formal);
     const TypeEntry *actual_entry = type_entry(&c->types, actual);
+    if (wide_integer(&c->types, formal) && is_integer(actual) &&
+        actual != TYPE_ISIZE && actual != TYPE_USIZE &&
+        is_signed_integer(actual) == (formal_entry->index + 1 == c->types.wide_owner[1])) {
+        TypeId slot = formal_entry->arguments[0], width;
+        return intern_value(c, TYPE_USIZE, value_width(actual), &width) && match_type(m, slot, width, at);
+    }
     if (formal_entry && formal_entry->kind == KIND_FORMULA)
         return defer_extent(m, formal, actual, at);
     if (view_element(&c->types, formal) && view_element(&c->types, actual)) {
@@ -18220,7 +18480,7 @@ static bool infer_value_input(CallInference *m, const Source *source, Function *
         TypeId hint;
         if (!input_hint(m, next->formal, next->syntax, &hint)) return false;
         if (needs_integer_type(caller, next->value))
-            supply_integer_type(caller, next->value, is_integer(hint) ? hint : TYPE_I32);
+            supply_integer_type(caller, next->value, integer_context(&m->c->types, hint) ? hint : TYPE_I32);
         // A qualified constructor may know its input even when the
         // callback's result is still an open type parameter.
         bool member = node->kind == EXPR_MEMBER && !node->inferred_variant &&
@@ -28988,24 +29248,46 @@ static bool emit_projection(IrFunction *program, size_t base, size_t position,
 }
 
 // Use a saved pair once, whether the call was written or generated.
-static bool emit_equal_call(IrFunction *body, Token at, size_t method,
-                            size_t left, size_t right, size_t *result) {
+static bool emit_number_call(IrFunction *body, Token at, size_t method, TypeId result_type,
+                             size_t left, size_t right, size_t *result) {
     IrInstruction call = {
-        .opcode = IR_CALL, .type = TYPE_BOOL, .token = at,
-        .function_index = method, .argument_count = 2
+        .opcode = IR_CALL, .type = result_type, .token = at,
+        .function_index = method, .argument_count = right == IR_NO_VALUE ? 1 : 2
     };
-    call.arguments = calloc(2, sizeof *call.arguments);
+    call.arguments = calloc(call.argument_count, sizeof *call.arguments);
     if (!call.arguments) {
         perror("calloc");
         return false;
     }
     call.arguments[0] = lowered_argument(left);
-    call.arguments[1] = lowered_argument(right);
+    if (call.argument_count == 2) call.arguments[1] = lowered_argument(right);
     if (!emit_result(body, call, result)) {
         free(call.arguments);
         return false;
     }
     return true;
+}
+
+static bool emit_equal_call(IrFunction *body, Token at, size_t method,
+                            size_t left, size_t right, size_t *result) {
+    return emit_number_call(body, at, method, TYPE_BOOL, left, right, result);
+}
+
+static bool lower_number_call(Lowering *l, const Expression *x, size_t *result) {
+    size_t first, second = IR_NO_VALUE;
+    bool binary = x->kind == EXPR_BINARY;
+    if (!lower_expression(l, binary ? x->left : x->operand, &first)) return false;
+    if (l->terminated) return true;
+    if (binary && !lower_expression(l, x->right, &second)) return false;
+    if (l->terminated) return true;
+    IrInstruction cast = {.opcode = IR_CAST, .token = x->token, .type = x->cast_before, .operand = first};
+    if (x->cast_before && !emit_result(l->program, cast, &first)) return false;
+    if (!emit_number_call(l->program, x->token, x->numeric_call - 1,
+                          x->cast_after ? x->cast_after : x->type, first, second, result)) return false;
+    if (!x->cast_after) return true;
+    cast.type = x->type;
+    cast.operand = *result;
+    return emit_result(l->program, cast, result);
 }
 
 typedef struct {
@@ -29880,6 +30162,13 @@ static bool lower_value(Lowering *lowering, size_t index, size_t *result) {
                binding_step(lowering, node->binding_index, TAKE_OWNER);
     }
 
+    if (node->numeric_call) return lower_number_call(lowering, node, result);
+    if (node->number) {
+        instruction.opcode = IR_CONST;
+        instruction.literal = byte_size(lowering->program->owner->types, node->type);
+        instruction.bytes = node->number;
+        return emit_result(lowering->program, instruction, result);
+    }
     if (node->kind == EXPR_LEAF &&
         (node->token.kind == TOKEN_INTEGER || node->token.kind == TOKEN_CHARACTER)) {
         instruction.opcode = IR_CONST;
@@ -30136,7 +30425,10 @@ static bool lower_assignment(Lowering *lowering, const Statement *statement) {
         free(loc.steps);
         return true;
     }
-    if (op.kind != TOKEN_ASSIGN) {
+    if (target->numeric_call) {
+        if (!emit_number_call(body, op, target->numeric_call - 1, target->type,
+                              operation.left, value, &value)) goto fail;
+    } else if (op.kind != TOKEN_ASSIGN) {
         operation.right = value;
         if (!emit_result(body, operation, &value)) goto fail;
     }

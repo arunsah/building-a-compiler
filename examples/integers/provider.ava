@@ -1,0 +1,2 @@
+pub fn inc(x: u128) -> UInt[128] { x + 1 }
+pub fn next(x: UInt[192]) -> UInt[192] { x + 1 }

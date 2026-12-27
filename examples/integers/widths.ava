@@ -1,0 +1,9 @@
+fn width[const N: usize](x: UInt[N]) -> usize { N }
+fn main() -> i32 {
+    let n: UInt[128] = 0x1_000000000000002au128
+    let m: u128 = 18446744073709551658
+    let a: UInt[32] = 0u32
+    if n != m { return 1 }
+    if width(a) != 32 or width(n) != 128 { return 2 }
+    n as i32
+}

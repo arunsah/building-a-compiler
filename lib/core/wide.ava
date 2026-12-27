@@ -1,0 +1,335 @@
+import "./core.ava" { Equal }
+import "./outcomes.ava" { Option, Result }
+
+// The first word carries bits 0 through 63. The public width is in bits.
+@derive(Equal)
+pub struct UInt[const Bits: usize] {
+    words: [Bits / 64]u64,
+}
+
+@derive(Equal)
+pub struct Int[const Bits: usize] {
+    words: [Bits / 64]u64,
+}
+
+// Each partial product below fits in one u64. The bottom two
+// cross terms contribute a carry to the high half.
+fn high_product(a: u64, b: u64) -> u64 {
+    let mask = 0xffffffffu64
+    let x = a & mask
+    let y = b & mask
+    let u = a >> 32
+    let v = b >> 32
+    let m = u * y + ((x * y) >> 32)
+    u * v + (m >> 32) + (((m & mask) + x * v) >> 32)
+}
+
+fn product[const N: usize](a: &[N]u64, b: &[N]u64) -> [N * 2]u64 {
+    var out: [N * 2]u64 = 0
+    for i in 0..N {
+        if a[i] == 0 { continue }
+        var carry = 0u64
+        for j in 0..N {
+            let low = a[i] * b[j]
+            let t = low + out[i + j]
+            let sum = t + carry
+            out[i + j] = sum
+            carry = high_product(a[i], b[j])
+            if t < low { carry += 1 }
+            if sum < t { carry += 1 }
+        }
+        out[i + N] = carry
+    }
+    out
+}
+
+// Complementing b and setting carry gives a - b. An outgoing carry
+// then means no borrow. Keep the two comparisons independent.
+fn combine[const N: usize](a: &[N]u64, b: &[N]u64, subtract: bool, incoming: bool)
+    -> ([N]u64, bool) {
+    var out: [N]u64 = 0
+    var carry = incoming != subtract
+    for i in 0..N {
+        let term = if subtract { ~b[i] } else { b[i] }
+        let partial = a[i] + term
+        let sum = if carry { partial + 1 } else { partial }
+        carry = partial < term or sum < partial
+        out[i] = sum
+    }
+    (out, carry != subtract)
+}
+
+fn smaller[const N: usize](a: &[N]u64, b: &[N]u64) -> bool {
+    var i = N
+    while i > 0 {
+        i -= 1
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    false
+}
+
+fn shifted[const N: usize](a: &[N]u64, count: usize, right: bool, extension: u64) -> [N]u64 {
+    var out: [N]u64 = 0
+    // Reuse the scalar shift diagnostic. No shift by 64 on a valid path.
+    if count >= N * 64 { out[0] = a[0] << count; return out }
+    let skip = count / 64
+    let k = count % 64
+    if right {
+        for i in 0..N {
+            let j = i + skip
+            out[i] = if j >= N { extension } else { a[j] >> k }
+            if j < N and k != 0 {
+                let high = if j + 1 < N { a[j + 1] } else { extension }
+                out[i] |= high << (64 - k)
+            }
+        }
+    } else {
+        for i in skip..N {
+            let j = i - skip
+            out[i] = a[j] << k
+            if j > 0 and k != 0 { out[i] |= a[j - 1] >> (64 - k) }
+        }
+    }
+    out
+}
+
+// Align the divisor with the highest possible quotient bit. Each
+// subtraction leaves a nonnegative remainder smaller than that trial.
+fn divide[const N: usize](a: &[N]u64, b: &[N]u64) -> ([N]u64, [N]u64) {
+    var q: [N]u64 = 0
+    var r = a
+    var top = N
+    while top > 0 and b[top - 1] == 0 { top -= 1 }
+    if top == 0 { q[0] = a[0] / b[0]; return (q, r) }
+    if smaller(a, b) { return (q, r) }
+    var shift = (N - top) * 64
+    var high = b[top - 1]
+    while (high >> 63) == 0 { shift += 1; high <<= 1 }
+    var trial = shifted(b, shift, false, 0)
+    loop {
+        if not smaller(r, trial) {
+            r = combine(r, trial, true, false).0
+            q[shift / 64] |= 1u64 << (shift % 64)
+        }
+        if shift == 0 { break }
+        shift -= 1
+        trial = shifted(trial, 1, true, 0)
+    }
+    (q, r)
+}
+
+impl[const Bits: usize] UInt[Bits] {
+    pub const BITS: usize = Bits
+    pub const BYTES: usize = Bits / 8
+
+    fn low(self) -> u64 { self.words[0] }
+    fn extension(self) -> u64 { 0 }
+
+    fn from_unsigned(n: u64) -> Self {
+        var out: [Bits / 64]u64 = 0
+        out[0] = n
+        Self { words = out }
+    }
+
+    fn from_signed(n: i64) -> Self {
+        var out: [Bits / 64]u64 = (n >> 63) as u64
+        out[0] = n as u64
+        Self { words = out }
+    }
+
+    fn to_signed[const Width: usize](self) -> Int[Width] {
+        var words: [Width / 64]u64 = self.extension()
+        var i = 0usize
+        while i < Bits / 64 and i < Width / 64 {
+            words[i] = self.words[i]
+            i += 1
+        }
+        Int[Width] { words }
+    }
+
+    fn to_unsigned[const Width: usize](self) -> UInt[Width] {
+        var words: [Width / 64]u64 = self.extension()
+        var i = 0usize
+        while i < Bits / 64 and i < Width / 64 {
+            words[i] = self.words[i]
+            i += 1
+        }
+        UInt[Width] { words }
+    }
+
+    pub fn wrapping_add(self, other: Self) -> Self {
+        Self { words = combine(self.words, other.words, false, false).0 }
+    }
+
+    pub fn wrapping_sub(self, other: Self) -> Self {
+        Self { words = combine(self.words, other.words, true, false).0 }
+    }
+
+    pub fn wrapping_mul(self, other: Self) -> Self {
+        let full = product(self.words, other.words)
+        var words: [Bits / 64]u64 = 0
+        for i in 0..words.len() { words[i] = full[i] }
+        Self { words }
+    }
+
+    fn bit_not(self) -> Self {
+        var words = self.words
+        for i in 0..words.len() { words[i] = ~words[i] }
+        Self { words }
+    }
+    fn negate(self) -> Self { Self.from_unsigned(0).wrapping_sub(self) }
+
+    fn bit_and(self, other: Self) -> Self {
+        var words = self.words
+        for i in 0..words.len() { words[i] &= other.words[i] }
+        Self { words }
+    }
+
+    fn bit_or(self, other: Self) -> Self {
+        var words = self.words
+        for i in 0..words.len() { words[i] |= other.words[i] }
+        Self { words }
+    }
+
+    fn bit_xor(self, other: Self) -> Self {
+        var words = self.words
+        for i in 0..words.len() { words[i] ^= other.words[i] }
+        Self { words }
+    }
+
+    fn shift_left(self, count: usize) -> Self {
+        Self { words = shifted(self.words, count, false, 0) }
+    }
+    fn shift_right(self, count: usize) -> Self {
+        Self { words = shifted(self.words, count, true, self.extension()) }
+    }
+
+    fn less(self, other: Self) -> bool {
+        smaller(self.words, other.words)
+    }
+    fn greater(self, other: Self) -> bool { other.less(self) }
+    fn less_equal(self, other: Self) -> bool { not other.less(self) }
+    fn greater_equal(self, other: Self) -> bool { not self.less(other) }
+
+    pub fn div_rem(self, other: Self) -> (Self, Self) {
+        let (q, r) = divide(self.words, other.words)
+        (Self { words = q }, Self { words = r })
+    }
+
+    fn quotient(self, other: Self) -> Self { self.div_rem(other).0 }
+    fn remainder(self, other: Self) -> Self { self.div_rem(other).1 }
+}
+
+impl[const Bits: usize] Int[Bits] {
+    pub const BITS: usize = Bits
+    pub const BYTES: usize = Bits / 8
+
+    fn low(self) -> u64 { self.words[0] }
+    fn extension(self) -> u64 { (self.words[Bits / 64 - 1] as i64 >> 63) as u64 }
+
+    fn from_unsigned(n: u64) -> Self {
+        var out: [Bits / 64]u64 = 0
+        out[0] = n
+        Self { words = out }
+    }
+
+    fn from_signed(n: i64) -> Self {
+        var out: [Bits / 64]u64 = (n >> 63) as u64
+        out[0] = n as u64
+        Self { words = out }
+    }
+
+    fn to_signed[const Width: usize](self) -> Int[Width] {
+        var words: [Width / 64]u64 = self.extension()
+        var i = 0usize
+        while i < Bits / 64 and i < Width / 64 {
+            words[i] = self.words[i]
+            i += 1
+        }
+        Int[Width] { words }
+    }
+
+    fn to_unsigned[const Width: usize](self) -> UInt[Width] {
+        var words: [Width / 64]u64 = self.extension()
+        var i = 0usize
+        while i < Bits / 64 and i < Width / 64 {
+            words[i] = self.words[i]
+            i += 1
+        }
+        UInt[Width] { words }
+    }
+
+    pub fn wrapping_add(self, other: Self) -> Self {
+        Self { words = combine(self.words, other.words, false, false).0 }
+    }
+
+    pub fn wrapping_sub(self, other: Self) -> Self {
+        Self { words = combine(self.words, other.words, true, false).0 }
+    }
+
+    pub fn wrapping_mul(self, other: Self) -> Self {
+        let full = product(self.words, other.words)
+        var words: [Bits / 64]u64 = 0
+        for i in 0..words.len() { words[i] = full[i] }
+        Self { words }
+    }
+
+    fn bit_not(self) -> Self {
+        var words = self.words
+        for i in 0..words.len() { words[i] = ~words[i] }
+        Self { words }
+    }
+    fn negate(self) -> Self { Self.from_unsigned(0).wrapping_sub(self) }
+
+    fn bit_and(self, other: Self) -> Self {
+        var words = self.words
+        for i in 0..words.len() { words[i] &= other.words[i] }
+        Self { words }
+    }
+
+    fn bit_or(self, other: Self) -> Self {
+        var words = self.words
+        for i in 0..words.len() { words[i] |= other.words[i] }
+        Self { words }
+    }
+
+    fn bit_xor(self, other: Self) -> Self {
+        var words = self.words
+        for i in 0..words.len() { words[i] ^= other.words[i] }
+        Self { words }
+    }
+
+    fn shift_left(self, count: usize) -> Self {
+        Self { words = shifted(self.words, count, false, 0) }
+    }
+    fn shift_right(self, count: usize) -> Self {
+        Self { words = shifted(self.words, count, true, self.extension()) }
+    }
+
+    fn less(self, other: Self) -> bool {
+        if self.extension() != other.extension() { return self.extension() != 0 }
+        smaller(self.words, other.words)
+    }
+    fn greater(self, other: Self) -> bool { other.less(self) }
+    fn less_equal(self, other: Self) -> bool { not other.less(self) }
+    fn greater_equal(self, other: Self) -> bool { not self.less(other) }
+
+    pub fn div_rem(self, other: Self) -> (Self, Self) {
+        let left = self.extension() != 0
+        let right = other.extension() != 0
+        let x = if left { self.negate() } else { self }
+        let y = if right { other.negate() } else { other }
+        if left and right and x.extension() != 0 and y == Self.from_unsigned(1) {
+            let min = -9223372036854775808i64
+            return (Self.from_signed(min / (other.low() as i64)), self)
+        }
+        let (q, r) = divide(x.words, y.words)
+        let quotient = Self { words = q }
+        let rest = Self { words = r }
+        (if left != right { quotient.negate() } else { quotient },
+         if left { rest.negate() } else { rest })
+    }
+
+    fn quotient(self, other: Self) -> Self { self.div_rem(other).0 }
+    fn remainder(self, other: Self) -> Self { self.div_rem(other).1 }
+}
