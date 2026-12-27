@@ -1,0 +1,60 @@
+import "std/collections" { HashMap, HashKey, KeyQuery, InsertError }
+import "std/memory" { Arena, Buffer }
+import "std/testing" { assert_eq }
+
+struct Owner { bytes: Buffer[u8] }
+struct Query { bytes: &[?]u8 }
+
+// Force all keys and queries into one collision chain.
+impl HashKey for Owner {
+    fn hash(self: &Self) -> usize { 7 }
+    fn same_key(self: &Self, other: &Self) -> bool {
+        if self.bytes.len() != other.bytes.len() { return false }
+        for i in 0usize..self.bytes.len() {
+            if self.bytes.get(i) != other.bytes.get(i) { return false }
+        }
+        true
+    }
+}
+
+impl KeyQuery[Owner] for Query {
+    fn query_hash(self: &Self) -> usize { 7 }
+    fn matches(self: &Self, stored: &Owner) -> bool {
+        let q = self.bytes
+        if q.len() != stored.bytes.len() { return false }
+        for i in 0usize..q.len() {
+            if stored.bytes.get(i) != Option.Some(q[i]) { return false }
+        }
+        true
+    }
+}
+
+fn make(a: &mut Arena, last: u8) -> Result[Owner, InsertError] {
+    var result = Owner { bytes = Buffer[u8].init(a) }
+    result.bytes.reserve(2).map_err(InsertError.Allocation)?
+    result.bytes.push(195)
+    result.bytes.push(last)
+    Result.Ok(result)
+}
+
+fn trial() -> Result[i32, InsertError] {
+    var backing: [1024]u8 = 0
+    var key_data: [4]u8 = 0
+    var arena = Arena.new(backing)
+    var a = Arena.new(key_data)
+    var table = HashMap[Owner, i32].init() with (allocator = arena)
+    let _ = table.put(make(a, 169)?, 19)?
+    let _ = table.put(make(a, 170)?, 23)?
+    var scratch: [2]u8 = [195, 170]
+    let first = table.get_by(Query { bytes = &scratch[..] }) ?? { return Result.Ok(-1) }
+    scratch[1] = 171
+    if table.get_by(Query { bytes = &scratch[..] }).is_some() { return Result.Ok(-2) }
+    scratch[1] = 169
+    let second = table.get_by(Query { bytes = &scratch[..] }) ?? { return Result.Ok(-3) }
+    if first != 23 or second != 19 { return Result.Ok(-4) }
+    Result.Ok(first + second)
+}
+
+fn main() -> i32 { trial() catch _ { -5 } }
+
+test "reuse lookup bytes between probes" { assert_eq(main(), 42) }

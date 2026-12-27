@@ -1,6 +1,6 @@
 // The package exports the collection types and their public cursor types.
 pub import "./internal/array_list.ava" { ArrayList, ReadList, EditList, DrainList }
-pub import "./internal/hash_key.ava" { HashKey }
+pub import "./internal/hash_key.ava" { HashKey, KeyQuery }
 pub import "./internal/hash_map.ava" { HashMap, ReadMap, EditMap, MapKeys, MapValues, EditValues, DrainMap }
 pub import "./internal/hash_set.ava" { HashSet, DrainSet }
 pub import "./internal/iterator.ava" { Iterator, Iter, Filter, Transform, Select, Take, Skip, Enumerate, Destination }

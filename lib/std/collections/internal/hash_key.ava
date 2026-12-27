@@ -1,3 +1,5 @@
+import "std/strings" { String }
+
 // Equivalent keys must have equal, stable hashes. Equality may inspect
 // both owners but must leave them usable. A shared home is not equality.
 pub trait HashKey {
@@ -68,4 +70,30 @@ impl HashKey for str {
 impl HashKey for StaticStr {
     fn hash(self: &Self) -> usize { self.as_str().hash_bytes() }
     fn same_key(self: &Self, other: &Self) -> bool { self == other }
+}
+
+// Queries must agree on the complete hash and the equivalence used for K.
+pub trait KeyQuery[K] {
+    fn query_hash(self: &Self) -> usize
+    fn matches(self: &Self, stored: &K) -> bool
+}
+
+pub struct Exact[K: HashKey] { pub key: &K }
+impl[K: HashKey] KeyQuery[K] for Exact[K] {
+    fn query_hash(self: &Self) -> usize { let k = self.key; k.hash() }
+    fn matches(self: &Self, stored: &K) -> bool { let k = self.key; stored.same_key(k) }
+}
+
+impl HashKey for String {
+    fn hash(self: &Self) -> usize { self.as_str().hash_bytes() }
+    fn same_key(self: &Self, other: &Self) -> bool { self.as_str() == other.as_str() }
+}
+
+impl KeyQuery[String] for str {
+    fn query_hash(self: &Self) -> usize { self.hash_bytes() }
+    fn matches(self: &Self, stored: &String) -> bool { self == stored.as_str() }
+}
+impl KeyQuery[StaticStr] for str {
+    fn query_hash(self: &Self) -> usize { self.hash_bytes() }
+    fn matches(self: &Self, stored: &StaticStr) -> bool { self == stored.as_str() }
 }

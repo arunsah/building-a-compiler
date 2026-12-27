@@ -1,6 +1,6 @@
 import "../traits" as traits
 import "std/memory" { InlineSlots }
-import "./hash_key.ava" { HashKey }
+import "./hash_key.ava" { HashKey, KeyQuery, Exact }
 import "./iterator.ava" { Iterator, Iter, Sink, InsertError }
 
 pub struct FixedHashMap[K: HashKey + Storable, V: Storable, const N: usize] {
@@ -22,7 +22,7 @@ impl[K, V, const N: usize] FixedHashMap[K, V, N] {
     pub fn is_empty(self: &Self) -> bool { self.len() == 0 }
 
     // A vacant position is valid only until the next structural change.
-    fn probe(self: &Self, key: &K, hash: usize) -> (usize, bool) {
+    fn probe_by[Q: KeyQuery[K]](self: &Self, query: &Q, hash: usize) -> (usize, bool) {
         let n = self.bucket_count()
         if n == 0 { return (0usize, false) }
         var i = hash % n
@@ -30,11 +30,26 @@ impl[K, V, const N: usize] FixedHashMap[K, V, N] {
             if not self.slots.occupied(i) { return (i, false) }
             if self.slots.code(i) == hash {
                 let stored = self.slots.first(i)
-                if stored.same_key(key) { return (i, true) }
+                if query.matches(stored) { return (i, true) }
             }
             i = (i + 1) % n
         }
         (n, false)
+    }
+
+    fn probe(self: &Self, key: &K, hash: usize) -> (usize, bool) {
+        let query = Exact[K] { key = &key }
+        self.probe_by(query, hash)
+    }
+
+    pub fn contains_by[Q: KeyQuery[K]](self: &Self, query: &Q) -> bool {
+        self.probe_by(query, query.query_hash()).1
+    }
+
+    pub fn get_ref_by[Q: KeyQuery[K]](self: &Self, query: &Q) -> Option[&V] {
+        let (i, found) = self.probe_by(query, query.query_hash())
+        if not found { return Option.None }
+        Option.Some(self.slots.second(i))
     }
 
     fn find(self: &Self, key: &K) -> Option[usize] {
@@ -98,6 +113,13 @@ impl[K, V, const N: usize] FixedHashMap[K, V, N] {
 }
 
 impl[K, V: Copy, const N: usize] FixedHashMap[K, V, N] {
+    pub fn get_by[Q: KeyQuery[K]](self: &Self, query: &Q) -> Option[V] {
+        let (i, found) = self.probe_by(query, query.query_hash())
+        if not found { return Option.None }
+        let v = self.slots.second(i)
+        Option.Some(v)
+    }
+
     pub fn get(self: &Self, key: &K) -> Option[V] {
         let i = self.find(key) ?? { return Option.None }
         let v = self.slots.second(i)

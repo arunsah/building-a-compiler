@@ -18086,6 +18086,15 @@ static bool solve_inputs(CallInference *m, const Source *source, Function *calle
         if (next->borrow) {
             for (; pending < next; pending++) pending->prior = active->loans;
             pending = next + 1;
+            // An earlier input (often the receiver) may already fix &T.
+            // Give a borrowed literal the same context as a value argument.
+            if (needs_integer_type(caller, next->value)) {
+                TypeId hint;
+                if (!input_hint(m, next->formal, next->syntax, &hint)) return false;
+                const TypeEntry *ref = reference_for(m->c, hint);
+                if (ref && is_integer(ref->referent))
+                    supply_integer_type(caller, next->value, ref->referent);
+            }
             if (!check_input(source, caller, active, next->borrow, next->formal, INPUT_INFER) ||
                 !match_type(m, next->formal, next->borrow->borrow_type, node->token))
                 return false;

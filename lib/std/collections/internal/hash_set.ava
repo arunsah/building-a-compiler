@@ -1,6 +1,6 @@
 import "../traits" as traits
 import "std/memory" { Allocator, ReservationSource }
-import "./hash_key.ava" { HashKey }
+import "./hash_key.ava" { HashKey, KeyQuery }
 import "./hash_map.ava" { HashMap, MapKeys, drain_next, empty_map }
 import "./iterator.ava" { Iterator, Iter, Destination, Sink, InsertError, transfer, build_from }
 
@@ -25,6 +25,9 @@ impl[T] HashSet[T] {
     pub fn insert(self: &mut Self, item: T) -> Result[bool, InsertError] {
         let prior = self.map.put(item, ())?
         Result.Ok(prior.is_none())
+    }
+    pub fn contains_by[Q: KeyQuery[T]](self: &Self, query: &Q) -> bool {
+        self.map.contains_by(query)
     }
     pub fn contains(self: &Self, item: &T) -> bool { self.map.contains_key(item) }
     pub fn remove(self: &mut Self, item: &T) -> bool { self.map.remove(item).is_some() }
