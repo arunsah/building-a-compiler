@@ -24,3 +24,8 @@ pub trait Set[T] {
     fn contains(self: &Self, item: &T) -> bool
     fn remove(self: &mut Self, item: &T) -> bool
 }
+
+pub trait Stack[T] {
+    fn push(self: &mut Self, item: T) -> Result[void, InsertError]
+    fn pop(self: &mut Self) -> Option[T]
+}

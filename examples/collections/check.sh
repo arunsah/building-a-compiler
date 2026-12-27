@@ -46,6 +46,8 @@ done
 rejections=0
 for path in "$dir"/errors/*.ava; do
     case $(basename "$path" .ava) in
+        inline-reset) message="access would invalidate" ;;
+        stack-middle) message="unknown field 'insert'" ;;
         pending|later-key) message="write could invalidate a pending indexed location" ;;
         adapter) message="owner access conflicts with a live borrow" ;;
         destination) message="cannot infer type argument" ;;

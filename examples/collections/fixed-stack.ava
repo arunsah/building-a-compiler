@@ -1,0 +1,46 @@
+import "std/collections/fixed" as fixed
+import "std/collections" { Stack, InsertError }
+import "std/collections/traits" as traits
+import "std/memory" { Box, Arena }
+import "std/testing" { assert_eq }
+
+fn undo[S: traits.Stack[i32]](stack: &mut S) -> i32 {
+    let a = stack.pop() ?? { return -1 }
+    let b = stack.pop() ?? { return -2 }
+    a * 10 + b
+}
+
+fn main() -> i32 {
+    var history = fixed.Stack[i32, 2].from_array([2, 4]) catch _ { return -1 }
+    undo(history)
+}
+
+test "a capacity is a count of usable items" -> Result[void, InsertError] {
+    var history = fixed.Stack[i32, 2].from_array([2, 4])?
+    assert_eq(history.push(7).err(), Option.Some(InsertError.Full))
+    assert_eq(undo(history), 42)
+    var zero = fixed.Stack[i32, 0].init()
+    assert_eq(zero.push(4).err(), Option.Some(InsertError.Full))
+    assert_eq(zero.pop(), Option[i32].None)
+    Result.Ok(())
+}
+
+fn relay(input: fixed.Stack[Box[i32], 2]) -> fixed.Stack[Box[i32], 2] { input }
+
+test "the two popped owners outlive the moved stack" -> Result[void, InsertError] {
+    var bytes: [64]u8 = 0
+    var owner = Arena.new(bytes)
+    var history = fixed.Stack[Box[i32], 2].init()
+    for n in [19, 23] {
+        history.push(Box[i32].new(n) with (allocator = owner).map_err(InsertError.Allocation)?)?
+    }
+    var moved = relay(history)
+    let b = moved.pop() ?? { return Result.Err(InsertError.Full) }
+    let a = moved.pop() ?? { return Result.Err(InsertError.Full) }
+    drop(moved)
+    assert_eq(a.value() + b.value(), 42)
+    drop(a)
+    drop(b)
+    assert_eq(owner.retired(), 2usize)
+    Result.Ok(())
+}

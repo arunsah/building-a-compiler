@@ -1,0 +1,151 @@
+import "../traits" as traits
+import "./iterator.ava" { Iterator, Iter, InsertError, Sink }
+import "./fixed_list.ava" { FixedList }
+
+pub struct FixedStack[T: Storable, const N: usize] { items: FixedList[T, N] }
+
+impl[T, const N: usize] FixedStack[T, N] {
+    pub fn init() -> Self {
+        Self { items = FixedList[T, N].init() }
+    }
+    pub fn capacity(self: &Self) -> usize { self.items.capacity() }
+    pub fn len(self: &Self) -> usize { self.items.len() }
+    pub fn is_empty(self: &Self) -> bool { self.items.is_empty() }
+    pub fn clear(self: &mut Self) -> void { self.items.clear() }
+    pub fn push(self: &mut Self, item: T) -> Result[void, InsertError] {
+        self.items.append(item)
+    }
+    pub fn push_or_return(self: &mut Self, item: T) -> Result[void, (InsertError, T)] {
+        self.items.append_or_return(item)
+    }
+    pub fn peek(self: &Self) -> Option[&T] {
+        if self.is_empty() { return Option.None }
+        self.items.get_ref(self.len() - 1)
+    }
+    pub fn peek_mut(self: &mut Self) -> Option[&mut T] {
+        if self.is_empty() { return Option.None }
+        let index = self.len() - 1
+        self.items.get_mut(index)
+    }
+    pub fn pop(self: &mut Self) -> Option[T] { self.items.pop() }
+}
+
+pub struct ReadFixedStack[T: Storable, const N: usize] { items: &FixedStack[T, N], pos: usize = 0 }
+
+impl[T: Storable, const N: usize] Iterator[&T] for ReadFixedStack[T, N] {
+    fn next(self: &mut Self) -> Option[&T] {
+        let items = self.items
+        if self.pos == items.len() { return Option.None }
+        let i = items.len() - self.pos - 1
+        self.pos += 1
+        items.items.get_ref(i)
+    }
+}
+
+impl[T, const N: usize] FixedStack[T, N] {
+    pub fn iter(self: &Self) -> Iter[ReadFixedStack[T, N], &T] {
+        Iter[ReadFixedStack[T, N], &T].new(ReadFixedStack[T, N] { items = &self })
+    }
+}
+
+pub struct EditFixedStack[T: Storable, const N: usize] { items: &mut FixedStack[T, N], pos: usize = 0 }
+
+impl[T: Storable, const N: usize] Iterator[&mut T] for EditFixedStack[T, N] {
+    fn next(self: &mut Self) -> Option[&mut T] {
+        let items = self.items
+        if self.pos == items.len() { return Option.None }
+        let i = items.len() - self.pos - 1
+        self.pos += 1
+        items.items.get_mut(i)
+    }
+}
+
+impl[T, const N: usize] FixedStack[T, N] {
+    pub fn iter_mut(self: &mut Self) -> Iter[EditFixedStack[T, N], &mut T] {
+        Iter[EditFixedStack[T, N], &mut T].new(EditFixedStack[T, N] { items = &mut self })
+    }
+}
+
+pub struct DrainFixedStack[T: Storable, const N: usize] { items: FixedStack[T, N] }
+
+impl[T: Storable, const N: usize] Iterator[T] for DrainFixedStack[T, N] {
+    fn next(self: &mut Self) -> Option[T] {
+        self.items.pop()
+    }
+}
+
+impl[T, const N: usize] FixedStack[T, N] {
+    pub fn into_iter(self) -> Iter[DrainFixedStack[T, N], T] {
+        Iter[DrainFixedStack[T, N], T].new(DrainFixedStack[T, N] { items = self })
+    }
+}
+
+impl[T, const N: usize] FixedStack[T, N] {
+    pub fn from_iter[I: Iterator[T]](var input: I) -> Result[Self, InsertError] {
+        var result = Self.init()
+        result.extend(input)?
+        Result.Ok(result)
+    }
+    pub fn extend[I: Iterator[T]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
+        loop {
+            let item = input.next() ?? { break }
+            self.push(item)?
+        }
+        Result.Ok(())
+    }
+    pub fn extend_or_return[I: Iterator[T]](self: &mut Self, input: &mut I)
+        -> Result[void, (InsertError, T)]
+    {
+        loop {
+            let item = input.next() ?? { break }
+            self.push_or_return(item)?
+        }
+        Result.Ok(())
+    }
+    // Stop at capacity before asking the cursor for another owner.
+    pub fn fill_from[I: Iterator[T]](self: &mut Self, input: &mut I) -> usize {
+        let start = self.len()
+        while self.len() < N {
+            let item = input.next() ?? { break }
+            self.push(item) catch _ { break }
+        }
+        self.len() - start
+    }
+}
+
+impl[T: Copy + Storable, const N: usize] FixedStack[T, N] {
+    pub fn from_array[const M: usize](items: [M]T) -> Result[Self, InsertError] {
+        Self.from_slice(items)
+    }
+    pub fn from_slice(items: &[?]T) -> Result[Self, InsertError] {
+        var result = Self.init()
+        for i in 0usize..items.len() { result.push(items[i])? }
+        Result.Ok(result)
+    }
+    pub fn copy_into(self: &Self, out: &mut [?]T) -> Option[usize] {
+        if out.len() < self.len() { return Option.None }
+        var i = 0usize
+        var cursor = self.iter()
+        for value in cursor {
+            out[i] = value
+            i += 1
+        }
+        Option.Some(i)
+    }
+}
+
+impl[T, const N: usize] Sink[T] for FixedStack[T, N] {
+    fn accept_item(self: &mut Self, item: T) -> Result[void, InsertError] {
+        self.push(item)
+    }
+}
+
+impl[T, const N: usize] traits.Collection for FixedStack[T, N] {
+    fn len(self: &Self) -> usize { self.len() }
+    fn is_empty(self: &Self) -> bool { self.is_empty() }
+}
+
+impl[T, const N: usize] traits.Stack[T] for FixedStack[T, N] {
+    fn push(self: &mut Self, item: T) -> Result[void, InsertError] { self.push(item) }
+    fn pop(self: &mut Self) -> Option[T] { self.pop() }
+}

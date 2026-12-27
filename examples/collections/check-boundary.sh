@@ -104,3 +104,22 @@ reject 'access would invalidate' check live.ava
 sed 's/offsets.reset()/tables.reset()/' reader.ava > retained.ava
 reject 'access would invalidate' check retained.ava
 echo "Verified relay, reversed paths, mutable effects and separate scanner index."
+
+# A published alias and a returned bounded owner.
+provide jobs ready jobs
+grep -Fq 'package0.ArrayStack[i32]' ready.ava
+grep -Fq 'package0.FixedStack[i32, 2usize]' ready.ava
+"$ava" emit obj dispatch.ava dispatch.o
+"$ava" link dispatch.o ready.o jobs-first
+run jobs-first
+sed 's/Stack\[i32\]/ArrayStack[i32]/g; s/{ Stack,/{ ArrayStack,/' jobs.ava > spelled.ava
+provide spelled explicit jobs
+cmp ready.ava explicit.ava
+"$ava" link dispatch.o explicit.o jobs-second
+run jobs-second
+sed 's/Stack\[i32, 2\]/Stack[i32, 3]/g' jobs.ava > bigger.ava
+provide bigger three jobs
+reject 'first differing field' link dispatch.o three.o stale-jobs
+sed 's/    drop(job)/    owner.reset()\n    drop(job)/' dispatch.ava > too-soon.ava
+reject 'access would invalidate' check too-soon.ava
+echo "Verified the stack alias, bound and retained rejected owner."

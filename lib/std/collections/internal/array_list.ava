@@ -201,3 +201,9 @@ impl[T] traits.List[T] for ArrayList[T] {
     fn insert(self: &mut Self, i: usize, item: T) -> Result[void, InsertError] { self.insert(i, item) }
     fn remove(self: &mut Self, i: usize) -> Option[T] { self.remove(i) }
 }
+
+impl[T] ArrayList[T] {
+    pub fn with_source(source: ReservationSource) -> Self {
+        Self { buffer = Buffer[T].with_source(source) }
+    }
+}

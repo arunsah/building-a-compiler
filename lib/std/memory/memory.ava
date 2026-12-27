@@ -1074,3 +1074,127 @@ impl[T] Buffer[T] {
         }
     }
 }
+
+// An empty alignment witness contributes T's alignment but owns no T.
+// Array dimensions use checked usize multiplication, including in a generic.
+// Never retain a pointer here. Moving a collection moves its storage.
+@move_only
+struct InlineStorage[T: Storable, const N: usize] {
+    alignment: [0]T,
+    bytes: [N * size_of[T]()]u8 = 0,
+}
+
+impl[T, const N: usize] InlineStorage[T, N] {
+    fn empty() -> Self { Self { alignment = [] } }
+    fn read_address(self: &Self, i: usize) -> *T {
+        let at = checked_index(i, N) * size_of[T]()
+        let base = ptr.from(self.bytes)
+        unsafe { (base as *u8).offset(at as isize) as *T }
+    }
+    fn address(self: &mut Self, i: usize) -> *mut T {
+        let at = checked_index(i, N) * size_of[T]()
+        let base = ptr.from_mut(self.bytes)
+        unsafe { (base as *mut u8).offset(at as isize) as *mut T }
+    }
+}
+
+// Only [0, used) contains values. The count is also the drop boundary.
+pub struct InlineBuffer[T: Storable, const N: usize] {
+    storage: InlineStorage[T, N],
+    used: usize = 0,
+}
+
+impl[T, const N: usize] InlineBuffer[T, N] {
+    pub fn init() -> Self { Self { storage = InlineStorage[T, N].empty() } }
+    pub fn len(self: &Self) -> usize { self.used }
+    pub fn push(self: &mut Self, item: T) -> void {
+        initialise[T](self.storage.address(self.used), item)
+        self.used += 1
+    }
+    pub fn pop(self: &mut Self) -> Option[T] {
+        if self.used == 0 { return Option.None }
+        self.used -= 1
+        Option.Some(take[T](self.storage.address(self.used)))
+    }
+    pub fn clear(self: &mut Self) -> void {
+        while self.used > 0 {
+            self.used -= 1
+            drop(take[T](self.storage.address(self.used)))
+        }
+    }
+}
+
+impl[T, const N: usize] Drop for InlineBuffer[T, N] {
+    fn drop(self: &mut Self) -> void { self.clear() }
+}
+
+impl[T, const N: usize] InlineBuffer[T, N] {
+    // Appending at the end is legal, even when the prefix is empty.
+    pub fn check_insert(self: &Self, index: usize) -> void {
+        if index > self.used { let _ = checked_index(index, self.used) }
+    }
+
+    pub fn insert(self: &mut Self, index: usize, item: T) -> void {
+        self.check_insert(index)
+        var hole = checked_index(self.used, N)
+        while hole > index {
+            let previous = hole - 1
+            let next = take[T](self.storage.address(previous))
+            initialise[T](self.storage.address(hole), next)
+            hole = previous
+        }
+        initialise[T](self.storage.address(index), item)
+        self.used += 1
+    }
+
+    pub fn replace(self: &mut Self, index: usize, item: T) -> T {
+        let p = self.storage.address(checked_index(index, self.used))
+        let old = take[T](p)
+        initialise[T](p, item)
+        old
+    }
+
+    pub fn remove(self: &mut Self, index: usize, ordered: bool) -> Option[T] {
+        if index >= self.used { return Option.None }
+        let old = take[T](self.storage.address(index))
+        self.used -= 1
+        var hole = index
+        while hole < self.used {
+            let source = if ordered { hole + 1 } else { self.used }
+            let next = take[T](self.storage.address(source))
+            initialise[T](self.storage.address(hole), next)
+            hole = source
+        }
+        Option.Some(old)
+    }
+}
+
+impl[T, const N: usize] InlineBuffer[T, N] {
+    pub fn get_ref(self: &Self, i: usize) -> Option[&T] {
+        if i >= self.used { return Option.None }
+        let p = self.storage.read_address(i)
+        // The buffer lends one initialised slot, for at most this borrow.
+        unsafe { Option.Some(& *p) }
+    }
+
+    pub fn get_mut(self: &mut Self, i: usize) -> Option[&mut T] {
+        if i >= self.used { return Option.None }
+        let p = self.storage.address(i)
+        unsafe { Option.Some(&mut *p) }
+    }
+}
+
+impl[T, const N: usize] InlineBuffer[T, N] {
+    // As in reverse(), establish two live positions before either take.
+    pub fn swap(self: &mut Self, i: usize, j: usize) -> void {
+        let a = checked_index(i, self.used)
+        let b = checked_index(j, self.used)
+        if a != b {
+            let left = self.storage.address(a)
+            let right = self.storage.address(b)
+            let saved = take[T](left)
+            initialise[T](left, take[T](right))
+            initialise[T](right, saved)
+        }
+    }
+}

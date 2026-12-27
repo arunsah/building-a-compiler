@@ -1,0 +1,54 @@
+import "std/collections" { Stack, ArrayStack, InsertError }
+import "std/collections/traits" as traits
+import "std/memory" { Arena, Box }
+import "std/testing" { assert_eq }
+
+// A closed delimiter must match the most recent opening one.
+fn balanced(input: &[?]u8, stack: &mut Stack[u8]) -> Result[bool, InsertError] {
+    for c in input {
+        if c == 40 { stack.push(41)? }
+        if c == 91 { stack.push(93)? }
+        if c == 41 or c == 93 {
+            let expected = stack.pop() ?? { return Result.Ok(false) }
+            if c != expected { return Result.Ok(false) }
+        }
+    }
+    Result.Ok(stack.is_empty())
+}
+
+fn main() -> i32 {
+    var space: [64]u8 = 0
+    var arena = Arena.new(space)
+    var history = ArrayStack[u8].init() with (allocator = arena)
+    let text = [40u8, 91, 93, 41]
+    if balanced(text, history) catch _ { return -1 } { 42 } else { 0 }
+}
+
+test "a top-first walk reverses when pushed again" -> Result[void, InsertError] {
+    var bytes: [160]u8 = 0
+    var a = Arena.new(bytes)
+    var stack = Stack[i32].from_array([2, 4]) with (allocator = a)?
+    let mut_top = stack.peek_mut() ?? { return Result.Err(InsertError.Full) }
+    mut_top += 1
+    let top = stack.peek() ?? { return Result.Err(InsertError.Full) }
+    assert_eq(top, 5)
+    var again = stack.iter().copied().collect[Stack[i32]]() with (allocator = a)?
+    assert_eq(again.pop(), Option[i32].Some(2))
+    assert_eq(stack.pop(), Option[i32].Some(5))
+    Result.Ok(())
+}
+
+test "a refused unique item returns to its caller" -> Result[void, InsertError] {
+    var data: [64]u8 = 0
+    var tiny: [1]u8 = 0
+    var objects = Arena.new(data)
+    var unavailable = Arena.new(tiny)
+    var history = Stack[Box[i32]].init() with (allocator = unavailable)
+    let record = Box[i32].new(42) with (allocator = objects).map_err(InsertError.Allocation)?
+    history.push_or_return(record) catch refused {
+        let (_, saved) = refused
+        assert_eq(saved.value(), 42)
+        return Result.Ok(())
+    }
+    Result.Err(InsertError.Full)
+}

@@ -1,0 +1,21 @@
+import "./ready.ava" { relay_jobs, partial, refuse }
+import "std/collections" { ArrayStack, InsertError }
+import "std/memory" { Arena, Box, Resettable }
+
+fn main() -> i32 {
+    var bytes: [256]u8 = 0
+    var owner = Arena.new(bytes)
+    var pending = ArrayStack[i32].init() with (allocator = owner)
+    pending.push(19) catch _ { return -1 }
+    var after = relay_jobs(pending)
+    let part = after.pop() ?? { return -2 }
+    drop(after)
+    var returned = partial(part) catch _ { return -3 }
+    let item = Box[i32].new(23) with (allocator = owner) catch _ { return -4 }
+    let (cause, job) = refuse(item).err() ?? { return -5 }
+    if cause != InsertError.Full { return -6 }
+    let result = (returned.pop() ?? { return -7 }) + job.value()
+    drop(job)
+    owner.reset()
+    result
+}

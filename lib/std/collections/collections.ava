@@ -9,3 +9,10 @@ pub import "./internal/array_list.ava" { ArrayList as List }
 pub import "./internal/hash_map.ava" { HashMap as Map }
 pub import "./internal/hash_set.ava" { HashSet as Set }
 pub import "./internal/iterator.ava" { InsertError, Sink }
+pub import "./internal/array_stack.ava" { ArrayStack, ReadArrayStack, EditArrayStack, DrainArrayStack }
+pub import "./internal/array_stack.ava" { ArrayStack as Stack }
+
+// Concrete names have one published package identity. The fixed subpackage
+// offers the same declarations under their shorter names.
+pub import "./internal/fixed_list.ava" { FixedList, ReadFixedList, EditFixedList, DrainFixedList }
+pub import "./internal/fixed_stack.ava" { FixedStack, ReadFixedStack, EditFixedStack, DrainFixedStack }

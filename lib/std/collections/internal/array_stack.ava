@@ -1,0 +1,152 @@
+import "../traits" as traits
+import "./iterator.ava" { Iterator, Iter, InsertError, Sink, Destination }
+import "std/memory" { Allocator, AllocError, ReservationSource }
+import "./array_list.ava" { ArrayList }
+
+pub struct ArrayStack[T: Storable] { items: ArrayList[T] }
+
+impl[T] ArrayStack[T] {
+    pub fn init[A: Allocator]() -> Self with (allocator: &mut A) {
+        Self { items = ArrayList[T].init() }
+    }
+    pub fn with_capacity[A: Allocator](n: usize) -> Result[Self, AllocError] with (allocator: &mut A) {
+        Result.Ok(Self { items = ArrayList[T].with_capacity(n)? })
+    }
+    pub fn reserve(self: &mut Self, n: usize) -> Result[void, AllocError] { self.items.reserve(n) }
+    pub fn capacity(self: &Self) -> usize { self.items.capacity() }
+    pub fn len(self: &Self) -> usize { self.items.len() }
+    pub fn is_empty(self: &Self) -> bool { self.items.is_empty() }
+    pub fn clear(self: &mut Self) -> void { self.items.clear() }
+    pub fn push(self: &mut Self, item: T) -> Result[void, InsertError] {
+        self.items.append(item)
+    }
+    pub fn push_or_return(self: &mut Self, item: T) -> Result[void, (InsertError, T)] {
+        self.items.append_or_return(item)
+    }
+    pub fn peek(self: &Self) -> Option[&T] {
+        if self.is_empty() { return Option.None }
+        self.items.get_ref(self.len() - 1)
+    }
+    pub fn peek_mut(self: &mut Self) -> Option[&mut T] {
+        if self.is_empty() { return Option.None }
+        let index = self.len() - 1
+        self.items.get_mut(index)
+    }
+    pub fn pop(self: &mut Self) -> Option[T] { self.items.pop() }
+}
+
+pub struct ReadArrayStack[T: Storable] { items: &ArrayStack[T], pos: usize = 0 }
+
+impl[T: Storable] Iterator[&T] for ReadArrayStack[T] {
+    fn next(self: &mut Self) -> Option[&T] {
+        let items = self.items
+        if self.pos == items.len() { return Option.None }
+        let i = items.len() - self.pos - 1
+        self.pos += 1
+        items.items.get_ref(i)
+    }
+}
+
+impl[T] ArrayStack[T] {
+    pub fn iter(self: &Self) -> Iter[ReadArrayStack[T], &T] {
+        Iter[ReadArrayStack[T], &T].new(ReadArrayStack[T] { items = &self })
+    }
+}
+
+pub struct EditArrayStack[T: Storable] { items: &mut ArrayStack[T], pos: usize = 0 }
+
+impl[T: Storable] Iterator[&mut T] for EditArrayStack[T] {
+    fn next(self: &mut Self) -> Option[&mut T] {
+        let items = self.items
+        if self.pos == items.len() { return Option.None }
+        let i = items.len() - self.pos - 1
+        self.pos += 1
+        items.items.get_mut(i)
+    }
+}
+
+impl[T] ArrayStack[T] {
+    pub fn iter_mut(self: &mut Self) -> Iter[EditArrayStack[T], &mut T] {
+        Iter[EditArrayStack[T], &mut T].new(EditArrayStack[T] { items = &mut self })
+    }
+}
+
+pub struct DrainArrayStack[T: Storable] { items: ArrayStack[T] }
+
+impl[T: Storable] Iterator[T] for DrainArrayStack[T] {
+    fn next(self: &mut Self) -> Option[T] {
+        self.items.pop()
+    }
+}
+
+impl[T] ArrayStack[T] {
+    pub fn into_iter(self) -> Iter[DrainArrayStack[T], T] {
+        Iter[DrainArrayStack[T], T].new(DrainArrayStack[T] { items = self })
+    }
+}
+
+impl[T] ArrayStack[T] {
+    pub fn from_iter[I: Iterator[T], A: Allocator](var input: I) -> Result[Self, InsertError] with (allocator: &mut A) {
+        var result = Self.init()
+        result.extend(input)?
+        Result.Ok(result)
+    }
+    pub fn extend[I: Iterator[T]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
+        loop {
+            let item = input.next() ?? { break }
+            self.push(item)?
+        }
+        Result.Ok(())
+    }
+    pub fn extend_or_return[I: Iterator[T]](self: &mut Self, input: &mut I)
+        -> Result[void, (InsertError, T)]
+    {
+        loop {
+            let item = input.next() ?? { break }
+            self.push_or_return(item)?
+        }
+        Result.Ok(())
+    }
+}
+
+impl[T: Copy + Storable] ArrayStack[T] {
+    pub fn from_array[const M: usize, A: Allocator](items: [M]T) -> Result[Self, InsertError] with (allocator: &mut A) {
+        Self.from_slice(items)
+    }
+    pub fn from_slice[A: Allocator](items: &[?]T) -> Result[Self, InsertError] with (allocator: &mut A) {
+        var result = Self.with_capacity(items.len()).map_err(InsertError.Allocation)?
+        for i in 0usize..items.len() { result.push(items[i])? }
+        Result.Ok(result)
+    }
+    pub fn copy_into(self: &Self, out: &mut [?]T) -> Option[usize] {
+        if out.len() < self.len() { return Option.None }
+        var i = 0usize
+        var cursor = self.iter()
+        for value in cursor {
+            out[i] = value
+            i += 1
+        }
+        Option.Some(i)
+    }
+}
+
+impl[T] Sink[T] for ArrayStack[T] {
+    fn accept_item(self: &mut Self, item: T) -> Result[void, InsertError] {
+        self.push(item)
+    }
+}
+
+impl[T] Destination[T] for ArrayStack[T] {
+    fn empty(source: ReservationSource) -> Self { Self { items = ArrayList[T].with_source(source) } }
+    fn accept(self: &mut Self, item: T) -> Result[void, InsertError] { self.push(item) }
+}
+
+impl[T] traits.Collection for ArrayStack[T] {
+    fn len(self: &Self) -> usize { self.len() }
+    fn is_empty(self: &Self) -> bool { self.is_empty() }
+}
+
+impl[T] traits.Stack[T] for ArrayStack[T] {
+    fn push(self: &mut Self, item: T) -> Result[void, InsertError] { self.push(item) }
+    fn pop(self: &mut Self) -> Option[T] { self.pop() }
+}

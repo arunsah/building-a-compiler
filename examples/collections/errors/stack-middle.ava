@@ -1,0 +1,6 @@
+import "std/collections/fixed" as fixed
+fn main() -> i32 {
+    var undo = fixed.Stack[i32, 4].init()
+    undo.insert(0, 7) catch _ { return -1 }
+    42
+}

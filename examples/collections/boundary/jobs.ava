@@ -1,0 +1,16 @@
+import "std/collections/fixed" as fixed
+import "std/collections" { Stack, InsertError }
+import "std/memory" { Box }
+
+pub fn relay_jobs(input: Stack[i32]) -> Stack[i32] { input }
+
+pub fn partial(n: i32) -> Result[fixed.Stack[i32, 2], InsertError] {
+    var line = fixed.Stack[i32, 2].init()
+    line.push(n)?
+    Result.Ok(line)
+}
+
+pub fn refuse(item: Box[i32]) -> Result[void, (InsertError, Box[i32])] {
+    var queue = fixed.Stack[Box[i32], 0].init()
+    queue.push_or_return(item)
+}

@@ -1,0 +1,14 @@
+import "std/memory" { Box, Arena, Resettable }
+import "std/collections/fixed" as fixed
+fn main() -> i32 {
+    var data: [48]u8 = 0
+    var owner = Arena.new(data)
+    var list = fixed.Stack[Box[i32], 2].init()
+    list.push(Box[i32].new(19) with (allocator = owner) catch _ { return -4 }) catch _ { return -5 }
+    list.push(Box[i32].new(23) with (allocator = owner) catch _ { return -4 }) catch _ { return -5 }
+    let b = list.pop() ?? { return -1 }
+    let a = list.pop() ?? { return -2 }
+    drop(list)
+    owner.reset()
+    a.value() + b.value()
+}

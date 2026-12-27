@@ -1,0 +1,47 @@
+import "std/collections/fixed" as fixed
+import "std/collections" { InsertError }
+import "std/memory" { Arena, Box, InlineBuffer }
+import "std/testing" { assert_eq }
+
+fn add(a: i32, b: i32) -> i32 { a + b }
+
+fn main() -> i32 {
+    var data = fixed.List[i32, 4].from_array([19, 7]) catch _ { return -1 }
+    data.insert(1, 23) catch _ { return -2 }
+    let _ = data.remove(2)
+    data.into_iter().reduce(add) ?? 0
+}
+
+test "layout and live prefix are independent" -> Result[void, InsertError] {
+    assert_eq(size_of[fixed.List[i32, 32]](), 136usize)
+    assert_eq(size_of[fixed.Stack[u8, 32]](), 40usize)
+    var a = fixed.List[i32, 3].from_array([19, 21])?
+    for v in &mut a { v += 1 }
+    assert_eq(a[0] + a[1], 42)
+    assert_eq(a.get(2), Option[i32].None)
+    a.swap(0, 1)
+    assert_eq(a.replace(0, 9), 22)
+    var out = [-1, -1, -1]
+    assert_eq(a.copy_into(out[..1]), Option[usize].None)
+    assert_eq(a.copy_into(out), Option.Some(2usize))
+    assert_eq(out, [9, 20, -1])
+    Result.Ok(())
+}
+
+test "empty values still consume a place" -> Result[void, InsertError] {
+    var units = fixed.List[void, 2].init()
+    units.append(())?
+    units.append(())?
+    assert_eq(units.append(()).err(), Option.Some(InsertError.Full))
+    assert_eq(units.pop().is_some(), true)
+    units.clear()
+    units.clear()
+    assert_eq(units.len(), 0usize)
+    Result.Ok(())
+}
+
+test "use inline storage directly outside the collections package" {
+    var buffer = InlineBuffer[u64, 2].init()
+    buffer.push(42)
+    assert_eq(buffer.pop(), Option[u64].Some(42))
+}

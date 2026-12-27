@@ -24920,6 +24920,14 @@ static bool same_address(const Interpreter *vm, uint64_t a, uint64_t b) {
            x->origin + (uint32_t)a == y->origin + (uint32_t)b;
 }
 
+// Only the trusted memory implementation may interpret a bounded byte
+// array as inline slots. This creates no grant or additional release route.
+static bool inline_bytes(const IrFunction *fn, const TypeEntry *loan) {
+    if (!loan || !fn->memory_body) return false;
+    const ArrayType *bytes = array_for(fn->owner->types, loan->referent);
+    return bytes && bytes->element == TYPE_U8;
+}
+
 static bool access_pointer(Interpreter *vm, const Source *source, const IrInstruction *op) {
     Frame *frame = current_frame(vm);
     const TypeTable *types = frame->function->owner->types;
@@ -24931,7 +24939,8 @@ static bool access_pointer(Interpreter *vm, const Source *source, const IrInstru
     Value path = region->path;
     const TypeEntry *loan = ir_ref(frame->function->owner, path.type);
     bool load = op->opcode == IR_LOAD;
-    if (!loan || (!region->grant && loan->referent != loc.root_type) ||
+    if (!loan || (!region->grant && !inline_bytes(frame->function, loan) &&
+                  loan->referent != loc.root_type) ||
         (!load && (!loan->exclusive || !pointer_for(types, base.type)->writable)))
         return pointer_fault(vm, source, op->token, "invalid pointer permission");
     size_t offset = (uint32_t)base.bits;
@@ -25098,7 +25107,8 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
                 const TypeEntry *original = ir_ref(program->owner, loan.type);
                 size_t offset = (uint32_t)word;
                 if (!original || (requested->exclusive && !original->exclusive) ||
-                    (!region->grant && (offset || original->referent != requested->referent)) ||
+                    (!region->grant && !inline_bytes(program, original) &&
+                     (offset || original->referent != requested->referent)) ||
                     byte_size(types, requested->referent) > region->extent - offset ||
                     (region->origin + offset) % byte_alignment(types, requested->referent))
                     return pointer_fault(vm, source, instruction.token, "invalid storage loan");
@@ -40155,10 +40165,16 @@ static bool memory_type(const ProviderAnalysis *a, TypeId t, const char *name) {
            spelling_equals(&a->c->sources.items[s->name.source_id], &s->name, name);
 }
 
+// An inline container moves with its residents. Its address is only a
+// temporary loan, never the provider of an item taken out of a live slot.
+static bool inline_storage(const ProviderAnalysis *a, TypeId t) {
+    return memory_type(a, t, "InlineBuffer");
+}
+
 // Stop at the public owner. Its policy and private fields are implementation
 // details. Both analysis and the interface codec use the same leaf rule.
 static bool origin_leaf(const ProviderAnalysis *a, TypeId t) {
-    return owned_view(&a->c->types, t) || memory_type(a, t, "Box") ||
+    return inline_storage(a, t) || owned_view(&a->c->types, t) || memory_type(a, t, "Box") ||
            memory_type(a, t, "ReservationSource") ||
            memory_type(a, t, "MemoryBlock") || memory_type(a, t, "Arena") ||
            memory_type(a, t, "PageAllocator");
@@ -41087,6 +41103,19 @@ static bool check_providers(Compilation *c, const IrProgram *ir) {
             OriginPart provider = s->inputs[0].input.parts[0];
             add_origins(s->result, provider);
             s->effects.grows |= provider.roots;
+            continue;
+        }
+        if (receiver && inline_storage(&a, receiver->referent)) {
+            ProviderInput *slots = &s->inputs[0];
+            OriginPart residents = slots->input.parts[0];
+            if (borrowed_parts(c, f->result_kind)) s->lends = residents.roots;
+            add_origins(s->result, residents);
+            if (slots->writable) {
+                if (spelling_equals(src, &f->name, "clear"))
+                    slots->after.parts[0] = (OriginPart){0};
+                else for (size_t j = 1; j < s->count; j++)
+                    add_origins(slots->after, combined_origins(s->inputs[j].input));
+            }
             continue;
         }
         if (receiver && (memory_type(&a, receiver->referent, "Buffer") ||
