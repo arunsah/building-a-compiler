@@ -1,0 +1,9 @@
+fn twice(n: usize) -> usize { n * 2 }
+
+pub fn next_power_of_two(n: usize) -> usize {
+    var capacity = 1usize
+    while capacity < n {
+        capacity = twice(capacity)
+    }
+    capacity
+}

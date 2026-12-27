@@ -1,0 +1,6 @@
+fn position(n: usize) -> usize { n + 1 }
+fn main() -> i32 {
+    let a = [8, 42, 1]
+    let n = 0usize
+    a[position(n)]
+}

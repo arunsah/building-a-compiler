@@ -1,0 +1,22 @@
+fn next_power_of_two(n: usize) -> usize {
+    var capacity = 1usize
+    while capacity < n {
+        capacity *= 2
+    }
+    capacity
+}
+
+fn scratch[const N: usize]() -> [next_power_of_two(N)]u8 {
+    let bytes: [next_power_of_two(N)]u8 = 0
+    bytes
+}
+
+fn outer[const M: usize]() -> [next_power_of_two(M)]u8 {
+    scratch[M]()
+}
+
+fn main() -> i32 {
+    let a: [128]u8 = outer[100]()
+    let b: [256]u8 = outer[129]()
+    (a[127] as i32) + (b[255] as i32)
+}

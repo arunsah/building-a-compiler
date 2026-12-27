@@ -1,0 +1,10 @@
+import "./sizes.ava"
+
+const CAPACITY = sizes.next_power_of_two(100)
+
+fn consume(data: [CAPACITY]u8) -> i32 { CAPACITY as i32 }
+
+fn main() -> i32 {
+    let bytes: [128]u8 = 0
+    consume(bytes)
+}

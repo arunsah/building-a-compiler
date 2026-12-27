@@ -2382,6 +2382,27 @@ typedef struct {
     TypeMembers members;
 } BuiltinMembers;
 
+// A nested type request can revisit a declaration in the same snapshot.
+// The two parser positions also let it pass over the declaration whose
+// signature needs the answer.
+typedef struct {
+    ResumePoint start;
+    Token name;
+    size_t end;
+} DeclarationSpan;
+
+typedef struct EarlyJob {
+    const struct EarlyJob *parent;
+    Token request;
+    size_t module;
+    size_t constant;
+    const Source *source;
+    const char *expression; // NULL when requesting a named module constant.
+    const DeclarationSpan *spans;
+    size_t count;
+    bool *used;
+} EarlyJob;
+
 typedef struct {
     ModuleKind kind;
     char *canonical_path;
@@ -2392,6 +2413,8 @@ typedef struct {
     // File modules retain their source and parser position.
     size_t source_id;
     ResumePoint resume;
+    DeclarationSpan *spans;
+    size_t span_count, span_capacity;
 
     Import *imports;
     size_t count;
@@ -2794,6 +2817,9 @@ typedef enum {
 typedef struct {
     Sources sources;
     Modules modules;
+    EarlyJob *early;
+    char **queries;
+    size_t query_count, query_capacity;
     CompilationKind kind;
     const char *library_module;
     NameKey *option_keys; // Own changed spellings of --module and --enable.
@@ -2834,6 +2860,7 @@ static bool feature_enabled(const Compilation *compilation, size_t i) {
 }
 
 static void free_module(Module *module) {
+    free(module->spans);
     for (size_t i = 0; i < module->count; i++) {
         free(module->imports[i].members);
     }
@@ -3866,14 +3893,19 @@ static bool parse_value_argument(Parser *p, int minimum, TypeSyntaxIndex *out) {
     } else if (t.kind == TOKEN_IDENTIFIER) {
         if (!parse_type(p, TYPE_INDEPENDENT, "expected a constant", out)) return false;
         if (p->current.kind != TOKEN_LEFT_PAREN) return value_tail(p, minimum, out);
-        if (type_node(types, *out)->kind != TYPE_SYNTAX_APPLY)
-            return !p->probing_types &&
-                   declaration_error(p->lexer.source, t,
-                                     "function call unavailable during type resolution");
         x.formula_op = p->current;
         x.arg1 = *out;
-        if (!advance_token(p) || !take_token(p, TOKEN_RIGHT_PAREN, "expected ')'", &x.last))
-            return false;
+        size_t depth = 1;
+        do {
+            if (!advance_token(p)) return false;
+            if (p->current.kind == TOKEN_EOF)
+                return !p->probing_types &&
+                       declaration_error(p->lexer.source, t, "expected ')' after arguments");
+            if (p->current.kind == TOKEN_LEFT_PAREN) depth++;
+            if (p->current.kind == TOKEN_RIGHT_PAREN) depth--;
+        } while (depth);
+        x.last = p->current;
+        if (!advance_token(p)) return false;
     } else {
         if (t.kind != TOKEN_INTEGER && t.kind != TOKEN_TRUE && t.kind != TOKEN_FALSE)
             return !p->probing_types &&
@@ -4000,7 +4032,8 @@ static bool coordinate_syntax(const TypeNodes *types, TypeSyntaxIndex id) {
 }
 
 static bool coordinate_node(Parser *p, TypeSyntaxIndex id, size_t *out) {
-    const TypeSyntax *n = type_node(&p->program->types, id);
+    TypeSyntax saved = *type_node(&p->program->types, id);
+    const TypeSyntax *n = &saved;
     Expression x = {.kind = EXPR_LEAF, .token = n->first};
     if (n->formula_op.length) {
         x.token = n->formula_op;
@@ -4012,15 +4045,14 @@ static bool coordinate_node(Parser *p, TypeSyntaxIndex id, size_t *out) {
                 !coordinate_node(p, n->arg3, &x.else_index))
                 return false;
         } else if (x.token.kind == TOKEN_LEFT_PAREN) {
-            const TypeSyntax *callee = type_node(&p->program->types, n->arg1);
-            if (!coordinate_node(p, callee->child, &x.callee_index)) return false;
-            Expression *base = &p->expressions->nodes[x.callee_index];
-            size_t bytes = callee->argument_count * sizeof(TypeArgument);
-            base->type_arguments = malloc(bytes);
-            if (!base->type_arguments) return false;
-            memcpy(base->type_arguments, callee->arguments, bytes);
-            base->type_argument_count = callee->argument_count;
-            x.kind = EXPR_CALL;
+            // An apparent type argument can turn out to be an index.
+            // Reparse that one operand as an ordinary expression.
+            Token at = n->first;
+            Parser read = *p;
+            read.lexer = (Lexer){.source = p->lexer.source, .source_id = at.source_id,
+                                 .position = at.start, .line = at.line, .column = at.column};
+            return advance_token(&read) &&
+                   parse_expression(&read, PREC_PRODUCT + 1, out, "expected an index");
         } else if (n->arg2 == NO_TYPE_SYNTAX) {
             x.kind = EXPR_UNARY;
             if (!coordinate_node(p, n->arg1, &x.operand)) return false;
@@ -6337,6 +6369,8 @@ static bool configure_libraries(Compilation *compilation) {
 }
 
 static void free_compilation(Compilation *compilation) {
+    for (size_t i = 0; i < compilation->query_count; i++) free(compilation->queries[i]);
+    free(compilation->queries);
     free(compilation->schedule);
     free(compilation->build.names);
     free_keys(compilation->option_keys);
@@ -7439,6 +7473,53 @@ static bool parse_suite_case(Parser *parser, CaseKind kind, bool active) {
     return ok && append_case(program, source, item);
 }
 
+static bool parse_one_declaration(Compilation *compilation, Module *module, Parser *p) {
+    ImplBlock request = {0};
+    bool repr, move;
+    if (!parse_record_annotation(p, &request, &repr, &move)) return false;
+    bool is_public = p->current.kind == TOKEN_PUB;
+    if (is_public && !advance_token(p)) return false;
+
+    Token first = p->current;
+    bool matched;
+    if (!try_type_declaration(p, is_public, (Token){0}, request, repr, move, &matched))
+        return false;
+    if (matched) return true;
+    // A builtin prefix may still introduce an enum after the role.
+    bool builtin = first.kind == TOKEN_IDENTIFIER &&
+                   spelling_equals(p->lexer.source, &first, "builtin");
+    if ((request.derive.length || request.debug_request.length) && !builtin)
+        return declaration_error(p->lexer.source, first, "expected a structure after @derive");
+    if (first.kind == TOKEN_IDENTIFIER &&
+        spelling_equals(p->lexer.source, &first, "trait")) {
+        if (!parse_trait(p, is_public, (Token){0})) return false;
+        return true;
+    }
+    if (first.kind == TOKEN_IDENTIFIER &&
+        spelling_equals(p->lexer.source, &first, "impl")) {
+        if (is_public)
+            return declaration_error(p->lexer.source, first,
+                                     "put 'pub' on individual impl members");
+        if (!parse_impl(p, NULL)) return false;
+        return true;
+    }
+    if (first.kind == TOKEN_IDENTIFIER) {
+        bool test = spelling_equals(p->lexer.source, &first, "test");
+        if (test || spelling_equals(p->lexer.source, &first, "bench")) {
+            if (is_public)
+                return declaration_error(p->lexer.source, first,
+                                         "tests and benchmarks cannot be public");
+            CaseKind kind = test ? CASE_TEST : CASE_BENCH;
+            bool active = (compilation->case_check || compilation->case_run) && module->selected &&
+                          kind == compilation->case_kind;
+            if (!parse_suite_case(p, kind, active)) return false;
+            return true;
+        }
+    }
+    if (!parse_definition(p, is_public, &request)) return false;
+    return true;
+}
+
 static bool parse_declarations(Compilation *compilation, size_t module_id) {
     Module *module = &compilation->modules.items[module_id];
     module->first_case = compilation->program.case_count;
@@ -7460,50 +7541,37 @@ static bool parse_declarations(Compilation *compilation, size_t module_id) {
         .line_break_before = resume->line_break_before,
     };
 
-    while (parser.current.kind != TOKEN_EOF) {
-        ImplBlock request = {0};
-        bool repr, move;
-        if (!parse_record_annotation(&parser, &request, &repr, &move)) return false;
-        bool is_public = parser.current.kind == TOKEN_PUB;
-        if (is_public && !advance_token(&parser)) return false;
-
-        Token first = parser.current;
-        bool matched;
-        if (!try_type_declaration(&parser, is_public, (Token){0}, request, repr, move, &matched))
-            return false;
-        if (matched) continue;
-        // A builtin prefix may still introduce an enum after the role.
-        bool builtin = first.kind == TOKEN_IDENTIFIER &&
-                       spelling_equals(parser.lexer.source, &first, "builtin");
-        if ((request.derive.length || request.debug_request.length) && !builtin)
-            return declaration_error(parser.lexer.source, first, "expected a structure after @derive");
-        if (first.kind == TOKEN_IDENTIFIER &&
-            spelling_equals(parser.lexer.source, &first, "trait")) {
-            if (!parse_trait(&parser, is_public, (Token){0})) return false;
-            continue;
+    const EarlyJob *job = compilation->early;
+    size_t next = 0;
+    for (;;) {
+        if (job && module_id == job->module) {
+            while (next < job->count && !job->used[next]) next++;
+            if (next == job->count) break;
+            const ResumePoint *r = &job->spans[next++].start;
+            parser.lexer.position = r->position;
+            parser.lexer.line = r->line;
+            parser.lexer.column = r->column;
+            parser.current = r->current;
+            parser.line_break_before = r->line_break_before;
         }
-        if (first.kind == TOKEN_IDENTIFIER &&
-            spelling_equals(parser.lexer.source, &first, "impl")) {
-            if (is_public)
-                return declaration_error(parser.lexer.source, first,
-                                         "put 'pub' on individual impl members");
-            if (!parse_impl(&parser, NULL)) return false;
-            continue;
+        if (parser.current.kind == TOKEN_EOF) break;
+        if (module->span_count == module->span_capacity) {
+            DeclarationSpan *list = grow_type_array(module->spans, &module->span_capacity, sizeof *list);
+            if (!list) return false;
+            module->spans = list;
         }
-        if (first.kind == TOKEN_IDENTIFIER) {
-            bool test = spelling_equals(parser.lexer.source, &first, "test");
-            if (test || spelling_equals(parser.lexer.source, &first, "bench")) {
-                if (is_public)
-                    return declaration_error(parser.lexer.source, first,
-                                             "tests and benchmarks cannot be public");
-                CaseKind kind = test ? CASE_TEST : CASE_BENCH;
-                bool active = (compilation->case_check || compilation->case_run) && module->selected &&
-                              kind == compilation->case_kind;
-                if (!parse_suite_case(&parser, kind, active)) return false;
-                continue;
-            }
+        DeclarationSpan *span = &module->spans[module->span_count++];
+        *span = (DeclarationSpan){.start = {parser.lexer.position, parser.lexer.line,
+                                           parser.lexer.column, parser.current, parser.line_break_before}};
+        size_t f = program->count, k = program->constant_count, t = program->structure_count;
+        size_t m = program->impl_count, traits = program->trait_count;
+        if (!parse_one_declaration(compilation, module, &parser)) return false;
+        span->end = parser.current.start;
+        if (program->structure_count != t) span->name = program->structures[t].name;
+        else if (program->impl_count == m && program->trait_count == traits) {
+            if (program->constant_count != k) span->name = program->constants[k].declaration.name;
+            else if (program->count != f) span->name = program->functions[program->count - 1].name;
         }
-        if (!parse_definition(&parser, is_public, &request)) return false;
     }
     module->case_count = program->case_count - module->first_case;
     module->constant_count = program->constant_count - module->first_constant;
@@ -9099,7 +9167,9 @@ static void write_resolved_type(FILE *out, const Compilation *c, TypeId id, cons
         // Preserve the tree when a generated interface is parsed again.
         if (alias) fputc('(', out);
         Token op = entry->application_site;
-        if (entry->operation == TOKEN_LEFT_PAREN) {
+        if (entry->operation == TOKEN_IDENTIFIER) {
+            fwrite(c->sources.items[op.source_id].bytes + op.start, 1, op.length, out);
+        } else if (entry->operation == TOKEN_LEFT_PAREN) {
             if (alias && *alias) fprintf(out, "%s.", alias);
             fputs(entry->bits == ARRAY_TYPE_RANK  ? "rank_of["
                   : entry->bits == INTRINSIC_SIZE ? "size_of["
@@ -15106,6 +15176,22 @@ static TypeId value_kind(const TypeTable *table, TypeId id) {
     return e->kind == KIND_PARAMETER ? e->parameter->value_type : e->value_type;
 }
 
+static bool run_early(Compilation *, size_t, Token, const char *, TypeId *);
+
+static bool needs_ordinary_ir(Compilation *c, const Function *fn) {
+    for (size_t i = 0; i < fn->expressions.count; i++) {
+        const Expression *x = &fn->expressions.nodes[i];
+        if (x->kind != EXPR_CALL) continue;
+        const Expression *head = &fn->expressions.nodes[x->callee_index];
+        if (head->kind != EXPR_LEAF) return true;
+        const ModuleName *name = visible_name(c, fn->module_id, head->token, false);
+        if (!name || name->kind != NAME_FUNCTION) return true;
+        Function *called = &c->program.functions[name->target];
+        if (called->implementation != IMPL_INTRINSIC) return true;
+    }
+    return false;
+}
+
 static bool early_constant(Compilation *c, const ModuleName *name, Token use, TypeId *id) {
     const Source *source = &c->sources.items[use.source_id];
     if (!name || name->kind != NAME_CONSTANT)
@@ -15122,7 +15208,9 @@ static bool early_constant(Compilation *c, const ModuleName *name, Token use, Ty
         if (ok && type && type != TYPE_BOOL && !is_integer(type))
             ok = declaration_error(&c->sources.items[d->name.source_id], d->name,
                                    "expected an integer or Boolean constant");
-        if (ok)
+        if (ok && needs_ordinary_ir(c, &constant->scope))
+            ok = run_early(c, inner.module, d->name, NULL, &constant->early_value);
+        else if (ok)
             ok = bind_value(inner, d->value_index, type, &expression) &&
                  evaluate_value_argument(c, inner.scope, expression, &constant->early_value);
         constant->resolving_value = false;
@@ -15205,6 +15293,126 @@ static bool flexible_number(ValueContext v, size_t i) {
     return flexible_number(v, n->arg1) && (n->arg2 == NO_TYPE_SYNTAX || flexible_number(v, n->arg2));
 }
 
+static bool rebind_formula(Compilation *, TypeScope, TypeId, TypeId *);
+// Store the spelling once. A hole is an occurrence of a value parameter.
+// The ordered list of its type-table IDs lives in the same substitution
+// graph as ordinary extents. This keeps f(N) symbolic through g[M] -> f(M).
+static bool bind_early_call(ValueContext v, const TypeSyntax *n, TypeId expected, TypeId *out) {
+    Compilation *c = v.c;
+    Token site = n->first;
+    const Source *source = &c->sources.items[site.source_id];
+    size_t start = site.start, end = n->last.start + n->last.length;
+    Lexer scan = {.source = source, .source_id = site.source_id,
+                  .position = start, .line = site.line, .column = site.column};
+    char *text = malloc(end - start + 1);
+    if (!text) return false;
+    TypeId holes = 0;
+    size_t used = 0;
+    TokenKind previous = TOKEN_EOF;
+    while (scan.position < end) {
+        Token token;
+        if (!next_token(&scan, &token)) goto failed;
+        if (token.kind == TOKEN_EOF) break;
+        if (token.kind == TOKEN_IDENTIFIER && previous != TOKEN_DOT) {
+            size_t index;
+            if (v.scope.active && find_binding(source, v.scope.locals, v.scope.active, token, &index)) {
+                declaration_error(source, token, "expected a compile-time value, found a local binding");
+                goto failed;
+            }
+            for (size_t i = 0; i < v.scope.count; i++) {
+                TypeId slot = v.scope.first + (TypeId)i;
+                const TypeParameter *p = type_entry(&c->types, slot)->parameter;
+                if (!same_spelling(&c->sources, token, p->name)) continue;
+                if (i >= v.limit || !p->value_type) {
+                    declaration_error(source, token, "expected an earlier compile-time value parameter");
+                    goto failed;
+                }
+                memcpy(text + used, source->bytes + start, token.start - start);
+                used += token.start - start;
+                text[used++] = (char)0xff; // Never part of validated UTF-8.
+                start = token.start + token.length;
+                if (!formula(c, (TypeEntry){.operation = TOKEN_COMMA, .application_site = token,
+                                            .lhs = slot, .rhs = holes}, &holes)) goto failed;
+                break;
+            }
+        }
+        previous = token.kind;
+    }
+    memcpy(text + used, source->bytes + start, end - start);
+    text[used + end - start] = 0;
+    size_t i = 0;
+    while (i < c->query_count && strcmp(text, c->queries[i])) i++;
+    if (i == c->query_count) {
+        if (i == c->query_capacity) {
+            char **items = grow_type_array(c->queries, &c->query_capacity, sizeof *items);
+            if (!items) goto failed;
+            c->queries = items;
+        }
+        c->queries[c->query_count++] = text;
+    } else free(text);
+    site.length = end - site.start;
+    return formula(c, (TypeEntry){.operation = TOKEN_IDENTIFIER, .application_site = site,
+                                  .query_type = i, .query_module = v.module, .lhs = holes,
+                                  .value_type = expected ? expected : TYPE_USIZE}, out);
+failed:
+    free(text);
+    return false;
+}
+
+static bool evaluate_call_formula(Compilation *c, TypeScope scope, TypeId expr, TypeEntry node,
+                                  TypeId *out) {
+    if (scope.arguments) {
+        if (!rebind_formula(c, scope, expr, &expr)) return false;
+        node = *type_entry(&c->types, expr);
+    }
+    if (symbolic_value(&c->types, node.lhs)) {
+        *out = expr;
+        return true;
+    }
+    if (node.memo) {
+        *out = node.memo->result;
+        return true;
+    }
+    char *text = NULL;
+    size_t count = 0;
+    FILE *stream = open_memstream(&text, &count);
+    if (!stream) return false;
+    const unsigned char *input = (const unsigned char *)c->queries[node.query_type];
+    size_t holes = 0;
+    for (size_t i = 0; input[i]; i++) holes += input[i] == 0xff;
+    TypeId *slots = calloc(holes + 1, sizeof(TypeId));
+    bool ok = slots != NULL;
+    TypeId sequence = node.lhs;
+    for (size_t i = holes; ok && i; i--) {
+        const TypeEntry *part = type_entry(&c->types, sequence);
+        if (!part) { ok = false; break; }
+        slots[i - 1] = part->lhs;
+        sequence = part->rhs;
+    }
+    for (size_t i = 0, j = 0; ok && input[i]; i++) {
+        if (input[i] != 0xff) { fputc(input[i], stream); continue; }
+        TypeId result;
+        if (!evaluate_value_argument(c, (TypeScope){0}, slots[j++], &result)) { ok = false; break; }
+        const TypeEntry *e = type_entry(&c->types, result);
+        if (!e || e->kind != KIND_VALUE) { ok = false; break; }
+        write_value(stream, make_value(e->value_type, e->bits));
+        if (e->value_type != TYPE_BOOL) fputs(type_names[e->value_type], stream);
+    }
+    free(slots);
+    if (fclose(stream)) ok = false;
+    if (ok) ok = run_early(c, node.query_module, node.application_site, text, out);
+    free(text);
+    if (!ok) return false;
+    if (value_kind(&c->types, *out) != node.value_type)
+        return declaration_error(&c->sources.items[node.application_site.source_id],
+                                 node.application_site, "wrong compile-time call result type");
+    ValueMemo *memo = calloc(1, sizeof *memo);
+    if (!memo) return false;
+    memo->result = *out;
+    c->types.entries[expr - FIRST_DYNAMIC].memo = memo;
+    return true;
+}
+
 static bool bind_term(ValueContext v, size_t index, TypeId expected, TypeId *out, Token *site) {
     Compilation *c = v.c;
     const Function *fn = v.constant;
@@ -15262,9 +15470,14 @@ static bool bind_term(ValueContext v, size_t index, TypeId expected, TypeId *out
         alt = n->arg3;
         if (op.length && op.kind == TOKEN_LEFT_PAREN) {
             const TypeSyntax *callee = type_node(&c->program.types, left);
-            return early_layout(v, op,
-                                type_path(c, v.module, type_node(&c->program.types, callee->child)),
-                                callee->arguments, callee->argument_count, out);
+            if (callee->kind == TYPE_SYNTAX_APPLY) {
+                const TypeSyntax *path = type_node(&c->program.types, callee->child);
+                const ModuleName *name = type_path(c, v.module, path);
+                if (name && name->kind == NAME_FUNCTION &&
+                    c->program.functions[name->target].implementation == IMPL_INTRINSIC)
+                    return early_layout(v, op, name, callee->arguments, callee->argument_count, out);
+            }
+            return bind_early_call(v, n, expected, out);
         }
         if (n->kind == TYPE_SYNTAX_QUALIFIED)
             return early_constant(c, type_path(c, v.module, n), n->last, out);
@@ -15388,6 +15601,8 @@ static bool evaluate_value_argument(Compilation *c, TypeScope scope, TypeId expr
         *out = expr;
         return true;
     }
+    if (entry->operation == TOKEN_IDENTIFIER)
+        return evaluate_call_formula(c, scope, expr, *entry, out);
     // Self was resolved in the scope of this occurrence. An unknown
     // element can add axes even when every written extent is concrete.
     if (entry->operation == TOKEN_LEFT_PAREN && entry->bits == ARRAY_TYPE_RANK) {
@@ -40228,6 +40443,10 @@ static bool include_interface_type(Compilation *c, TypeId type) {
     }
     if (entry->kind == KIND_VALUE) return true;
     if (entry->kind == KIND_FORMULA) {
+        if (entry->operation == TOKEN_IDENTIFIER)
+            return declaration_error(&c->sources.items[entry->application_site.source_id],
+                                     entry->application_site,
+                                     "a public symbolic extent cannot require a function body");
         if (entry->operation == TOKEN_LEFT_PAREN) c->needs_layout_alias = true;
         return include_interface_type(c, entry->lhs) &&
                (!entry->rhs || include_interface_type(c, entry->rhs)) &&
@@ -43135,6 +43354,31 @@ static bool derive_debug(Compilation *c, const Structure *d) {
            parse_impl(&p, NULL) && p.current.kind == TOKEN_EOF;
 }
 
+static bool parse_type_request(Compilation *trial, EarlyJob *job) {
+    Program *program = &trial->program;
+    size_t count = trial->sources.count - 1;
+    job->constant = program->constant_count;
+    {
+        // An unnamed required expression has no entry in the public namespace.
+        Source *request = &trial->sources.items[count];
+        Parser p = {.program = program, .module_id = job->module,
+                    .lexer = {.source = request, .source_id = count, .line = 1, .column = 1}};
+        ModuleConstant root = {.metadata = true};
+        root.scope.module_id = job->module;
+        p.expressions = &root.scope.expressions;
+        if (!advance_token(&p)) return false;
+        root.scope.name = root.declaration.name = p.current;
+        root.declaration.kind = STMT_DECLARATION;
+        root.declaration.keyword = (Token){.kind = TOKEN_CONST, .source_id = count};
+        if (!parse_expression(&p, PREC_LOWEST, &root.declaration.value_index, "expected a value") ||
+            p.current.kind != TOKEN_EOF || !append_module_constant(program, &root)) {
+            free_function(&root.scope);
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool parse_modules(Compilation *compilation) {
     const Modules *modules = &compilation->modules;
     // Keep function indices in discovery order. Export binding will use
@@ -43142,6 +43386,11 @@ static bool parse_modules(Compilation *compilation) {
     for (size_t i = 0; i < modules->count; i++) {
         if (modules->items[i].kind == MODULE_FOLDER) continue;
         if (!parse_declarations(compilation, i)) return false;
+        EarlyJob *job = compilation->early;
+        if (job && job->module == i && job->expression) {
+            if (!parse_type_request(compilation, job)) return false;
+            modules->items[i].constant_count++;
+        }
     }
     for (size_t i = 0; i < compilation->program.structure_count; i++) {
         const Structure *decl = &compilation->program.structures[i];
@@ -43216,9 +43465,9 @@ static int process_program(Compilation *compilation, ParsedAction action,
             print_module_names(compilation);
             return 0;
         }
-        if (!compilation->case_check && !compilation->case_run && !select_c_exports(compilation))
+        if (!compilation->early && !compilation->case_check && !compilation->case_run && !select_c_exports(compilation))
             return 1;
-        if (!select_ava_exports(compilation)) return 1;
+        if (!compilation->early && !select_ava_exports(compilation)) return 1;
         if (!check_module_constants(compilation)) return 1;
         if (!check_public_types(compilation)) return 1;
         if (!check_field_defaults(compilation)) return 1;
@@ -43260,6 +43509,7 @@ static int process_program(Compilation *compilation, ParsedAction action,
             if (!append_module_constant(program, program->pending_constants[i])) return 1;
         if (!plan_layouts(compilation)) return 1;
         if (action == SHOW_LAYOUT) {
+            if (compilation->early) return 0;
             print_layouts(compilation);
             return 0;
         }
@@ -43271,6 +43521,180 @@ static int process_program(Compilation *compilation, ParsedAction action,
     }
 
     return ok ? 0 : 1;
+}
+
+// A declaration can require a value before we can even record its signature.
+// Reuse the normal checker, IR verifier and interpreter in a private compilation.
+// Module IDs and source offsets stay fixed. Checked nodes, type IDs and frames
+// belong only to the child. No source or import is reopened during a request.
+static bool include_early_names(EarlyJob *job, const Source *src, size_t begin, size_t end,
+                                bool *changed) {
+    Lexer scan = {.source = src, .position = begin, .line = 1, .column = 1};
+    while (scan.position < end) {
+        Token t;
+        if (!next_token(&scan, &t)) return false;
+        if (t.kind == TOKEN_EOF || t.start >= end) break;
+        if (t.kind != TOKEN_IDENTIFIER) continue;
+        for (size_t i = 0; i < job->count; i++) {
+            Token name = job->spans[i].name;
+            if (job->used[i] || !name.length) continue;
+            const Source *owner = job->source;
+            if (key_length(t) != key_length(name) ||
+                memcmp(key_bytes(src, t), key_bytes(owner, name), key_length(t))) continue;
+            job->used[i] = true;
+            *changed = true;
+        }
+    }
+    return true;
+}
+
+// This is a conservative set of candidates. The ordinary checker still
+// resolves shadowing, imports, traits and the actual call. Keep implementation
+// blocks with implicit names in scope, but exclude unrelated callers.
+static bool select_early_declarations(EarlyJob *job, const Source *expression) {
+    bool changed = false;
+    if (expression && !include_early_names(job, expression, 0, expression->length, &changed)) return false;
+    for (size_t i = 0; i < job->count; i++) {
+        Token name = job->spans[i].name;
+        if (!name.length || (!expression && name.start == job->request.start))
+            job->used[i] = true;
+    }
+    bool *seen = calloc(job->count + 1, sizeof(bool));
+    if (!seen) return false;
+    bool ok = true;
+    do {
+        changed = false;
+        for (size_t i = 0; i < job->count && ok; i++) {
+            if (!job->used[i] || seen[i]) continue;
+            seen[i] = true;
+            const DeclarationSpan *span = &job->spans[i];
+            ok = include_early_names(job, job->source, span->start.current.start, span->end, &changed);
+        }
+    } while (changed && ok);
+    free(seen);
+    return ok;
+}
+
+static bool early_modules(Compilation *trial, const Compilation *outer, EarlyJob *job) {
+    size_t count = outer->modules.count;
+    trial->modules.items = calloc(count, sizeof(Module));
+    if (!trial->modules.items) return false;
+    trial->modules.count = count;
+    bool *needed = calloc(count, sizeof(bool));
+    if (!needed) return false;
+    needed[job->module] = true;
+    if (outer->has_core) needed[outer->core_id] = true;
+    const ModuleIds *order = &outer->modules.order;
+    for (size_t j = order->count; j; j--) {
+        size_t id = order->items[j - 1];
+        if (!needed[id]) continue;
+        const Module *m = &outer->modules.items[id];
+        for (size_t i = 0; i < m->count; i++) needed[m->imports[i].target_module] = true;
+        for (size_t i = 0; i < m->members.count; i++) needed[m->members.items[i].module_id] = true;
+    }
+    for (size_t i = 0; i < count; i++) {
+        const Module *m = &outer->modules.items[i];
+        Module *copy = &trial->modules.items[i];
+        // An unneeded module has an empty namespace and no outgoing edges.
+        copy->kind = MODULE_FOLDER;
+        if (!needed[i]) continue;
+        *copy = (Module){.kind = m->kind, .canonical_path = m->canonical_path,
+                         .source_id = m->source_id, .resume = m->resume, .state = MODULE_COMPLETE,
+                         .imports = m->imports, .count = m->count, .members = m->members};
+    }
+    free(needed);
+    trial->modules.order = *order;
+    return true;
+}
+
+static bool prepare_early_job(Compilation *trial, Compilation *outer, EarlyJob *job) {
+    size_t count = outer->sources.count;
+    trial->sources.items = calloc(count + 1, sizeof(Source));
+    if (!trial->sources.items) return false;
+    trial->sources.count = count;
+    trial->sources.capacity = count + 1;
+    memcpy(trial->sources.items, outer->sources.items, count * sizeof(Source));
+    Source *request = NULL;
+    if (job->expression) {
+        request = &trial->sources.items[trial->sources.count++];
+        request->bytes = (unsigned char *)strdup(job->expression);
+        request->length = strlen(job->expression);
+        request->path = "<type argument>";
+        if (!request->bytes || !prepare_text(request)) return false;
+    }
+    if (!early_modules(trial, outer, job) ||
+        !select_early_declarations(job, request) || !parse_modules(trial)) return false;
+    Program *program = &trial->program;
+    Module *module = &trial->modules.items[job->module];
+    if (job->expression) return true;
+    for (size_t i = 0; i < module->constant_count; i++) {
+        job->constant = module->first_constant + i;
+        if (program->constants[job->constant].declaration.name.start == job->request.start) return true;
+    }
+    return false;
+}
+
+static bool run_early(Compilation *c, size_t module, Token site, const char *expression, TypeId *out) {
+    const Module *owner = &c->modules.items[module];
+    const Source *source = &c->sources.items[site.source_id];
+    size_t depth = 0;
+    for (const EarlyJob *parent = c->early; parent; parent = parent->parent) {
+        if (parent->request.source_id == site.source_id && parent->request.start == site.start)
+            return declaration_error(source, site, "circular dependency in compile-time value");
+        if (++depth == 32) return declaration_error(source, site, "type evaluation too deeply nested");
+    }
+    EarlyJob job = {.module = module, .request = site, .expression = expression,
+                    .source = &c->sources.items[owner->source_id], .parent = c->early,
+                    .spans = owner->spans, .count = owner->span_count};
+    job.used = calloc(job.count + 1, sizeof(bool));
+    if (!job.used) return false;
+    Compilation *trial = calloc(1, sizeof *trial);
+    if (!trial) { free(job.used); return false; }
+    trial->early = &job;
+    trial->kind = COMPILE_LIBRARY;
+    trial->no_prelude = c->no_prelude;
+    trial->has_core = c->has_core;
+    trial->core_id = c->core_id;
+    trial->target = c->target;
+    trial->build = c->build;
+    trial->libraries = c->libraries;
+    memcpy(trial->features, c->features, sizeof trial->features);
+    bool ok = prepare_early_job(trial, c, &job) && !process_program(trial, SHOW_LAYOUT, NULL);
+    IrProgram ir = {.sources = &trial->sources, .types = &trial->types};
+    if (ok) ok = prepare_evaluation(&trial->sources, &trial->program, &ir);
+    if (ok) {
+        IrCalculation *root = &ir.module_constants[job.constant];
+        Interpreter vm = {.mode = EXEC_REQUIRED, .remaining = REQUIRED_INSTRUCTION_LIMIT};
+        ok = evaluate_root(&trial->sources, &vm, root);
+        if (ok) {
+            Value value = root->saved.value;
+            if (value.type != TYPE_BOOL && !is_integer(value.type))
+                ok = declaration_error(source, site, "expected an integer or Boolean constant");
+            else ok = intern_value(c, value.type, value.bits, out);
+        }
+        free(vm.regions);
+        free(vm.frames);
+    }
+    free_ir_program(&ir);
+    // Release the private trees and names. The parent's snapshot, graph edges
+    // and command-line settings outlive this request.
+    for (size_t i = 0; i < trial->sources.count && i < c->sources.count; i++)
+        trial->sources.items[i] = (Source){0};
+    for (size_t i = 0; i < trial->modules.count; i++) {
+        Module *m = &trial->modules.items[i];
+        m->members = (FolderMembers){0};
+        m->imports = NULL;
+        m->count = 0;
+        m->canonical_path = NULL;
+    }
+    trial->modules.order = (ModuleIds){0};
+    trial->build = (BuildOptions){0};
+    trial->libraries = (LibraryRoots){0};
+    free_compilation(trial);
+    free(trial);
+    free(job.used);
+    if (!ok) name_location(&c->sources, site, "note: required during type resolution\n");
+    return ok;
 }
 
 static int show_tokens(const Source *source) {

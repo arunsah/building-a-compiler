@@ -1,0 +1,21 @@
+import "std/io" { Handle }
+
+fn read_width() -> usize {
+    var byte: [1]u8 = 0
+    Handle.STDIN.read_exact(byte) catch _ { return 80 }
+    byte[0] as usize
+}
+
+fn width(n: usize) -> usize {
+    if n == 0 { return read_width() }
+    n
+}
+
+fn choose[const N: usize]() -> usize { width(N) }
+const WIDTH = choose[128]()
+pub fn size() -> usize { WIDTH }
+fn use_buffer(buffer: [WIDTH]u8) -> i32 { size() as i32 }
+fn main() -> i32 {
+    let buffer: [128]u8 = 0
+    use_buffer(buffer)
+}
