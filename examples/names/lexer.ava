@@ -1,0 +1,81 @@
+import "./sources.ava" { Span, SourceId }
+import "std/collections" { ArrayList }
+import "std/intern" { StringInterner, StringId }
+import "std/memory" { Arena }
+import "std/unicode"
+
+@derive(Equal)
+pub enum Kind { Name, Keyword, Integer, Symbol, Eof }
+pub struct Token { pub kind: Kind, pub span: Span, pub key: Option[StringId] = Option.None }
+pub enum Problem { Unsupported(Span), Storage }
+
+pub fn label(kind: Kind) -> str {
+    match kind {
+        Kind.Name -> "identifier", Kind.Keyword -> "keyword", Kind.Integer -> "integer",
+        Kind.Symbol -> "symbol", Kind.Eof -> "eof",
+    }
+}
+
+fn keyword(text: str) -> bool {
+    for name in ["fn", "let", "var", "const", "return", "if", "else", "true", "false", "pub", "import"] {
+        if name == text { return true }
+    }
+    false
+}
+
+fn advance(text: str, at: usize) -> usize {
+    var i = at + 1
+    while i < text.byte_len() and not text.is_char_boundary(i) { i += 1 }
+    i
+}
+
+// The small scanner accepts complete snapshots. It does not evaluate a
+// number or decide which declaration an identifier refers to.
+pub fn scan(file: SourceId, text: str, names: &mut StringInterner)
+    -> Result[ArrayList[Token], Problem] with (allocator: &mut Arena)
+{
+    var tokens = ArrayList[Token].init()
+    var at = 0usize
+    let data = text.as_bytes()
+    while at < data.len() {
+        let start = at
+        at = advance(text, at)
+        let tail = text.slice_bytes(start..) catch _ { return Result.Err(Problem.Storage) }
+        let c = tail.char_at(0) ?? { return Result.Err(Problem.Storage) }
+        if c == ' ' or c == '\t' or c == '\r' or c == '\n' { continue }
+        if tail.starts_with("//") {
+            while at < data.len() and data[at] != 10 and data[at] != 13 { at += 1 }
+            continue
+        }
+        var kind = Kind.Symbol
+        var key: Option[StringId] = Option.None
+        if c == '_' or unicode.is_xid_start(c) {
+            for (offset, ch) in tail.char_indices() {
+                if offset == 0 { continue }
+                if not unicode.is_xid_continue(ch) { break }
+                at = advance(text, start + offset)
+            }
+            let raw = text.slice_bytes(start..at) catch _ { return Result.Err(Problem.Storage) }
+            if keyword(raw) { kind = Kind.Keyword }
+            else {
+                kind = Kind.Name
+                let normalized = unicode.nfc(raw) catch _ { return Result.Err(Problem.Storage) }
+                let id = names.intern(normalized) catch _ { return Result.Err(Problem.Storage) }
+                key = Option.Some(id)
+            }
+        } else if data[start] >= 48 and data[start] <= 57 {
+            kind = Kind.Integer
+            while at < data.len() and data[at] >= 48 and data[at] <= 57 { at += 1 }
+        } else if tail.starts_with("..=") { at += 2 }
+        else if tail.starts_with("..") or tail.starts_with("->") or tail.starts_with("==") {
+            at += 1
+        } else if not "(){{}}[]:.,;+-*=".contains(c) {
+            return Result.Err(Problem.Unsupported(Span { file, start, end = at }))
+        }
+        let span = Span { file, start, end = at }
+        tokens.append(Token { span, key, kind }) catch _ { return Result.Err(Problem.Storage) }
+    }
+    let end = Span { file, start = at, end = at }
+    tokens.append(Token { kind = Kind.Eof, span = end }) catch _ { return Result.Err(Problem.Storage) }
+    Result.Ok(tokens)
+}

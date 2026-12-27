@@ -1,0 +1,36 @@
+import "./sources.ava" { Span, Registry }
+import "./lexer.ava" { scan, Kind }
+import "std/intern" { StringInterner }
+import "std/memory" { Arena }
+import "std/strings" { String }
+
+fn check() -> i32 with (allocator: &mut Arena) {
+    var files = Registry.init()
+    var names = StringInterner.init()
+    let pair = String.from_str("fn a() {{ let café = 7 }}\nfn b() {{ let cafe\u{301} = 8 }}\n") catch _ { return -1 }
+    let id = files.add("scope.ava", pair) catch _ { return -2 }
+    let source = files.source(id) ?? { return -3 }
+    let tokens = scan(id, source, names) catch _ { return -4 }
+    if tokens[6].kind != Kind.Name or tokens[16].key != tokens[6].key { return -5 }
+    if files.spelling(tokens[6].span) == files.spelling(tokens[16].span) { return -6 }
+    let end = source.byte_len()
+    let eof = files.locate(Span { file = id, start = end, end }) ?? { return -7 }
+    if eof.line != 3 or eof.column != 1 or eof.excerpt != "" { return -8 }
+    let generated = names.intern("generated") catch _ { return -9 }
+    if names.resolve(generated) != Option.Some("generated") { return -10 }
+    let wide = String.from_str("\t界e\u{301}!") catch _ { return -11 }
+    let other = files.add("tab", wide) catch _ { return -12 }
+    let pos = files.locate(Span { file = other, start = 7, end = 8 }) ?? { return -13 }
+    if pos.column != 5 or pos.byte_column != 8 { return -14 }
+    let bad = String.from_str("fn a() {{ 🚀 }}") catch _ { return -15 }
+    let last = files.add("bad", bad) catch _ { return -16 }
+    let sample = files.source(last) ?? { return -17 }
+    if scan(last, sample, names).is_ok() { return -18 }
+    42
+}
+
+fn main() -> i32 {
+    var bytes: [16384]u8 = 0
+    var arena = Arena.new(bytes)
+    check() with (allocator = arena)
+}

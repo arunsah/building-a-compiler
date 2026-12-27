@@ -1,0 +1,37 @@
+import "./sources.ava" { Registry }
+import "./lexer.ava" { scan, label, Kind, Problem }
+import "std/intern" { StringInterner }
+import "std/fs"
+import "std/io"
+import "std/memory" { Arena }
+
+fn list() -> i32 with (allocator: &mut Arena) {
+    var files = Registry.init()
+    var names = StringInterner.init()
+    let input = fs.read_text("input.ava", 4096) catch _ { return 1 }
+    let id = files.add("input.ava", input) catch _ { return 2 }
+    let text = files.source(id) ?? { return 3 }
+    let tokens = scan(id, text, names) catch failure {
+        match failure {
+            Problem.Storage -> { return 4 },
+            Problem.Unsupported(span) -> {
+                let pos = files.locate(span) ?? { return 5 }
+                io.eprintln("{pos.line}:{pos.column}  unsupported bytes [{span.start},{span.end})")
+                return 6
+            },
+        }
+    }
+    for token in tokens {
+        let where = files.locate(token.span) ?? { return 7 }
+        let word = files.spelling(token.span) ?? { return 8 }
+        if token.kind == Kind.Eof { io.println("{where.line}:{where.column}  eof") }
+        else { io.println("{where.line}:{where.column}  {label(token.kind)}  {word}") }
+    }
+    0
+}
+
+fn main() -> i32 {
+    var bytes: [65536]u8 = 0
+    var arena = Arena.new(bytes)
+    list() with (allocator = arena)
+}

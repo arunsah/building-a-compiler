@@ -1,0 +1,2 @@
+import "./api.ava" { जोड़ as add }
+fn main() -> i32 { add(café = 40) }

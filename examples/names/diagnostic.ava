@@ -1,0 +1,71 @@
+import "./sources.ava" { SourceId, Registry, Span, Location }
+import "std/memory" { Arena }
+import "std/fs"
+import "std/io"
+import "std/strings" { String }
+
+struct Refuse { calls: usize = 0 }
+impl io.ByteSink for Refuse {
+    fn transfer(self: &mut Self, data: &[?]u8) -> Result[usize, io.ErrorKind] {
+        self.calls += 1
+        Result.Err(io.ErrorKind.WouldBlock)
+    }
+}
+
+fn emit[D: io.ByteSink](out: &mut io.Buffered[D], pos: Location, message: str) -> bool {
+    let header = "{pos.path}:{pos.line}:{pos.column}: {message}"
+    if out.writeln(header).is_err() { return false }
+    if out.writeln(pos.excerpt).is_err() { return false }
+    // Scalar ruler for this example. A terminal needs a display-width policy.
+    for i in 1usize..pos.column {
+        if out.write(" ").is_err() { return false }
+    }
+    out.writeln("^").is_ok()
+}
+
+fn register(files: &mut Registry, path: StaticStr) -> Option[SourceId] with (allocator: &mut Arena) {
+    let text = fs.read_text(path.as_str(), 4096) catch _ { return Option.None }
+    let id = files.add(path, text) catch _ { return Option.None }
+    Option.Some(id)
+}
+
+fn report() -> i32 with (allocator: &mut Arena) {
+    var sources = Registry.init()
+    let primary = register(sources, "input.ava") ?? { return 1 }
+    let related = register(sources, "math.ava") ?? { return 2 }
+    let original = register(sources, "columns.ava") ?? { return 3 }
+    let call = sources.source(primary) ?? { return 4 }
+    let at = call.find("true") ?? { return 5 }
+    let site = Span { file = primary, start = at, end = at + 4 }
+    let note = Span { file = related, start = 7, end = 12 }
+    // Hold the IDs and coordinates while the descriptor table grows.
+    for i in 0usize..9 {
+        let text = String.from_str("another file") catch _ { return 6 }
+        let _ = sources.add("later", text) catch _ { return 7 }
+    }
+    let saved = sources.locate(Span { file = original, start = 58, end = 65 }) ?? { return 8 }
+    if saved.line != 3 or saved.column != 19 or saved.byte_column != 20 { return 9 }
+    let p = sources.locate(site) ?? { return 10 }
+    let q = sources.locate(note) ?? { return 11 }
+    if sources.spelling(note) != Option.Some("café") { return 12 }
+    var refuse = Refuse {}
+    var tiny: [2]u8 = 0
+    {
+        var out = io.buffered(refuse, tiny) catch _ { return 13 }
+        if emit(out, p, "wrong argument") { return 14 }
+    }
+    if refuse.calls != 1 { return 15 }
+    var bytes: [64]u8 = 0
+    var device = io.Handle.STDERR
+    var out = io.buffered(device, bytes) catch _ { return 16 }
+    if not emit(out, p, "expected i32, found bool") { return 17 }
+    if not emit(out, q, "declared here") { return 18 }
+    out.flush() catch _ { return 19 }
+    0
+}
+
+fn main() -> i32 {
+    var bytes: [32768]u8 = 0
+    var arena = Arena.new(bytes)
+    report() with (allocator = arena)
+}

@@ -18993,6 +18993,19 @@ static bool compatible_c_signatures(const Sources *sources, const TypeNodes *typ
     return true;
 }
 
+// C names identify byte strings in the object. The local source name
+// still participates in ordinary Ava lookup using its canonical key.
+static bool same_c_name(const Sources *sources, Token a, Token b) {
+    return a.length == b.length &&
+        !memcmp(sources->items[a.source_id].bytes + a.start,
+                sources->items[b.source_id].bytes + b.start, a.length);
+}
+
+static bool c_name_equals(const Source *source, Token name, const char *symbol) {
+    return name.length == strlen(symbol) &&
+        !memcmp(source->bytes + name.start, symbol, name.length);
+}
+
 static bool check_c_symbols(const Compilation *compilation) {
     const Program *program = &compilation->program;
     const Sources *sources = &compilation->sources;
@@ -19008,7 +19021,7 @@ static bool check_c_symbols(const Compilation *compilation) {
         for (size_t j = 0; j < i; j++) {
             const Function *first = &program->functions[j];
             if (!is_external_c(first)) continue;
-            if (!same_spelling(sources, first->name, fn->name)) continue;
+            if (!same_c_name(sources, first->name, fn->name)) continue;
             if (!compatible_c_signatures(sources, &program->types, first, fn)) return false;
 
             // All earlier declarations already agree with the first one.
@@ -19833,7 +19846,7 @@ static bool select_c_exports(Compilation *compilation) {
         for (size_t j = 0; j < program->count; j++) {
             const Function *other = &program->functions[j];
             if (!other->is_c_export && !is_external_c(other)) continue;
-            if (!same_spelling(sources, other->name, fn->name)) continue;
+            if (!same_c_name(sources, other->name, fn->name)) continue;
             if (other->is_c_export) {
                 name_error(sources, fn->name, "error: duplicate C export", fn->name);
                 name_location(sources, other->name, "note: previous definition is here\n");
@@ -35831,7 +35844,7 @@ static bool valid_external_symbol(const Sources *sources, const Function *decl,
         return decl->external_symbol && string_equals(decl->external_symbol, symbol);
 
     const Source *source = &sources->items[decl->name.source_id];
-    return is_external_c(decl) && spelling_equals(source, &decl->name, symbol);
+    return is_external_c(decl) && c_name_equals(source, decl->name, symbol);
 }
 
 // A binding can publish a local function under more than one name.
@@ -35953,7 +35966,7 @@ static bool verify_machine(const Compilation *compilation,
         if (function->is_c_export) {
             const Source *source = &ir->sources->items[body->name.source_id];
             if (body->abi != ABI_C || !function->symbol ||
-                !spelling_equals(source, &body->name, function->symbol)) {
+                !c_name_equals(source, body->name, function->symbol)) {
                 fputs("backend: invalid C export\n", stderr);
                 return false;
             }

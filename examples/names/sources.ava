@@ -1,0 +1,80 @@
+import "std/memory" { Arena }
+import "std/collections" { ArrayList, InsertError }
+import "std/strings" { String }
+
+@derive(Equal)
+pub struct SourceId { index: usize }
+pub struct Span { pub file: SourceId, pub start: usize, pub end: usize }
+struct Snapshot { path: StaticStr, text: String, lines: ArrayList[usize] }
+pub struct Registry { files: ArrayList[Snapshot] }
+pub struct Location {
+    pub path: StaticStr,
+    pub line: usize,
+    pub column: usize,
+    pub byte_column: usize,
+    pub excerpt: str,
+}
+
+impl Registry {
+    pub fn init() -> Self with (allocator: &mut Arena) {
+        Self { files = ArrayList[Snapshot].init() }
+    }
+
+    pub fn add(self: &mut Self, path: StaticStr, text: String) -> Result[SourceId, InsertError]
+        with (allocator: &mut Arena)
+    {
+        var lines = ArrayList[usize].init()
+        lines.append(0)?
+        {
+            let source = text.as_str()
+            let data = source.as_bytes()
+            var i = 0usize
+            while i < data.len() {
+                let b = data[i]
+                i += 1
+                if b == 13 or b == 10 {
+                    if b == 13 and i < data.len() and data[i] == 10 { i += 1 }
+                    lines.append(i)?
+                }
+            }
+        }
+        let index = self.files.len()
+        self.files.append(Snapshot { path, text, lines })?
+        Result.Ok(SourceId { index })
+    }
+
+    pub fn source(self: &Self, file: SourceId) -> Option[str] {
+        let saved = self.files.get_ref(file.index)?
+        Option.Some(saved.text.as_str())
+    }
+
+    pub fn spelling(self: &Self, span: Span) -> Option[str] {
+        let source = self.source(span.file)?
+        let word = source.slice_bytes(span.start..span.end) catch _ { return Option.None }
+        Option.Some(word)
+    }
+
+    pub fn locate(self: &Self, span: Span) -> Option[Location] {
+        let saved = self.files.get_ref(span.file.index)?
+        let source = saved.text.as_str()
+        if span.start > span.end or not source.is_char_boundary(span.end) { return Option.None }
+        var lo = 0usize
+        var hi = saved.lines.len()
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2
+            if saved.lines[mid] <= span.start { lo = mid } else { hi = mid }
+        }
+        let start = saved.lines[lo]
+        let prefix = source.slice_bytes(start..span.start) catch _ { return Option.None }
+        var column = 1usize
+        for c in prefix.chars() { column += 1 }
+        var end = saved.lines.get(lo + 1) ?? source.byte_len()
+        let data = source.as_bytes()
+        while end > start and (data[end - 1] == 13 or data[end - 1] == 10) { end -= 1 }
+        let excerpt = source.slice_bytes(start..end) catch _ { return Option.None }
+        Option.Some(Location {
+            path = saved.path, line = lo + 1, column,
+            byte_column = span.start - start + 1, excerpt,
+        })
+    }
+}
