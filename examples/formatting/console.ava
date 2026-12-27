@@ -1,0 +1,10 @@
+import "std/io"
+fn main() -> i32 {
+    io.print()
+    io.println()
+    io.print("A", "", "B")
+    io.println(42, true, '😀')
+    io.eprint("X")
+    io.eprintln("Y\n")
+    0
+}

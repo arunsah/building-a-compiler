@@ -1,0 +1,24 @@
+trait Points { fn points(self: &Self) -> i32 }
+impl Points for i32 { fn points(self: &Self) -> i32 { self } }
+impl Points for bool { fn points(self: &Self) -> i32 { if self { 2 } else { 0 } } }
+fn score[T: Points...](values: &T...) -> i32 {
+    var total = 0
+    const for item in values {
+        let n = item.points()
+        if n == 0 { continue }
+        if n < 0 { break }
+        total += n
+    }
+    total
+}
+fn relay[T: Points...](values: &T...) -> i32 { score(values...) }
+fn sum(values: i32...) -> i32 {
+    var total = 0
+    for item in values { total += item }
+    total
+}
+fn main() -> i32 {
+    let a = relay(10, true, 11)
+    let b = score(0, 10, -1, 400)
+    sum(a, b, score(), 9)
+}

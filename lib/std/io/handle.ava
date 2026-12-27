@@ -1,0 +1,94 @@
+import "std/os/linux" { io as linux }
+import "std/ptr"
+
+/// A non-owning handle. Copies refer to the same descriptor.
+pub struct Handle { fd: i32 }
+
+@derive(Equal)
+pub enum ErrorKind { WouldBlock, UnexpectedEof, NoProgress, NotContiguous, Os(i32) }
+
+/// transferred counts bytes completed by this invocation before the failure.
+@derive(Equal)
+pub struct Error {
+    pub kind: ErrorKind,
+    pub transferred: usize = 0,
+}
+
+fn failure(kind: ErrorKind) -> Result[usize, Error] {
+    Result.Err(Error { kind })
+}
+
+impl Handle {
+    pub const STDIN: Self = Self { fd = 0 }
+    pub const STDOUT: Self = Self { fd = 1 }
+    pub const STDERR: Self = Self { fd = 2 }
+
+    /// Retry interruption. A zero count means EOF only for a nonempty byte-stream request.
+    pub fn read(self, buffer: &mut [?]u8) -> Result[usize, Error] {
+        if buffer.len() == 0 { return Result.Ok(0) }
+        let (p, count) = ptr.data_mut(buffer) catch _ {
+            return failure(ErrorKind.NotContiguous)
+        }
+        loop {
+            // SAFETY: the exclusive view keeps all count bytes writable.
+            let n = unsafe { linux.read(self.fd, p, count) }
+            match linux.decode(n) {
+                linux.Transfer.Interrupted -> { continue },
+                linux.Transfer.WouldBlock -> { return failure(ErrorKind.WouldBlock) },
+                linux.Transfer.Os(code) -> { return failure(ErrorKind.Os(code)) },
+                linux.Transfer.Count(used) -> { return Result.Ok(used) },
+            }
+        }
+    }
+
+    /// A nonempty write must advance. A short write is a successful transfer.
+    pub fn write(self, data: &[?]u8) -> Result[usize, Error] {
+        if data.len() == 0 { return Result.Ok(0) }
+        let (p, count) = ptr.data(data) catch _ {
+            return failure(ErrorKind.NotContiguous)
+        }
+        loop {
+            // SAFETY: the shared view keeps all count bytes readable.
+            let n = unsafe { linux.write(self.fd, p, count) }
+            match linux.decode(n) {
+                linux.Transfer.Interrupted -> { continue },
+                linux.Transfer.WouldBlock -> { return failure(ErrorKind.WouldBlock) },
+                linux.Transfer.Os(code) -> { return failure(ErrorKind.Os(code)) },
+                linux.Transfer.Count(sent) -> {
+                    if sent == 0 { return failure(ErrorKind.NoProgress) }
+                    return Result.Ok(sent)
+                },
+            }
+        }
+    }
+
+    /// A failed write adds no bytes. Report the entire prefix accepted by earlier writes.
+    pub fn write_all(self, data: &[?]u8) -> Result[void, Error] {
+        var sent: usize = 0
+        while sent < data.len() {
+            let n = self.write(data[sent..]) catch e {
+                return Result.Err(Error { kind = e.kind, transferred = sent })
+            }
+            sent += n
+        }
+        Result.Ok(())
+    }
+
+    /// On failure, buffer[..error.transferred] contains the bytes received so far.
+    pub fn read_exact(self, buffer: &mut [?]u8) -> Result[void, Error] {
+        var used: usize = 0
+        while used < buffer.len() {
+            let n = self.read(buffer[used..]) catch e {
+                return Result.Err(Error { kind = e.kind, transferred = used })
+            }
+            if n == 0 {
+                return Result.Err(Error {
+                    kind = ErrorKind.UnexpectedEof,
+                    transferred = used,
+                })
+            }
+            used += n
+        }
+        Result.Ok(())
+    }
+}

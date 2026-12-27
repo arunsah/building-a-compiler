@@ -1,0 +1,16 @@
+fn arity[T...](items: T...) -> i32 {
+    var n = 0
+    const for item in items { n += 1 }
+    n
+}
+fn plus(base: i32 = 39, terms: i32...) -> i32 {
+    var sum = base
+    for x in terms { sum += x }
+    sum
+}
+const EMPTY = arity()
+fn main() -> i32 {
+    let vector = [1, 2, 3]
+    if EMPTY != 0 or plus() != 39 or plus(0, 4, 5) != 9 { return -1 }
+    plus() + arity(()) + arity((10, 20)) + arity(vector)
+}

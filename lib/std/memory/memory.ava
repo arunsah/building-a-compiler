@@ -1,5 +1,5 @@
 import "std/ptr"
-import "std/io/io.ava" as io
+import "std/io/handle.ava" as io
 import "std/os/linux" { errors, mapping }
 
 // Only this module can issue a grant, initialise a fresh place or take its

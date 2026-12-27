@@ -1,0 +1,10 @@
+import "std/io"
+fn next(n: &mut i32) -> i32 {
+    n += 1
+    n
+}
+fn main() -> i32 {
+    var n = 0
+    io.println(next(n), next(n), next(n))
+    n
+}

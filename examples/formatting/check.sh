@@ -55,3 +55,10 @@ reject "does not satisfy 'Storable'" "$ava" check "$probe"
 sed 's/let answer = read(preview(/let saved = preview(/;s/}))/})/;s/^    answer$/    read(saved)/' "$dir/adapter.ava" > "$probe"
 reject 'cannot supply a saved loan' "$ava" check "$probe"
 echo 'ok — scoped formatting and temporary arguments'
+run_example packs
+sed 's/T: Points\.\.\./T.../g;s/relay(10, true, 11)/relay()/;s/score(0, 10, -1, 400)/score()/' "$dir/packs.ava" >"$probe"
+reject "points" "$ava" check "$probe"
+sed 's/const for/for/' "$dir/packs.ava" >"$probe"
+reject "use const for" "$ava" check "$probe"
+sh "$dir/check-streams.sh"
+run_example arity

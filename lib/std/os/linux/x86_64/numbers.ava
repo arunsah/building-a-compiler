@@ -7,3 +7,4 @@ pub const READ: usize = 0
 pub const WRITE: usize = 1
 pub const MMAP: usize = 9
 pub const MUNMAP: usize = 11
+pub const EXIT_GROUP: usize = 231

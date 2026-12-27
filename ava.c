@@ -1614,6 +1614,7 @@ typedef struct {
     Token label;
     size_t update;      // One-based index of an optional update block.
     size_t loop_body;   // Resolved destination of a break or continue.
+    bool pack_group, pack_item, pack_binding;
     bool iterates, has_value;
     IterationPlan walk;
 } Statement;
@@ -1964,6 +1965,8 @@ typedef struct Function {
     TypeParameter *type_parameters;
     size_t type_parameter_count;
     Token ellipsis;
+    Token pack_start, pack_name;
+    size_t pack_owner, pack_width, pack_fixed;
     Parameter *parameters;
     size_t parameter_count;
     size_t parameter_capacity;
@@ -2170,6 +2173,7 @@ typedef struct {
     ImplBlock *impls;
     size_t impl_count;
     size_t impl_capacity;
+    size_t pack_expansions;
 } Program;
 
 typedef struct {
@@ -3134,6 +3138,10 @@ typedef struct {
     Program *program;
     size_t module_id;
     size_t impl_id; // Zero outside an impl, otherwise the block index plus one.
+    Function *pack;
+    bool accepts_pack, type_pack, heterogeneous, shared_pack;
+    size_t requested_width;
+    bool replay;
 } Parser;
 
 // Skipping whitespace and comments may cross a line. Preserve that fact
@@ -3691,6 +3699,28 @@ static bool append_argument(Expression *node, size_t *capacity, Argument argumen
     return true;
 }
 
+static bool same_name(const Source *, Token, Token);
+
+// Internal keys have no source spelling. Keep the original span for diagnostics.
+static bool pack_key(const Source *src, Token *token, size_t position) {
+    char suffix[32];
+    int n = snprintf(suffix, sizeof suffix, "#%zu", position);
+    size_t count = key_length(*token);
+    NameKey *key = malloc(sizeof *key + count + (size_t)n + 1);
+    if (!key) return false;
+    key->length = count + (size_t)n;
+    memcpy(key->bytes, key_bytes(src, *token), count);
+    memcpy(key->bytes + count, suffix, (size_t)n + 1);
+    key->next = src->text->keys;
+    src->text->keys = key;
+    token->key = key;
+    return true;
+}
+
+static Parameter pack_parameter(const Function *fn, size_t position) {
+    return fn->parameters[fn->pack_fixed + position];
+}
+
 static bool parse_arguments(Parser *parser, Expression *call, size_t *capacity) {
     if (!expect_token(parser, TOKEN_LEFT_PAREN, "expected '(' before arguments")) {
         return false;
@@ -3699,6 +3729,22 @@ static bool parse_arguments(Parser *parser, Expression *call, size_t *capacity) 
     while (parser->current.kind != TOKEN_RIGHT_PAREN) {
         Argument argument = {0};
         if (!parse_argument(parser, &argument)) return false;
+
+        if (parser->current.kind == TOKEN_ELLIPSIS) {
+            Function *fn = parser->pack;
+            Expression arg = parser->expressions->nodes[argument.value_index];
+            if (!fn || argument.named || arg.kind != EXPR_LEAF ||
+                !same_name(parser->lexer.source, arg.token, fn->pack_name))
+                return declaration_error(parser->lexer.source, parser->current,
+                                         "only a bound parameter pack can be forwarded");
+            for (size_t i = 0; i < fn->pack_width; i++) {
+                arg.token = pack_parameter(fn, i).name;
+                if (!append_expression(parser->expressions, arg, &argument.value_index) ||
+                    !append_argument(call, capacity, argument)) return false;
+            }
+            return advance_token(parser) &&
+                   expect_token(parser, TOKEN_RIGHT_PAREN, "forward the pack last");
+        }
 
         if (!append_argument(call, capacity, argument)) return false;
 
@@ -3869,6 +3915,14 @@ static bool parse_type_parameter_list(Parser *parser, TypeParameter **params, si
                 return declaration_error(parser->lexer.source, type, "expected an integer type or bool");
         } else if (parser->current.kind == TOKEN_COLON && !parse_bounds(parser, slot))
             return false;
+        if (parser->current.kind == TOKEN_ELLIPSIS) {
+            if (!parser->accepts_pack || value)
+                return declaration_error(parser->lexer.source, parser->current,
+                                         "expected a trailing function type pack");
+            parser->type_pack = true;
+            return advance_token(parser) &&
+                   expect_token(parser, TOKEN_RIGHT_BRACKET, "the type pack must come last");
+        }
         if (parser->current.kind == TOKEN_ASSIGN) {
             if (!advance_token(parser)) return false;
             if (value) {
@@ -5106,8 +5160,83 @@ static bool parse_transfer(Parser *p, Statement *s) {
     return parse_expression(p, PREC_LOWEST, &s->value_index, "expected a break value");
 }
 
+// A traversal has two control destinations. A continue finishes one item,
+// a break finishes the group. Neither edge returns to a previous item.
+static bool pack_walk(Parser *p, Statement *s, bool expand) {
+    const Source *src = p->lexer.source;
+    Token at = p->current, item;
+    if (p->heterogeneous && !expand)
+        return declaration_error(src, at, "use const for to traverse a heterogeneous pack");
+    if (!advance_token(p) || !take_token(p, TOKEN_IDENTIFIER, "expected an item", &item) ||
+        !word(p, p->current, "in") || !advance_token(p) ||
+        !same_name(src, p->current, p->pack->pack_name) || !advance_token(p) ||
+        p->current.kind != TOKEN_LEFT_BRACE)
+        return declaration_error(src, at, "expected 'const for item in pack { ... }'");
+    Token yes = at;
+    yes.kind = TOKEN_TRUE;
+    *s = (Statement){.kind = STMT_WHILE, .pack_group = true, .keyword = at};
+    Expression truth = {.kind = EXPR_LEAF, .token = yes};
+    Expression group = {.kind = EXPR_BLOCK, .token = at};
+    if (!append_expression(p->expressions, truth, &s->condition_index)) return false;
+    Parser start = *p;
+    if (!p->pack->pack_width) {
+        size_t depth = 0;
+        do {
+            if (p->current.kind == TOKEN_LEFT_BRACE) depth++;
+            if (p->current.kind == TOKEN_RIGHT_BRACE) depth--;
+            if (p->current.kind == TOKEN_EOF || !advance_token(p)) return false;
+        } while (depth);
+    }
+    for (size_t i = 0; i < start.pack->pack_width; i++) {
+        *p = start;
+        if (++p->program->pack_expansions > 4096) {
+            declaration_error(src, at, "pack expansion budget exceeded");
+            goto failed;
+        }
+        Token name = pack_parameter(p->pack, i).name;
+        Statement bind = {.kind = STMT_DECLARATION, .keyword = item, .name = item};
+        bind.keyword.kind = TOKEN_LET;
+        Expression read = {.kind = EXPR_LEAF, .token = name};
+        if (!append_expression(p->expressions, read, &bind.value_index)) goto failed;
+        if (p->shared_pack) {
+            bind.pack_binding = true;
+            Expression lend = {.kind = EXPR_UNARY, .token = item, .operand = bind.value_index};
+            lend.token.kind = TOKEN_BIT_AND;
+            if (!append_expression(p->expressions, lend, &bind.value_index)) goto failed;
+        }
+        Statement step = {.kind = STMT_WHILE, .pack_item = true, .keyword = at};
+        if (!append_expression(p->expressions, truth, &step.condition_index)) goto failed;
+        Expression body = {.kind = EXPR_BLOCK, .token = at};
+        if (!append_statement(&body.block, bind) || !parse_block(p, &body.block) ||
+            !append_expression(p->expressions, body, &step.body_index)) {
+            free(body.block.statements);
+            goto failed;
+        }
+        if (!append_statement(&group.block, step)) goto failed;
+    }
+    if (append_expression(p->expressions, group, &s->body_index)) return true;
+failed:
+    free(group.block.statements);
+    return false;
+}
+
 static bool parse_statement(Parser *parser, Statement *statement) {
     Token token = parser->current;
+    if (token.kind == TOKEN_CONST && parser->pack) {
+        Lexer scan = parser->lexer;
+        Token head, item;
+        if (!next_token(&scan, &head)) return false;
+        if (word(parser, head, "for") && next_token(&scan, &item) && item.kind == TOKEN_IDENTIFIER)
+            return advance_token(parser) && pack_walk(parser, statement, true);
+    }
+    if (parser->pack && word(parser, token, "for")) {
+        Lexer scan = parser->lexer;
+        Token item, in, pack;
+        if (next_token(&scan, &item) && item.kind == TOKEN_IDENTIFIER &&
+            next_token(&scan, &in) && word(parser, in, "in") && next_token(&scan, &pack) &&
+            same_name(parser->lexer.source, pack, parser->pack->pack_name))
+            return pack_walk(parser, statement, false);
+    }
     if (token.kind == TOKEN_IDENTIFIER) {
         Lexer scan = parser->lexer;
         Token next, label = {0};
@@ -5308,6 +5437,68 @@ static bool parse_parameter(Parser *parser, Function *function, bool ordinary) {
     return append_parameter(function, parameter);
 }
 
+// A one-position declaration checks the abstract body even if the only
+// call supplies no elements. Each demanded width has its own parameter
+// slots. Type arguments, layout and cleanup follow the ordinary path.
+static bool expand_parameters(Parser *p, Function *fn) {
+    const Source *src = p->lexer.source;
+    size_t width = p->replay ? p->requested_width : 1;
+    Parameter param = fn->parameters[fn->parameter_count - 1];
+    if (!p->accepts_pack || param.has_default || param.is_mutable)
+        return declaration_error(src, param.name, "expected a final ordinary pack without a default");
+    fn->pack_name = param.name;
+    fn->pack_width = width;
+    fn->pack_fixed = --fn->parameter_count;
+    p->pack = fn;
+    TypeNodes *types = &p->program->types;
+    TypeSyntax outer = *type_node(types, param.type);
+    p->shared_pack = outer.kind == TYPE_SYNTAX_REFERENCE;
+    if (outer.mut_start)
+        return declaration_error(src, param.name, "a borrowed pack must be shared");
+    TypeSyntax element = p->shared_pack ? *type_node(types, outer.child) : outer;
+    TypeParameter pack = {0};
+    if (p->type_pack) {
+        pack = fn->type_parameters[fn->type_parameter_count - 1];
+        if (element.kind != TYPE_SYNTAX_NAME || !same_name(src, element.first, pack.name))
+            return declaration_error(src, param.name, "expected the trailing type pack");
+        if (!width) {
+            free(pack.bounds);
+            fn->type_parameter_count--;
+        } else {
+            size_t count = fn->type_parameter_count + width - 1;
+            TypeParameter *params = realloc(fn->type_parameters, count * sizeof *params);
+            if (!params) return false;
+            fn->type_parameters = params;
+        }
+    }
+    p->heterogeneous = p->type_pack;
+    for (size_t i = 0; i < width; i++) {
+        Parameter item = param;
+        if (!pack_key(src, &item.name, i)) return false;
+        if (p->type_pack) {
+            TypeParameter type = pack;
+            if (!pack_key(src, &type.name, i)) return false;
+            if (i && pack.bound_count) {
+                type.bounds = malloc(pack.bound_count * sizeof *type.bounds);
+                if (!type.bounds) return false;
+                type.bound_capacity = type.bound_count;
+                memcpy(type.bounds, pack.bounds, type.bound_count * sizeof *type.bounds);
+            }
+            if (i) fn->type_parameter_count++;
+            fn->type_parameters[fn->type_parameter_count - 1] = type;
+            element.first = element.last = type.name;
+            if (!append_type(types, element, &item.type)) return false;
+            if (p->shared_pack) {
+                outer.child = item.type;
+                outer.last = type.name;
+                if (!append_type(types, outer, &item.type)) return false;
+            }
+        }
+        if (!append_parameter(fn, item)) return false;
+    }
+    return true;
+}
+
 static bool parse_parameters(Parser *parser, Function *function, bool ordinary) {
     Token *ellipsis = ordinary && !function->is_anonymous ? &function->ellipsis : NULL;
     if (!expect_token(parser, TOKEN_LEFT_PAREN, "expected '(' before parameters")) {
@@ -5338,6 +5529,12 @@ static bool parse_parameters(Parser *parser, Function *function, bool ordinary) 
         }
 
         if (!parse_parameter(parser, function, ordinary)) return false;
+        if (parser->current.kind == TOKEN_ELLIPSIS) {
+            if (!ordinary || !expand_parameters(parser, function) || !advance_token(parser))
+                return false;
+            parser->ignore_line_breaks = saved;
+            return expect_token(parser, TOKEN_RIGHT_PAREN, "the value pack must come last");
+        }
         if (parser->current.kind != TOKEN_COMMA) break;
         if (!advance_token(parser)) return false;
     }
@@ -5567,6 +5764,11 @@ static bool parse_function(Parser *parser, Function *function) {
     parser->expressions = &function->expressions;
     Token keyword = parser->current;
     if (!expect_token(parser, TOKEN_FN, "expected 'fn'")) return false;
+    parser->pack = NULL;
+    parser->accepts_pack = function->implementation == IMPL_SOURCE &&
+        !function->is_anonymous && !function->impl_id && !function->is_requirement;
+    parser->type_pack = false;
+    function->pack_start = keyword;
     if (function->is_anonymous) {
         function->name = keyword;
     } else if (!take_token(parser, TOKEN_IDENTIFIER, "expected a function name", &function->name)) {
@@ -5590,6 +5792,9 @@ static bool parse_function(Parser *parser, Function *function) {
         if (!ok) return false;
     }
     if (!parse_parameters(parser, function, true)) return false;
+    parser->accepts_pack = false;
+    if (parser->type_pack && !parser->pack)
+        return declaration_error(source, keyword, "missing trailing value pack");
     if (function->is_anonymous && parser->current.kind != TOKEN_ARROW) {
         function->return_type = NO_TYPE_SYNTAX;
     } else if (!expect_token(parser, TOKEN_ARROW, "expected '->' before return type") ||
@@ -5608,8 +5813,11 @@ static bool parse_function(Parser *parser, Function *function) {
         return true;
     }
 
-    if (function->implementation == IMPL_SOURCE)
-        return parse_block(parser, &function->body);
+    if (function->implementation == IMPL_SOURCE) {
+        bool ok = parse_block(parser, &function->body);
+        parser->pack = NULL;
+        return ok;
+    }
 
     const char *kind = function->implementation == IMPL_EXTERNAL ? "external" : "intrinsic";
 
@@ -5638,7 +5846,12 @@ static bool parse_anonymous_function(Parser *parser, size_t *index) {
     Expressions *outer = parser->expressions;
     bool saved = parser->ignore_line_breaks;
     parser->ignore_line_breaks = false;
+    Function *pack = parser->pack;
+    bool shared = parser->shared_pack, heterogeneous = parser->heterogeneous;
     bool ok = parse_function_prefix(parser, &function) && parse_function(parser, &function);
+    parser->pack = pack;
+    parser->shared_pack = shared;
+    parser->heterogeneous = heterogeneous;
     parser->expressions = outer;
     parser->ignore_line_breaks = saved;
 
@@ -7287,7 +7500,7 @@ typedef struct LoopScope {
     struct LoopScope *outer;
     Token label;
     size_t body;
-    bool expression, exits;
+    bool expression, exits, pack_item;
     TypeId result;
 } LoopScope;
 
@@ -9671,6 +9884,27 @@ static bool check_direct_call(const Source *source, Function *caller,
             call->argument_count++;
         }
     }
+    if (callee->pack_name.length && !callee->pack_owner) {
+        size_t n = call->ordinary_argument_count, fixed = callee->pack_fixed;
+        for (size_t i = 0; i < n; i++)
+            if (call->arguments[i].named && (i >= fixed ||
+                same_spelling(sources, call->arguments[i].label, callee->pack_name)))
+                return declaration_error(source, call->arguments[i].label,
+                                         "pack arguments must be positional");
+        size_t width = n > fixed ? n - fixed : 0;
+        if (width != 1) {
+            size_t i = 0;
+            while (i < c->program.count && (c->program.functions[i].pack_owner !=
+                   call->function_index + 1 || c->program.functions[i].pack_width != width)) i++;
+            if (i == c->program.count)
+                return declaration_error(source, call->token, "unresolved argument pack width");
+            call->function_index = i;
+            callee = &c->program.functions[i];
+            Expression *target = &caller->expressions.nodes[call->callee_index];
+            target->function_index = i;
+            target->type = is_template(callee) ? TYPE_UNKNOWN : callee->signature_id;
+        }
+    }
     if (!match_ordinary_arguments(caller, c, call, call_header(callee))) return false;
     if (data_builtin(callee->intrinsic_kind))
         return check_data_call(source, caller, active, call, callee);
@@ -9780,6 +10014,8 @@ static bool check_named_expression(const Source *source, Function *scope,
     Compilation *c = active->compilation;
     if (node->is_function_ref && use == USE_VALUE) {
         const Function *decl = checked_function(&c->program, node->function_index);
+        if (decl->pack_name.length)
+            return declaration_error(source, node->token, "a pack needs a direct call");
         if (!node->type && decl->type_parameter_count &&
             !infer_reference(c, scope, node, expected)) return false;
         if (node->type == TYPE_UNKNOWN) {
@@ -13335,7 +13571,7 @@ static bool check_declaration(const Source *source, Function *function, ActiveBi
         bool derived = reference_for(c, bindings->items[parent].type) != NULL;
         bool whole = !loan->depth && !function->expressions.nodes[init->operand].plan;
         free(loan);
-        if (derived && whole)
+        if (derived && whole && !statement->pack_binding)
             return declaration_error(source, init->token, "forward the existing reference directly");
         const Expression *place = &function->expressions.nodes[init->operand];
         if (!check_expected_type(c, init->token, hint, arg.borrow_type, "the local borrow"))
@@ -14055,7 +14291,7 @@ static bool check_loop_statement(const Source *src, Function *fn, ActiveBindings
         if (s->update && !visit_expected_expression(src, fn, a, s->update - 1,
                                                      TYPE_UNIT, "the for update")) return false;
     }
-    LoopScope loop = {.label = s->label, .body = s->body_index};
+    LoopScope loop = {.label = s->label, .body = s->body_index, .pack_item = s->pack_item};
     if (!push_loop(src, a, &loop)) return false;
     bool ok = visit_expected_expression(src, fn, a, s->body_index, TYPE_UNIT,
                                          s->kind == STMT_FOR ? "the for body" : "the while body");
@@ -14074,6 +14310,7 @@ static bool check_transfer(const Source *src, Function *fn, ActiveBindings *a, S
     if (!loop)
         return declaration_error(src, s->keyword, s->kind == STMT_BREAK
             ? "'break' requires an enclosing loop body" : "'continue' requires an enclosing loop body");
+    if (loop->pack_item && s->kind == STMT_BREAK) loop = loop->outer;
     s->loop_body = loop->body;
     if (s->kind == STMT_CONTINUE) return true;
     if (!loop->expression)
@@ -16038,7 +16275,8 @@ static bool check_signature(Compilation *c, Function *function, const Signature 
                     (function->implementation != IMPL_SOURCE && !is_external_ava(function) &&
                      !pointer_builtin(function->intrinsic_kind))))
             return declaration_error(source, name, "invalid reference parameter");
-        if (i == function->ordinary_parameter_count) saw_default = false;
+        if (i == function->ordinary_parameter_count ||
+            (function->pack_name.length && i == function->pack_fixed)) saw_default = false;
         if (parameter->has_default) {
             saw_default = true;
         } else if (saw_default) {
@@ -18651,12 +18889,12 @@ static bool bind_module_names(Compilation *compilation) {
     // on imported types, so assemble the namespaces before resolving them.
     for (size_t i = 0; i < program->count; i++) {
         const Function *function = &program->functions[i];
-        if (function->is_case || function->is_anonymous || function->impl_id) continue;
+        if (function->pack_owner || function->is_case || function->is_anonymous || function->impl_id) continue;
         Token name = function->name;
         const Source *source = &sources->items[name.source_id];
         for (size_t j = 0; j < i; j++) {
             const Function *earlier = &program->functions[j];
-            if (earlier->is_case || earlier->is_anonymous || earlier->impl_id ||
+            if (earlier->pack_owner || earlier->is_case || earlier->is_anonymous || earlier->impl_id ||
                 earlier->module_id != function->module_id) continue;
 
             Token previous = earlier->name;
@@ -20128,6 +20366,13 @@ static size_t access_block(BorrowFlow *g, const Block *block, size_t next) {
         switch (s->kind) {
         case STMT_FOR:
         case STMT_WHILE: {
+            if (s->pack_group || s->pack_item) {
+                AccessLoop loop = {g->loop, s->body_index, next, next, g->exits};
+                g->loop = &loop;
+                next = access_expr(g, s->body_index, next);
+                g->loop = loop.outer;
+                break;
+            }
             size_t head = add_access(g, (Access){.at = s->keyword});
             size_t resume = s->update ? access_expr(g, s->update - 1, head) : head;
             AccessLoop loop = {g->loop, s->body_index, next, resume, g->exits};
@@ -29504,6 +29749,19 @@ static bool lower_loop_expression(Lowering *l, size_t index, size_t *result) {
 
 static bool lower_conditional_loop(Lowering *l, const Statement *s) {
     IrFunction *ir = l->program;
+    if (s->pack_group || s->pack_item) {
+        Loop once = {.cleanup_depth = l->action_count, .body = s->body_index,
+                     .outer = l->loop, .last_break = SIZE_MAX, .last_continue = SIZE_MAX};
+        l->loop = &once;
+        size_t unused;
+        bool ok = lower_expression(l, s->body_index, &unused);
+        l->loop = once.outer;
+        if (!ok || (once.last_break == SIZE_MAX && once.last_continue == SIZE_MAX)) return ok;
+        if (!l->terminated && !emit_jump(ir, ir->count + 1)) return false;
+        patch_edges(ir, once.last_break, ir->count);
+        patch_edges(ir, once.last_continue, ir->count);
+        return start_block(l, TYPE_UNKNOWN, NULL);
+    }
     if (!emit_jump(ir, ir->count + 1)) return false;
     size_t head = ir->count, condition, unused;
     if (!start_block(l, TYPE_UNKNOWN, NULL) ||
@@ -42416,6 +42674,69 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
     return ok;
 }
 
+// Resolve arity before binding, while appending a declaration is still safe.
+// Replayed bodies can forward to another pack, so visit appended bodies too.
+static bool demand_pack_width(Compilation *c, size_t index, size_t width) {
+    Program *program = &c->program;
+    Function decl = program->functions[index];
+    if (width == 1) return true;
+    for (size_t i = index + 1; i < program->count; i++) {
+        const Function *f = &program->functions[i];
+        if (f->pack_owner == index + 1 && f->pack_width == width) return true;
+    }
+    Token at = decl.pack_start;
+    const Source *src = &c->sources.items[at.source_id];
+    if (width > 64 || ++program->pack_expansions > 4096)
+        return declaration_error(src, at, "pack expansion budget exceeded");
+    Parser parser = {.program = program, .module_id = decl.module_id,
+        .replay = true, .requested_width = width, .current = at,
+        .lexer = {.source = src, .source_id = at.source_id,
+                  .position = at.start + at.length, .line = at.line, .column = at.column + at.length}};
+    Function fn = {.module_id = decl.module_id, .pack_owner = index + 1,
+                   .is_unsafe = decl.is_unsafe};
+    if (!parse_function(&parser, &fn) || !append_function(program, &fn)) {
+        free_function(&fn);
+        return false;
+    }
+    return true;
+}
+
+static bool expand_packs(Compilation *c) {
+    Program *p = &c->program;
+    size_t count = p->count;
+    bool any = false;
+    for (size_t i = 0; i < count; i++) any |= p->functions[i].pack_name.length != 0;
+    if (!any) return true;
+    for (size_t i = 0; i < p->constant_count + p->count; i++) {
+        Expressions list = i < p->constant_count ? p->constants[i].scope.expressions :
+                           p->functions[i - p->constant_count].expressions;
+        for (size_t j = 0; j < list.count; j++) {
+            Expression *call = &list.nodes[j];
+            if (call->kind != EXPR_CALL) continue;
+            for (size_t k = 0; k < count; k++) {
+                const Function *fn = &p->functions[k];
+                if (!fn->pack_name.length) continue;
+                bool match = same_spelling(&c->sources, call->token, fn->name);
+                for (size_t m = 0; !match && m < c->modules.count; m++) {
+                    const Module *mod = &c->modules.items[m];
+                    for (size_t r = 0; r < mod->name_count; r++) {
+                        const ModuleName *entry = &mod->names[r];
+                        if (entry->kind == NAME_FUNCTION && entry->target == k &&
+                            same_spelling(&c->sources, call->token, entry->name)) {
+                            match = true;
+                            break;
+                        }
+                    }
+                }
+                if (!match) continue;
+                size_t n = call->ordinary_argument_count, fixed = fn->pack_fixed;
+                if (!demand_pack_width(c, k, n > fixed ? n - fixed : 0)) return false;
+            }
+        }
+    }
+    return true;
+}
+
 static bool parse_modules(Compilation *compilation) {
     const Modules *modules = &compilation->modules;
     // Keep function indices in discovery order. Export binding will use
@@ -42460,6 +42781,7 @@ static int process_program(Compilation *compilation, ParsedAction action,
         if (!reserve_structures(compilation)) return 1;
         if (!collect_trait_roles(compilation)) return 1;
         if (!bind_module_names(compilation)) return 1;
+        if (!expand_packs(compilation)) return 1;
         for (size_t i = 1; i < compilation->modules.count; i++)
             identify_package(compilation, i);
         // Trait inputs can mention a concrete record before its fields have
