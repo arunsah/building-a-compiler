@@ -736,6 +736,8 @@ typedef enum {
 typedef struct {
     TokenKind kind;
     TypeId suffix_type;
+    bool floating;
+    int precision; // Nonzero for a written floating suffix.
     int wide_suffix; // Negative for signed. Type IDs are assigned after imports.
 
     size_t source_id;
@@ -785,6 +787,7 @@ typedef struct {
     size_t line;
     size_t column;
     size_t text_depth;
+    bool after_dot;
     bool static_quote;
 } Lexer;
 
@@ -963,6 +966,34 @@ static int integer_alias(const Source *src, Token name) {
     return *p == 'i' ? -width : width;
 }
 
+enum { DEFAULT_PRECISION = 3, PRECISIONS = 6 };
+static const struct { const char *name; int fraction, exponent; } formats[PRECISIONS] = {
+    {NULL, 0, 0}, {"f16", 10, 5}, {"bf16", 7, 8}, {"f32", 23, 8},
+    {"f64", 52, 11}, {"f128", 112, 15},
+};
+
+static int float_name(const Source *source, Token token) {
+    for (int i = 1; i < PRECISIONS; i++)
+        if (spelling_equals(source, &token, formats[i].name)) return i;
+    return 0;
+}
+
+static bool decimal_part(Lexer *l) {
+    const unsigned char *p = l->source->bytes;
+    size_t end = l->source->length;
+    do {
+        if (l->position == end || !is_ascii_digit(p[l->position])) {
+            fprintf(stderr, "%s:%zu:%zu: expected a decimal digit\n",
+                    l->source->path, l->line, l->column);
+            return false;
+        }
+        while (l->position < end && is_ascii_digit(p[l->position])) advance_lexer(l);
+        if (l->position == end || p[l->position] != '_') break;
+        advance_lexer(l);
+    } while (true);
+    return true;
+}
+
 static bool read_integer_suffix(Lexer *lexer, Token *integer) {
     const Source *source = lexer->source;
     Token suffix = {
@@ -975,6 +1006,13 @@ static bool read_integer_suffix(Lexer *lexer, Token *integer) {
     consume_word(lexer);
     suffix.length = lexer->position - suffix.start;
 
+    integer->precision = float_name(source, suffix);
+    if (integer->precision) { integer->floating = true; return true; }
+    if (integer->floating) {
+        fprintf(stderr, "%s:%zu:%zu: invalid floating suffix\n",
+                source->path, suffix.line, suffix.column);
+        return false;
+    }
     integer->wide_suffix = integer_alias(source, suffix);
     if (integer->wide_suffix) return true;
     TypeId kind = lookup_type(source, suffix);
@@ -1026,6 +1064,24 @@ static bool scan_integer(Lexer *lexer, Token *token) {
         return false;
     }
 
+    if (base == 10 && !lexer->after_dot) {
+        const unsigned char *p = source->bytes;
+        if (lexer->position + 1 < source->length && p[lexer->position] == '.' &&
+            is_ascii_digit(p[lexer->position + 1])) {
+            token->floating = true;
+            advance_lexer(lexer);
+            if (!decimal_part(lexer)) return false;
+        }
+        if (lexer->position < source->length &&
+            (p[lexer->position] == 'e' || p[lexer->position] == 'E')) {
+            token->floating = true;
+            advance_lexer(lexer);
+            if (lexer->position < source->length &&
+                (p[lexer->position] == '-' || p[lexer->position] == '+')) advance_lexer(lexer);
+            if (!decimal_part(lexer)) return false;
+        }
+    }
+
     if (lexer->position < source->length) {
         unsigned char next = source->bytes[lexer->position];
         if (is_ascii_digit(next)) {
@@ -1038,6 +1094,11 @@ static bool scan_integer(Lexer *lexer, Token *token) {
         }
     }
 
+    if (base != 10 && token->floating) {
+        fprintf(stderr, "%s:%zu:%zu: expected a decimal floating literal\n",
+                source->path, token->line, token->column);
+        return false;
+    }
     token->length = lexer->position - token->start;
     return true;
 }
@@ -1494,6 +1555,7 @@ static bool scan_token(Lexer *lexer, Token *token) {
 static bool next_token(Lexer *lexer, Token *token) {
     if (!scan_token(lexer, token)) return false;
     token->source_id = lexer->source_id;
+    lexer->after_dot = token->kind == TOKEN_DOT;
     lexer->static_quote = false;
     return true;
 }
@@ -2672,6 +2734,7 @@ typedef struct {
     TypeId text, static_text;
     TypeId owned_text;
     size_t buffer_owner;
+    TypeId floating[PRECISIONS];
     size_t wide_owner[2]; // UInt and Int, one-based declaration IDs.
     size_t piece_owner, format_owner, shared_field_owner;
     TextConstant *strings;
@@ -7639,6 +7702,7 @@ static bool parse_declarations(Compilation *compilation, size_t module_id) {
 typedef struct ScopeLink ScopeLink;
 
 typedef struct PendingResult {
+    Function *scope;
     Expression *node;
     bool directly_negated; // The magnitude of -128 can fit an i8 here.
     struct PendingResult *next;
@@ -8212,6 +8276,8 @@ static bool read_integer_magnitude(const Source *source, Expression *node) {
 
 static bool check_integer_literal(const Source *source, Expression *literal,
                                   bool directly_negated) {
+    if (literal->token.floating || literal->token.wide_suffix)
+        return declaration_error(source, literal->token, "expected a scalar integer literal");
     if (literal->token.suffix_type != TYPE_UNKNOWN) {
         literal->type = literal->token.suffix_type;
     } else if (literal->type == TYPE_UNKNOWN) {
@@ -8287,7 +8353,7 @@ static bool check_integer_operands(const Source *source, Token op,
 static Expression *unsuffixed_integer(Function *function, size_t index) {
     Expression *node = &function->expressions.nodes[index];
     if (node->kind == EXPR_LEAF && node->token.kind == TOKEN_INTEGER &&
-        !node->token.wide_suffix && node->token.suffix_type == TYPE_UNKNOWN) {
+        !node->token.precision && !node->token.wide_suffix && node->token.suffix_type == TYPE_UNKNOWN) {
         return node;
     }
     return NULL;
@@ -8785,8 +8851,17 @@ static bool wide_integer(const TypeTable *t, TypeId id) {
            (e->index + 1 == t->wide_owner[0] || e->index + 1 == t->wide_owner[1]);
 }
 
+static int precision_of(const TypeTable *t, TypeId id) {
+    if (id) for (int k = 1; k < PRECISIONS; k++) if (id == t->floating[k]) return k;
+    return 0;
+}
+
+static bool numeric_record(const TypeTable *t, TypeId id) {
+    return wide_integer(t, id) || precision_of(t, id);
+}
+
 static bool integer_context(const TypeTable *t, TypeId id) {
-    return is_integer(id) || wide_integer(t, id);
+    return is_integer(id) || numeric_record(t, id);
 }
 
 static TypeId small_width(uint64_t width, bool negative) {
@@ -8987,6 +9062,9 @@ static bool reserve_structures(Compilation *c) {
             continue;
         }
         if (!intern_structure(table, i, NULL, 0, &decl->id)) return false;
+        int precision = float_name(src, decl->name);
+        if (precision && core_type(c, decl) && decl->field_count == 1)
+            table->floating[precision] = decl->id;
         if (spelling_equals(src, &decl->name, "String") &&
             standard_file(c, decl->module_id, "strings/strings.ava"))
             table->owned_text = decl->id;
@@ -12604,10 +12682,147 @@ static unsigned char *number_bytes(Compilation *c, Expression *x, size_t size) {
     return item->data;
 }
 
+// Convert a decimal literal without using any of the host floating formats.
+// Every binary128 rounding boundary is a multiple of 2^-16495. Keeping
+// 17000 significant decimal places covers even the longest such midpoint.
+// A non-zero tail beyond that point can only break an exact tie.
+enum { DECIMAL_LIMIT = 17000, NAT_WORDS = 2048 };
+typedef struct {
+    size_t count;
+    uint32_t digits[NAT_WORDS];
+} Natural;
+
+static void add_digit(Natural *n, uint32_t base, uint32_t carry) {
+    for (size_t i = 0; i < n->count; i++) {
+        uint64_t x = (uint64_t)n->digits[i] * base + carry;
+        n->digits[i] = (uint32_t)x;
+        carry = (uint32_t)(x >> 32);
+    }
+    if (carry) {
+        assert(n->count < NAT_WORDS);
+        n->digits[n->count++] = carry;
+    }
+}
+
+static int natural_width(const Natural *n) {
+    int width = 32 * (int)(n->count - 1);
+    for (uint32_t top = n->digits[n->count - 1]; top; top >>= 1) width++;
+    return width;
+}
+
+static void scale_up(Natural *n, int bits) {
+    size_t words = (size_t)bits / 32;
+    assert(n->count + words <= NAT_WORDS);
+    memmove(n->digits + words, n->digits, n->count * sizeof(uint32_t));
+    memset(n->digits, 0, words * sizeof(uint32_t));
+    n->count += words;
+    if (bits % 32) add_digit(n, UINT32_C(1) << (bits % 32), 0);
+}
+
+static int compare_natural(const Natural *a, const Natural *b) {
+    if (a->count != b->count) return a->count < b->count ? -1 : 1;
+    for (size_t i = a->count; i-- > 0;)
+        if (a->digits[i] != b->digits[i]) return a->digits[i] < b->digits[i] ? -1 : 1;
+    return 0;
+}
+
+static void take_natural(Natural *a, const Natural *b) {
+    uint64_t borrow = 0;
+    for (size_t i = 0; i < a->count; i++) {
+        uint64_t v = a->digits[i] - borrow - (i < b->count ? b->digits[i] : 0);
+        a->digits[i] = (uint32_t)v;
+        borrow = v >> 63;
+    }
+    while (a->count && !a->digits[a->count - 1]) a->count--;
+}
+
+// Return false when the nearest result would be infinity.
+static bool decimal_bits(const unsigned char *s, size_t len, int kind, unsigned char *out) {
+    Natural a = {0}, b = {.count = 1, .digits = {1}};
+    bool point = false, tail = false;
+    int64_t power = 0;
+    int digits = 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char ch = s[i];
+        if (ch == '_') continue;
+        if (ch == '.') { point = true; continue; }
+        if (ch == 'e' || ch == 'E') {
+            int64_t e = 0;
+            bool minus = i + 1 < len && s[i + 1] == '-';
+            if (i + 1 < len && (minus || s[i + 1] == '+')) i++;
+            while (++i < len) {
+                if (s[i] == '_') continue;
+                if (!is_ascii_digit(s[i])) break;
+                if (e < INT64_MAX / 16) e = e * 10 + s[i] - '0';
+            }
+            power += minus ? -e : e;
+            break;
+        }
+        if (!is_ascii_digit(ch)) break;
+        if (point) power--;
+        if (!digits && ch == '0') continue;
+        if (digits == DECIMAL_LIMIT) {
+            power++;
+            if (ch != '0') tail = true;
+        } else {
+            add_digit(&a, 10, ch - '0');
+            digits++;
+        }
+    }
+    if (!digits || digits + power < -5000) return true;
+    if (digits + power > 5000) return false;
+    for (int i = 0; i < abs((int)power); i++) add_digit(power < 0 ? &b : &a, 5, 0);
+
+    int f = formats[kind].fraction, bias = (1 << (formats[kind].exponent - 1)) - 1;
+    int shift = natural_width(&a) - natural_width(&b);
+    if (shift < 0) scale_up(&a, -shift);
+    else scale_up(&b, shift);
+    if (compare_natural(&a, &b) < 0) { add_digit(&a, 2, 0); shift--; }
+    int exponent = shift + (int)power;
+    if (exponent > bias) return false;
+    if (exponent < -bias - f) return true;
+    int field = exponent + bias;
+    int top = f;
+    if (field < 1) { top -= 1 - field; field = 0; }
+    // The hidden bit of a normal value is already in the exponent field.
+    for (int i = 0; i < formats[kind].exponent; i++)
+        if ((field >> i) & 1) out[(f + i) / 8] |= 1u << ((f + i) % 8);
+    for (int i = top; i >= 0; i--) {
+        if (compare_natural(&a, &b) >= 0) {
+            take_natural(&a, &b);
+            if (i < f) out[i / 8] |= 1u << (i % 8);
+        }
+        add_digit(&a, 2, 0);
+    }
+    int halfway = compare_natural(&a, &b);
+    if (halfway > 0 || (halfway == 0 && (tail || (out[0] & 1)))) {
+        size_t i = 0;
+        while (++out[i] == 0) i++;
+        if (exponent == bias && i * 8 + 7 >= (size_t)f &&
+            (out[f / 8] & (1u << (f % 8)))) return false;
+    }
+    return true;
+}
+
 // Multiply the little-endian byte sequence by the base and add the
 // next digit. At most 255 * 16 + 15 fits even in a 16-bit temporary.
 static bool check_number(Compilation *c, const Source *source, Expression *x, bool negative) {
     Token at = x->token;
+    int precision = at.precision ? at.precision : precision_of(&c->types, x->type);
+    if (at.floating || precision) {
+        if (!precision) precision = DEFAULT_PRECISION;
+        x->type = c->types.floating[precision];
+        if (!x->type) return declaration_error(source, at, "missing core floating type");
+        if (!at.floating && at.length > 1 && source->bytes[at.start] == '0' &&
+            strchr("xXoObB", source->bytes[at.start+1]))
+            return declaration_error(source, at, "expected a decimal literal");
+        size_t size = (formats[precision].fraction + formats[precision].exponent + 1) / 8;
+        unsigned char *out = number_bytes(c, x, size);
+        if (!out) { perror("calloc"); return false; }
+        if (!decimal_bits(source->bytes + at.start, at.length, precision, out))
+            return declaration_error(source, at, "floating literal out of range");
+        return true;
+    }
     if (at.wide_suffix && !resolve_integer_alias(c, at, at.wide_suffix, &x->type)) return false;
     if (!wide_integer(&c->types, x->type)) return check_integer_literal(source, x, negative);
     const TypeEntry *entry = type_entry(&c->types, x->type);
@@ -12701,6 +12916,16 @@ static bool number_operator(Compilation *c, const Function *fn, Expression *x,
     case TOKEN_GREATER_EQUAL: method = "greater_equal"; result = TYPE_BOOL; break;
     default: return false;
     }
+    if (precision_of(&c->types, type) && result != TYPE_BOOL) {
+        switch (op.kind) {
+        case TOKEN_PLUS: case TOKEN_PLUS_ASSIGN: method = "add"; break;
+        case TOKEN_MINUS: case TOKEN_MINUS_ASSIGN: method = unary ? "negate" : "subtract"; break;
+        case TOKEN_STAR: case TOKEN_STAR_ASSIGN: method = "multiply"; break;
+        case TOKEN_SLASH: case TOKEN_SLASH_ASSIGN: method = "divide"; break;
+        default: return declaration_error(&c->sources.items[op.source_id], op,
+                                           "operator requires an integer");
+        }
+    }
     x->type = result;
     return number_method(c, fn, x, op, type, method, 0, type,
                          unary ? TYPE_UNKNOWN : is_shift(op.kind) ? TYPE_USIZE : type, result);
@@ -12711,6 +12936,22 @@ static bool number_cast(Compilation *c, Function *fn, Expression *x, TypeId from
     if (!integer_context(&c->types, from) || !integer_context(&c->types, to))
         return declaration_error(&c->sources.items[x->token.source_id], x->token,
                                  "a wide conversion requires two integer types");
+    int src = precision_of(&c->types, from), dst = precision_of(&c->types, to);
+    if (src || dst) {
+        char method[32];
+        if (src && dst)
+            snprintf(method, sizeof method, "to_%s", formats[dst].name);
+        else if (src && is_integer(to))
+            snprintf(method, sizeof method, "to_%s", type_names[to]);
+        else if (dst && is_integer(from)) {
+            bool sign = is_signed_integer(from);
+            x->cast_before = sign ? TYPE_I64 : TYPE_U64;
+            return number_method(c, fn, x, x->token, to, sign ? "from_signed" : "from_unsigned",
+                                 0, x->cast_before, 0, to);
+        } else return declaration_error(&c->sources.items[x->token.source_id], x->token,
+                                         "use an explicit word conversion for wide integers");
+        return number_method(c, fn, x, x->token, from, method, 0, from, 0, to);
+    }
     if (!wide_integer(&c->types, from)) {
         bool sign = is_signed_integer(from);
         x->cast_before = sign ? TYPE_I64 : TYPE_U64;
@@ -12765,7 +13006,7 @@ static bool check_comparison(const Source *source, Function *function,
             name_location(sources, c->types.equal_trait->name, "note: equality requires this trait bound\n");
         return false;
     }
-    if (!equality && wide_integer(types, type))
+    if (!equality && numeric_record(types, type))
         return number_operator(c, function, node, op, type, false);
     if (structure_for(c, type) || array_for(types, type)) {
         // Operator selection never performs short method lookup.
@@ -13494,7 +13735,7 @@ static bool visit_node(const Source *source, Function *function, ActiveBindings 
         if (expression_flow(function, node->operand) == FLOW_EXITS) {
             return true;
         }
-        if (wide_integer(&active->compilation->types, operand->type)) {
+        if (numeric_record(&active->compilation->types, operand->type)) {
             node->type = operand->type;
             if (op.kind == TOKEN_PLUS) return true;
             return number_operator(active->compilation, function, node, op, operand->type, true);
@@ -13518,7 +13759,7 @@ static bool visit_node(const Source *source, Function *function, ActiveBindings 
             return declaration_error(source, target, "'as' requires an integer target type");
         TypeId target_kind = type_from_syntax(source, syntax);
         if ((syntax->kind == TYPE_SYNTAX_POINTER || syntax->kind == TYPE_SYNTAX_APPLY ||
-             integer_alias(source, target)) &&
+             integer_alias(source, target) || float_name(source, target)) &&
             !resolve_type(active->compilation, function->module_id, function->type_scope,
                           node->target_type, &target_kind)) return false;
         if (syntax->kind == TYPE_SYNTAX_NAME && syntax->self_impl)
@@ -13537,7 +13778,7 @@ static bool visit_node(const Source *source, Function *function, ActiveBindings 
             return false;
         }
         if (!ordered_scalar(target_kind) && syntax->kind != TYPE_SYNTAX_POINTER &&
-            !wide_integer(&active->compilation->types, target_kind)) {
+            !numeric_record(&active->compilation->types, target_kind)) {
             fprintf(stderr, "%s:%zu:%zu: error: 'as' requires an integer target type\n",
                     source->path, target.line, target.column);
             return false;
@@ -13569,7 +13810,7 @@ static bool visit_node(const Source *source, Function *function, ActiveBindings 
                 node->property_owner = owner->enumeration;
                 return true;
             }
-            if (wide_integer(types, operand->type) || wide_integer(types, target_kind))
+            if (numeric_record(types, operand->type) || numeric_record(types, target_kind))
                 return number_cast(active->compilation, function, node, operand->type, target_kind);
             if (!ordered_scalar(operand->type)) {
                 Token at = operand->token;
@@ -13635,7 +13876,7 @@ static bool visit_node(const Source *source, Function *function, ActiveBindings 
 
         TypeId left = operand_value_type(function, node->left);
         TypeId right = operand_value_type(function, node->right);
-        if (wide_integer(&active->compilation->types, left))
+        if (numeric_record(&active->compilation->types, left))
             return check_expected_type(active->compilation, node->token, left, right, "right operand") &&
                    number_operator(active->compilation, function, node, node->token, left, false);
         if (!check_integer_operands(source, node->token, left, right)) {
@@ -14350,7 +14591,7 @@ static bool remember_result(Function *function, ResultInference *r, size_t index
     }
     ResultPosition *p = &r->positions[index];
     PendingResult *item = &r->pending[r->pending_count++];
-    *item = (PendingResult){.node = node, .directly_negated = negated, .next = p->pending};
+    *item = (PendingResult){.scope = function, .node = node, .directly_negated = negated, .next = p->pending};
     p->pending = item;
     return true;
 }
@@ -14437,6 +14678,9 @@ static bool finish_position(const Source *source, ActiveBindings *active, size_t
     bool fixed = p->type != TYPE_UNKNOWN;
     if (!fixed) {
         p->type = p->integer ? TYPE_I32 : TYPE_UNIT;
+        for (PendingResult *item = p->pending; item; item = item->next)
+            if (item->node->token.floating)
+                p->type = active->compilation->types.floating[DEFAULT_PRECISION];
         if (p->integer) p->first = p->integer->token;
     }
     if (p->integer && !integer_context(&active->compilation->types, p->type)) {
@@ -14448,6 +14692,11 @@ static bool finish_position(const Source *source, ActiveBindings *active, size_t
     if (p->target) p->target->type = p->type;
     for (PendingResult *item = p->pending; item; item = item->next) {
         item->node->type = p->type;
+        if (numeric_record(&active->compilation->types, p->type) &&
+            (item->node->kind == EXPR_BINARY || item->node->kind == EXPR_UNARY) &&
+            !(item->node->kind == EXPR_UNARY && item->node->token.kind == TOKEN_PLUS) &&
+            !number_operator(active->compilation, item->scope, item->node, item->node->token,
+                             p->type, item->node->kind == EXPR_UNARY)) return false;
         if (item->node->kind == EXPR_LEAF &&
             !check_number(active->compilation, source, item->node, item->directly_negated)) {
             if (fixed)
@@ -14948,14 +15197,14 @@ static bool visit_block(const Source *source, Function *function,
                 }
                 if (ok && op.kind != TOKEN_ASSIGN) {
                     TypeId right = operand_value_type(function, statement->value_index);
-                    if (!wide_integer(&active->compilation->types, target->type))
+                    if (!numeric_record(&active->compilation->types, target->type))
                         ok = check_integer_operands(source, op, target->type, right);
                 }
             } else {
                 ok = check_shift(source, function, active, op, target->type,
                                  statement->value_index);
             }
-            if (ok && op.kind != TOKEN_ASSIGN && wide_integer(&active->compilation->types, target->type))
+            if (ok && op.kind != TOKEN_ASSIGN && numeric_record(&active->compilation->types, target->type))
                 ok = number_operator(active->compilation, function, target, op, target->type, false);
             break;
         }
@@ -16239,6 +16488,8 @@ static bool resolve_use(Compilation *c, size_t module_id, TypeScope scope,
     }
     if (node->kind == TYPE_SYNTAX_ARRAY) {
         TypeId length, element;
+        if (node->first.floating || node->first.wide_suffix)
+            return declaration_error(source, node->first, "expected an array length of type usize");
         if (node->first.suffix_type && node->first.suffix_type != TYPE_USIZE)
             return declaration_error(source, node->first, "expected an array length of type usize");
         if (!resolve_slot(c, module_id, scope, node->extent, TYPE_USIZE, &length) ||

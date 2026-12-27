@@ -1,0 +1,174 @@
+import "./core.ava" { Equal }
+import "./wide.ava" { UInt }
+
+// Generated below by tools/generate_floats.py.
+
+pub struct f16 { storage: [1]u16 }
+
+impl f16 {
+    pub const BITS: usize = 16
+    pub const INFINITY: Self = Self.from_bits(0x7c00)
+    pub const NAN: Self = Self.from_bits(0x7e00)
+    pub const MAX: Self = Self.from_bits(0x7bff)
+    pub const MIN_POSITIVE: Self = Self.from_bits(0x400)
+    pub fn from_bits(bits: u16) -> Self { Self { storage = [bits] } }
+    pub fn to_bits(self) -> u16 { self.storage[0] }
+    pub fn is_nan(self) -> bool { (self.to_bits() & 0x7fff) > 0x7c00 }
+    pub fn is_finite(self) -> bool { (self.to_bits() & 0x7fff) < 0x7c00 }
+    pub fn is_infinite(self) -> bool { (self.to_bits() & 0x7fff) == 0x7c00 }
+    pub fn is_sign_negative(self) -> bool { self.to_bits() >= 0x8000 }
+    pub fn abs(self) -> Self { Self.from_bits(self.to_bits() & 0x7fff) }
+    fn negate(self) -> Self { Self.from_bits(self.to_bits() ^ 0x8000) }
+    fn less(self, other: Self) -> bool {
+        if self.is_nan() or other.is_nan() or self == other { return false }
+        if self.is_sign_negative() != other.is_sign_negative() { return self.is_sign_negative() }
+        if self.is_sign_negative() { return self.to_bits() > other.to_bits() }
+        self.to_bits() < other.to_bits()
+    }
+    fn less_equal(self, other: Self) -> bool { self.less(other) or self == other }
+    fn greater(self, other: Self) -> bool { other.less(self) }
+    fn greater_equal(self, other: Self) -> bool { other.less_equal(self) }
+}
+
+impl Equal for f16 {
+    fn equal(self, other: Self) -> bool {
+        if self.is_nan() or other.is_nan() { return false }
+        self.to_bits() == other.to_bits() or (self.abs().to_bits() == 0 and other.abs().to_bits() == 0)
+    }
+}
+
+pub struct bf16 { storage: [1]u16 }
+
+impl bf16 {
+    pub const BITS: usize = 16
+    pub const INFINITY: Self = Self.from_bits(0x7f80)
+    pub const NAN: Self = Self.from_bits(0x7fc0)
+    pub const MAX: Self = Self.from_bits(0x7f7f)
+    pub const MIN_POSITIVE: Self = Self.from_bits(0x80)
+    pub fn from_bits(bits: u16) -> Self { Self { storage = [bits] } }
+    pub fn to_bits(self) -> u16 { self.storage[0] }
+    pub fn is_nan(self) -> bool { (self.to_bits() & 0x7fff) > 0x7f80 }
+    pub fn is_finite(self) -> bool { (self.to_bits() & 0x7fff) < 0x7f80 }
+    pub fn is_infinite(self) -> bool { (self.to_bits() & 0x7fff) == 0x7f80 }
+    pub fn is_sign_negative(self) -> bool { self.to_bits() >= 0x8000 }
+    pub fn abs(self) -> Self { Self.from_bits(self.to_bits() & 0x7fff) }
+    fn negate(self) -> Self { Self.from_bits(self.to_bits() ^ 0x8000) }
+    fn less(self, other: Self) -> bool {
+        if self.is_nan() or other.is_nan() or self == other { return false }
+        if self.is_sign_negative() != other.is_sign_negative() { return self.is_sign_negative() }
+        if self.is_sign_negative() { return self.to_bits() > other.to_bits() }
+        self.to_bits() < other.to_bits()
+    }
+    fn less_equal(self, other: Self) -> bool { self.less(other) or self == other }
+    fn greater(self, other: Self) -> bool { other.less(self) }
+    fn greater_equal(self, other: Self) -> bool { other.less_equal(self) }
+}
+
+impl Equal for bf16 {
+    fn equal(self, other: Self) -> bool {
+        if self.is_nan() or other.is_nan() { return false }
+        self.to_bits() == other.to_bits() or (self.abs().to_bits() == 0 and other.abs().to_bits() == 0)
+    }
+}
+
+pub struct f32 { storage: [1]u32 }
+
+impl f32 {
+    pub const BITS: usize = 32
+    pub const INFINITY: Self = Self.from_bits(0x7f800000)
+    pub const NAN: Self = Self.from_bits(0x7fc00000)
+    pub const MAX: Self = Self.from_bits(0x7f7fffff)
+    pub const MIN_POSITIVE: Self = Self.from_bits(0x800000)
+    pub fn from_bits(bits: u32) -> Self { Self { storage = [bits] } }
+    pub fn to_bits(self) -> u32 { self.storage[0] }
+    pub fn is_nan(self) -> bool { (self.to_bits() & 0x7fffffff) > 0x7f800000 }
+    pub fn is_finite(self) -> bool { (self.to_bits() & 0x7fffffff) < 0x7f800000 }
+    pub fn is_infinite(self) -> bool { (self.to_bits() & 0x7fffffff) == 0x7f800000 }
+    pub fn is_sign_negative(self) -> bool { self.to_bits() >= 0x80000000 }
+    pub fn abs(self) -> Self { Self.from_bits(self.to_bits() & 0x7fffffff) }
+    fn negate(self) -> Self { Self.from_bits(self.to_bits() ^ 0x80000000) }
+    fn less(self, other: Self) -> bool {
+        if self.is_nan() or other.is_nan() or self == other { return false }
+        if self.is_sign_negative() != other.is_sign_negative() { return self.is_sign_negative() }
+        if self.is_sign_negative() { return self.to_bits() > other.to_bits() }
+        self.to_bits() < other.to_bits()
+    }
+    fn less_equal(self, other: Self) -> bool { self.less(other) or self == other }
+    fn greater(self, other: Self) -> bool { other.less(self) }
+    fn greater_equal(self, other: Self) -> bool { other.less_equal(self) }
+}
+
+impl Equal for f32 {
+    fn equal(self, other: Self) -> bool {
+        if self.is_nan() or other.is_nan() { return false }
+        self.to_bits() == other.to_bits() or (self.abs().to_bits() == 0 and other.abs().to_bits() == 0)
+    }
+}
+
+pub struct f64 { storage: [1]u64 }
+
+impl f64 {
+    pub const BITS: usize = 64
+    pub const INFINITY: Self = Self.from_bits(0x7ff0000000000000)
+    pub const NAN: Self = Self.from_bits(0x7ff8000000000000)
+    pub const MAX: Self = Self.from_bits(0x7fefffffffffffff)
+    pub const MIN_POSITIVE: Self = Self.from_bits(0x10000000000000)
+    pub fn from_bits(bits: u64) -> Self { Self { storage = [bits] } }
+    pub fn to_bits(self) -> u64 { self.storage[0] }
+    pub fn is_nan(self) -> bool { (self.to_bits() & 0x7fffffffffffffff) > 0x7ff0000000000000 }
+    pub fn is_finite(self) -> bool { (self.to_bits() & 0x7fffffffffffffff) < 0x7ff0000000000000 }
+    pub fn is_infinite(self) -> bool { (self.to_bits() & 0x7fffffffffffffff) == 0x7ff0000000000000 }
+    pub fn is_sign_negative(self) -> bool { self.to_bits() >= 0x8000000000000000 }
+    pub fn abs(self) -> Self { Self.from_bits(self.to_bits() & 0x7fffffffffffffff) }
+    fn negate(self) -> Self { Self.from_bits(self.to_bits() ^ 0x8000000000000000) }
+    fn less(self, other: Self) -> bool {
+        if self.is_nan() or other.is_nan() or self == other { return false }
+        if self.is_sign_negative() != other.is_sign_negative() { return self.is_sign_negative() }
+        if self.is_sign_negative() { return self.to_bits() > other.to_bits() }
+        self.to_bits() < other.to_bits()
+    }
+    fn less_equal(self, other: Self) -> bool { self.less(other) or self == other }
+    fn greater(self, other: Self) -> bool { other.less(self) }
+    fn greater_equal(self, other: Self) -> bool { other.less_equal(self) }
+}
+
+impl Equal for f64 {
+    fn equal(self, other: Self) -> bool {
+        if self.is_nan() or other.is_nan() { return false }
+        self.to_bits() == other.to_bits() or (self.abs().to_bits() == 0 and other.abs().to_bits() == 0)
+    }
+}
+
+pub struct f128 { storage: [1]u128 }
+
+impl f128 {
+    pub const BITS: usize = 128
+    pub const INFINITY: Self = Self.from_bits(0x7fff0000000000000000000000000000)
+    pub const NAN: Self = Self.from_bits(0x7fff8000000000000000000000000000)
+    pub const MAX: Self = Self.from_bits(0x7ffeffffffffffffffffffffffffffff)
+    pub const MIN_POSITIVE: Self = Self.from_bits(0x10000000000000000000000000000)
+    pub fn from_bits(bits: u128) -> Self { Self { storage = [bits] } }
+    pub fn to_bits(self) -> u128 { self.storage[0] }
+    pub fn is_nan(self) -> bool { (self.to_bits() & 0x7fffffffffffffffffffffffffffffff) > 0x7fff0000000000000000000000000000 }
+    pub fn is_finite(self) -> bool { (self.to_bits() & 0x7fffffffffffffffffffffffffffffff) < 0x7fff0000000000000000000000000000 }
+    pub fn is_infinite(self) -> bool { (self.to_bits() & 0x7fffffffffffffffffffffffffffffff) == 0x7fff0000000000000000000000000000 }
+    pub fn is_sign_negative(self) -> bool { self.to_bits() >= 0x80000000000000000000000000000000 }
+    pub fn abs(self) -> Self { Self.from_bits(self.to_bits() & 0x7fffffffffffffffffffffffffffffff) }
+    fn negate(self) -> Self { Self.from_bits(self.to_bits() ^ 0x80000000000000000000000000000000) }
+    fn less(self, other: Self) -> bool {
+        if self.is_nan() or other.is_nan() or self == other { return false }
+        if self.is_sign_negative() != other.is_sign_negative() { return self.is_sign_negative() }
+        if self.is_sign_negative() { return self.to_bits() > other.to_bits() }
+        self.to_bits() < other.to_bits()
+    }
+    fn less_equal(self, other: Self) -> bool { self.less(other) or self == other }
+    fn greater(self, other: Self) -> bool { other.less(self) }
+    fn greater_equal(self, other: Self) -> bool { other.less_equal(self) }
+}
+
+impl Equal for f128 {
+    fn equal(self, other: Self) -> bool {
+        if self.is_nan() or other.is_nan() { return false }
+        self.to_bits() == other.to_bits() or (self.abs().to_bits() == 0 and other.abs().to_bits() == 0)
+    }
+}

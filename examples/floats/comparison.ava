@@ -1,0 +1,8 @@
+fn main() -> i32 {
+    let zero = 0.0
+    let nan = f32.NAN
+    if nan == nan or nan >= zero or nan < zero { return 1 }
+    if -zero != zero or -zero < zero { return 2 }
+    if 2.5e4 < 25_000.0 or not (-1.0 < zero) { return 3 }
+    42
+}
