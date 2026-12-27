@@ -1,0 +1,10 @@
+// The second spelling of the final Hindi letter has two scalars.
+fn जोड़(left: i32, right: i32) -> i32 {
+    left + right
+}
+
+fn main() -> i32 {
+    let Δinput = 20
+    let café = 22
+    जोड़(Δinput, café)
+}

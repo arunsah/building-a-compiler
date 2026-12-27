@@ -45,6 +45,7 @@ typedef struct {
     const char *path;
     unsigned char *bytes;
     size_t length;
+    struct TextIndex *text; // NULL for binary input.
 } Source;
 
 // Start with a zeroed Source and set only its borrowed path. On success the
@@ -101,6 +102,350 @@ static int read_source(Source *source) {
     return 0;
 }
 
+// Text input and identifier keys ============================================
+//
+// The linker also reads Source buffers. Only source language entry points
+// call prepare_text. Keep byte offsets even when a lookup key changes size.
+
+typedef struct { uint32_t first, last; } UnicodeRange;
+typedef struct { uint32_t scalar; uint8_t value; } CombiningClass;
+typedef struct { uint32_t scalar, left, right; } Decomposition;
+typedef struct { uint32_t left, right, scalar; } Composition;
+#include "unicode_data.h"
+
+#define UNICODE_COUNT(a) (sizeof(a) / sizeof((a)[0]))
+
+// On failure leave the cursor on the byte that established the error.
+// The caller retains the start of the sequence, including for truncated input.
+static bool read_utf8(const unsigned char *bytes, size_t length, size_t *at,
+                      uint32_t *scalar) {
+    if (*at >= length) return false;
+    unsigned lead = bytes[*at];
+    if (lead < 128) {
+        *scalar = lead;
+        (*at)++;
+        return true;
+    }
+    if (lead < 0xc2 || lead > 0xf4) return false;
+    unsigned more = lead < 0xe0 ? 1 : lead < 0xf0 ? 2 : 3;
+    uint32_t value = lead & (0x3f >> more);
+    (*at)++;
+    for (unsigned i = 0; i < more; i++) {
+        if (*at == length) return false;
+        unsigned c = bytes[*at];
+        if (c < 0x80 || c > 0xbf) return false;
+        if (i == 0 && ((lead == 0xe0 && c < 0xa0) ||
+                       (lead == 0xed && c >= 0xa0) ||
+                       (lead == 0xf0 && c < 0x90) ||
+                       (lead == 0xf4 && c >= 0x90))) return false;
+        value = (value << 6) | (c & 63);
+        (*at)++;
+    }
+    *scalar = value;
+    return true;
+}
+
+static size_t write_utf8(unsigned char *out, uint32_t value) {
+    if (value < 128) {
+        *out = (unsigned char)value;
+        return 1;
+    }
+    unsigned more = value < 0x800 ? 1 : value < 0x10000 ? 2 : 3;
+    for (unsigned i = more; i; i--) {
+        out[i] = 0x80 | (value & 63);
+        value >>= 6;
+    }
+    out[0] = (more == 1 ? 0xc0 : more == 2 ? 0xe0 : 0xf0) | value;
+    return more + 1;
+}
+
+static bool in_unicode_ranges(const UnicodeRange *ranges, size_t end, uint32_t c) {
+    size_t begin = 0;
+    while (begin < end) {
+        size_t mid = begin + (end - begin) / 2;
+        if (c < ranges[mid].first) end = mid;
+        else if (c > ranges[mid].last) begin = mid + 1;
+        else return true;
+    }
+    return false;
+}
+
+static unsigned combining_class(uint32_t c) {
+    if (c < 0x300) return 0;
+    size_t begin = 0, end = UNICODE_COUNT(combining_classes);
+    while (begin < end) {
+        size_t mid = begin + (end - begin) / 2;
+        if (c < combining_classes[mid].scalar) end = mid;
+        else if (c > combining_classes[mid].scalar) begin = mid + 1;
+        else return combining_classes[mid].value;
+    }
+    return 0;
+}
+
+enum { L_BASE = 0x1100, V_BASE = 0x1161, T_BASE = 0x11a7, S_BASE = 0xac00,
+       L_COUNT = 19, V_COUNT = 21, T_COUNT = 28, N_COUNT = V_COUNT * T_COUNT,
+       S_COUNT = L_COUNT * N_COUNT };
+
+typedef struct { uint32_t *items; size_t count, capacity; } Scalars;
+
+static bool add_scalar(Scalars *v, uint32_t c) {
+    if (v->count == v->capacity) {
+        if (v->capacity > SIZE_MAX / 2 / sizeof *v->items) return false;
+        size_t capacity = v->capacity ? v->capacity * 2 : 16;
+        uint32_t *p = realloc(v->items, capacity * sizeof *p);
+        if (!p) return false;
+        v->items = p;
+        v->capacity = capacity;
+    }
+    v->items[v->count++] = c;
+    return true;
+}
+
+static bool decompose_scalar(Scalars *v, uint32_t c) {
+    if (c < 128) return add_scalar(v, c);
+    if (c - S_BASE < S_COUNT) {
+        unsigned s = c - S_BASE;
+        return add_scalar(v, L_BASE + s / N_COUNT) &&
+               add_scalar(v, V_BASE + (s % N_COUNT) / T_COUNT) &&
+               (!(s % T_COUNT) || add_scalar(v, T_BASE + s % T_COUNT));
+    }
+    size_t begin = 0, end = UNICODE_COUNT(canonical_parts);
+    while (begin < end) {
+        size_t mid = begin + (end - begin) / 2;
+        Decomposition d = canonical_parts[mid];
+        if (c < d.scalar) end = mid;
+        else if (c > d.scalar) begin = mid + 1;
+        else return decompose_scalar(v, d.left) &&
+                    (!d.right || decompose_scalar(v, d.right));
+    }
+    return add_scalar(v, c);
+}
+
+// Equal classes keep their order. Only allocate scratch for a disordered
+// run, and bound the work even for a long sequence of combining marks.
+static bool order_marks(Scalars *v) {
+    size_t i = 0;
+    while (i < v->count) {
+        if (!combining_class(v->items[i])) { i++; continue; }
+        size_t start = i;
+        bool ordered = true;
+        unsigned previous = 0;
+        while (i < v->count) {
+            unsigned cc = combining_class(v->items[i]);
+            if (!cc) break;
+            if (previous > cc) ordered = false;
+            previous = cc;
+            i++;
+        }
+        if (ordered) continue;
+        size_t next[256] = {0};
+        for (size_t j = start; j < i; j++) next[combining_class(v->items[j])]++;
+        size_t total = 0;
+        for (size_t k = 0; k < 256; k++) {
+            size_t n = next[k];
+            next[k] = total;
+            total += n;
+        }
+        uint32_t *tmp = malloc(total * sizeof *tmp);
+        if (!tmp) return false;
+        for (size_t j = start; j < i; j++) {
+            uint32_t c = v->items[j];
+            tmp[next[combining_class(c)]++] = c;
+        }
+        memcpy(v->items + start, tmp, total * sizeof *tmp);
+        free(tmp);
+    }
+    return true;
+}
+
+static uint32_t compose_pair(uint32_t a, uint32_t b) {
+    if (a - L_BASE < L_COUNT && b - V_BASE < V_COUNT)
+        return S_BASE + ((a - L_BASE) * V_COUNT + b - V_BASE) * T_COUNT;
+    if (a - S_BASE < S_COUNT && !((a - S_BASE) % T_COUNT) &&
+        b > T_BASE && b - T_BASE < T_COUNT) return a + (b - T_BASE);
+    size_t begin = 0, end = UNICODE_COUNT(canonical_pairs);
+    while (begin < end) {
+        size_t mid = begin + (end - begin) / 2;
+        Composition p = canonical_pairs[mid];
+        if (a < p.left || (a == p.left && b < p.right)) end = mid;
+        else if (a != p.left || b != p.right) begin = mid + 1;
+        else return p.scalar;
+    }
+    return 0;
+}
+
+static void compose_scalars(Scalars *v) {
+    size_t starter = SIZE_MAX, out = 0;
+    unsigned previous = 0;
+    for (size_t i = 0; i < v->count; i++) {
+        uint32_t c = v->items[i];
+        unsigned cc = combining_class(c);
+        if (starter != SIZE_MAX && (!previous || previous < cc)) {
+            uint32_t combined = compose_pair(v->items[starter], c);
+            if (combined) {
+                v->items[starter] = combined;
+                continue;
+            }
+        }
+        if (!cc) starter = out;
+        v->items[out++] = c;
+        previous = cc;
+    }
+    v->count = out;
+}
+
+// Canonical keys live with their source, never in the executable as pointers.
+// An unchanged key needs only the occurrence span.
+typedef struct NameKey {
+    struct NameKey *next;
+    size_t length;
+    unsigned char bytes[];
+} NameKey;
+
+static bool identifier_key(NameKey **keys, const unsigned char *bytes, size_t n,
+                           const NameKey **result) {
+    *result = NULL;
+    size_t first = 0;
+    while (first < n && bytes[first] < 128) first++;
+    if (first == n) return true;
+    Scalars v = {0};
+    for (size_t i = 0; i < n;) {
+        uint32_t c;
+        if (!read_utf8(bytes, n, &i, &c) || !decompose_scalar(&v, c)) goto failed;
+    }
+    if (!order_marks(&v)) goto failed;
+    compose_scalars(&v);
+    if (v.count > (SIZE_MAX - sizeof(NameKey) - 1) / 4) goto failed;
+    NameKey *key = malloc(sizeof *key + v.count * 4 + 1);
+    if (!key) goto failed;
+    key->length = 0;
+    for (size_t i = 0; i < v.count; i++)
+        key->length += write_utf8(key->bytes + key->length, v.items[i]);
+    free(v.items);
+    key->bytes[key->length] = 0;
+    if (key->length == n && !memcmp(bytes, key->bytes, n)) {
+        free(key);
+    } else {
+        key->next = *keys;
+        *keys = key;
+        *result = key;
+    }
+    return true;
+failed:
+    free(v.items);
+    fputs("cannot construct Unicode identifier key\n", stderr);
+    return false;
+}
+
+static void free_keys(NameKey *keys) {
+    while (keys) {
+        NameKey *next = keys->next;
+        free(keys);
+        keys = next;
+    }
+}
+
+// Literal fragments keep their original byte spans and a compact stream of
+// decoded bytes. A field interrupts the stream at a decoded offset. Escapes,
+// doubled braces and CRLF also record where the two coordinate systems diverge.
+typedef struct {
+    size_t start, end;
+    size_t line, column;
+    size_t offset;
+    bool field;
+} TextMark;
+
+typedef struct Literal {
+    struct Literal *next;
+    size_t start, end, end_line, end_column;
+    size_t width;
+    bool raw;
+    unsigned char *bytes;
+    size_t length, capacity;
+    TextMark *marks;
+    size_t count, space, fields;
+} Literal;
+
+typedef struct Fence {
+    struct Fence *next;
+    size_t start, width, tag_end, body, close, end;
+} Fence;
+
+
+typedef struct TextIndex {
+    size_t *starts;
+    size_t count, capacity;
+    NameKey *keys;
+    Literal *literals[64];
+    Fence *fences;
+} TextIndex;
+
+static void free_source(Source *file) {
+    if (file->text) {
+        for (size_t i = 0; i < UNICODE_COUNT(file->text->literals); i++) {
+            Literal *lit = file->text->literals[i];
+            while (lit) {
+                Literal *next = lit->next;
+                free(lit->marks);
+                free(lit->bytes);
+                free(lit);
+                lit = next;
+            }
+        }
+        while (file->text->fences) {
+            Fence *f = file->text->fences;
+            file->text->fences = f->next;
+            free(f);
+        }
+        free_keys(file->text->keys);
+        free(file->text->starts);
+        free(file->text);
+    }
+    free(file->bytes);
+}
+
+static bool record_line(TextIndex *text, size_t start) {
+    if (text->count == text->capacity) {
+        if (text->capacity > SIZE_MAX / sizeof(size_t) / 2) return false;
+        size_t n = text->capacity ? text->capacity * 2 : 16;
+        size_t *starts = realloc(text->starts, n * sizeof *starts);
+        if (!starts) return false;
+        text->starts = starts;
+        text->capacity = n;
+    }
+    text->starts[text->count++] = start;
+    return true;
+}
+
+static bool prepare_text(Source *file) {
+    TextIndex *text = file->text = calloc(1, sizeof *text);
+    if (!text || !record_line(text, 0)) goto failed;
+    size_t column = 1;
+    for (size_t i = 0; i < file->length;) {
+        size_t start = i;
+        uint32_t c;
+        if (!read_utf8(file->bytes, file->length, &i, &c)) {
+            fprintf(stderr, "%s:%zu:%zu: invalid UTF-8 at byte %zu (detected at byte %zu)\n",
+                    file->path, text->count, column, start, i);
+            return false;
+        }
+        if (!start && c == 0xfeff) {
+            fprintf(stderr, "%s:1:1: unexpected UTF-8 BOM at byte 0\n", file->path);
+            return false;
+        }
+        if (c == '\r' || c == '\n') {
+            if (c == '\r' && i < file->length && file->bytes[i] == '\n') i++;
+            if (!record_line(text, i)) goto failed;
+            column = 1;
+        } else column++;
+    }
+    return true;
+failed:
+    fputs("cannot allocate source line index\n", stderr);
+    return false;
+}
+
+
 typedef struct {
     Source *items;
     size_t count;
@@ -110,7 +455,7 @@ typedef struct {
 // The table owns the bytes. The caller keeps the paths alive.
 static void free_sources(Sources *sources) {
     for (size_t i = 0; i < sources->count; i++) {
-        free(sources->items[i].bytes);
+        free_source(&sources->items[i]);
     }
     free(sources->items);
     *sources = (Sources){0};
@@ -302,6 +647,7 @@ typedef enum {
     TOKEN_IDENTIFIER,
     TOKEN_INTEGER,
     TOKEN_STRING,
+    TOKEN_CHARACTER,
 
     TOKEN_FN,
     TOKEN_UNSAFE,
@@ -382,18 +728,28 @@ typedef struct {
     size_t length;
     size_t line;
     size_t column;
+    const NameKey *key; // Only when the NFC spelling differs from the source.
+    const Literal *literal;
 } Token;
+
+static size_t key_length(Token t) {
+    return t.key ? t.key->length : t.length;
+}
+
+static const unsigned char *key_bytes(const Source *source, Token t) {
+    return t.key ? t.key->bytes : source->bytes + t.start;
+}
+
+static bool set_identifier_key(const Source *source, Token *t) {
+    return identifier_key(&source->text->keys, source->bytes + t->start, t->length, &t->key);
+}
 
 // The source buffer has no terminating zero. Compare only the bytes
 // belonging to this token.
 static bool spelling_equals(const Source *source, const Token *token,
                             const char *expected) {
-    if (token->length != strlen(expected)) {
-        return false;
-    }
-
-    const unsigned char *spelling = &source->bytes[token->start];
-    return memcmp(spelling, expected, token->length) == 0;
+    size_t n = key_length(*token);
+    return n == strlen(expected) && (!n || !memcmp(key_bytes(source, *token), expected, n));
 }
 
 static TypeId lookup_type(const Source *source, Token token) {
@@ -413,6 +769,8 @@ typedef struct {
     size_t position;
     size_t line;
     size_t column;
+    size_t text_depth;
+    bool static_quote;
 } Lexer;
 
 // A CRLF pair occupies two bytes but advances the line number only once.
@@ -434,7 +792,7 @@ static void advance_lexer(Lexer *lexer) {
     if (byte == '\r' || byte == '\n') {
         lexer->line++;
         lexer->column = 1;
-    } else {
+    } else if ((byte & 0xc0) != 0x80) {
         lexer->column++;
     }
 }
@@ -454,6 +812,36 @@ static bool is_word_start(unsigned char byte) {
 
 static bool is_word_continue(unsigned char byte) {
     return is_word_start(byte) || is_ascii_digit(byte);
+}
+
+// On success consume exactly one scalar. Scanning also uses this for
+// identifiers from command-line options, namespace paths and ELF fields.
+static bool word_scalar(const unsigned char *bytes, size_t n, size_t *at, bool initial) {
+    size_t end = *at;
+    uint32_t c;
+    if (!read_utf8(bytes, n, &end, &c)) return false;
+    bool allowed = c < 128 ? (initial ? is_word_start(c) : is_word_continue(c)) :
+        initial ? in_unicode_ranges(xid_start, UNICODE_COUNT(xid_start), c) :
+                  in_unicode_ranges(xid_continue, UNICODE_COUNT(xid_continue), c);
+    if (allowed) *at = end;
+    return allowed;
+}
+
+static bool is_identifier(const unsigned char *bytes, size_t n) {
+    size_t at = 0;
+    if (!word_scalar(bytes, n, &at, true)) return false;
+    while (at < n && word_scalar(bytes, n, &at, false)) {}
+    return at == n;
+}
+
+static bool word_ahead(const Lexer *lexer, bool initial) {
+    size_t at = lexer->position;
+    return word_scalar(lexer->source->bytes, lexer->source->length, &at, initial);
+}
+
+static void consume_word(Lexer *lexer) {
+    const Source *s = lexer->source;
+    while (word_scalar(s->bytes, s->length, &lexer->position, false)) lexer->column++;
 }
 
 typedef struct {
@@ -498,7 +886,7 @@ static TokenKind word_kind(const Source *source, const Token *token) {
 }
 
 // Read the entire word before testing for keywords, so return_value stays one name.
-static Token scan_word(Lexer *lexer) {
+static bool scan_word(Lexer *lexer, Token *out) {
     Token token = {
         .start = lexer->position,
         .line = lexer->line,
@@ -506,16 +894,12 @@ static Token scan_word(Lexer *lexer) {
     };
 
     const Source *source = lexer->source;
-    advance_lexer(lexer);
-
-    while (lexer->position < source->length &&
-           is_word_continue(source->bytes[lexer->position])) {
-        advance_lexer(lexer);
-    }
-
+    consume_word(lexer);
     token.length = lexer->position - token.start;
+    if (!set_identifier_key(source, &token)) return false;
     token.kind = word_kind(source, &token);
-    return token;
+    *out = token;
+    return true;
 }
 
 static int read_integer_base(Lexer *lexer) {
@@ -557,10 +941,7 @@ static bool read_integer_suffix(Lexer *lexer, Token *integer) {
         .column = lexer->column,
     };
 
-    while (lexer->position < source->length &&
-           is_word_continue(source->bytes[lexer->position])) {
-        advance_lexer(lexer);
-    }
+    consume_word(lexer);
     suffix.length = lexer->position - suffix.start;
 
     TypeId kind = lookup_type(source, suffix);
@@ -619,7 +1000,7 @@ static bool scan_integer(Lexer *lexer, Token *token) {
                     source->path, lexer->line, lexer->column, next, base);
             return false;
         }
-        if (is_ascii_letter(next) && !read_integer_suffix(lexer, token)) {
+        if (word_ahead(lexer, false) && !read_integer_suffix(lexer, token)) {
             return false;
         }
     }
@@ -764,35 +1145,265 @@ static bool scan_symbol(Lexer *lexer, Token *token) {
     return false;
 }
 
-static bool scan_string(Lexer *lexer, Token *token) {
-    const Source *source = lexer->source;
-    size_t start = lexer->position;
-    size_t line = lexer->line;
-    size_t column = lexer->column;
+static bool next_token(Lexer *lexer, Token *token);
 
+static bool text_error(const Lexer *lexer, const char *message) {
+    fprintf(stderr, "%s:%zu:%zu: %s\n", lexer->source->path, lexer->line,
+            lexer->column, message);
+    return false;
+}
+
+static size_t byte_run(const Source *s, size_t start, unsigned char ch) {
+    size_t i = start;
+    while (i < s->length && s->bytes[i] == ch) i++;
+    return i - start;
+}
+
+static void advance_to(Lexer *lexer, size_t end) {
+    while (lexer->position < end) advance_lexer(lexer);
+}
+
+static bool end_of_line(const Source *s, size_t i) {
+    return i == s->length || s->bytes[i] == '\r' || s->bytes[i] == '\n';
+}
+
+static bool horizontal(unsigned char c) {
+    return c == ' ' || c == '\t';
+}
+
+// A longer bare fence may close a shorter one. A line containing a tag
+// inside the body is ordinary comment text.
+static bool skip_fence(Lexer *lexer) {
+    const Source *s = lexer->source;
+    Lexer open = *lexer;
+    size_t start = open.position, width = byte_run(s, start, 0x60);
+    size_t line_start = s->text->starts[lexer->line - 1];
+    for (size_t i = line_start; i < start; i++)
+        if (!horizontal(s->bytes[i]))
+            return text_error(&open, "a comment fence must start a line");
+    if (width < 3) return text_error(&open, "a comment fence needs at least three backticks");
+    while (!end_of_line(s, lexer->position)) advance_lexer(lexer);
+    size_t tag_end = lexer->position;
     advance_lexer(lexer);
-
-    while (lexer->position < source->length) {
-        unsigned char byte = source->bytes[lexer->position];
-        if (byte == '\n' || byte == '\r') break;
-
+    size_t body = lexer->position;
+    while (lexer->position < s->length) {
+        size_t close = lexer->position, i = close;
+        while (i < s->length && horizontal(s->bytes[i])) i++;
+        size_t run = byte_run(s, i, 0x60);
+        if (run >= width) {
+            i += run;
+            while (i < s->length && horizontal(s->bytes[i])) i++;
+            if (end_of_line(s, i)) {
+                advance_to(lexer, i);
+                TextIndex *t = s->text;
+                if (!t->fences || t->fences->start < start) {
+                    Fence *f = malloc(sizeof *f);
+                    if (!f) return text_error(&open, "cannot retain comment fence");
+                    *f = (Fence){t->fences, start, width, tag_end, body, close, i};
+                    t->fences = f;
+                }
+                return true;
+            }
+        }
+        while (!end_of_line(s, lexer->position)) advance_lexer(lexer);
         advance_lexer(lexer);
-        if (byte == '"') {
-            *token = (Token){
-                .kind = TOKEN_STRING,
-                .start = start,
-                .length = lexer->position - start,
-                .line = line,
-                .column = column,
-            };
+    }
+    return text_error(&open, "unterminated fenced comment");
+}
+
+static bool append_text(Literal *lit, uint32_t scalar) {
+    if (lit->capacity - lit->length < 4) {
+        if (lit->capacity > SIZE_MAX / 2) return false;
+        size_t n = lit->capacity ? lit->capacity * 2 : 32;
+        unsigned char *p = realloc(lit->bytes, n);
+        if (!p) return false;
+        lit->bytes = p;
+        lit->capacity = n;
+    }
+    lit->length += write_utf8(lit->bytes + lit->length, scalar);
+    return true;
+}
+
+static bool mark_text(Literal *lit, Lexer start, size_t end, bool field) {
+    if (lit->count == lit->space) {
+        if (lit->space > SIZE_MAX / 2 / sizeof *lit->marks) return false;
+        size_t n = lit->space ? 2 * lit->space : 4;
+        TextMark *p = realloc(lit->marks, n * sizeof *p);
+        if (!p) return false;
+        lit->marks = p;
+        lit->space = n;
+    }
+    lit->marks[lit->count++] = (TextMark){
+        start.position, end, start.line, start.column, lit->length, field
+    };
+    if (field) lit->fields++;
+    return true;
+}
+
+static bool unicode_scalar(uint64_t c) {
+    return c <= 0x10ffff && (c < 0xd800 || c > 0xdfff);
+}
+
+static bool read_escape(Lexer *lexer, uint32_t *c) {
+    Lexer open = *lexer;
+    const Source *s = lexer->source;
+    advance_lexer(lexer);
+    if (lexer->position == s->length) return text_error(&open, "incomplete escape");
+    unsigned ch = s->bytes[lexer->position];
+    advance_lexer(lexer);
+    switch (ch) {
+    case '0': *c = 0; return true;
+    case 'n': *c = '\n'; return true;
+    case 'r': *c = '\r'; return true;
+    case 't': *c = '\t'; return true;
+    case '\\': case '"': case '\'': *c = ch; return true;
+    case 'u': break;
+    default: return text_error(&open, "unknown escape");
+    }
+    if (lexer->position >= s->length || s->bytes[lexer->position] != '{')
+        return text_error(&open, "expected '{' in Unicode escape");
+    advance_lexer(lexer);
+    size_t digits = 0;
+    uint32_t value = 0;
+    while (lexer->position < s->length && s->bytes[lexer->position] != '}') {
+        unsigned d = s->bytes[lexer->position];
+        if (++digits > 6 || !is_digit_in_base(d, 16))
+            return text_error(&open, "expected one to six hex digits in Unicode escape");
+        value = value * 16 + (is_ascii_digit(d) ? d - '0' : (d | 32) - 'a' + 10);
+        advance_lexer(lexer);
+    }
+    if (!digits || lexer->position == s->length || !unicode_scalar(value))
+        return text_error(&open, "expected a Unicode scalar in escape");
+    advance_lexer(lexer);
+    *c = value;
+    return true;
+}
+
+// Token lookahead must see a whole literal. Let the regular scanner skip
+// quoted strings and comments in a field. The parser later reads the span
+// with its actual scope, type parameters and expression array.
+static bool scan_field(Lexer *lexer, Literal *lit) {
+    Lexer open = *lexer;
+    advance_lexer(lexer);
+    size_t braces = 1;
+    while (braces) {
+        Token t;
+        if (!next_token(lexer, &t)) return false;
+        if (t.kind == TOKEN_EOF) return text_error(&open, "unterminated template field");
+        if (t.kind == TOKEN_LEFT_BRACE) braces++;
+        if (t.kind == TOKEN_RIGHT_BRACE) braces--;
+    }
+    if (!mark_text(lit, open, lexer->position, true))
+        return text_error(&open, "cannot retain template field");
+    return true;
+}
+
+// Test names, imports and ABI spellings predate expression strings. Their
+// contents remain exact bytes, even for braces and backslashes.
+static bool scan_static_text(Lexer *lexer, Token *token) {
+    Lexer open = *lexer;
+    const Source *s = lexer->source;
+    advance_lexer(lexer);
+    while (!end_of_line(s, lexer->position)) {
+        unsigned char c = s->bytes[lexer->position];
+        if (!c) return text_error(lexer, "zero byte in quoted name");
+        advance_lexer(lexer);
+        if (c == '"') {
+            *token = (Token){.kind = TOKEN_STRING, .start = open.position,
+                .length = lexer->position - open.position, .line = open.line, .column = open.column};
             return true;
         }
     }
-
-    fprintf(stderr, "%s:%zu:%zu: unterminated string\n",
-            source->path, line, column);
-    return false;
+    return text_error(&open, "unterminated string");
 }
+
+static bool scan_literal(Lexer *lexer, Token *token) {
+    const Source *s = lexer->source;
+    Lexer open = *lexer;
+    unsigned char quote = s->bytes[open.position];
+    if (lexer->static_quote && quote == '"') return scan_static_text(lexer, token);
+    size_t width = byte_run(s, open.position, quote);
+    if (width < 3) width = 1;
+    bool character = quote == '\'' && width == 1;
+    *token = (Token){.kind = character ? TOKEN_CHARACTER : TOKEN_STRING,
+        .line = open.line, .column = open.column, .start = open.position};
+    if (lexer->text_depth >= 64) return text_error(lexer, "template nesting exceeds 64");
+    // Cache decoded data for parser lookahead and nested expressions.
+    size_t bucket = open.position % UNICODE_COUNT(s->text->literals);
+    Literal **head = &s->text->literals[bucket];
+    for (Literal *it = *head; it; it = it->next) {
+        if (it->start != open.position || !it->end) continue;
+        lexer->position = it->end;
+        lexer->line = it->end_line;
+        lexer->column = it->end_column;
+        token->literal = it;
+        token->length = it->end - it->start;
+        return true;
+    }
+    Literal *lit = calloc(1, sizeof *lit);
+    if (!lit) return text_error(&open, "cannot allocate literal");
+    lit->next = *head;
+    *head = lit;
+    lit->start = open.position;
+    lit->width = width;
+    lit->raw = !character && quote == '\'';
+    lexer->text_depth++;
+    advance_to(lexer, open.position + width);
+    size_t scalars = 0;
+    while (lexer->position < s->length) {
+        Lexer here = *lexer;
+        size_t pos = here.position;
+        unsigned char ch = s->bytes[pos];
+        if (ch == quote) {
+            size_t run = width == 1 ? 1 : byte_run(s, pos, quote);
+            advance_to(lexer, pos + run);
+            if (run == width) {
+                if (character && scalars != 1)
+                    return text_error(&open, "a character must contain exactly one Unicode scalar");
+                lit->end = lexer->position;
+                lit->end_line = lexer->line;
+                lit->end_column = lexer->column;
+                lexer->text_depth--;
+                token->length = lit->end - open.position;
+                token->literal = lit;
+                return true;
+            }
+            for (size_t i = 0; i < run; i++)
+                if (!append_text(lit, quote)) goto failed;
+            continue;
+        }
+        if (width == 1 && (ch == '\r' || ch == '\n')) break;
+        uint32_t scalar;
+        if (ch == 0) return text_error(&here, "write a zero byte as an escape");
+        if (!lit->raw && ch == '\\') {
+            if (!read_escape(lexer, &scalar)) return false;
+            if (!mark_text(lit, here, lexer->position, false)) goto failed;
+        } else if (!character && !lit->raw && (ch == '{' || ch == '}')) {
+            if (pos + 1 < s->length && s->bytes[pos + 1] == ch) {
+                advance_to(lexer, pos + 2);
+                scalar = ch;
+                if (!mark_text(lit, here, lexer->position, false)) goto failed;
+            } else if (ch == '{') {
+                if (!scan_field(lexer, lit)) return false;
+                continue;
+            } else return text_error(&here, "double '}' to include a literal brace");
+        } else if (ch == '\r' || ch == '\n') {
+            advance_lexer(lexer);
+            scalar = '\n';
+            if (ch == '\r' && !mark_text(lit, here, lexer->position, false)) goto failed;
+        } else {
+            size_t end = pos;
+            if (!read_utf8(s->bytes, s->length, &end, &scalar)) return false;
+            advance_to(lexer, end);
+        }
+        if (!append_text(lit, scalar)) goto failed;
+        scalars++;
+    }
+    return text_error(&open, character ? "unterminated character" : "unterminated string");
+failed:
+    return text_error(&open, "cannot allocate literal contents");
+}
+
 
 static bool scan_token(Lexer *lexer, Token *token) {
     const Source *source = lexer->source;
@@ -805,6 +1416,11 @@ static bool scan_token(Lexer *lexer, Token *token) {
             continue;
         }
 
+        if (byte == 0x60) {
+            if (!skip_fence(lexer)) return false;
+            continue;
+        }
+
         if (starts_comment(source, lexer->position)) {
             if (!skip_comment(lexer)) {
                 return false;
@@ -812,18 +1428,21 @@ static bool scan_token(Lexer *lexer, Token *token) {
             continue;
         }
 
-        if (is_word_start(byte)) {
-            *token = scan_word(lexer);
-            return true;
+        if (word_ahead(lexer, true)) return scan_word(lexer, token);
+        if (byte >= 128) {
+            size_t at = lexer->position;
+            uint32_t scalar;
+            if (!read_utf8(source->bytes, source->length, &at, &scalar)) return false;
+            fprintf(stderr, "%s:%zu:%zu: U+%04" PRIX32 " cannot start an identifier\n",
+                    source->path, lexer->line, lexer->column, scalar);
+            return false;
         }
 
         if (is_ascii_digit(byte)) {
             return scan_integer(lexer, token);
         }
 
-        if (byte == '"') {
-            return scan_string(lexer, token);
-        }
+        if (byte == '"' || byte == '\'') return scan_literal(lexer, token);
 
         return scan_symbol(lexer, token);
     }
@@ -842,6 +1461,7 @@ static bool scan_token(Lexer *lexer, Token *token) {
 static bool next_token(Lexer *lexer, Token *token) {
     if (!scan_token(lexer, token)) return false;
     token->source_id = lexer->source_id;
+    lexer->static_quote = false;
     return true;
 }
 
@@ -1805,7 +2425,7 @@ typedef enum {
 } FeatureSetting;
 
 typedef struct {
-    const char **names; // Borrow the strings from argv.
+    const char **names; // Borrow from argv or the compilation’s option keys.
     size_t count;
     size_t capacity;
 } BuildOptions;
@@ -2123,7 +2743,8 @@ typedef struct {
     Sources sources;
     Modules modules;
     CompilationKind kind;
-    const char *library_module; // Borrowed from argv for a native Ava library.
+    const char *library_module;
+    NameKey *option_keys; // Own changed spellings of --module and --enable.
     bool case_list, case_exact, case_check, case_run, fail_fast;
     size_t test_steps;
     int timeout_ms;
@@ -2496,6 +3117,11 @@ static bool advance_token(Parser *parser) {
     return true;
 }
 
+static bool advance_static(Parser *parser) {
+    parser->lexer.static_quote = true;
+    return advance_token(parser);
+}
+
 static bool at_expression_boundary(const Parser *parser) {
     return parser->line_break_before && !parser->ignore_line_breaks;
 }
@@ -2510,6 +3136,7 @@ static bool expect_token(Parser *parser, TokenKind kind, const char *message) {
                 parser->current.line, parser->current.column, message);
         return false;
     }
+    if (kind == TOKEN_IMPORT) return advance_static(parser);
     return advance_token(parser);
 }
 
@@ -2713,7 +3340,7 @@ static bool parse_function_type(Parser *parser, TypePosition position, TypeSynta
     }
     if (is_abi_word(source, parser->current)) {
         Token abi;
-        if (!advance_token(parser) ||
+        if (!advance_static(parser) ||
             !take_token(parser, TOKEN_STRING, "expected a quoted ABI name", &abi))
             return false;
         if (!spelling_equals(source, &abi, "\"c\""))
@@ -3505,7 +4132,7 @@ static bool starts_match(const Parser *p, bool before_body) {
     }
     return t.kind == TOKEN_LEFT_BRACE || t.kind == TOKEN_IDENTIFIER ||
            t.kind == TOKEN_TRUE || t.kind == TOKEN_FALSE || t.kind == TOKEN_NULL ||
-           t.kind == TOKEN_STAR || t.kind == TOKEN_INTEGER ||
+           t.kind == TOKEN_STAR || t.kind == TOKEN_INTEGER || t.kind == TOKEN_CHARACTER ||
            t.kind == TOKEN_IF || t.kind == TOKEN_NOT || t.kind == TOKEN_CONST;
 }
 
@@ -3601,6 +4228,38 @@ static bool starts_loop(Parser *p, bool *labelled, bool before_body) {
     return word(p, t, "loop") && next.kind == TOKEN_LEFT_BRACE;
 }
 
+// A template uses the tuple syntax list for its ordered field expressions.
+// Their origin is the outer token’s source, including nested quoted literals.
+static bool parse_literal(Parser *parser, size_t *index) {
+    Token token = parser->current;
+    const Literal *lit = token.literal;
+    if (!lit) return declaration_error(parser->lexer.source, token, "expected a literal");
+    Expression node = {.kind = lit->fields ? EXPR_TUPLE : EXPR_LEAF, .token = token};
+    size_t capacity = 0;
+    for (size_t i = 0; i < lit->count; i++) {
+        TextMark mark = lit->marks[i];
+        if (!mark.field) continue;
+        Parser field = *parser;
+        field.before_body = false;
+        field.ignore_line_breaks = true;
+        field.lexer.position = mark.start + 1;
+        field.lexer.line = mark.line;
+        field.lexer.column = mark.column + 1;
+        size_t expr;
+        if (!advance_token(&field) ||
+            !parse_expression(&field, PREC_LOWEST, &expr, "expected an expression in template")) goto fail;
+        if (field.current.kind != TOKEN_RIGHT_BRACE || field.current.start + 1 != mark.end) {
+            declaration_error(field.lexer.source, field.current, "expected '}' after template expression");
+            goto fail;
+        }
+        if (!append_tuple_element(&node.tuple, &capacity, expr)) goto fail;
+    }
+    if (advance_token(parser) && append_expression(parser->expressions, node, index)) return true;
+fail:
+    free(node.tuple.elements);
+    return false;
+}
+
 static bool parse_primary(Parser *parser, size_t *index, const char *expected, bool before_body) {
     const Source *source = parser->lexer.source;
     Token token = parser->current;
@@ -3669,6 +4328,10 @@ static bool parse_primary(Parser *parser, size_t *index, const char *expected, b
     switch (token.kind) {
     case TOKEN_IF:
         return parse_if(parser, index);
+    case TOKEN_CHARACTER:
+    case TOKEN_STRING:
+        if (!parser->in_condition) return parse_literal(parser, index);
+        return declaration_error(source, token, "expected an import condition");
     case TOKEN_INTEGER:
     case TOKEN_TRUE:
     case TOKEN_FALSE:
@@ -4788,9 +5451,8 @@ static bool reserved_module(const unsigned char *name, size_t length) {
 static bool valid_module_name(const unsigned char *name, size_t length) {
     size_t i = 0;
     for (;;) {
-        if (i == length || !is_word_start(name[i])) return false;
-        i++;
-        while (i < length && is_word_continue(name[i])) i++;
+        if (!word_scalar(name, length, &i, true)) return false;
+        while (word_scalar(name, length, &i, false)) {}
         if (i == length) return true;
         if (name[i] != '.') return false;
         i++;
@@ -4829,7 +5491,7 @@ static bool parse_function_prefix(Parser *parser, Function *function) {
                     source->path, first.line, first.column);
             return false;
         }
-        if (!advance_token(parser) ||
+        if (!advance_static(parser) ||
             !take_token(parser, TOKEN_STRING, "expected a quoted ABI name",
                         &function->abi_name)) return false;
 
@@ -4852,7 +5514,7 @@ static bool parse_function_prefix(Parser *parser, Function *function) {
                (spelling_equals(source, &first, "builtin") ||
                 spelling_equals(source, &first, "intrinsic"))) {
         function->implementation = IMPL_INTRINSIC;
-        if (!advance_token(parser) ||
+        if (!advance_static(parser) ||
             !take_token(parser, TOKEN_STRING, "expected a quoted intrinsic name",
                         &function->intrinsic_name)) return false;
 
@@ -5072,10 +5734,11 @@ static bool parse_ava_group(Parser *parser, Program *program, const Function *he
         return declaration_error(source, word, "expected 'module' after extern \"ava\"");
 
     Token module;
-    if (!advance_token(parser) ||
+    if (!advance_static(parser) ||
         !take_token(parser, TOKEN_STRING, "expected a quoted module name", &module))
         return false;
-    if (reserved_module(source->bytes + module.start + 1, module.length - 2))
+    if (!set_identifier_key(source, &module)) return false;
+    if (reserved_module(key_bytes(source, module) + 1, key_length(module) - 2))
         return declaration_error(source, module, module.length == sizeof CORE_MODULE + 1
             ? "module name 'ava.core' is reserved" : "module name 'ava.memory' is reserved");
     if (!valid_module_name(source->bytes + module.start + 1, module.length - 2))
@@ -5154,15 +5817,9 @@ static const char *find_library(const LibraryRoots *roots,
 
 static bool add_library(LibraryRoots *roots, const char *name,
                         size_t length, const char *directory) {
-    if (length == 0 || !is_word_start(name[0])) {
+    if (!is_identifier((const unsigned char *)name, length)) {
         fputs("invalid library name\n", stderr);
         return false;
-    }
-    for (size_t i = 1; i < length; i++) {
-        if (!is_word_continue(name[i])) {
-            fputs("invalid library name\n", stderr);
-            return false;
-        }
     }
     if (find_library(roots, name, length)) {
         fputs("duplicate library root '", stderr);
@@ -5316,6 +5973,7 @@ static bool configure_libraries(Compilation *compilation) {
 static void free_compilation(Compilation *compilation) {
     free(compilation->schedule);
     free(compilation->build.names);
+    free_keys(compilation->option_keys);
     free_libraries(&compilation->libraries);
     for (TypeId i = 1; i < FIRST_DYNAMIC; i++)
         free(compilation->primitives[i].members.items);
@@ -5406,7 +6064,8 @@ static bool check_interface_header(const Source *file, const Target *target) {
     if (file->length < marker || memcmp(bytes, INTERFACE_MARKER, marker) != 0)
         return true;
 
-    if (file->length > marker && is_word_continue(bytes[marker])) return true;
+    size_t next = marker;
+    if (word_scalar(bytes, file->length, &next, false)) return true;
 
     size_t end = marker;
     while (end < file->length && bytes[end] != '\n' && bytes[end] != '\r') end++;
@@ -5479,6 +6138,7 @@ static bool start_module(Compilation *compilation, ModuleIds *stack,
     }
     const char *path = root_path ? root_path : canonical_path;
     return load_source(&compilation->sources, path, &module->source_id)
+        && prepare_text(&compilation->sources.items[module->source_id])
         && check_interface_header(&compilation->sources.items[module->source_id],
                                   compilation->target)
         && read_header(compilation, module)
@@ -6372,7 +7032,7 @@ static bool parse_suite_case(Parser *parser, CaseKind kind, bool active) {
     const Source *source = parser->lexer.source;
     SuiteCase item = {.kind = kind, .module_id = parser->module_id,
                       .keyword = parser->current};
-    if (!advance_token(parser) ||
+    if (!advance_static(parser) ||
         !take_token(parser, TOKEN_STRING, "expected a quoted label", &item.label))
         return false;
     if (item.label.length == 2)
@@ -6715,13 +7375,9 @@ static void bind_parameters(Function *function, ActiveBindings *active) {
 }
 
 static bool same_name(const Source *source, Token left, Token right) {
-    if (left.length != right.length) {
-        return false;
-    }
-
-    const unsigned char *left_bytes = &source->bytes[left.start];
-    const unsigned char *right_bytes = &source->bytes[right.start];
-    return memcmp(left_bytes, right_bytes, left.length) == 0;
+    size_t n = key_length(left);
+    return n == key_length(right) &&
+           (!n || !memcmp(key_bytes(source, left), key_bytes(source, right), n));
 }
 
 // Search from the innermost declaration outwards to implement shadowing.
@@ -11761,6 +12417,8 @@ static bool visit_node(const Source *source, Function *function, ActiveBindings 
         return check_indices(source, function, active, node, saved == node);
     }
     case EXPR_TUPLE:
+        if (node->token.kind == TOKEN_STRING)
+            return declaration_error(source, node->token, "template expressions need formatting support");
         return check_tuple(source, function, active, node, expected);
     case EXPR_PROJECT:
         return check_projection(source, function, active, node, NULL);
@@ -11796,6 +12454,8 @@ static bool visit_node(const Source *source, Function *function, ActiveBindings 
             return check_projection(source, function, active, node, NULL);
         return check_named_expression(source, function, active, node, USE_VALUE, expected);
     case EXPR_LEAF:
+        if (node->token.kind == TOKEN_STRING || node->token.kind == TOKEN_CHARACTER)
+            return declaration_error(source, node->token, "literal requires a text type");
         if (node->token.kind == TOKEN_IDENTIFIER) {
             size_t binding;
             if (find_binding(source, &function->bindings, active, node->token, &binding))
@@ -17507,10 +18167,12 @@ static bool select_entry(Compilation *compilation) {
 
 // Each spelling belongs to its own source, especially after a wildcard import.
 static bool same_spelling(const Sources *sources, Token a, Token b) {
-    if (a.length != b.length) return false;
+    size_t n = key_length(a);
+    if (n != key_length(b)) return false;
+    if (!n) return true;
     const Source *left = &sources->items[a.source_id];
     const Source *right = &sources->items[b.source_id];
-    return memcmp(left->bytes + a.start, right->bytes + b.start, a.length) == 0;
+    return !memcmp(key_bytes(left, a), key_bytes(right, b), n);
 }
 
 static const ModuleName *find_module_name(const Sources *sources,
@@ -17743,12 +18405,12 @@ static bool namespace_name(const Sources *sources, const Import *item, Token *na
     *name = (Token){
         .kind = TOKEN_IDENTIFIER, .source_id = path.source_id,
         .start = start, .length = end - start,
-        .line = path.line, .column = path.column + (start - path.start),
+        .line = path.line, .column = path.column,
     };
-    bool valid = start < end && is_word_start(source->bytes[start]);
-    for (size_t i = start + 1; valid && i < end; i++) {
-        valid = is_word_continue(source->bytes[i]);
-    }
+    for (size_t i = path.start; i < start; i++)
+        if ((source->bytes[i] & 0xc0) != 0x80) name->column++;
+    bool valid = is_identifier(source->bytes + start, end - start);
+    if (valid && !set_identifier_key(source, name)) return false;
     if (valid && word_kind(source, name) == TOKEN_IDENTIFIER) return true;
     name_location(sources, path, "error: invalid namespace name, use 'as' with an identifier\n");
     return false;
@@ -20994,7 +21656,7 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
         spelling = NULL;
         break;
     case EXPR_TUPLE:
-        label = "tuple";
+        label = node->token.kind == TOKEN_STRING ? "template" : "tuple";
         spelling = NULL;
         break;
     case EXPR_PROJECT:
@@ -21062,6 +21724,8 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
             label = "name";
         } else if (node->token.kind == TOKEN_INTEGER) {
             label = "integer";
+        } else if (node->token.kind == TOKEN_STRING || node->token.kind == TOKEN_CHARACTER) {
+            label = node->token.kind == TOKEN_STRING ? "string" : "character";
         } else {
             label = node->token.kind == TOKEN_NULL ? "literal" : "boolean";
         }
@@ -36604,12 +37268,13 @@ typedef struct {
 
 static LinkField next_link_field(const char **cursor) {
     const char *p = *cursor;
-    if (*p != '.' || !is_word_start(p[1])) return (LinkField){0};
-    p++;
-    const char *start = p;
-    while (is_word_continue(*p)) p++;
+    if (*p != '.') return (LinkField){0};
+    const char *start = ++p;
+    while (*p && *p != '.') p++;
+    size_t length = (size_t)(p - start);
+    if (!is_identifier((const unsigned char *)start, length)) return (LinkField){0};
     *cursor = p;
-    return (LinkField){start, (size_t)(p - start)};
+    return (LinkField){start, length};
 }
 
 static bool field_equals(LinkField field, const char *word) {
@@ -37837,8 +38502,9 @@ static bool symbol_text(ByteBuffer *out, const char *text) {
 
 static bool symbol_token(ByteBuffer *out, const Sources *sources, Token token) {
     const Source *source = &sources->items[token.source_id];
-    for (size_t i = 0; i < token.length; i++) {
-        if (!emit_byte(out, source->bytes[token.start + i])) return false;
+    const unsigned char *bytes = key_bytes(source, token);
+    for (size_t i = 0; i < key_length(token); i++) {
+        if (!emit_byte(out, bytes[i])) return false;
     }
     return true;
 }
@@ -37888,7 +38554,7 @@ static bool symbol_owner(ByteBuffer *out, const Compilation *c, const Structure 
                            sizeof CORE_MODULE - 1)) return false;
     } else if (owner.length) {
         const Source *src = &c->sources.items[owner.source_id];
-        if (!symbol_module(out, 'm', src->bytes + owner.start + 1, owner.length - 2)) return false;
+        if (!symbol_module(out, 'm', key_bytes(src, owner) + 1, key_length(owner) - 2)) return false;
     } else {
         if (!c->library_module) {
             call_error(&c->sources, decl->name, "no published module for structure", decl->name);
@@ -38160,8 +38826,8 @@ static bool prepare_ava_symbols(Compilation *compilation) {
         Token module = fn->external_module;
         const Source *source = &sources->items[module.source_id];
         // Exclude the two quotes around the validated module name.
-        const unsigned char *text = source->bytes + module.start + 1;
-        fn->external_symbol = ava_link_name(compilation, text, module.length - 2,
+        const unsigned char *text = key_bytes(source, module) + 1;
+        fn->external_symbol = ava_link_name(compilation, text, key_length(module) - 2,
                                              fn->external_name, fn);
         if (!fn->external_symbol) return false;
     }
@@ -38206,7 +38872,7 @@ static void print_link_names(const Compilation *compilation) {
 
 static void write_interface_name(FILE *out, const Sources *sources, Token name) {
     const Source *source = &sources->items[name.source_id];
-    fwrite(source->bytes + name.start, 1, name.length, out);
+    fwrite(key_bytes(source, name), 1, key_length(name), out);
 }
 
 // A calculated function index identifies a declaration in this compilation.
@@ -38943,7 +39609,7 @@ static InterfaceModule interface_provider(const Compilation *c, const Function *
     if (is_external_ava(fn)) {
         Token name = fn->external_module;
         const Source *source = &c->sources.items[name.source_id];
-        return (InterfaceModule){source->bytes + name.start + 1, name.length - 2};
+        return (InterfaceModule){key_bytes(source, name) + 1, key_length(name) - 2};
     }
     return (InterfaceModule){(const unsigned char *)c->library_module,
                              strlen(c->library_module)};
@@ -39044,8 +39710,8 @@ static InterfaceModule provider_at(const Compilation *c, size_t index) {
         if (!decl->described) return (InterfaceModule){0};
         Token token = decl->external_module;
         if (token.length)
-            return (InterfaceModule){c->sources.items[token.source_id].bytes + token.start + 1,
-                                     token.length - 2};
+            return (InterfaceModule){key_bytes(&c->sources.items[token.source_id], token) + 1,
+                                     key_length(token) - 2};
         return (InterfaceModule){(const unsigned char *)c->library_module, strlen(c->library_module)};
     }
     const ModuleName *n = &c->modules.items[0].names[index - c->program.structure_count];
@@ -41403,10 +42069,15 @@ static int show_tokens(const Source *source) {
             label = "integer";
         } else if (token.kind == TOKEN_STRING) {
             label = "string";
+        } else if (token.kind == TOKEN_CHARACTER) {
+            label = "character";
         } else if (token.kind >= TOKEN_FN && token.kind <= TOKEN_NOT) {
             label = "keyword";
         }
 
+        lexer.static_quote = token.kind == TOKEN_IMPORT ||
+            (token.kind == TOKEN_IDENTIFIER && (spelling_equals(source, &token, "test") ||
+                                                spelling_equals(source, &token, "bench")));
         printf("%zu:%zu  %s  ", token.line, token.column, label);
         fwrite(&source->bytes[token.start], 1, token.length, stdout);
         fputc('\n', stdout);
@@ -41481,8 +42152,8 @@ static int show_file(Compilation *compilation, const char *view, const char *pat
     if (source || string_equals(view, "tokens")) {
         Source file = {.path = path};
         if (read_source(&file) != 0) return 1;
-        int status = source ? show_source(&file) : show_tokens(&file);
-        free(file.bytes);
+        int status = !prepare_text(&file) ? 1 : source ? show_source(&file) : show_tokens(&file);
+        free_source(&file);
         return status;
     }
 
@@ -41584,11 +42255,18 @@ static bool build_has(const BuildOptions *build, const char *name, size_t length
     return false;
 }
 
-static bool enable_option(BuildOptions *build, const char *name) {
-    bool valid = is_word_start(name[0]);
-    for (size_t i = 1; valid && name[i]; i++) {
-        valid = is_word_continue(name[i]);
-    }
+static bool canonical_option(Compilation *c, const char **name) {
+    const NameKey *key;
+    if (!identifier_key(&c->option_keys, (const unsigned char *)*name, strlen(*name), &key))
+        return false;
+    if (key) *name = (const char *)key->bytes;
+    return true;
+}
+
+static bool enable_option(Compilation *c, const char *name) {
+    BuildOptions *build = &c->build;
+    bool valid = is_identifier((const unsigned char *)name, strlen(name));
+    if (valid && !canonical_option(c, &name)) return false;
     size_t count = sizeof keywords / sizeof keywords[0];
     for (size_t i = 0; valid && i < count; i++) {
         if (string_equals(name, keywords[i].spelling)) valid = false;
@@ -41650,15 +42328,15 @@ static bool resolve_query(const Compilation *c, const Source *source,
         return condition_error(source, arg->token, "expected a .name argument");
     }
     Token key = arg->token;
-    const char *name = (const char *)source->bytes + key.start;
+    const char *name = (const char *)key_bytes(source, key);
     Expression *base = &nodes[callee->base_index];
     bool value;
     if (named_leaf(source, base, "build")) {
-        value = build_has(&c->build, name, key.length);
+        value = build_has(&c->build, name, key_length(key));
     } else if (base->kind == EXPR_MEMBER &&
                spelling_equals(source, &base->token, "cpu") &&
                named_leaf(source, &nodes[base->base_index], "target")) {
-        size_t i = find_feature(name, key.length);
+        size_t i = find_feature(name, key_length(key));
         if (i == FEATURE_COUNT) {
             return condition_error(source, key, "unknown processor feature");
         }
@@ -42324,7 +43002,7 @@ static bool read_options(Compilation *compilation, int *argc, char **argv) {
         } else if (options && string_equals(argv[i], "--enable")) {
             const char *name = NULL;
             if (!take_option(*argc, argv, &i, &name)) return false;
-            if (!enable_option(&compilation->build, name)) return false;
+            if (!enable_option(compilation, name)) return false;
         } else if (options && string_equals(argv[i], "--cpu-features")) {
             if (++i == *argc) {
                 fputs("expected a list after --cpu-features\n", stderr);
@@ -42372,6 +43050,7 @@ static bool read_options(Compilation *compilation, int *argc, char **argv) {
             fputs("ava: --module requires --as-library\n", stderr);
             return false;
         }
+        if (!canonical_option(compilation, &compilation->library_module)) return false;
         const char *name = compilation->library_module;
         if (reserved_module((const unsigned char *)name, strlen(name))) {
             fprintf(stderr, "ava: module name '%s' is reserved\n", name);
