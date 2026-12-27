@@ -1,0 +1,40 @@
+import "std/fmt" { Display, TextSink, write, debug, hex, decimal, binary, octal }
+
+enum Failure { Mismatch }
+struct Compare { expected: str, used: usize = 0 }
+impl TextSink[Failure] for Compare {
+    fn send(self: &mut Self, fragment: str) -> Result[void, Failure] {
+        let end = self.used + fragment.byte_len()
+        let part = self.expected.slice_bytes(self.used..end) catch _ {
+            return Result.Err(Failure.Mismatch)
+        }
+        if part != fragment { return Result.Err(Failure.Mismatch) }
+        self.used = end
+        Result.Ok(())
+    }
+}
+fn agrees[T: Display](value: &T, text: str) -> bool {
+    var cmp = Compare { expected = text }
+    write[Compare, Failure, T](cmp, value).is_ok() and cmp.used == text.byte_len()
+}
+
+const FIELD = u128.parse("0b10", base = 16)
+const SETTING = u128.parse_literal("0b10")
+
+fn main() -> i32 {
+    if FIELD != Result.Ok(2832u128) or SETTING != Result.Ok(2u128) { return 1 }
+    let n = u128.parse("18446744073709551658") catch _ { return 2 }
+    if not agrees(n, "18446744073709551658") { return 3 }
+    if not agrees(debug(n), "18446744073709551658") { return 4 }
+    let min = i128.parse("-170141183460469231731687303715884105728") catch _ { return 5 }
+    if min != i128.MIN or not agrees(min, "-170141183460469231731687303715884105728") { return 6 }
+    if u128.parse("340282366920938463463374607431768211456") != Result.Err(ParseError.Overflow(38)) { return 7 }
+    if u8.parse("256") != Result.Err(ParseError.Overflow(2)) { return 8 }
+    if i16.parse_literal("-0x8_000") != Result.Ok(-32768i16) { return 9 }
+    if i32.parse_literal("1__0") != Result.Err(ParseError.InvalidSeparator(1)) { return 10 }
+    if not agrees(hex(n, group = 4, prefix = true, uppercase = true), "0x1_0000_0000_0000_002A") { return 11 }
+    if not agrees(decimal(-42i8, digits = 5, group = 3), "-00_042") { return 12 }
+    if not agrees(binary(42u16, prefix = true), "0b101010") { return 13 }
+    if not agrees(octal(42u128), "52") { return 14 }
+    42
+}

@@ -1,0 +1,17 @@
+fn main() -> i32 {
+    let a = 250u8
+    if a + 10 != 4 or a.wide_add(10) != 260 { return 1 }
+    if a.saturating_add(10) != 255 or a.checked_add(10).is_ok() { return 2 }
+    if 3u8.wide_sub(5) != -2 or 3u128.wide_sub(5) != -2 { return 3 }
+    if i8.MIN.wide_mul(-1) != 128 or i128.MIN.wide_mul(-1) != 1i256 << 127 { return 4 }
+    if i8.MIN.checked_mul(-1).is_ok() or i128.MIN.checked_mul(-1).is_ok() { return 5 }
+    if i128.MAX.saturating_add(1) != i128.MAX { return 6 }
+    if u128.MAX.carrying_add(0, true) != (0u128, true) { return 7 }
+    if u128.MIN.borrowing_sub(0, true) != (u128.MAX, true) { return 8 }
+    if u4096.MAX.checked_add(1).is_ok() { return 9 }
+    if u64.MAX.wide_mul(u64.MAX) != 0xfffffffffffffffe0000000000000001u128 { return 10 }
+    let (q, r) = (-43i128).div_rem(5)
+    if q != -8 or r != -3 { return 11 }
+    if u64.MAX.checked_div(0).is_ok() { return 12 }
+    42
+}

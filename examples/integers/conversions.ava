@@ -1,0 +1,14 @@
+fn main() -> i32 {
+    let offset = 18446744073709551658u128
+    if u64.try_from(offset).is_ok() or offset as u64 != 42 { return 1 }
+    if u64.saturating_from(offset) != u64.MAX { return 2 }
+    if i256.from(offset) != 18446744073709551658 { return 3 }
+    if i256.from(-1i8) != -1 or u8.saturating_from(-1i128) != 0 { return 4 }
+    if i8.try_from(128u128).is_ok() or i8.try_from(-128i16).is_err() { return 5 }
+    if u128.try_from(-1i8).is_ok() or u128.try_from(255u8).is_err() { return 6 }
+    if i128.saturating_from(u256.MAX) != i128.MAX { return 7 }
+    if i128.saturating_from(i256.MIN) != i128.MIN { return 8 }
+    if u8.saturating_from(256u16) != 255 { return 9 }
+    let value = u8.try_from(42i128) catch _ { return 10 }
+    value as i32
+}

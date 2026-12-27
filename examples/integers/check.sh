@@ -14,7 +14,7 @@ run_native() {
         test "$status" = 42 || { echo "$1 exited with $status"; exit 1; }
     fi
 }
-for name in widths arithmetic boundary; do
+for name in widths arithmetic boundary policies mask fields conversions text; do
     test "$("$ava" run "$src/$name.ava")" = 42
     "$ava" build "$src/$name.ava" "$work/$name"
     run_native "$name"
@@ -31,6 +31,9 @@ reject() {
     grep -F "$2" "$work/log" >/dev/null || { cat "$work/log"; exit 1; }
 }
 reject 'let x: UInt[129] = 1' 'unsupported integer width'
+reject 'let x = i128.from(42u128)' 'try_from'
+reject 'let x = u256.from(42i128)' 'try_from'
+reject 'let x = (1u4096).wide_mul(2)' 'unsupported integer width'
 reject 'let x = 340282366920938463463374607431768211456u128' 'out of range'
 reject 'let x = 170141183460469231731687303715884105728i128' 'out of range'
 reject 'let x = -170141183460469231731687303715884105729i128' 'out of range'

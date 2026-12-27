@@ -1,0 +1,27 @@
+fn first_repeat(input: &[?]u8) -> Option[usize] {
+    var seen = 0u256
+    for i in 0..input.len() {
+        let slot = input[i] as usize
+        if seen.bit(slot) { return Option.Some(i) }
+        seen.set_bit(slot, true)
+    }
+    Option.None
+}
+
+fn main() -> i32 {
+    var input: [257]u8 = 0
+    for i in 0..256 { input[i] = i as u8 }
+    input[256] = 64
+    if first_repeat(input) != Option.Some(256usize) { return 1 }
+    let n: UInt[192] = 1
+    if n.rotate_left(64) != n << 64 { return 2 }
+    if n.rotate_right(193) != n << 191 { return 3 }
+    if n.with_bit(100, true).count_ones() != 2 { return 4 }
+    if n.get_bit(192).is_some() or n.get_bit(191) != Option.Some(false) { return 5 }
+    if n.reverse_bits().trailing_zeros() != 191 { return 6 }
+    if (-2i16).count_ones() != 15 or (-2i128).count_ones() != 127 { return 7 }
+    if 0x1234u16.swap_bytes() != 0x3412 or 0x1234u16.reverse_bits() != 0x2c48 { return 8 }
+    if 129u128.next_power_of_two() != 256 { return 9 }
+    if 32769u16.checked_next_power_of_two().is_ok() { return 10 }
+    42
+}

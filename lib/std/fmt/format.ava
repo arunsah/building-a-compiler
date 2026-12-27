@@ -410,3 +410,99 @@ impl Display for IndentedText {
         Result.Ok(())
     }
 }
+
+// Radix selects a presentation for one integer. Leading zeroes count
+// towards a group. A sign and a base prefix never do.
+pub struct Radix[T: Integer] {
+    value: T, base: u64, digits: usize, group: usize, prefix: bool, uppercase: bool,
+}
+
+pub fn decimal[T: Integer](value: T, digits: usize = 0, group: usize = 0) -> Radix[T] {
+    Radix[T] { value, base = 10, digits, group, prefix = false, uppercase = false }
+}
+
+pub fn binary[T: Integer](value: T, digits: usize = 0, group: usize = 0,
+                          prefix: bool = false) -> Radix[T] {
+    Radix[T] { value, base = 2, digits, group, prefix, uppercase = false }
+}
+
+pub fn octal[T: Integer](value: T, digits: usize = 0, group: usize = 0,
+                         prefix: bool = false) -> Radix[T] {
+    Radix[T] { value, base = 8, digits, group, prefix, uppercase = false }
+}
+
+pub fn hex[T: Integer](value: T, digits: usize = 0, group: usize = 0,
+                       prefix: bool = false, uppercase: bool = false) -> Radix[T] {
+    Radix[T] { value, base = 16, digits, group, prefix, uppercase }
+}
+
+// Convert magnitude to digits by dividing a base-2^32 array in place.
+// The incoming remainder is less than 16, so the next step fits u64.
+impl[T: Integer] Display for Radix[T] {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        let negative = self.value.negative()
+        let bits = self.value.integer_bits()
+        if bits > 4096 or bits == 0 { return Result.Err(FormatError.Invalid) }
+        var words: [128]u32 = 0
+        var carry = negative
+        let length = (bits + 63) / 64
+        for i in 0..length {
+            var n = self.value.word(i)
+            if negative { n = ~n }
+            if carry { n += 1; carry = n == 0 }
+            words[2 * i] = n as u32
+            words[2 * i + 1] = (n >> 32) as u32
+        }
+        if negative { out.write("-")? }
+        if self.prefix {
+            if self.base == 16 { out.write("0x")? }
+            if self.base == 8 { out.write("0o")? }
+            if self.base == 2 { out.write("0b")? }
+        }
+        var buf: [4096]u8 = 0
+        var start = buf.len()
+        let alpha = if self.uppercase { 55u64 } else { 87u64 }
+        var used = 2 * length
+        loop {
+            var r = 0u64
+            var j = used
+            while j > 0 {
+                j -= 1
+                let v = (r << 32) | (words[j] as u64)
+                let q = v / self.base
+                words[j] = q as u32
+                r = v - q * self.base
+            }
+            start -= 1
+            buf[start] = (if r < 10 { 48u64 + r } else { alpha + r }) as u8
+            while used > 0 and words[used - 1] == 0 { used -= 1 }
+            if used == 0 { break }
+        }
+        let natural = buf.len() - start
+        var left = if natural < self.digits { self.digits } else { natural }
+        while left > 0 {
+            if left > natural { out.write("0")? }
+            else { out.put(buf[buf.len() - left] as char)? }
+            left -= 1
+            if left > 0 and self.group > 0 and left % self.group == 0 { out.write("_")? }
+        }
+        Result.Ok(())
+    }
+}
+
+impl[const Bits: usize] Display for UInt[Bits] {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        decimal(self).display(out)
+    }
+}
+impl[const Bits: usize] Display for Int[Bits] {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        decimal(self).display(out)
+    }
+}
+impl[const Bits: usize] Debug for UInt[Bits] {
+    fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] { self.display(out) }
+}
+impl[const Bits: usize] Debug for Int[Bits] {
+    fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] { self.display(out) }
+}

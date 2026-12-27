@@ -1,0 +1,11 @@
+fn scratch[const N: usize]() -> [N.next_power_of_two()]u8 {
+    let buf: [N.next_power_of_two()]u8 = 0
+    buf
+}
+
+fn main() -> i32 {
+    let a: [u128.BYTES]u8 = 0
+    let b = scratch[25]()
+    let c: [UInt[192].BYTES]u8 = 0
+    (a.len() + b.len() + c.len()) as i32
+}

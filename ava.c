@@ -3917,6 +3917,12 @@ static bool parse_value_argument(Parser *p, int minimum, TypeSyntaxIndex *out) {
         x.last = type_node(types, x.arg1)->last;
     } else if (t.kind == TOKEN_IDENTIFIER) {
         if (!parse_type(p, TYPE_INDEPENDENT, "expected a constant", out)) return false;
+        if (p->current.kind == TOKEN_DOT && type_node(types, *out)->kind == TYPE_SYNTAX_APPLY) {
+            TypeSyntax member = {.kind = TYPE_SYNTAX_QUALIFIED, .first = t, .child = *out};
+            if (!advance_token(p) ||
+                !take_token(p, TOKEN_IDENTIFIER, "expected a member name", &member.last) ||
+                !append_type(types, member, out)) return false;
+        }
         if (p->current.kind != TOKEN_LEFT_PAREN) return value_tail(p, minimum, out);
         x.formula_op = p->current;
         x.arg1 = *out;
@@ -3948,7 +3954,7 @@ static bool parse_slot(Parser *p, TypeSyntaxIndex *out) {
         TypeNodes *types = &p->program->types;
         size_t mark = types->count;
         if (parse_type(&probe, TYPE_INDEPENDENT, "expected a type argument", out) &&
-            probe.current.kind != TOKEN_LEFT_PAREN) {
+            probe.current.kind != TOKEN_LEFT_PAREN && probe.current.kind != TOKEN_DOT) {
             probe.probing_types = p->probing_types;
             *p = probe;
             return value_tail(p, PREC_LOWEST, out);
@@ -10314,7 +10320,7 @@ static const TypeParameter *parameter_prefix(const Function *fn, const ActiveBin
     for (size_t i = 0; i < fn->type_scope.count; i++) {
         TypeId id = fn->type_scope.first + (TypeId)i;
         const TypeParameter *p = type_entry(&c->types, id)->parameter;
-        if (p->is_self || !same_spelling(&c->sources, base->token, p->name)) continue;
+        if (p->value_type || p->is_self || !same_spelling(&c->sources, base->token, p->name)) continue;
         if (type) *type = fn->type_scope.arguments ? fn->type_scope.arguments[i] : id;
         return p;
     }
@@ -15426,6 +15432,12 @@ static bool run_early(Compilation *, size_t, Token, const char *, TypeId *);
 static bool needs_ordinary_ir(Compilation *c, const Function *fn) {
     for (size_t i = 0; i < fn->expressions.count; i++) {
         const Expression *x = &fn->expressions.nodes[i];
+        if (x->kind == EXPR_MEMBER) {
+            Token owner = fn->expressions.nodes[x->base_index].token;
+            const Source *source = &c->sources.items[owner.source_id];
+            if (integer_alias(source, owner) || is_integer(lookup_type(source, owner)) ||
+                fn->expressions.nodes[x->base_index].type_argument_count) return true;
+        }
         if (x->kind != EXPR_CALL) continue;
         const Expression *head = &fn->expressions.nodes[x->callee_index];
         if (head->kind != EXPR_LEAF) return true;
@@ -15724,6 +15736,11 @@ static bool bind_term(ValueContext v, size_t index, TypeId expected, TypeId *out
             }
             return bind_early_call(v, n, expected, out);
         }
+        if (n->kind == TYPE_SYNTAX_QUALIFIED &&
+            (spelling_equals(src, &n->last, "BITS") || spelling_equals(src, &n->last, "BYTES")) &&
+            (integer_alias(src, n->first) || is_integer(lookup_type(src, n->first)) ||
+             type_node(&c->program.types, n->child)->kind == TYPE_SYNTAX_APPLY))
+            return bind_early_call(v, n, expected, out);
         if (n->kind == TYPE_SYNTAX_QUALIFIED)
             return early_constant(c, type_path(c, v.module, n), n->last, out);
         if (n->kind != TYPE_SYNTAX_NAME)
@@ -17509,6 +17526,33 @@ static bool check_bounds(Compilation *c, const TypeParameter *p, TypeId type, To
     return check_scoped_bounds(c, p, type, at, 0, (TypeScope){0});
 }
 
+static size_t integer_width(const TypeTable *types, TypeId type, bool *sign) {
+    if (is_integer(type)) {
+        *sign = is_signed_integer(type);
+        return value_width(type);
+    }
+    if (!wide_integer(types, type)) return 0;
+    const TypeEntry *e = type_entry(types, type);
+    *sign = e->index + 1 == types->wide_owner[1];
+    const TypeEntry *width = type_entry(types, e->arguments[0]);
+    return width && width->kind == KIND_VALUE ? width->bits : 0;
+}
+
+// Unlike try_from, this promise concerns the entire source range.
+// Even an unused path through a specialised body must honour it.
+static bool lossless_pair(const Compilation *c, const Function *fn, Token at) {
+    if (!fn->impl_id || fn->parameter_count != 1 ||
+        !integer_context(&c->types, fn->receiver_type) ||
+        !spelling_equals(&c->sources.items[fn->name.source_id], &fn->name, "from") ||
+        !is_core_source(c, fn->module_id)) return true;
+    bool a = false, b = false;
+    size_t src = integer_width(&c->types, fn->parameters[0].type_kind, &a);
+    size_t dst = integer_width(&c->types, fn->receiver_type, &b);
+    if (src && dst && (!a || b) && dst >= src + (!a && b)) return true;
+    return declaration_error(&c->sources.items[at.source_id], at,
+        "from requires every source value to fit; use try_from for a checked conversion");
+}
+
 // Both written and inferred arguments arrive in declaration order.
 // This function consumes the array on every path.
 static bool specialise_at(Compilation *c, const Function *caller, Expression *site, Token at,
@@ -17589,7 +17633,7 @@ static bool specialise_at(Compilation *c, const Function *caller, Expression *si
     Function *body = queue_instance(c, declaration, at, substitution, index);
     if (!body) return false;
     p->instances[*index - p->count].dependencies = edge;
-    if (check_signature(c, body, NULL) && record_signature(c, body)) {
+    if (check_signature(c, body, NULL) && lossless_pair(c, body, at) && record_signature(c, body)) {
         *signature = body->signature_id;
         return true;
     }

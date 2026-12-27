@@ -1,0 +1,17 @@
+const MACHINE = u16.from_le_bytes([0x3e, 0x00])
+const WRONG = u16.from_be_bytes([0x3e, 0x00])
+
+fn main() -> i32 {
+    if MACHINE != 62 or WRONG != 15872 { return 1 }
+    let x = 0x00112233445566778899aabbccddeeffu128
+    let be: [16]u8 = [0, 17, 34, 51, 68, 85, 102, 119, 136, 153, 170, 187, 204, 221, 238, 255]
+    if x.to_be_bytes() != be or u128.from_be_bytes(be) != x { return 2 }
+    if x.swap_bytes() != u128.from_le_bytes(be) { return 3 }
+    var bytes: [17]u8 = 42
+    if x.write_le(bytes[..15]).is_ok() or bytes[0] != 42 { return 4 }
+    x.write_be(bytes) catch _ { return 5 }
+    let n = u128.read_be(bytes) catch _ { return 6 }
+    if n != x or bytes[16] != 42 { return 7 }
+    if i16.from_le_bytes([254, 255]) != -2 { return 8 }
+    42
+}

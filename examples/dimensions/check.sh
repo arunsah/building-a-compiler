@@ -24,6 +24,7 @@ test_case imported 128
 test_case forward 0
 test_case coordinate 42
 test_case width 128
+test_case capacity 72
 sed 's/choose\[128\]/choose[0]/' "$src/width.ava" >"$work/error.ava"
 reject 'requires native execution'
 sed 's/\[10\]u8/[9]u8/' "$src/direct.ava" >"$work/error.ava"

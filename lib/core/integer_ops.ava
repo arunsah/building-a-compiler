@@ -1,0 +1,2128 @@
+import "./core.ava" { Equal }
+import "./outcomes.ava" { Option, Result }
+import "./text.ava" { str }
+
+@derive(Equal)
+pub enum ArithmeticError { Overflow, ZeroDivisor }
+@derive(Equal)
+pub enum ConversionError { OutOfRange }
+@derive(Equal)
+pub enum FieldError { TooShort }
+@derive(Equal)
+pub enum ParseError {
+    Empty, InvalidBase, InvalidDigit(usize), InvalidSeparator(usize), Overflow(usize),
+}
+
+// Expose sign-extended words without making the storage mutable.
+// In particular a negative i8 contributes 56 leading ones to word 0.
+pub trait Integer {
+    fn integer_bits(self: &Self) -> usize
+    fn negative(self: &Self) -> bool
+    fn word(self: &Self, index: usize) -> u64
+}
+
+// Bits discarded by a lossless conversion must all equal the extension.
+// Include the destination's sign bit in the test for a signed result.
+pub fn integer_fits[T: Integer](n: &T, bits: usize, signed: bool) -> bool {
+    let neg = n.negative()
+    if neg and not signed { return false }
+    let expected = if neg { ~0u64 } else { 0u64 }
+    let first = if signed { bits - 1 } else { bits }
+    var i = first / 64
+    if (n.word(i) ^ expected) >> (first % 64) != 0 { return false }
+    i += 1
+    while i * 64 < n.integer_bits() {
+        if n.word(i) != expected { return false }
+        i += 1
+    }
+    true
+}
+
+fn digit(c: char) -> u64 {
+    let x = c as u64
+    if x >= 48 and x <= 57 { return x - 48 }
+    if x >= 65 and x <= 70 { return x - 55 }
+    if x >= 97 and x <= 102 { return x - 87 }
+    16
+}
+
+fn prefix(c: char) -> u64 {
+    if c == 'x' { return 16 }
+    if c == 'b' { return 2 }
+    if c == 'o' { return 8 }
+    0
+}
+
+// The parser needs one extra digit of precision while checking overflow.
+// In base 256 even 255 * 16 + 15 fits in a u16.
+pub fn integer_digits[const N: usize](text: str, var base: u64, signed: bool, literal: bool)
+    -> Result[[N]u8, ParseError] {
+    if base != 2 and base != 8 and base != 10 and base != 16 {
+        return Result.Err(ParseError.InvalidBase)
+    }
+    var bytes: [N]u8 = 0
+    var saw = false
+    var neg = false
+    var start = 0usize
+    var pending = false
+    for (at, ch) in text.char_indices() {
+        if at == 0 and (ch == '+' or (ch == '-' and signed)) {
+            neg = ch == '-'
+            start = 1
+            continue
+        }
+        if at < start { continue }
+        if literal and not saw and at == start and ch == '0' and start <= 1 {
+            let selected = prefix(text.char_at(start + 1) ?? '\0')
+            if selected != 0 {
+                base = selected
+                start += 2
+                continue
+            }
+        }
+        let d = digit(ch)
+        if pending and d >= base { return Result.Err(ParseError.InvalidSeparator(at - 1)) }
+        if literal and ch == '_' {
+            if not saw { return Result.Err(ParseError.InvalidSeparator(at)) }
+            pending = true
+            continue
+        }
+        pending = false
+        if d >= base { return Result.Err(ParseError.InvalidDigit(at)) }
+        var carry = d
+        var low = false
+        for i in 0..N {
+            let t = (bytes[i] as u64) * base + carry
+            carry = t >> 8
+            bytes[i] = t as u8
+            if i + 1 < N and bytes[i] != 0 { low = true }
+        }
+        if carry != 0 or (signed and bytes[N - 1] >= 128 and
+            (not neg or bytes[N - 1] != 128 or low)) {
+            return Result.Err(ParseError.Overflow(at))
+        }
+        saw = true
+    }
+    if pending { return Result.Err(ParseError.InvalidSeparator(text.byte_len() - 1)) }
+    if not saw { return Result.Err(ParseError.Empty) }
+    if neg {
+        var carry = 1u16
+        for i in 0..N {
+            carry += (~bytes[i]) as u16
+            bytes[i] = carry as u8
+            carry >>= 8
+        }
+    }
+    Result.Ok(bytes)
+}
+
+// Generated below by tools/generate_integers.py.
+
+impl Integer for u8 {
+    fn integer_bits(self: &Self) -> usize { 8 }
+    fn negative(self: &Self) -> bool { false }
+    fn word(self: &Self, index: usize) -> u64 {
+        if index < 1 { return self as u64 }
+        0
+    }
+}
+
+impl u8 {
+    pub const BITS: usize = 8
+    pub const BYTES: usize = 1
+    pub const MIN: Self = 0
+    pub const MAX: Self = 255
+
+    fn converted[T: Integer](value: T) -> Self {
+        value.word(0) as u8
+    }
+
+    pub fn from[T: Integer](value: T) -> Self { Self.converted(value) }
+    pub fn try_from[T: Integer](value: T) -> Result[Self, ConversionError] {
+        if not integer_fits(value, 8, false) { return Result.Err(ConversionError.OutOfRange) }
+        Result.Ok(Self.converted(value))
+    }
+    pub fn saturating_from[T: Integer](value: T) -> Self {
+        if integer_fits(value, 8, false) { return Self.converted(value) }
+        if value.negative() { Self.MIN } else { Self.MAX }
+    }
+
+    pub fn parse(text: str, base: u64 = 10) -> Result[Self, ParseError] {
+        Result.Ok(Self.from_le_bytes(integer_digits[1](text, base, false, false)?))
+    }
+    pub fn parse_literal(text: str) -> Result[Self, ParseError] {
+        Result.Ok(Self.from_le_bytes(integer_digits[1](text, 10, false, true)?))
+    }
+
+    pub fn div_rem(self, divisor: Self) -> (Self, Self) {
+        let q = self / divisor
+        (q, self - q * divisor)
+    }
+
+    pub fn carrying_add(self, rhs: Self, carry: bool = false) -> (Self, bool) {
+        let pair = self + rhs
+        let low = if carry { pair + 1 } else { pair }
+        (low, pair < self or low < pair)
+    }
+    pub fn borrowing_sub(self, rhs: Self, borrow: bool = false) -> (Self, bool) {
+        let pair = self - rhs
+        let low = if borrow { pair - 1 } else { pair }
+        (low, self < rhs or low > pair)
+    }
+
+    pub fn wide_add(self, rhs: Self) -> u16 {
+        (self as u16) + (rhs as u16)
+    }
+    pub fn wrapping_add(self, rhs: Self) -> Self { self + rhs }
+    pub fn checked_add(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        let answer = self + rhs
+        if answer < self { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(answer)
+    }
+    pub fn saturating_add(self, rhs: Self) -> Self {
+        self.checked_add(rhs) catch _ { Self.MAX }
+    }
+
+    pub fn wide_sub(self, rhs: Self) -> i16 {
+        (self as i16) - (rhs as i16)
+    }
+    pub fn wrapping_sub(self, rhs: Self) -> Self { self - rhs }
+    pub fn checked_sub(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        let answer = self - rhs
+        if self < rhs { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(answer)
+    }
+    pub fn saturating_sub(self, rhs: Self) -> Self {
+        self.checked_sub(rhs) catch _ { Self.MIN }
+    }
+
+    pub fn wide_mul(self, rhs: Self) -> u16 {
+        (self as u16) * (rhs as u16)
+    }
+    pub fn wrapping_mul(self, rhs: Self) -> Self { self * rhs }
+    pub fn checked_mul(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        let answer = self * rhs
+        if rhs != 0 and answer / rhs != self { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(answer)
+    }
+    pub fn saturating_mul(self, rhs: Self) -> Self {
+        self.checked_mul(rhs) catch _ { Self.MAX }
+    }
+
+    pub fn checked_div(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        if rhs == 0 { return Result.Err(ArithmeticError.ZeroDivisor) }
+        Result.Ok(self / rhs)
+    }
+
+    pub fn checked_rem(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        if rhs == 0 { return Result.Err(ArithmeticError.ZeroDivisor) }
+        Result.Ok(self % rhs)
+    }
+
+    pub fn bit(self, index: usize) -> bool { (self & (1u8 << index)) != 0 }
+    pub fn set_bit(self: &mut Self, index: usize, on: bool) -> void {
+        let flag = 1u8 << index
+        if on { self |= flag } else { self &= ~flag }
+    }
+    pub fn count_ones(self) -> usize {
+        var n = self as u8
+        var count = 0usize
+        while n != 0 { count += 1; n &= n - 1 }
+        count
+    }
+
+    pub fn get_bit(self, i: usize) -> Option[bool] {
+        if i >= 8 { return Option.None }
+        Option.Some(self.bit(i))
+    }
+    pub fn with_bit(self, i: usize, on: bool) -> Self {
+        var out = self
+        out.set_bit(i, on)
+        out
+    }
+    pub fn count_zeros(self) -> usize { 8 - self.count_ones() }
+    pub fn leading_zeros(self) -> usize {
+        var i = 0usize
+        while i < 8 and not self.bit(8 - 1 - i) { i += 1 }
+        i
+    }
+    pub fn trailing_zeros(self) -> usize {
+        var i = 0usize
+        while i < 8 and not self.bit(i) { i += 1 }
+        i
+    }
+    pub fn rotate_left(self, count: usize) -> Self {
+        let k = count % 8
+        if k == 0 { return self }
+        let x = self as u8
+        ((x << k) | (x >> (8 - k))) as u8
+    }
+    pub fn rotate_right(self, count: usize) -> Self {
+        self.rotate_left(8 - count % 8)
+    }
+    pub fn is_power_of_two(self) -> bool {
+        self > 0 and (self & (self - 1)) == 0
+    }
+
+    fn ceiling_shift(self) -> usize {
+        if self <= 1 { return 0 }
+        8 - (self - 1).leading_zeros()
+    }
+    pub fn next_power_of_two(self) -> Self { 1u8 << self.ceiling_shift() }
+    pub fn checked_next_power_of_two(self) -> Result[Self, ArithmeticError] {
+        let k = self.ceiling_shift()
+        if k == 8 { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(1u8 << k)
+    }
+
+    pub fn reverse_bits(self) -> Self {
+        var out: Self = 0
+        for i in 0..8 { out.set_bit(8 - 1 - i, self.bit(i)) }
+        out
+    }
+    pub fn swap_bytes(self) -> Self { Self.from_be_bytes(self.to_le_bytes()) }
+
+    pub fn to_le_bytes(self) -> [1]u8 {
+        var bytes: [1]u8 = 0
+        for i in 0..1 { bytes[i] = (self >> (i * 8)) as u8 }
+        bytes
+    }
+    pub fn from_le_bytes(bytes: [1]u8) -> Self {
+        var out: Self = 0
+        for i in 0..1 { out |= (bytes[i] as u8) << (i * 8) }
+        out
+    }
+    pub fn write_le(self, dst: &mut [?]u8) -> Result[void, FieldError] {
+        if dst.len() < 1 { return Result.Err(FieldError.TooShort) }
+        let bytes = self.to_le_bytes()
+        for i in 0..1 { dst[i] = bytes[i] }
+        Result.Ok(())
+    }
+    pub fn read_le(src: &[?]u8) -> Result[Self, FieldError] {
+        if src.len() < 1 { return Result.Err(FieldError.TooShort) }
+        var bytes: [1]u8 = 0
+        for i in 0..1 { bytes[i] = src[i] }
+        Result.Ok(Self.from_le_bytes(bytes))
+    }
+
+    pub fn to_be_bytes(self) -> [1]u8 {
+        var bytes: [1]u8 = 0
+        for i in 0..1 { bytes[1 - 1 - i] = (self >> (i * 8)) as u8 }
+        bytes
+    }
+    pub fn from_be_bytes(bytes: [1]u8) -> Self {
+        var out: Self = 0
+        for i in 0..1 { out |= (bytes[1 - 1 - i] as u8) << (i * 8) }
+        out
+    }
+    pub fn write_be(self, dst: &mut [?]u8) -> Result[void, FieldError] {
+        if dst.len() < 1 { return Result.Err(FieldError.TooShort) }
+        let bytes = self.to_be_bytes()
+        for i in 0..1 { dst[i] = bytes[i] }
+        Result.Ok(())
+    }
+    pub fn read_be(src: &[?]u8) -> Result[Self, FieldError] {
+        if src.len() < 1 { return Result.Err(FieldError.TooShort) }
+        var bytes: [1]u8 = 0
+        for i in 0..1 { bytes[i] = src[i] }
+        Result.Ok(Self.from_be_bytes(bytes))
+    }
+}
+
+impl Integer for u16 {
+    fn integer_bits(self: &Self) -> usize { 16 }
+    fn negative(self: &Self) -> bool { false }
+    fn word(self: &Self, index: usize) -> u64 {
+        if index < 1 { return self as u64 }
+        0
+    }
+}
+
+impl u16 {
+    pub const BITS: usize = 16
+    pub const BYTES: usize = 2
+    pub const MIN: Self = 0
+    pub const MAX: Self = 65535
+
+    fn converted[T: Integer](value: T) -> Self {
+        value.word(0) as u16
+    }
+
+    pub fn from[T: Integer](value: T) -> Self { Self.converted(value) }
+    pub fn try_from[T: Integer](value: T) -> Result[Self, ConversionError] {
+        if not integer_fits(value, 16, false) { return Result.Err(ConversionError.OutOfRange) }
+        Result.Ok(Self.converted(value))
+    }
+    pub fn saturating_from[T: Integer](value: T) -> Self {
+        if integer_fits(value, 16, false) { return Self.converted(value) }
+        if value.negative() { Self.MIN } else { Self.MAX }
+    }
+
+    pub fn parse(text: str, base: u64 = 10) -> Result[Self, ParseError] {
+        Result.Ok(Self.from_le_bytes(integer_digits[2](text, base, false, false)?))
+    }
+    pub fn parse_literal(text: str) -> Result[Self, ParseError] {
+        Result.Ok(Self.from_le_bytes(integer_digits[2](text, 10, false, true)?))
+    }
+
+    pub fn div_rem(self, divisor: Self) -> (Self, Self) {
+        let q = self / divisor
+        (q, self - q * divisor)
+    }
+
+    pub fn carrying_add(self, rhs: Self, carry: bool = false) -> (Self, bool) {
+        let pair = self + rhs
+        let low = if carry { pair + 1 } else { pair }
+        (low, pair < self or low < pair)
+    }
+    pub fn borrowing_sub(self, rhs: Self, borrow: bool = false) -> (Self, bool) {
+        let pair = self - rhs
+        let low = if borrow { pair - 1 } else { pair }
+        (low, self < rhs or low > pair)
+    }
+
+    pub fn wide_add(self, rhs: Self) -> u32 {
+        (self as u32) + (rhs as u32)
+    }
+    pub fn wrapping_add(self, rhs: Self) -> Self { self + rhs }
+    pub fn checked_add(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        let answer = self + rhs
+        if answer < self { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(answer)
+    }
+    pub fn saturating_add(self, rhs: Self) -> Self {
+        self.checked_add(rhs) catch _ { Self.MAX }
+    }
+
+    pub fn wide_sub(self, rhs: Self) -> i32 {
+        (self as i32) - (rhs as i32)
+    }
+    pub fn wrapping_sub(self, rhs: Self) -> Self { self - rhs }
+    pub fn checked_sub(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        let answer = self - rhs
+        if self < rhs { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(answer)
+    }
+    pub fn saturating_sub(self, rhs: Self) -> Self {
+        self.checked_sub(rhs) catch _ { Self.MIN }
+    }
+
+    pub fn wide_mul(self, rhs: Self) -> u32 {
+        (self as u32) * (rhs as u32)
+    }
+    pub fn wrapping_mul(self, rhs: Self) -> Self { self * rhs }
+    pub fn checked_mul(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        let answer = self * rhs
+        if rhs != 0 and answer / rhs != self { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(answer)
+    }
+    pub fn saturating_mul(self, rhs: Self) -> Self {
+        self.checked_mul(rhs) catch _ { Self.MAX }
+    }
+
+    pub fn checked_div(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        if rhs == 0 { return Result.Err(ArithmeticError.ZeroDivisor) }
+        Result.Ok(self / rhs)
+    }
+
+    pub fn checked_rem(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        if rhs == 0 { return Result.Err(ArithmeticError.ZeroDivisor) }
+        Result.Ok(self % rhs)
+    }
+
+    pub fn bit(self, index: usize) -> bool { (self & (1u16 << index)) != 0 }
+    pub fn set_bit(self: &mut Self, index: usize, on: bool) -> void {
+        let flag = 1u16 << index
+        if on { self |= flag } else { self &= ~flag }
+    }
+    pub fn count_ones(self) -> usize {
+        var n = self as u16
+        var count = 0usize
+        while n != 0 { count += 1; n &= n - 1 }
+        count
+    }
+
+    pub fn get_bit(self, i: usize) -> Option[bool] {
+        if i >= 16 { return Option.None }
+        Option.Some(self.bit(i))
+    }
+    pub fn with_bit(self, i: usize, on: bool) -> Self {
+        var out = self
+        out.set_bit(i, on)
+        out
+    }
+    pub fn count_zeros(self) -> usize { 16 - self.count_ones() }
+    pub fn leading_zeros(self) -> usize {
+        var i = 0usize
+        while i < 16 and not self.bit(16 - 1 - i) { i += 1 }
+        i
+    }
+    pub fn trailing_zeros(self) -> usize {
+        var i = 0usize
+        while i < 16 and not self.bit(i) { i += 1 }
+        i
+    }
+    pub fn rotate_left(self, count: usize) -> Self {
+        let k = count % 16
+        if k == 0 { return self }
+        let x = self as u16
+        ((x << k) | (x >> (16 - k))) as u16
+    }
+    pub fn rotate_right(self, count: usize) -> Self {
+        self.rotate_left(16 - count % 16)
+    }
+    pub fn is_power_of_two(self) -> bool {
+        self > 0 and (self & (self - 1)) == 0
+    }
+
+    fn ceiling_shift(self) -> usize {
+        if self <= 1 { return 0 }
+        16 - (self - 1).leading_zeros()
+    }
+    pub fn next_power_of_two(self) -> Self { 1u16 << self.ceiling_shift() }
+    pub fn checked_next_power_of_two(self) -> Result[Self, ArithmeticError] {
+        let k = self.ceiling_shift()
+        if k == 16 { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(1u16 << k)
+    }
+
+    pub fn reverse_bits(self) -> Self {
+        var out: Self = 0
+        for i in 0..16 { out.set_bit(16 - 1 - i, self.bit(i)) }
+        out
+    }
+    pub fn swap_bytes(self) -> Self { Self.from_be_bytes(self.to_le_bytes()) }
+
+    pub fn to_le_bytes(self) -> [2]u8 {
+        var bytes: [2]u8 = 0
+        for i in 0..2 { bytes[i] = (self >> (i * 8)) as u8 }
+        bytes
+    }
+    pub fn from_le_bytes(bytes: [2]u8) -> Self {
+        var out: Self = 0
+        for i in 0..2 { out |= (bytes[i] as u16) << (i * 8) }
+        out
+    }
+    pub fn write_le(self, dst: &mut [?]u8) -> Result[void, FieldError] {
+        if dst.len() < 2 { return Result.Err(FieldError.TooShort) }
+        let bytes = self.to_le_bytes()
+        for i in 0..2 { dst[i] = bytes[i] }
+        Result.Ok(())
+    }
+    pub fn read_le(src: &[?]u8) -> Result[Self, FieldError] {
+        if src.len() < 2 { return Result.Err(FieldError.TooShort) }
+        var bytes: [2]u8 = 0
+        for i in 0..2 { bytes[i] = src[i] }
+        Result.Ok(Self.from_le_bytes(bytes))
+    }
+
+    pub fn to_be_bytes(self) -> [2]u8 {
+        var bytes: [2]u8 = 0
+        for i in 0..2 { bytes[2 - 1 - i] = (self >> (i * 8)) as u8 }
+        bytes
+    }
+    pub fn from_be_bytes(bytes: [2]u8) -> Self {
+        var out: Self = 0
+        for i in 0..2 { out |= (bytes[2 - 1 - i] as u16) << (i * 8) }
+        out
+    }
+    pub fn write_be(self, dst: &mut [?]u8) -> Result[void, FieldError] {
+        if dst.len() < 2 { return Result.Err(FieldError.TooShort) }
+        let bytes = self.to_be_bytes()
+        for i in 0..2 { dst[i] = bytes[i] }
+        Result.Ok(())
+    }
+    pub fn read_be(src: &[?]u8) -> Result[Self, FieldError] {
+        if src.len() < 2 { return Result.Err(FieldError.TooShort) }
+        var bytes: [2]u8 = 0
+        for i in 0..2 { bytes[i] = src[i] }
+        Result.Ok(Self.from_be_bytes(bytes))
+    }
+}
+
+impl Integer for u32 {
+    fn integer_bits(self: &Self) -> usize { 32 }
+    fn negative(self: &Self) -> bool { false }
+    fn word(self: &Self, index: usize) -> u64 {
+        if index < 1 { return self as u64 }
+        0
+    }
+}
+
+impl u32 {
+    pub const BITS: usize = 32
+    pub const BYTES: usize = 4
+    pub const MIN: Self = 0
+    pub const MAX: Self = 4294967295
+
+    fn converted[T: Integer](value: T) -> Self {
+        value.word(0) as u32
+    }
+
+    pub fn from[T: Integer](value: T) -> Self { Self.converted(value) }
+    pub fn try_from[T: Integer](value: T) -> Result[Self, ConversionError] {
+        if not integer_fits(value, 32, false) { return Result.Err(ConversionError.OutOfRange) }
+        Result.Ok(Self.converted(value))
+    }
+    pub fn saturating_from[T: Integer](value: T) -> Self {
+        if integer_fits(value, 32, false) { return Self.converted(value) }
+        if value.negative() { Self.MIN } else { Self.MAX }
+    }
+
+    pub fn parse(text: str, base: u64 = 10) -> Result[Self, ParseError] {
+        Result.Ok(Self.from_le_bytes(integer_digits[4](text, base, false, false)?))
+    }
+    pub fn parse_literal(text: str) -> Result[Self, ParseError] {
+        Result.Ok(Self.from_le_bytes(integer_digits[4](text, 10, false, true)?))
+    }
+
+    pub fn div_rem(self, divisor: Self) -> (Self, Self) {
+        let q = self / divisor
+        (q, self - q * divisor)
+    }
+
+    pub fn carrying_add(self, rhs: Self, carry: bool = false) -> (Self, bool) {
+        let pair = self + rhs
+        let low = if carry { pair + 1 } else { pair }
+        (low, pair < self or low < pair)
+    }
+    pub fn borrowing_sub(self, rhs: Self, borrow: bool = false) -> (Self, bool) {
+        let pair = self - rhs
+        let low = if borrow { pair - 1 } else { pair }
+        (low, self < rhs or low > pair)
+    }
+
+    pub fn wide_add(self, rhs: Self) -> u64 {
+        (self as u64) + (rhs as u64)
+    }
+    pub fn wrapping_add(self, rhs: Self) -> Self { self + rhs }
+    pub fn checked_add(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        let answer = self + rhs
+        if answer < self { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(answer)
+    }
+    pub fn saturating_add(self, rhs: Self) -> Self {
+        self.checked_add(rhs) catch _ { Self.MAX }
+    }
+
+    pub fn wide_sub(self, rhs: Self) -> i64 {
+        (self as i64) - (rhs as i64)
+    }
+    pub fn wrapping_sub(self, rhs: Self) -> Self { self - rhs }
+    pub fn checked_sub(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        let answer = self - rhs
+        if self < rhs { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(answer)
+    }
+    pub fn saturating_sub(self, rhs: Self) -> Self {
+        self.checked_sub(rhs) catch _ { Self.MIN }
+    }
+
+    pub fn wide_mul(self, rhs: Self) -> u64 {
+        (self as u64) * (rhs as u64)
+    }
+    pub fn wrapping_mul(self, rhs: Self) -> Self { self * rhs }
+    pub fn checked_mul(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        let answer = self * rhs
+        if rhs != 0 and answer / rhs != self { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(answer)
+    }
+    pub fn saturating_mul(self, rhs: Self) -> Self {
+        self.checked_mul(rhs) catch _ { Self.MAX }
+    }
+
+    pub fn checked_div(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        if rhs == 0 { return Result.Err(ArithmeticError.ZeroDivisor) }
+        Result.Ok(self / rhs)
+    }
+
+    pub fn checked_rem(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        if rhs == 0 { return Result.Err(ArithmeticError.ZeroDivisor) }
+        Result.Ok(self % rhs)
+    }
+
+    pub fn bit(self, index: usize) -> bool { (self & (1u32 << index)) != 0 }
+    pub fn set_bit(self: &mut Self, index: usize, on: bool) -> void {
+        let flag = 1u32 << index
+        if on { self |= flag } else { self &= ~flag }
+    }
+    pub fn count_ones(self) -> usize {
+        var n = self as u32
+        var count = 0usize
+        while n != 0 { count += 1; n &= n - 1 }
+        count
+    }
+
+    pub fn get_bit(self, i: usize) -> Option[bool] {
+        if i >= 32 { return Option.None }
+        Option.Some(self.bit(i))
+    }
+    pub fn with_bit(self, i: usize, on: bool) -> Self {
+        var out = self
+        out.set_bit(i, on)
+        out
+    }
+    pub fn count_zeros(self) -> usize { 32 - self.count_ones() }
+    pub fn leading_zeros(self) -> usize {
+        var i = 0usize
+        while i < 32 and not self.bit(32 - 1 - i) { i += 1 }
+        i
+    }
+    pub fn trailing_zeros(self) -> usize {
+        var i = 0usize
+        while i < 32 and not self.bit(i) { i += 1 }
+        i
+    }
+    pub fn rotate_left(self, count: usize) -> Self {
+        let k = count % 32
+        if k == 0 { return self }
+        let x = self as u32
+        ((x << k) | (x >> (32 - k))) as u32
+    }
+    pub fn rotate_right(self, count: usize) -> Self {
+        self.rotate_left(32 - count % 32)
+    }
+    pub fn is_power_of_two(self) -> bool {
+        self > 0 and (self & (self - 1)) == 0
+    }
+
+    fn ceiling_shift(self) -> usize {
+        if self <= 1 { return 0 }
+        32 - (self - 1).leading_zeros()
+    }
+    pub fn next_power_of_two(self) -> Self { 1u32 << self.ceiling_shift() }
+    pub fn checked_next_power_of_two(self) -> Result[Self, ArithmeticError] {
+        let k = self.ceiling_shift()
+        if k == 32 { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(1u32 << k)
+    }
+
+    pub fn reverse_bits(self) -> Self {
+        var out: Self = 0
+        for i in 0..32 { out.set_bit(32 - 1 - i, self.bit(i)) }
+        out
+    }
+    pub fn swap_bytes(self) -> Self { Self.from_be_bytes(self.to_le_bytes()) }
+
+    pub fn to_le_bytes(self) -> [4]u8 {
+        var bytes: [4]u8 = 0
+        for i in 0..4 { bytes[i] = (self >> (i * 8)) as u8 }
+        bytes
+    }
+    pub fn from_le_bytes(bytes: [4]u8) -> Self {
+        var out: Self = 0
+        for i in 0..4 { out |= (bytes[i] as u32) << (i * 8) }
+        out
+    }
+    pub fn write_le(self, dst: &mut [?]u8) -> Result[void, FieldError] {
+        if dst.len() < 4 { return Result.Err(FieldError.TooShort) }
+        let bytes = self.to_le_bytes()
+        for i in 0..4 { dst[i] = bytes[i] }
+        Result.Ok(())
+    }
+    pub fn read_le(src: &[?]u8) -> Result[Self, FieldError] {
+        if src.len() < 4 { return Result.Err(FieldError.TooShort) }
+        var bytes: [4]u8 = 0
+        for i in 0..4 { bytes[i] = src[i] }
+        Result.Ok(Self.from_le_bytes(bytes))
+    }
+
+    pub fn to_be_bytes(self) -> [4]u8 {
+        var bytes: [4]u8 = 0
+        for i in 0..4 { bytes[4 - 1 - i] = (self >> (i * 8)) as u8 }
+        bytes
+    }
+    pub fn from_be_bytes(bytes: [4]u8) -> Self {
+        var out: Self = 0
+        for i in 0..4 { out |= (bytes[4 - 1 - i] as u32) << (i * 8) }
+        out
+    }
+    pub fn write_be(self, dst: &mut [?]u8) -> Result[void, FieldError] {
+        if dst.len() < 4 { return Result.Err(FieldError.TooShort) }
+        let bytes = self.to_be_bytes()
+        for i in 0..4 { dst[i] = bytes[i] }
+        Result.Ok(())
+    }
+    pub fn read_be(src: &[?]u8) -> Result[Self, FieldError] {
+        if src.len() < 4 { return Result.Err(FieldError.TooShort) }
+        var bytes: [4]u8 = 0
+        for i in 0..4 { bytes[i] = src[i] }
+        Result.Ok(Self.from_be_bytes(bytes))
+    }
+}
+
+impl Integer for u64 {
+    fn integer_bits(self: &Self) -> usize { 64 }
+    fn negative(self: &Self) -> bool { false }
+    fn word(self: &Self, index: usize) -> u64 {
+        if index < 1 { return self as u64 }
+        0
+    }
+}
+
+impl u64 {
+    pub const BITS: usize = 64
+    pub const BYTES: usize = 8
+    pub const MIN: Self = 0
+    pub const MAX: Self = 18446744073709551615
+
+    fn converted[T: Integer](value: T) -> Self {
+        value.word(0) as u64
+    }
+
+    pub fn from[T: Integer](value: T) -> Self { Self.converted(value) }
+    pub fn try_from[T: Integer](value: T) -> Result[Self, ConversionError] {
+        if not integer_fits(value, 64, false) { return Result.Err(ConversionError.OutOfRange) }
+        Result.Ok(Self.converted(value))
+    }
+    pub fn saturating_from[T: Integer](value: T) -> Self {
+        if integer_fits(value, 64, false) { return Self.converted(value) }
+        if value.negative() { Self.MIN } else { Self.MAX }
+    }
+
+    pub fn parse(text: str, base: u64 = 10) -> Result[Self, ParseError] {
+        Result.Ok(Self.from_le_bytes(integer_digits[8](text, base, false, false)?))
+    }
+    pub fn parse_literal(text: str) -> Result[Self, ParseError] {
+        Result.Ok(Self.from_le_bytes(integer_digits[8](text, 10, false, true)?))
+    }
+
+    pub fn div_rem(self, divisor: Self) -> (Self, Self) {
+        let q = self / divisor
+        (q, self - q * divisor)
+    }
+
+    pub fn carrying_add(self, rhs: Self, carry: bool = false) -> (Self, bool) {
+        let pair = self + rhs
+        let low = if carry { pair + 1 } else { pair }
+        (low, pair < self or low < pair)
+    }
+    pub fn borrowing_sub(self, rhs: Self, borrow: bool = false) -> (Self, bool) {
+        let pair = self - rhs
+        let low = if borrow { pair - 1 } else { pair }
+        (low, self < rhs or low > pair)
+    }
+
+    pub fn wide_add(self, rhs: Self) -> u128 {
+        (self as u128) + (rhs as u128)
+    }
+    pub fn wrapping_add(self, rhs: Self) -> Self { self + rhs }
+    pub fn checked_add(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        let answer = self + rhs
+        if answer < self { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(answer)
+    }
+    pub fn saturating_add(self, rhs: Self) -> Self {
+        self.checked_add(rhs) catch _ { Self.MAX }
+    }
+
+    pub fn wide_sub(self, rhs: Self) -> i128 {
+        (self as i128) - (rhs as i128)
+    }
+    pub fn wrapping_sub(self, rhs: Self) -> Self { self - rhs }
+    pub fn checked_sub(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        let answer = self - rhs
+        if self < rhs { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(answer)
+    }
+    pub fn saturating_sub(self, rhs: Self) -> Self {
+        self.checked_sub(rhs) catch _ { Self.MIN }
+    }
+
+    pub fn wide_mul(self, rhs: Self) -> u128 {
+        (self as u128) * (rhs as u128)
+    }
+    pub fn wrapping_mul(self, rhs: Self) -> Self { self * rhs }
+    pub fn checked_mul(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        let answer = self * rhs
+        if rhs != 0 and answer / rhs != self { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(answer)
+    }
+    pub fn saturating_mul(self, rhs: Self) -> Self {
+        self.checked_mul(rhs) catch _ { Self.MAX }
+    }
+
+    pub fn checked_div(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        if rhs == 0 { return Result.Err(ArithmeticError.ZeroDivisor) }
+        Result.Ok(self / rhs)
+    }
+
+    pub fn checked_rem(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        if rhs == 0 { return Result.Err(ArithmeticError.ZeroDivisor) }
+        Result.Ok(self % rhs)
+    }
+
+    pub fn bit(self, index: usize) -> bool { (self & (1u64 << index)) != 0 }
+    pub fn set_bit(self: &mut Self, index: usize, on: bool) -> void {
+        let flag = 1u64 << index
+        if on { self |= flag } else { self &= ~flag }
+    }
+    pub fn count_ones(self) -> usize {
+        var n = self as u64
+        var count = 0usize
+        while n != 0 { count += 1; n &= n - 1 }
+        count
+    }
+
+    pub fn get_bit(self, i: usize) -> Option[bool] {
+        if i >= 64 { return Option.None }
+        Option.Some(self.bit(i))
+    }
+    pub fn with_bit(self, i: usize, on: bool) -> Self {
+        var out = self
+        out.set_bit(i, on)
+        out
+    }
+    pub fn count_zeros(self) -> usize { 64 - self.count_ones() }
+    pub fn leading_zeros(self) -> usize {
+        var i = 0usize
+        while i < 64 and not self.bit(64 - 1 - i) { i += 1 }
+        i
+    }
+    pub fn trailing_zeros(self) -> usize {
+        var i = 0usize
+        while i < 64 and not self.bit(i) { i += 1 }
+        i
+    }
+    pub fn rotate_left(self, count: usize) -> Self {
+        let k = count % 64
+        if k == 0 { return self }
+        let x = self as u64
+        ((x << k) | (x >> (64 - k))) as u64
+    }
+    pub fn rotate_right(self, count: usize) -> Self {
+        self.rotate_left(64 - count % 64)
+    }
+    pub fn is_power_of_two(self) -> bool {
+        self > 0 and (self & (self - 1)) == 0
+    }
+
+    fn ceiling_shift(self) -> usize {
+        if self <= 1 { return 0 }
+        64 - (self - 1).leading_zeros()
+    }
+    pub fn next_power_of_two(self) -> Self { 1u64 << self.ceiling_shift() }
+    pub fn checked_next_power_of_two(self) -> Result[Self, ArithmeticError] {
+        let k = self.ceiling_shift()
+        if k == 64 { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(1u64 << k)
+    }
+
+    pub fn reverse_bits(self) -> Self {
+        var out: Self = 0
+        for i in 0..64 { out.set_bit(64 - 1 - i, self.bit(i)) }
+        out
+    }
+    pub fn swap_bytes(self) -> Self { Self.from_be_bytes(self.to_le_bytes()) }
+
+    pub fn to_le_bytes(self) -> [8]u8 {
+        var bytes: [8]u8 = 0
+        for i in 0..8 { bytes[i] = (self >> (i * 8)) as u8 }
+        bytes
+    }
+    pub fn from_le_bytes(bytes: [8]u8) -> Self {
+        var out: Self = 0
+        for i in 0..8 { out |= (bytes[i] as u64) << (i * 8) }
+        out
+    }
+    pub fn write_le(self, dst: &mut [?]u8) -> Result[void, FieldError] {
+        if dst.len() < 8 { return Result.Err(FieldError.TooShort) }
+        let bytes = self.to_le_bytes()
+        for i in 0..8 { dst[i] = bytes[i] }
+        Result.Ok(())
+    }
+    pub fn read_le(src: &[?]u8) -> Result[Self, FieldError] {
+        if src.len() < 8 { return Result.Err(FieldError.TooShort) }
+        var bytes: [8]u8 = 0
+        for i in 0..8 { bytes[i] = src[i] }
+        Result.Ok(Self.from_le_bytes(bytes))
+    }
+
+    pub fn to_be_bytes(self) -> [8]u8 {
+        var bytes: [8]u8 = 0
+        for i in 0..8 { bytes[8 - 1 - i] = (self >> (i * 8)) as u8 }
+        bytes
+    }
+    pub fn from_be_bytes(bytes: [8]u8) -> Self {
+        var out: Self = 0
+        for i in 0..8 { out |= (bytes[8 - 1 - i] as u64) << (i * 8) }
+        out
+    }
+    pub fn write_be(self, dst: &mut [?]u8) -> Result[void, FieldError] {
+        if dst.len() < 8 { return Result.Err(FieldError.TooShort) }
+        let bytes = self.to_be_bytes()
+        for i in 0..8 { dst[i] = bytes[i] }
+        Result.Ok(())
+    }
+    pub fn read_be(src: &[?]u8) -> Result[Self, FieldError] {
+        if src.len() < 8 { return Result.Err(FieldError.TooShort) }
+        var bytes: [8]u8 = 0
+        for i in 0..8 { bytes[i] = src[i] }
+        Result.Ok(Self.from_be_bytes(bytes))
+    }
+}
+
+impl Integer for usize {
+    fn integer_bits(self: &Self) -> usize { 64 }
+    fn negative(self: &Self) -> bool { false }
+    fn word(self: &Self, index: usize) -> u64 {
+        if index < 1 { return self as u64 }
+        0
+    }
+}
+
+impl usize {
+    pub const BITS: usize = 64
+    pub const BYTES: usize = 8
+    pub const MIN: Self = 0
+    pub const MAX: Self = 18446744073709551615
+
+    fn converted[T: Integer](value: T) -> Self {
+        value.word(0) as usize
+    }
+
+    pub fn from[T: Integer](value: T) -> Self { Self.converted(value) }
+    pub fn try_from[T: Integer](value: T) -> Result[Self, ConversionError] {
+        if not integer_fits(value, 64, false) { return Result.Err(ConversionError.OutOfRange) }
+        Result.Ok(Self.converted(value))
+    }
+    pub fn saturating_from[T: Integer](value: T) -> Self {
+        if integer_fits(value, 64, false) { return Self.converted(value) }
+        if value.negative() { Self.MIN } else { Self.MAX }
+    }
+
+    pub fn parse(text: str, base: u64 = 10) -> Result[Self, ParseError] {
+        Result.Ok(Self.from_le_bytes(integer_digits[8](text, base, false, false)?))
+    }
+    pub fn parse_literal(text: str) -> Result[Self, ParseError] {
+        Result.Ok(Self.from_le_bytes(integer_digits[8](text, 10, false, true)?))
+    }
+
+    pub fn div_rem(self, divisor: Self) -> (Self, Self) {
+        let q = self / divisor
+        (q, self - q * divisor)
+    }
+
+    pub fn carrying_add(self, rhs: Self, carry: bool = false) -> (Self, bool) {
+        let pair = self + rhs
+        let low = if carry { pair + 1 } else { pair }
+        (low, pair < self or low < pair)
+    }
+    pub fn borrowing_sub(self, rhs: Self, borrow: bool = false) -> (Self, bool) {
+        let pair = self - rhs
+        let low = if borrow { pair - 1 } else { pair }
+        (low, self < rhs or low > pair)
+    }
+
+    pub fn wide_add(self, rhs: Self) -> u128 {
+        (self as u128) + (rhs as u128)
+    }
+    pub fn wrapping_add(self, rhs: Self) -> Self { self + rhs }
+    pub fn checked_add(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        let answer = self + rhs
+        if answer < self { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(answer)
+    }
+    pub fn saturating_add(self, rhs: Self) -> Self {
+        self.checked_add(rhs) catch _ { Self.MAX }
+    }
+
+    pub fn wide_sub(self, rhs: Self) -> i128 {
+        (self as i128) - (rhs as i128)
+    }
+    pub fn wrapping_sub(self, rhs: Self) -> Self { self - rhs }
+    pub fn checked_sub(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        let answer = self - rhs
+        if self < rhs { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(answer)
+    }
+    pub fn saturating_sub(self, rhs: Self) -> Self {
+        self.checked_sub(rhs) catch _ { Self.MIN }
+    }
+
+    pub fn wide_mul(self, rhs: Self) -> u128 {
+        (self as u128) * (rhs as u128)
+    }
+    pub fn wrapping_mul(self, rhs: Self) -> Self { self * rhs }
+    pub fn checked_mul(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        let answer = self * rhs
+        if rhs != 0 and answer / rhs != self { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(answer)
+    }
+    pub fn saturating_mul(self, rhs: Self) -> Self {
+        self.checked_mul(rhs) catch _ { Self.MAX }
+    }
+
+    pub fn checked_div(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        if rhs == 0 { return Result.Err(ArithmeticError.ZeroDivisor) }
+        Result.Ok(self / rhs)
+    }
+
+    pub fn checked_rem(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        if rhs == 0 { return Result.Err(ArithmeticError.ZeroDivisor) }
+        Result.Ok(self % rhs)
+    }
+
+    pub fn bit(self, index: usize) -> bool { (self & (1usize << index)) != 0 }
+    pub fn set_bit(self: &mut Self, index: usize, on: bool) -> void {
+        let flag = 1usize << index
+        if on { self |= flag } else { self &= ~flag }
+    }
+    pub fn count_ones(self) -> usize {
+        var n = self as usize
+        var count = 0usize
+        while n != 0 { count += 1; n &= n - 1 }
+        count
+    }
+
+    pub fn get_bit(self, i: usize) -> Option[bool] {
+        if i >= 64 { return Option.None }
+        Option.Some(self.bit(i))
+    }
+    pub fn with_bit(self, i: usize, on: bool) -> Self {
+        var out = self
+        out.set_bit(i, on)
+        out
+    }
+    pub fn count_zeros(self) -> usize { 64 - self.count_ones() }
+    pub fn leading_zeros(self) -> usize {
+        var i = 0usize
+        while i < 64 and not self.bit(64 - 1 - i) { i += 1 }
+        i
+    }
+    pub fn trailing_zeros(self) -> usize {
+        var i = 0usize
+        while i < 64 and not self.bit(i) { i += 1 }
+        i
+    }
+    pub fn rotate_left(self, count: usize) -> Self {
+        let k = count % 64
+        if k == 0 { return self }
+        let x = self as usize
+        ((x << k) | (x >> (64 - k))) as usize
+    }
+    pub fn rotate_right(self, count: usize) -> Self {
+        self.rotate_left(64 - count % 64)
+    }
+    pub fn is_power_of_two(self) -> bool {
+        self > 0 and (self & (self - 1)) == 0
+    }
+
+    fn ceiling_shift(self) -> usize {
+        if self <= 1 { return 0 }
+        64 - (self - 1).leading_zeros()
+    }
+    pub fn next_power_of_two(self) -> Self { 1usize << self.ceiling_shift() }
+    pub fn checked_next_power_of_two(self) -> Result[Self, ArithmeticError] {
+        let k = self.ceiling_shift()
+        if k == 64 { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(1usize << k)
+    }
+
+    pub fn reverse_bits(self) -> Self {
+        var out: Self = 0
+        for i in 0..64 { out.set_bit(64 - 1 - i, self.bit(i)) }
+        out
+    }
+    pub fn swap_bytes(self) -> Self { Self.from_be_bytes(self.to_le_bytes()) }
+
+    pub fn to_le_bytes(self) -> [8]u8 {
+        var bytes: [8]u8 = 0
+        for i in 0..8 { bytes[i] = (self >> (i * 8)) as u8 }
+        bytes
+    }
+    pub fn from_le_bytes(bytes: [8]u8) -> Self {
+        var out: Self = 0
+        for i in 0..8 { out |= (bytes[i] as usize) << (i * 8) }
+        out
+    }
+    pub fn write_le(self, dst: &mut [?]u8) -> Result[void, FieldError] {
+        if dst.len() < 8 { return Result.Err(FieldError.TooShort) }
+        let bytes = self.to_le_bytes()
+        for i in 0..8 { dst[i] = bytes[i] }
+        Result.Ok(())
+    }
+    pub fn read_le(src: &[?]u8) -> Result[Self, FieldError] {
+        if src.len() < 8 { return Result.Err(FieldError.TooShort) }
+        var bytes: [8]u8 = 0
+        for i in 0..8 { bytes[i] = src[i] }
+        Result.Ok(Self.from_le_bytes(bytes))
+    }
+
+    pub fn to_be_bytes(self) -> [8]u8 {
+        var bytes: [8]u8 = 0
+        for i in 0..8 { bytes[8 - 1 - i] = (self >> (i * 8)) as u8 }
+        bytes
+    }
+    pub fn from_be_bytes(bytes: [8]u8) -> Self {
+        var out: Self = 0
+        for i in 0..8 { out |= (bytes[8 - 1 - i] as usize) << (i * 8) }
+        out
+    }
+    pub fn write_be(self, dst: &mut [?]u8) -> Result[void, FieldError] {
+        if dst.len() < 8 { return Result.Err(FieldError.TooShort) }
+        let bytes = self.to_be_bytes()
+        for i in 0..8 { dst[i] = bytes[i] }
+        Result.Ok(())
+    }
+    pub fn read_be(src: &[?]u8) -> Result[Self, FieldError] {
+        if src.len() < 8 { return Result.Err(FieldError.TooShort) }
+        var bytes: [8]u8 = 0
+        for i in 0..8 { bytes[i] = src[i] }
+        Result.Ok(Self.from_be_bytes(bytes))
+    }
+}
+
+impl Integer for i8 {
+    fn integer_bits(self: &Self) -> usize { 8 }
+    fn negative(self: &Self) -> bool { self < 0 }
+    fn word(self: &Self, index: usize) -> u64 {
+        if index < 1 { return self as u64 }
+        if self < 0 { ~0u64 } else { 0u64 }
+    }
+}
+
+impl i8 {
+    pub const BITS: usize = 8
+    pub const BYTES: usize = 1
+    pub const MIN: Self = -128
+    pub const MAX: Self = 127
+
+    fn converted[T: Integer](value: T) -> Self {
+        value.word(0) as i8
+    }
+
+    pub fn from[T: Integer](value: T) -> Self { Self.converted(value) }
+    pub fn try_from[T: Integer](value: T) -> Result[Self, ConversionError] {
+        if not integer_fits(value, 8, true) { return Result.Err(ConversionError.OutOfRange) }
+        Result.Ok(Self.converted(value))
+    }
+    pub fn saturating_from[T: Integer](value: T) -> Self {
+        if integer_fits(value, 8, true) { return Self.converted(value) }
+        if value.negative() { Self.MIN } else { Self.MAX }
+    }
+
+    pub fn parse(text: str, base: u64 = 10) -> Result[Self, ParseError] {
+        Result.Ok(Self.from_le_bytes(integer_digits[1](text, base, true, false)?))
+    }
+    pub fn parse_literal(text: str) -> Result[Self, ParseError] {
+        Result.Ok(Self.from_le_bytes(integer_digits[1](text, 10, true, true)?))
+    }
+
+    pub fn div_rem(self, divisor: Self) -> (Self, Self) {
+        let q = self / divisor
+        (q, self - q * divisor)
+    }
+
+    pub fn wide_add(self, rhs: Self) -> i16 {
+        (self as i16) + (rhs as i16)
+    }
+    pub fn wrapping_add(self, rhs: Self) -> Self { self + rhs }
+    pub fn checked_add(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        let answer = self + rhs
+        if ((self ^ answer) & (rhs ^ answer)) < 0 { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(answer)
+    }
+    pub fn saturating_add(self, rhs: Self) -> Self {
+        self.checked_add(rhs) catch _ { if self < 0 { Self.MIN } else { Self.MAX } }
+    }
+
+    pub fn wide_sub(self, rhs: Self) -> i16 {
+        (self as i16) - (rhs as i16)
+    }
+    pub fn wrapping_sub(self, rhs: Self) -> Self { self - rhs }
+    pub fn checked_sub(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        let answer = self - rhs
+        if ((self ^ rhs) & (self ^ answer)) < 0 { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(answer)
+    }
+    pub fn saturating_sub(self, rhs: Self) -> Self {
+        self.checked_sub(rhs) catch _ { if self < 0 { Self.MIN } else { Self.MAX } }
+    }
+
+    pub fn wide_mul(self, rhs: Self) -> i16 {
+        (self as i16) * (rhs as i16)
+    }
+    pub fn wrapping_mul(self, rhs: Self) -> Self { self * rhs }
+    pub fn checked_mul(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        let answer = self * rhs
+        if rhs != 0 and ((rhs == -1 and answer == Self.MIN) or answer / rhs != self) { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(answer)
+    }
+    pub fn saturating_mul(self, rhs: Self) -> Self {
+        self.checked_mul(rhs) catch _ { if (self < 0) != (rhs < 0) { Self.MIN } else { Self.MAX } }
+    }
+
+    pub fn checked_div(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        if rhs == 0 { return Result.Err(ArithmeticError.ZeroDivisor) }
+        if self == Self.MIN and rhs == -1 { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(self / rhs)
+    }
+
+    pub fn checked_rem(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        if rhs == 0 { return Result.Err(ArithmeticError.ZeroDivisor) }
+        if self == Self.MIN and rhs == -1 { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(self % rhs)
+    }
+
+    pub fn bit(self, index: usize) -> bool { (self & (1i8 << index)) != 0 }
+    pub fn set_bit(self: &mut Self, index: usize, on: bool) -> void {
+        let flag = 1i8 << index
+        if on { self |= flag } else { self &= ~flag }
+    }
+    pub fn count_ones(self) -> usize {
+        var n = self as u8
+        var count = 0usize
+        while n != 0 { count += 1; n &= n - 1 }
+        count
+    }
+
+    pub fn get_bit(self, i: usize) -> Option[bool] {
+        if i >= 8 { return Option.None }
+        Option.Some(self.bit(i))
+    }
+    pub fn with_bit(self, i: usize, on: bool) -> Self {
+        var out = self
+        out.set_bit(i, on)
+        out
+    }
+    pub fn count_zeros(self) -> usize { 8 - self.count_ones() }
+    pub fn leading_zeros(self) -> usize {
+        var i = 0usize
+        while i < 8 and not self.bit(8 - 1 - i) { i += 1 }
+        i
+    }
+    pub fn trailing_zeros(self) -> usize {
+        var i = 0usize
+        while i < 8 and not self.bit(i) { i += 1 }
+        i
+    }
+    pub fn rotate_left(self, count: usize) -> Self {
+        let k = count % 8
+        if k == 0 { return self }
+        let x = self as u8
+        ((x << k) | (x >> (8 - k))) as i8
+    }
+    pub fn rotate_right(self, count: usize) -> Self {
+        self.rotate_left(8 - count % 8)
+    }
+    pub fn is_power_of_two(self) -> bool {
+        self > 0 and (self & (self - 1)) == 0
+    }
+
+    pub fn reverse_bits(self) -> Self {
+        var out: Self = 0
+        for i in 0..8 { out.set_bit(8 - 1 - i, self.bit(i)) }
+        out
+    }
+    pub fn swap_bytes(self) -> Self { Self.from_be_bytes(self.to_le_bytes()) }
+
+    pub fn to_le_bytes(self) -> [1]u8 {
+        var bytes: [1]u8 = 0
+        for i in 0..1 { bytes[i] = (self >> (i * 8)) as u8 }
+        bytes
+    }
+    pub fn from_le_bytes(bytes: [1]u8) -> Self {
+        var out: Self = 0
+        for i in 0..1 { out |= (bytes[i] as i8) << (i * 8) }
+        out
+    }
+    pub fn write_le(self, dst: &mut [?]u8) -> Result[void, FieldError] {
+        if dst.len() < 1 { return Result.Err(FieldError.TooShort) }
+        let bytes = self.to_le_bytes()
+        for i in 0..1 { dst[i] = bytes[i] }
+        Result.Ok(())
+    }
+    pub fn read_le(src: &[?]u8) -> Result[Self, FieldError] {
+        if src.len() < 1 { return Result.Err(FieldError.TooShort) }
+        var bytes: [1]u8 = 0
+        for i in 0..1 { bytes[i] = src[i] }
+        Result.Ok(Self.from_le_bytes(bytes))
+    }
+
+    pub fn to_be_bytes(self) -> [1]u8 {
+        var bytes: [1]u8 = 0
+        for i in 0..1 { bytes[1 - 1 - i] = (self >> (i * 8)) as u8 }
+        bytes
+    }
+    pub fn from_be_bytes(bytes: [1]u8) -> Self {
+        var out: Self = 0
+        for i in 0..1 { out |= (bytes[1 - 1 - i] as i8) << (i * 8) }
+        out
+    }
+    pub fn write_be(self, dst: &mut [?]u8) -> Result[void, FieldError] {
+        if dst.len() < 1 { return Result.Err(FieldError.TooShort) }
+        let bytes = self.to_be_bytes()
+        for i in 0..1 { dst[i] = bytes[i] }
+        Result.Ok(())
+    }
+    pub fn read_be(src: &[?]u8) -> Result[Self, FieldError] {
+        if src.len() < 1 { return Result.Err(FieldError.TooShort) }
+        var bytes: [1]u8 = 0
+        for i in 0..1 { bytes[i] = src[i] }
+        Result.Ok(Self.from_be_bytes(bytes))
+    }
+}
+
+impl Integer for i16 {
+    fn integer_bits(self: &Self) -> usize { 16 }
+    fn negative(self: &Self) -> bool { self < 0 }
+    fn word(self: &Self, index: usize) -> u64 {
+        if index < 1 { return self as u64 }
+        if self < 0 { ~0u64 } else { 0u64 }
+    }
+}
+
+impl i16 {
+    pub const BITS: usize = 16
+    pub const BYTES: usize = 2
+    pub const MIN: Self = -32768
+    pub const MAX: Self = 32767
+
+    fn converted[T: Integer](value: T) -> Self {
+        value.word(0) as i16
+    }
+
+    pub fn from[T: Integer](value: T) -> Self { Self.converted(value) }
+    pub fn try_from[T: Integer](value: T) -> Result[Self, ConversionError] {
+        if not integer_fits(value, 16, true) { return Result.Err(ConversionError.OutOfRange) }
+        Result.Ok(Self.converted(value))
+    }
+    pub fn saturating_from[T: Integer](value: T) -> Self {
+        if integer_fits(value, 16, true) { return Self.converted(value) }
+        if value.negative() { Self.MIN } else { Self.MAX }
+    }
+
+    pub fn parse(text: str, base: u64 = 10) -> Result[Self, ParseError] {
+        Result.Ok(Self.from_le_bytes(integer_digits[2](text, base, true, false)?))
+    }
+    pub fn parse_literal(text: str) -> Result[Self, ParseError] {
+        Result.Ok(Self.from_le_bytes(integer_digits[2](text, 10, true, true)?))
+    }
+
+    pub fn div_rem(self, divisor: Self) -> (Self, Self) {
+        let q = self / divisor
+        (q, self - q * divisor)
+    }
+
+    pub fn wide_add(self, rhs: Self) -> i32 {
+        (self as i32) + (rhs as i32)
+    }
+    pub fn wrapping_add(self, rhs: Self) -> Self { self + rhs }
+    pub fn checked_add(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        let answer = self + rhs
+        if ((self ^ answer) & (rhs ^ answer)) < 0 { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(answer)
+    }
+    pub fn saturating_add(self, rhs: Self) -> Self {
+        self.checked_add(rhs) catch _ { if self < 0 { Self.MIN } else { Self.MAX } }
+    }
+
+    pub fn wide_sub(self, rhs: Self) -> i32 {
+        (self as i32) - (rhs as i32)
+    }
+    pub fn wrapping_sub(self, rhs: Self) -> Self { self - rhs }
+    pub fn checked_sub(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        let answer = self - rhs
+        if ((self ^ rhs) & (self ^ answer)) < 0 { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(answer)
+    }
+    pub fn saturating_sub(self, rhs: Self) -> Self {
+        self.checked_sub(rhs) catch _ { if self < 0 { Self.MIN } else { Self.MAX } }
+    }
+
+    pub fn wide_mul(self, rhs: Self) -> i32 {
+        (self as i32) * (rhs as i32)
+    }
+    pub fn wrapping_mul(self, rhs: Self) -> Self { self * rhs }
+    pub fn checked_mul(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        let answer = self * rhs
+        if rhs != 0 and ((rhs == -1 and answer == Self.MIN) or answer / rhs != self) { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(answer)
+    }
+    pub fn saturating_mul(self, rhs: Self) -> Self {
+        self.checked_mul(rhs) catch _ { if (self < 0) != (rhs < 0) { Self.MIN } else { Self.MAX } }
+    }
+
+    pub fn checked_div(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        if rhs == 0 { return Result.Err(ArithmeticError.ZeroDivisor) }
+        if self == Self.MIN and rhs == -1 { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(self / rhs)
+    }
+
+    pub fn checked_rem(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        if rhs == 0 { return Result.Err(ArithmeticError.ZeroDivisor) }
+        if self == Self.MIN and rhs == -1 { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(self % rhs)
+    }
+
+    pub fn bit(self, index: usize) -> bool { (self & (1i16 << index)) != 0 }
+    pub fn set_bit(self: &mut Self, index: usize, on: bool) -> void {
+        let flag = 1i16 << index
+        if on { self |= flag } else { self &= ~flag }
+    }
+    pub fn count_ones(self) -> usize {
+        var n = self as u16
+        var count = 0usize
+        while n != 0 { count += 1; n &= n - 1 }
+        count
+    }
+
+    pub fn get_bit(self, i: usize) -> Option[bool] {
+        if i >= 16 { return Option.None }
+        Option.Some(self.bit(i))
+    }
+    pub fn with_bit(self, i: usize, on: bool) -> Self {
+        var out = self
+        out.set_bit(i, on)
+        out
+    }
+    pub fn count_zeros(self) -> usize { 16 - self.count_ones() }
+    pub fn leading_zeros(self) -> usize {
+        var i = 0usize
+        while i < 16 and not self.bit(16 - 1 - i) { i += 1 }
+        i
+    }
+    pub fn trailing_zeros(self) -> usize {
+        var i = 0usize
+        while i < 16 and not self.bit(i) { i += 1 }
+        i
+    }
+    pub fn rotate_left(self, count: usize) -> Self {
+        let k = count % 16
+        if k == 0 { return self }
+        let x = self as u16
+        ((x << k) | (x >> (16 - k))) as i16
+    }
+    pub fn rotate_right(self, count: usize) -> Self {
+        self.rotate_left(16 - count % 16)
+    }
+    pub fn is_power_of_two(self) -> bool {
+        self > 0 and (self & (self - 1)) == 0
+    }
+
+    pub fn reverse_bits(self) -> Self {
+        var out: Self = 0
+        for i in 0..16 { out.set_bit(16 - 1 - i, self.bit(i)) }
+        out
+    }
+    pub fn swap_bytes(self) -> Self { Self.from_be_bytes(self.to_le_bytes()) }
+
+    pub fn to_le_bytes(self) -> [2]u8 {
+        var bytes: [2]u8 = 0
+        for i in 0..2 { bytes[i] = (self >> (i * 8)) as u8 }
+        bytes
+    }
+    pub fn from_le_bytes(bytes: [2]u8) -> Self {
+        var out: Self = 0
+        for i in 0..2 { out |= (bytes[i] as i16) << (i * 8) }
+        out
+    }
+    pub fn write_le(self, dst: &mut [?]u8) -> Result[void, FieldError] {
+        if dst.len() < 2 { return Result.Err(FieldError.TooShort) }
+        let bytes = self.to_le_bytes()
+        for i in 0..2 { dst[i] = bytes[i] }
+        Result.Ok(())
+    }
+    pub fn read_le(src: &[?]u8) -> Result[Self, FieldError] {
+        if src.len() < 2 { return Result.Err(FieldError.TooShort) }
+        var bytes: [2]u8 = 0
+        for i in 0..2 { bytes[i] = src[i] }
+        Result.Ok(Self.from_le_bytes(bytes))
+    }
+
+    pub fn to_be_bytes(self) -> [2]u8 {
+        var bytes: [2]u8 = 0
+        for i in 0..2 { bytes[2 - 1 - i] = (self >> (i * 8)) as u8 }
+        bytes
+    }
+    pub fn from_be_bytes(bytes: [2]u8) -> Self {
+        var out: Self = 0
+        for i in 0..2 { out |= (bytes[2 - 1 - i] as i16) << (i * 8) }
+        out
+    }
+    pub fn write_be(self, dst: &mut [?]u8) -> Result[void, FieldError] {
+        if dst.len() < 2 { return Result.Err(FieldError.TooShort) }
+        let bytes = self.to_be_bytes()
+        for i in 0..2 { dst[i] = bytes[i] }
+        Result.Ok(())
+    }
+    pub fn read_be(src: &[?]u8) -> Result[Self, FieldError] {
+        if src.len() < 2 { return Result.Err(FieldError.TooShort) }
+        var bytes: [2]u8 = 0
+        for i in 0..2 { bytes[i] = src[i] }
+        Result.Ok(Self.from_be_bytes(bytes))
+    }
+}
+
+impl Integer for i32 {
+    fn integer_bits(self: &Self) -> usize { 32 }
+    fn negative(self: &Self) -> bool { self < 0 }
+    fn word(self: &Self, index: usize) -> u64 {
+        if index < 1 { return self as u64 }
+        if self < 0 { ~0u64 } else { 0u64 }
+    }
+}
+
+impl i32 {
+    pub const BITS: usize = 32
+    pub const BYTES: usize = 4
+    pub const MIN: Self = -2147483648
+
+    fn converted[T: Integer](value: T) -> Self {
+        value.word(0) as i32
+    }
+
+    pub fn from[T: Integer](value: T) -> Self { Self.converted(value) }
+    pub fn try_from[T: Integer](value: T) -> Result[Self, ConversionError] {
+        if not integer_fits(value, 32, true) { return Result.Err(ConversionError.OutOfRange) }
+        Result.Ok(Self.converted(value))
+    }
+    pub fn saturating_from[T: Integer](value: T) -> Self {
+        if integer_fits(value, 32, true) { return Self.converted(value) }
+        if value.negative() { Self.MIN } else { Self.MAX }
+    }
+
+    pub fn parse(text: str, base: u64 = 10) -> Result[Self, ParseError] {
+        Result.Ok(Self.from_le_bytes(integer_digits[4](text, base, true, false)?))
+    }
+    pub fn parse_literal(text: str) -> Result[Self, ParseError] {
+        Result.Ok(Self.from_le_bytes(integer_digits[4](text, 10, true, true)?))
+    }
+
+    pub fn div_rem(self, divisor: Self) -> (Self, Self) {
+        let q = self / divisor
+        (q, self - q * divisor)
+    }
+
+    pub fn wide_add(self, rhs: Self) -> i64 {
+        (self as i64) + (rhs as i64)
+    }
+    pub fn wrapping_add(self, rhs: Self) -> Self { self + rhs }
+    pub fn checked_add(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        let answer = self + rhs
+        if ((self ^ answer) & (rhs ^ answer)) < 0 { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(answer)
+    }
+    pub fn saturating_add(self, rhs: Self) -> Self {
+        self.checked_add(rhs) catch _ { if self < 0 { Self.MIN } else { Self.MAX } }
+    }
+
+    pub fn wide_sub(self, rhs: Self) -> i64 {
+        (self as i64) - (rhs as i64)
+    }
+    pub fn wrapping_sub(self, rhs: Self) -> Self { self - rhs }
+    pub fn checked_sub(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        let answer = self - rhs
+        if ((self ^ rhs) & (self ^ answer)) < 0 { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(answer)
+    }
+    pub fn saturating_sub(self, rhs: Self) -> Self {
+        self.checked_sub(rhs) catch _ { if self < 0 { Self.MIN } else { Self.MAX } }
+    }
+
+    pub fn wide_mul(self, rhs: Self) -> i64 {
+        (self as i64) * (rhs as i64)
+    }
+    pub fn wrapping_mul(self, rhs: Self) -> Self { self * rhs }
+    pub fn checked_mul(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        let answer = self * rhs
+        if rhs != 0 and ((rhs == -1 and answer == Self.MIN) or answer / rhs != self) { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(answer)
+    }
+    pub fn saturating_mul(self, rhs: Self) -> Self {
+        self.checked_mul(rhs) catch _ { if (self < 0) != (rhs < 0) { Self.MIN } else { Self.MAX } }
+    }
+
+    pub fn checked_div(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        if rhs == 0 { return Result.Err(ArithmeticError.ZeroDivisor) }
+        if self == Self.MIN and rhs == -1 { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(self / rhs)
+    }
+
+    pub fn checked_rem(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        if rhs == 0 { return Result.Err(ArithmeticError.ZeroDivisor) }
+        if self == Self.MIN and rhs == -1 { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(self % rhs)
+    }
+
+    pub fn bit(self, index: usize) -> bool { (self & (1i32 << index)) != 0 }
+    pub fn set_bit(self: &mut Self, index: usize, on: bool) -> void {
+        let flag = 1i32 << index
+        if on { self |= flag } else { self &= ~flag }
+    }
+    pub fn count_ones(self) -> usize {
+        var n = self as u32
+        var count = 0usize
+        while n != 0 { count += 1; n &= n - 1 }
+        count
+    }
+
+    pub fn get_bit(self, i: usize) -> Option[bool] {
+        if i >= 32 { return Option.None }
+        Option.Some(self.bit(i))
+    }
+    pub fn with_bit(self, i: usize, on: bool) -> Self {
+        var out = self
+        out.set_bit(i, on)
+        out
+    }
+    pub fn count_zeros(self) -> usize { 32 - self.count_ones() }
+    pub fn leading_zeros(self) -> usize {
+        var i = 0usize
+        while i < 32 and not self.bit(32 - 1 - i) { i += 1 }
+        i
+    }
+    pub fn trailing_zeros(self) -> usize {
+        var i = 0usize
+        while i < 32 and not self.bit(i) { i += 1 }
+        i
+    }
+    pub fn rotate_left(self, count: usize) -> Self {
+        let k = count % 32
+        if k == 0 { return self }
+        let x = self as u32
+        ((x << k) | (x >> (32 - k))) as i32
+    }
+    pub fn rotate_right(self, count: usize) -> Self {
+        self.rotate_left(32 - count % 32)
+    }
+    pub fn is_power_of_two(self) -> bool {
+        self > 0 and (self & (self - 1)) == 0
+    }
+
+    pub fn reverse_bits(self) -> Self {
+        var out: Self = 0
+        for i in 0..32 { out.set_bit(32 - 1 - i, self.bit(i)) }
+        out
+    }
+    pub fn swap_bytes(self) -> Self { Self.from_be_bytes(self.to_le_bytes()) }
+
+    pub fn to_le_bytes(self) -> [4]u8 {
+        var bytes: [4]u8 = 0
+        for i in 0..4 { bytes[i] = (self >> (i * 8)) as u8 }
+        bytes
+    }
+    pub fn from_le_bytes(bytes: [4]u8) -> Self {
+        var out: Self = 0
+        for i in 0..4 { out |= (bytes[i] as i32) << (i * 8) }
+        out
+    }
+    pub fn write_le(self, dst: &mut [?]u8) -> Result[void, FieldError] {
+        if dst.len() < 4 { return Result.Err(FieldError.TooShort) }
+        let bytes = self.to_le_bytes()
+        for i in 0..4 { dst[i] = bytes[i] }
+        Result.Ok(())
+    }
+    pub fn read_le(src: &[?]u8) -> Result[Self, FieldError] {
+        if src.len() < 4 { return Result.Err(FieldError.TooShort) }
+        var bytes: [4]u8 = 0
+        for i in 0..4 { bytes[i] = src[i] }
+        Result.Ok(Self.from_le_bytes(bytes))
+    }
+
+    pub fn to_be_bytes(self) -> [4]u8 {
+        var bytes: [4]u8 = 0
+        for i in 0..4 { bytes[4 - 1 - i] = (self >> (i * 8)) as u8 }
+        bytes
+    }
+    pub fn from_be_bytes(bytes: [4]u8) -> Self {
+        var out: Self = 0
+        for i in 0..4 { out |= (bytes[4 - 1 - i] as i32) << (i * 8) }
+        out
+    }
+    pub fn write_be(self, dst: &mut [?]u8) -> Result[void, FieldError] {
+        if dst.len() < 4 { return Result.Err(FieldError.TooShort) }
+        let bytes = self.to_be_bytes()
+        for i in 0..4 { dst[i] = bytes[i] }
+        Result.Ok(())
+    }
+    pub fn read_be(src: &[?]u8) -> Result[Self, FieldError] {
+        if src.len() < 4 { return Result.Err(FieldError.TooShort) }
+        var bytes: [4]u8 = 0
+        for i in 0..4 { bytes[i] = src[i] }
+        Result.Ok(Self.from_be_bytes(bytes))
+    }
+}
+
+impl Integer for i64 {
+    fn integer_bits(self: &Self) -> usize { 64 }
+    fn negative(self: &Self) -> bool { self < 0 }
+    fn word(self: &Self, index: usize) -> u64 {
+        if index < 1 { return self as u64 }
+        if self < 0 { ~0u64 } else { 0u64 }
+    }
+}
+
+impl i64 {
+    pub const BITS: usize = 64
+    pub const BYTES: usize = 8
+    pub const MIN: Self = -9223372036854775808
+    pub const MAX: Self = 9223372036854775807
+
+    fn converted[T: Integer](value: T) -> Self {
+        value.word(0) as i64
+    }
+
+    pub fn from[T: Integer](value: T) -> Self { Self.converted(value) }
+    pub fn try_from[T: Integer](value: T) -> Result[Self, ConversionError] {
+        if not integer_fits(value, 64, true) { return Result.Err(ConversionError.OutOfRange) }
+        Result.Ok(Self.converted(value))
+    }
+    pub fn saturating_from[T: Integer](value: T) -> Self {
+        if integer_fits(value, 64, true) { return Self.converted(value) }
+        if value.negative() { Self.MIN } else { Self.MAX }
+    }
+
+    pub fn parse(text: str, base: u64 = 10) -> Result[Self, ParseError] {
+        Result.Ok(Self.from_le_bytes(integer_digits[8](text, base, true, false)?))
+    }
+    pub fn parse_literal(text: str) -> Result[Self, ParseError] {
+        Result.Ok(Self.from_le_bytes(integer_digits[8](text, 10, true, true)?))
+    }
+
+    pub fn div_rem(self, divisor: Self) -> (Self, Self) {
+        let q = self / divisor
+        (q, self - q * divisor)
+    }
+
+    pub fn wide_add(self, rhs: Self) -> i128 {
+        (self as i128) + (rhs as i128)
+    }
+    pub fn wrapping_add(self, rhs: Self) -> Self { self + rhs }
+    pub fn checked_add(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        let answer = self + rhs
+        if ((self ^ answer) & (rhs ^ answer)) < 0 { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(answer)
+    }
+    pub fn saturating_add(self, rhs: Self) -> Self {
+        self.checked_add(rhs) catch _ { if self < 0 { Self.MIN } else { Self.MAX } }
+    }
+
+    pub fn wide_sub(self, rhs: Self) -> i128 {
+        (self as i128) - (rhs as i128)
+    }
+    pub fn wrapping_sub(self, rhs: Self) -> Self { self - rhs }
+    pub fn checked_sub(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        let answer = self - rhs
+        if ((self ^ rhs) & (self ^ answer)) < 0 { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(answer)
+    }
+    pub fn saturating_sub(self, rhs: Self) -> Self {
+        self.checked_sub(rhs) catch _ { if self < 0 { Self.MIN } else { Self.MAX } }
+    }
+
+    pub fn wide_mul(self, rhs: Self) -> i128 {
+        (self as i128) * (rhs as i128)
+    }
+    pub fn wrapping_mul(self, rhs: Self) -> Self { self * rhs }
+    pub fn checked_mul(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        let answer = self * rhs
+        if rhs != 0 and ((rhs == -1 and answer == Self.MIN) or answer / rhs != self) { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(answer)
+    }
+    pub fn saturating_mul(self, rhs: Self) -> Self {
+        self.checked_mul(rhs) catch _ { if (self < 0) != (rhs < 0) { Self.MIN } else { Self.MAX } }
+    }
+
+    pub fn checked_div(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        if rhs == 0 { return Result.Err(ArithmeticError.ZeroDivisor) }
+        if self == Self.MIN and rhs == -1 { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(self / rhs)
+    }
+
+    pub fn checked_rem(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        if rhs == 0 { return Result.Err(ArithmeticError.ZeroDivisor) }
+        if self == Self.MIN and rhs == -1 { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(self % rhs)
+    }
+
+    pub fn bit(self, index: usize) -> bool { (self & (1i64 << index)) != 0 }
+    pub fn set_bit(self: &mut Self, index: usize, on: bool) -> void {
+        let flag = 1i64 << index
+        if on { self |= flag } else { self &= ~flag }
+    }
+    pub fn count_ones(self) -> usize {
+        var n = self as u64
+        var count = 0usize
+        while n != 0 { count += 1; n &= n - 1 }
+        count
+    }
+
+    pub fn get_bit(self, i: usize) -> Option[bool] {
+        if i >= 64 { return Option.None }
+        Option.Some(self.bit(i))
+    }
+    pub fn with_bit(self, i: usize, on: bool) -> Self {
+        var out = self
+        out.set_bit(i, on)
+        out
+    }
+    pub fn count_zeros(self) -> usize { 64 - self.count_ones() }
+    pub fn leading_zeros(self) -> usize {
+        var i = 0usize
+        while i < 64 and not self.bit(64 - 1 - i) { i += 1 }
+        i
+    }
+    pub fn trailing_zeros(self) -> usize {
+        var i = 0usize
+        while i < 64 and not self.bit(i) { i += 1 }
+        i
+    }
+    pub fn rotate_left(self, count: usize) -> Self {
+        let k = count % 64
+        if k == 0 { return self }
+        let x = self as u64
+        ((x << k) | (x >> (64 - k))) as i64
+    }
+    pub fn rotate_right(self, count: usize) -> Self {
+        self.rotate_left(64 - count % 64)
+    }
+    pub fn is_power_of_two(self) -> bool {
+        self > 0 and (self & (self - 1)) == 0
+    }
+
+    pub fn reverse_bits(self) -> Self {
+        var out: Self = 0
+        for i in 0..64 { out.set_bit(64 - 1 - i, self.bit(i)) }
+        out
+    }
+    pub fn swap_bytes(self) -> Self { Self.from_be_bytes(self.to_le_bytes()) }
+
+    pub fn to_le_bytes(self) -> [8]u8 {
+        var bytes: [8]u8 = 0
+        for i in 0..8 { bytes[i] = (self >> (i * 8)) as u8 }
+        bytes
+    }
+    pub fn from_le_bytes(bytes: [8]u8) -> Self {
+        var out: Self = 0
+        for i in 0..8 { out |= (bytes[i] as i64) << (i * 8) }
+        out
+    }
+    pub fn write_le(self, dst: &mut [?]u8) -> Result[void, FieldError] {
+        if dst.len() < 8 { return Result.Err(FieldError.TooShort) }
+        let bytes = self.to_le_bytes()
+        for i in 0..8 { dst[i] = bytes[i] }
+        Result.Ok(())
+    }
+    pub fn read_le(src: &[?]u8) -> Result[Self, FieldError] {
+        if src.len() < 8 { return Result.Err(FieldError.TooShort) }
+        var bytes: [8]u8 = 0
+        for i in 0..8 { bytes[i] = src[i] }
+        Result.Ok(Self.from_le_bytes(bytes))
+    }
+
+    pub fn to_be_bytes(self) -> [8]u8 {
+        var bytes: [8]u8 = 0
+        for i in 0..8 { bytes[8 - 1 - i] = (self >> (i * 8)) as u8 }
+        bytes
+    }
+    pub fn from_be_bytes(bytes: [8]u8) -> Self {
+        var out: Self = 0
+        for i in 0..8 { out |= (bytes[8 - 1 - i] as i64) << (i * 8) }
+        out
+    }
+    pub fn write_be(self, dst: &mut [?]u8) -> Result[void, FieldError] {
+        if dst.len() < 8 { return Result.Err(FieldError.TooShort) }
+        let bytes = self.to_be_bytes()
+        for i in 0..8 { dst[i] = bytes[i] }
+        Result.Ok(())
+    }
+    pub fn read_be(src: &[?]u8) -> Result[Self, FieldError] {
+        if src.len() < 8 { return Result.Err(FieldError.TooShort) }
+        var bytes: [8]u8 = 0
+        for i in 0..8 { bytes[i] = src[i] }
+        Result.Ok(Self.from_be_bytes(bytes))
+    }
+}
+
+impl Integer for isize {
+    fn integer_bits(self: &Self) -> usize { 64 }
+    fn negative(self: &Self) -> bool { self < 0 }
+    fn word(self: &Self, index: usize) -> u64 {
+        if index < 1 { return self as u64 }
+        if self < 0 { ~0u64 } else { 0u64 }
+    }
+}
+
+impl isize {
+    pub const BITS: usize = 64
+    pub const BYTES: usize = 8
+    pub const MIN: Self = -9223372036854775808
+    pub const MAX: Self = 9223372036854775807
+
+    fn converted[T: Integer](value: T) -> Self {
+        value.word(0) as isize
+    }
+
+    pub fn from[T: Integer](value: T) -> Self { Self.converted(value) }
+    pub fn try_from[T: Integer](value: T) -> Result[Self, ConversionError] {
+        if not integer_fits(value, 64, true) { return Result.Err(ConversionError.OutOfRange) }
+        Result.Ok(Self.converted(value))
+    }
+    pub fn saturating_from[T: Integer](value: T) -> Self {
+        if integer_fits(value, 64, true) { return Self.converted(value) }
+        if value.negative() { Self.MIN } else { Self.MAX }
+    }
+
+    pub fn parse(text: str, base: u64 = 10) -> Result[Self, ParseError] {
+        Result.Ok(Self.from_le_bytes(integer_digits[8](text, base, true, false)?))
+    }
+    pub fn parse_literal(text: str) -> Result[Self, ParseError] {
+        Result.Ok(Self.from_le_bytes(integer_digits[8](text, 10, true, true)?))
+    }
+
+    pub fn div_rem(self, divisor: Self) -> (Self, Self) {
+        let q = self / divisor
+        (q, self - q * divisor)
+    }
+
+    pub fn wide_add(self, rhs: Self) -> i128 {
+        (self as i128) + (rhs as i128)
+    }
+    pub fn wrapping_add(self, rhs: Self) -> Self { self + rhs }
+    pub fn checked_add(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        let answer = self + rhs
+        if ((self ^ answer) & (rhs ^ answer)) < 0 { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(answer)
+    }
+    pub fn saturating_add(self, rhs: Self) -> Self {
+        self.checked_add(rhs) catch _ { if self < 0 { Self.MIN } else { Self.MAX } }
+    }
+
+    pub fn wide_sub(self, rhs: Self) -> i128 {
+        (self as i128) - (rhs as i128)
+    }
+    pub fn wrapping_sub(self, rhs: Self) -> Self { self - rhs }
+    pub fn checked_sub(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        let answer = self - rhs
+        if ((self ^ rhs) & (self ^ answer)) < 0 { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(answer)
+    }
+    pub fn saturating_sub(self, rhs: Self) -> Self {
+        self.checked_sub(rhs) catch _ { if self < 0 { Self.MIN } else { Self.MAX } }
+    }
+
+    pub fn wide_mul(self, rhs: Self) -> i128 {
+        (self as i128) * (rhs as i128)
+    }
+    pub fn wrapping_mul(self, rhs: Self) -> Self { self * rhs }
+    pub fn checked_mul(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        let answer = self * rhs
+        if rhs != 0 and ((rhs == -1 and answer == Self.MIN) or answer / rhs != self) { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(answer)
+    }
+    pub fn saturating_mul(self, rhs: Self) -> Self {
+        self.checked_mul(rhs) catch _ { if (self < 0) != (rhs < 0) { Self.MIN } else { Self.MAX } }
+    }
+
+    pub fn checked_div(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        if rhs == 0 { return Result.Err(ArithmeticError.ZeroDivisor) }
+        if self == Self.MIN and rhs == -1 { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(self / rhs)
+    }
+
+    pub fn checked_rem(self, rhs: Self) -> Result[Self, ArithmeticError] {
+        if rhs == 0 { return Result.Err(ArithmeticError.ZeroDivisor) }
+        if self == Self.MIN and rhs == -1 { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(self % rhs)
+    }
+
+    pub fn bit(self, index: usize) -> bool { (self & (1isize << index)) != 0 }
+    pub fn set_bit(self: &mut Self, index: usize, on: bool) -> void {
+        let flag = 1isize << index
+        if on { self |= flag } else { self &= ~flag }
+    }
+    pub fn count_ones(self) -> usize {
+        var n = self as usize
+        var count = 0usize
+        while n != 0 { count += 1; n &= n - 1 }
+        count
+    }
+
+    pub fn get_bit(self, i: usize) -> Option[bool] {
+        if i >= 64 { return Option.None }
+        Option.Some(self.bit(i))
+    }
+    pub fn with_bit(self, i: usize, on: bool) -> Self {
+        var out = self
+        out.set_bit(i, on)
+        out
+    }
+    pub fn count_zeros(self) -> usize { 64 - self.count_ones() }
+    pub fn leading_zeros(self) -> usize {
+        var i = 0usize
+        while i < 64 and not self.bit(64 - 1 - i) { i += 1 }
+        i
+    }
+    pub fn trailing_zeros(self) -> usize {
+        var i = 0usize
+        while i < 64 and not self.bit(i) { i += 1 }
+        i
+    }
+    pub fn rotate_left(self, count: usize) -> Self {
+        let k = count % 64
+        if k == 0 { return self }
+        let x = self as usize
+        ((x << k) | (x >> (64 - k))) as isize
+    }
+    pub fn rotate_right(self, count: usize) -> Self {
+        self.rotate_left(64 - count % 64)
+    }
+    pub fn is_power_of_two(self) -> bool {
+        self > 0 and (self & (self - 1)) == 0
+    }
+
+    pub fn reverse_bits(self) -> Self {
+        var out: Self = 0
+        for i in 0..64 { out.set_bit(64 - 1 - i, self.bit(i)) }
+        out
+    }
+    pub fn swap_bytes(self) -> Self { Self.from_be_bytes(self.to_le_bytes()) }
+
+    pub fn to_le_bytes(self) -> [8]u8 {
+        var bytes: [8]u8 = 0
+        for i in 0..8 { bytes[i] = (self >> (i * 8)) as u8 }
+        bytes
+    }
+    pub fn from_le_bytes(bytes: [8]u8) -> Self {
+        var out: Self = 0
+        for i in 0..8 { out |= (bytes[i] as isize) << (i * 8) }
+        out
+    }
+    pub fn write_le(self, dst: &mut [?]u8) -> Result[void, FieldError] {
+        if dst.len() < 8 { return Result.Err(FieldError.TooShort) }
+        let bytes = self.to_le_bytes()
+        for i in 0..8 { dst[i] = bytes[i] }
+        Result.Ok(())
+    }
+    pub fn read_le(src: &[?]u8) -> Result[Self, FieldError] {
+        if src.len() < 8 { return Result.Err(FieldError.TooShort) }
+        var bytes: [8]u8 = 0
+        for i in 0..8 { bytes[i] = src[i] }
+        Result.Ok(Self.from_le_bytes(bytes))
+    }
+
+    pub fn to_be_bytes(self) -> [8]u8 {
+        var bytes: [8]u8 = 0
+        for i in 0..8 { bytes[8 - 1 - i] = (self >> (i * 8)) as u8 }
+        bytes
+    }
+    pub fn from_be_bytes(bytes: [8]u8) -> Self {
+        var out: Self = 0
+        for i in 0..8 { out |= (bytes[8 - 1 - i] as isize) << (i * 8) }
+        out
+    }
+    pub fn write_be(self, dst: &mut [?]u8) -> Result[void, FieldError] {
+        if dst.len() < 8 { return Result.Err(FieldError.TooShort) }
+        let bytes = self.to_be_bytes()
+        for i in 0..8 { dst[i] = bytes[i] }
+        Result.Ok(())
+    }
+    pub fn read_be(src: &[?]u8) -> Result[Self, FieldError] {
+        if src.len() < 8 { return Result.Err(FieldError.TooShort) }
+        var bytes: [8]u8 = 0
+        for i in 0..8 { bytes[i] = src[i] }
+        Result.Ok(Self.from_be_bytes(bytes))
+    }
+}
