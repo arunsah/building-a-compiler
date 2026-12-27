@@ -1,0 +1,36 @@
+struct DoubleColon {}
+impl TextPattern for DoubleColon {
+    fn match_at(self: &Self, source: str, start: usize) -> Option[usize] {
+        "::".match_at(source, start)
+    }
+}
+struct Broken { end: usize }
+impl TextPattern for Broken {
+    fn match_at(self: &Self, source: str, start: usize) -> Option[usize] {
+        Option.Some(self.end)
+    }
+}
+fn main() -> i32 {
+    let fruit = "banana"
+    if fruit.find("ana") != Option.Some(1usize) or fruit.rfind("ana") != Option.Some(3usize) { return -1 }
+    let text = "Aé::B"
+    let at = text.find(matching(fn(ch) { ch as u32 > 127 })) ?? { return -2 }
+    let colon = text.find(DoubleColon {}) ?? { return -3 }
+    if "éx=42".find('=') != Option.Some(3usize) or "café=☕".find('=') != Option.Some(5usize) { return -4 }
+    if not text.contains('é') or not text.starts_with("Aé") or not text.ends_with('B') { return -5 }
+    let left = text.strip_suffix("::B") ?? { return -6 }
+    let right = text.strip_prefix("Aé::") ?? { return -7 }
+    if left != "Aé" or right != "B" { return -8 }
+    let pair = fruit.rsplit_once("ana") ?? { return -9 }
+    if pair.0 != "ban" or pair.1 != "" { return -10 }
+    for end in [0usize, 2usize, 9usize] {
+        if text.checked_match(Broken { end }, 1).is_ok() { return -11 }
+    }
+    if "\t　Aé \r\n".trim() != "Aé" { return -12 }
+    var lines = "one\r\ntwo\r\n\nlast".lines()
+    for expected in ["one", "two", "", "last"] {
+        if lines.next() != Option.Some(expected) { return -13 }
+    }
+    if lines.next().is_some() { return -14 }
+    ((at + colon) * 10 + pair.0.byte_len() - 1) as i32
+}

@@ -1,0 +1,20 @@
+import "std/unicode"
+import "std/memory" { Arena }
+
+fn main() -> i32 {
+    var bytes: [2048]u8 = 0
+    var a = Arena.new(bytes)
+    if not unicode.is_identifier("Δinput") or unicode.is_identifier("1a") { return -1 }
+    for (original, expected) in [
+        ("cafe\u{301}", "café"), ("जोड़", "जोड़"), ("K", "K"),
+        ("e\u{301}\u{323}", "ẹ\u{301}"), ("A\u{305}\u{301}", "A\u{305}\u{301}"),
+        ("각", "각"), ("Ａ", "Ａ"), ("", ""),
+    ] {
+        let result = unicode.nfc(original) with (allocator = a) catch _ { return -2 }
+        if result.as_str() != expected { return -3 }
+        let again = unicode.nfc(result.as_str()) with (allocator = a) catch _ { return -4 }
+        if result.as_str() != again.as_str() { return -5 }
+    }
+    if "a" == "а" or "a" == "A" or "K" == "K" { return -6 }
+    42
+}

@@ -218,3 +218,212 @@ impl str {
         IndentedText { text = self, margin }
     }
 }
+// Pattern operations.
+
+// A pattern is asked about one scalar boundary. A successful result is
+// the exclusive byte end. Search and splitting control advancement.
+pub trait TextPattern {
+    fn match_at(self: &Self, source: str, start: usize) -> Option[usize]
+}
+
+impl TextPattern for str {
+    fn match_at(self: &Self, source: str, start: usize) -> Option[usize] {
+        if not source.is_char_boundary(start) or self.count > source.count - start {
+            return Option.None
+        }
+        for i in 0usize..self.count {
+            if self.byte(i) != source.byte(start + i) { return Option.None }
+        }
+        Option.Some(start + self.count)
+    }
+}
+
+pub struct Predicate { test_char: fn(char) -> bool }
+pub fn matching(test_char: fn(char) -> bool) -> Predicate { Predicate { test_char } }
+
+impl str {
+    fn next_boundary(self, start: usize) -> usize {
+        var i = start + 1
+        while i < self.count and not self.is_char_boundary(i) { i += 1 }
+        i
+    }
+
+    fn scalar_at(self, start: usize) -> Option[char] {
+        if start >= self.count or not self.is_char_boundary(start) { return Option.None }
+        var cursor = CharIndices { text = self, offset = start }
+        let pair = cursor.next()?
+        Option.Some(pair.1)
+    }
+}
+impl TextPattern for char {
+    fn match_at(self: &Self, source: str, start: usize) -> Option[usize] {
+        let c = source.scalar_at(start)?
+        if self == c { return Option.Some(source.next_boundary(start)) }
+        Option.None
+    }
+}
+impl TextPattern for Predicate {
+    fn match_at(self: &Self, source: str, start: usize) -> Option[usize] {
+        let c = source.scalar_at(start)?
+        if self.test_char(c) { return Option.Some(source.next_boundary(start)) }
+        Option.None
+    }
+}
+
+pub enum PatternError { BadStart(usize), BadEnd(usize, usize) }
+
+impl str {
+    pub fn checked_match[P: TextPattern](self, pattern: &P, start: usize)
+        -> Result[Option[usize], PatternError]
+    {
+        if not self.is_char_boundary(start) { return Result.Err(PatternError.BadStart(start)) }
+        let end = pattern.match_at(self, start) ?? { return Result.Ok(Option.None) }
+        if end < start or not self.is_char_boundary(end) {
+            return Result.Err(PatternError.BadEnd(start, end))
+        }
+        Result.Ok(Option.Some(end))
+    }
+
+    fn search[P: TextPattern](self, pattern: &P, start: usize, last: bool)
+        -> Option[(usize, usize)]
+    {
+        var at = start
+        var answer: Option[(usize, usize)] = Option.None
+        while at <= self.count {
+            let found = self.checked_match(pattern, at) catch _ { return Option.None }
+            match found {
+                Option.Some(end) -> {
+                    answer = Option.Some((at, end))
+                    if not last { return answer }
+                },
+                Option.None -> {},
+            }
+            if at == self.count { break }
+            at = self.next_boundary(at)
+        }
+        answer
+    }
+    pub fn find[P: TextPattern](self, pattern: &P) -> Option[usize] {
+        let pair = self.search(pattern, 0, false)?
+        Option.Some(pair.0)
+    }
+    pub fn rfind[P: TextPattern](self, pattern: &P) -> Option[usize] {
+        let pair = self.search(pattern, 0, true)?
+        Option.Some(pair.0)
+    }
+    pub fn contains[P: TextPattern](self, pattern: &P) -> bool {
+        self.find(pattern).is_some()
+    }
+    pub fn strip_prefix[P: TextPattern](self, pattern: P) -> Option[str] {
+        let found = self.checked_match(pattern, 0) catch _ { return Option.None }
+        let end = found?
+        Option.Some(self.between(end, self.count))
+    }
+    pub fn strip_suffix[P: TextPattern](self, pattern: P) -> Option[str] {
+        var at = self.count
+        while true {
+            let found = self.checked_match(pattern, at) catch _ { return Option.None }
+            if found == Option.Some(self.count) { return Option.Some(self.between(0, at)) }
+            if at == 0 { break }
+            at -= 1
+            while not self.is_char_boundary(at) { at -= 1 }
+        }
+        Option.None
+    }
+    pub fn starts_with[P: TextPattern](self, pattern: P) -> bool {
+        self.strip_prefix(pattern).is_some()
+    }
+    pub fn ends_with[P: TextPattern](self, pattern: P) -> bool {
+        self.strip_suffix(pattern).is_some()
+    }
+    pub fn split_once[P: TextPattern](self, pattern: P) -> Option[(str, str)] {
+        let pair = self.search(pattern, 0, false)?
+        Option.Some((self.between(0, pair.0), self.between(pair.1, self.count)))
+    }
+    pub fn rsplit_once[P: TextPattern](self, pattern: P) -> Option[(str, str)] {
+        let pair = self.search(pattern, 0, true)?
+        Option.Some((self.between(0, pair.0), self.between(pair.1, self.count)))
+    }
+    pub fn split[P: TextPattern](self, pattern: P) -> Split[P] {
+        Split[P] { source = self, pattern, field = 0, scan = 0, final = false, done = false }
+    }
+    pub fn lines(self) -> Lines { Lines { source = self, offset = 0 } }
+    pub fn trim(self) -> str {
+        var lo = self.count
+        var hi = self.count
+        for (at, c) in self.char_indices() {
+            if not c.is_whitespace() {
+                if lo == self.count { lo = at }
+                hi = self.next_boundary(at)
+            }
+        }
+        self.between(lo, hi)
+    }
+}
+
+impl char {
+    // White_Space, Unicode 16.0.
+    pub fn is_whitespace(self) -> bool {
+        match self as u32 {
+            9..=13 -> true, 32 -> true, 133 -> true, 160 -> true, 5760 -> true,
+            8192..=8202 -> true, 8232 -> true, 8233 -> true, 8239 -> true,
+            8287 -> true, 12288 -> true, _ -> false,
+        }
+    }
+}
+
+pub struct Lines { source: str, offset: usize }
+impl Lines {
+    pub fn next(self: &mut Self) -> Option[str] {
+        let text = self.source
+        let start = self.offset
+        if start == text.count { return Option.None }
+        var at = start
+        while at < text.count {
+            let b = text.byte(at)
+            if b == 10 or b == 13 {
+                self.offset = at + 1
+                if b == 13 and self.offset < text.count and text.byte(self.offset) == 10 {
+                    self.offset += 1
+                }
+                return Option.Some(text.between(start, at))
+            }
+            at += 1
+        }
+        self.offset = at
+        Option.Some(text.between(start, at))
+    }
+}
+
+pub struct Split[P: TextPattern] {
+    source: str,
+    pattern: P,
+    field: usize,
+    scan: usize,
+    final: bool,
+    done: bool,
+}
+
+impl[P] Split[P] {
+    pub fn next(self: &mut Self) -> Option[str] {
+        if self.done { return Option.None }
+        let text = self.source
+        let start = self.field
+        if not self.final {
+            match text.search(self.pattern, self.scan, false) {
+                Option.Some(pair) -> {
+                    self.field = pair.1
+                    self.scan = pair.1
+                    if pair.0 == pair.1 {
+                        if pair.1 == text.count { self.final = true }
+                        else { self.scan = text.next_boundary(pair.1) }
+                    }
+                    return Option.Some(text.between(start, pair.0))
+                },
+                Option.None -> {},
+            }
+        }
+        self.done = true
+        Option.Some(text.between(start, text.count))
+    }
+}

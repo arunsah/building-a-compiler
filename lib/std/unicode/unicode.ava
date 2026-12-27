@@ -1,0 +1,168 @@
+import "./tables.ava" as tables
+import "std/memory" { Allocator, AllocError, Buffer }
+import "std/strings" { String }
+
+// Tables share a fixed width per column. Search returns a row's byte
+// offset, so no alignment or host endianness assumption enters decoding.
+fn number(data: str, i: usize) -> u32 {
+    let b = data.as_bytes()
+    var n = 0u32
+    for j in i..(i + 4) { n = n * 64 + (b[j] as u32) - 48 }
+    n
+}
+
+fn lookup(data: str, width: usize, key: u32) -> Option[usize] {
+    var low = 0usize
+    var high = data.byte_len() / width
+    while low < high {
+        let mid = low + (high - low) / 2
+        let at = mid * width
+        let x = number(data, at)
+        if x == key { return Option.Some(at) }
+        if x < key { low = mid + 1 } else { high = mid }
+    }
+    Option.None
+}
+
+fn in_table(data: str, n: u32) -> bool {
+    var low = 0usize
+    var high = data.byte_len() / 8
+    while low < high {
+        let mid = low + (high - low) / 2
+        if n < number(data, mid * 8) { high = mid }
+        else if n > number(data, mid * 8 + 4) { low = mid + 1 }
+        else { return true }
+    }
+    false
+}
+
+pub fn is_xid_start(c: char) -> bool {
+    let n = c as u32
+    if n < 128 { return (n >= 65 and n <= 90) or (n >= 97 and n <= 122) }
+    in_table(tables.xid_start(), n)
+}
+pub fn is_xid_continue(c: char) -> bool {
+    let n = c as u32
+    if n < 128 { return n == 95 or (n >= 48 and n <= 57) or is_xid_start(c) }
+    in_table(tables.xid_continue(), n)
+}
+pub fn is_identifier(word: str) -> bool {
+    if word.is_empty() { return false }
+    for (i, c) in word.char_indices() {
+        if c == '_' { continue }
+        if i == 0 {
+            if not is_xid_start(c) { return false }
+        } else if not is_xid_continue(c) { return false }
+    }
+    true
+}
+
+fn combining(n: u32) -> u32 {
+    if n < 768 { return 0 }
+    let table = tables.combining_classes()
+    let at = lookup(table, 8, n) ?? { return 0 }
+    number(table, at + 4)
+}
+
+struct Unit { scalar: u32, rank: u32 }
+
+fn ordered(data: &mut Buffer[Unit], n: u32) -> Result[void, AllocError] {
+    var i = data.len()
+    if i == data.capacity() {
+        if i > (0usize - 1) / 2 { return Result.Err(AllocError.Overflow) }
+        data.reserve(if i == 0 { 8usize } else { i * 2 })?
+    }
+    let rank = combining(n)
+    // Equal classes retain their input order. A starter ends the run.
+    while rank > 0 and i > 0 {
+        let prior = data.get(i - 1) ?? { return Result.Err(AllocError.Overflow) }
+        if prior.rank <= rank { break }
+        i -= 1
+    }
+    data.insert(i, Unit { scalar = n, rank })
+    Result.Ok(())
+}
+
+fn expand(data: &mut Buffer[Unit], n: u32) -> Result[void, AllocError] {
+    if n >= 44032 and n < 55204 {
+        let s = n - 44032
+        ordered(data, 4352 + s / 588)?
+        ordered(data, 4449 + (s % 588) / 28)?
+        if s % 28 != 0 { ordered(data, 4519 + s % 28)? }
+        return Result.Ok(())
+    }
+    if n < 192 { return ordered(data, n) }
+    let table = tables.canonical_parts()
+    let at = lookup(table, 12, n) ?? { return ordered(data, n) }
+    expand(data, number(table, at + 4))?
+    let second = number(table, at + 8)
+    if second != 0 { expand(data, second)? }
+    Result.Ok(())
+}
+
+fn compose(a: u32, b: u32) -> Option[u32] {
+    if a >= 4352 and a < 4371 and b >= 4449 and b < 4470 {
+        return Option.Some(44032u32 + ((a - 4352) * 21 + b - 4449) * 28)
+    }
+    if a >= 44032 and a < 55204 and (a - 44032) % 28 == 0 and b > 4519 and b < 4547 {
+        return Option.Some(a + b - 4519)
+    }
+    if b < 768 { return Option.None }
+    let table = tables.canonical_pairs()
+    var low = 0usize
+    var high = table.byte_len() / 12
+    while low < high {
+        let mid = low + (high - low) / 2
+        let at = mid * 12
+        let x = number(table, at)
+        let y = number(table, at + 4)
+        if x == a and y == b { return Option.Some(number(table, at + 8)) }
+        if x < a or (x == a and y < b) { low = mid + 1 } else { high = mid }
+    }
+    Option.None
+}
+
+// Compact the live prefix in place. Only uncombined marks can block
+// the next composition with the current starter.
+fn contract(data: &mut Buffer[Unit]) -> usize {
+    var used = 0usize
+    var starter = 0usize
+    var base = 0u32
+    var blocked = 0u32
+    for i in 0usize..data.len() {
+        let item = data.get(i) ?? { break }
+        if used > 0 and (blocked == 0 or blocked < item.rank) {
+            match compose(base, item.scalar) {
+                Option.Some(value) -> {
+                    base = value
+                    let _ = data.replace(starter, Unit { scalar = value, rank = 0 })
+                    continue
+                },
+                Option.None -> {},
+            }
+        }
+        if item.rank == 0 { starter = used; base = item.scalar }
+        blocked = item.rank
+        if used != i { let _ = data.replace(used, item) }
+        used += 1
+    }
+    used
+}
+
+pub fn nfc[A: Allocator](text: str) -> Result[String, AllocError] with (allocator: &mut A) {
+    var ascii = true
+    let source = text.as_bytes()
+    for b in source {
+        if b >= 128 { ascii = false; break }
+    }
+    if ascii { return String.from_str(text) }
+    var data = Buffer[Unit].init(allocator)
+    for c in text.chars() { expand(data, c as u32)? }
+    let used = contract(data)
+    var result = String.with_capacity(text.byte_len())?
+    for i in 0usize..used {
+        let item = data.get(i) ?? { return Result.Err(AllocError.Overflow) }
+        result.push(item.scalar as char)?
+    }
+    Result.Ok(result)
+}

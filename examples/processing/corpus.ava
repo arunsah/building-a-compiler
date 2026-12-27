@@ -1,0 +1,48 @@
+// Generate stdin with cases.py. FF separates valid UTF-8 fields.
+import "std/io"
+import "std/strings" { replace, from_utf8 }
+import "std/memory" { Arena }
+import "std/unicode"
+
+fn compare(record: &[?]u8) -> bool {
+    var data: [8192]u8 = 0
+    var a = Arena.new(data)
+    var starts: [5]usize = 0
+    var n = 0usize
+    for i in 0usize..=record.len() {
+        if i == record.len() or record[i] == 255 {
+            if n == 4 { return false }
+            n += 1
+            starts[n] = i + 1
+        }
+    }
+    if n < 2 { return false }
+    let source = from_utf8(record[..starts[1] - 1]) catch _ { return false }
+    let other = from_utf8(record[starts[1]..starts[2] - 1]) catch _ { return false }
+    if n == 2 {
+        let actual = unicode.nfc(source) with (allocator = a) catch _ { return false }
+        return actual.as_str() == other
+    }
+    if n != 4 { return false }
+    let repl = from_utf8(record[starts[2]..starts[3] - 1]) catch _ { return false }
+    let expected = from_utf8(record[starts[3]..]) catch _ { return false }
+    let result = replace(source, other, repl) with (allocator = a) catch _ { return false }
+    result.as_str() == expected
+}
+
+fn main() -> i32 {
+    var size: [2]u8 = 0
+    var input: [2048]u8 = 0
+    var count = 0usize
+    while true {
+        io.Handle.STDIN.read_exact(size) catch _ { return 1 }
+        let n = (size[0] as usize) + (size[1] as usize) * 256
+        if n == 0 { break }
+        if n > input.len() { return 2 }
+        io.Handle.STDIN.read_exact(input[..n]) catch _ { return 3 }
+        if not compare(input[..n]) { io.eprintln("mismatch at record", count); return 4 }
+        count += 1
+    }
+    io.println(count, "comparisons passed")
+    if count == 158065 { 0 } else { 5 }
+}

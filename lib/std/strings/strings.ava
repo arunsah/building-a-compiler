@@ -117,3 +117,40 @@ impl String {
         Result.Ok(())
     }
 }
+pub enum ReplaceError { Pattern(PatternError), Storage(AllocError) }
+
+// Examine the original boundaries once. An empty match leaves the byte
+// at that boundary in the next field. Never inspect bytes just appended.
+pub fn replace[P: TextPattern, A: Allocator](source: str, pattern: &P,
+    replacement: str, limit: usize = 0usize - 1) -> Result[String, ReplaceError]
+    with (allocator: &mut A)
+{
+    var output = String.init()
+    var field = 0usize
+    var count = 0usize
+    var at = 0usize
+    while count < limit {
+        let found = source.checked_match(pattern, at).map_err(ReplaceError.Pattern)?
+        match found {
+            Option.Some(end) -> {
+                let prefix = source.slice_bytes(field..at) catch _ {
+                    return Result.Err(ReplaceError.Pattern(PatternError.BadEnd(field, at)))
+                }
+                output.append(prefix).map_err(ReplaceError.Storage)?
+                output.append(replacement).map_err(ReplaceError.Storage)?
+                count += 1
+                field = end
+                if end > at { at = end; continue }
+            },
+            Option.None -> {},
+        }
+        if at == source.byte_len() { break }
+        at += 1
+        while not source.is_char_boundary(at) { at += 1 }
+    }
+    let suffix = source.slice_bytes(field..) catch _ {
+        return Result.Err(ReplaceError.Pattern(PatternError.BadStart(field)))
+    }
+    output.append(suffix).map_err(ReplaceError.Storage)?
+    Result.Ok(output)
+}

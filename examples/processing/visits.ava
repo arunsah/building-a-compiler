@@ -1,0 +1,16 @@
+import "std/io"
+import "std/memory" { Arena }
+import "std/strings" { replace }
+
+fn main() -> i32 {
+    var bytes: [32]u8 = 0
+    var arena = Arena.new(bytes)
+    let select = matching(fn(c) {
+        io.eprint(".")
+        c == 'é'
+    })
+    let original = "Aé😀"
+    let same = replace(original, select, "-", limit = 0) with (allocator = arena) catch _ { return 1 }
+    let updated = replace(original, select, "-") with (allocator = arena) catch _ { return 2 }
+    if same.as_str() == original and updated.as_str() == "A-😀" { 0 } else { 3 }
+}

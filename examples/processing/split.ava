@@ -1,0 +1,42 @@
+import "std/memory" { Arena, Traced }
+import "std/strings" { replace }
+import "std/testing" { assert_eq }
+
+fn check() -> i32 {
+    var bytes: [512]u8 = 0
+    var t = Traced[Arena].new(Arena.new(bytes))
+    let text = "Aé😀"
+    var parts = text.split("")
+    for expected in ["", "A", "é", "😀", ""] {
+        if parts.next() != Option.Some(expected) { return -1 }
+    }
+    if parts.next().is_some() or parts.next().is_some() { return -2 }
+    var n = 0
+    for field in "".split("") {
+        if field != "" { return -3 }
+        n += 1
+    }
+    if n != 2 { return -4 }
+    var fields = "A,é,,😀,".split(',')
+    for word in ["A", "é", "", "😀", ""] {
+        if fields.next() != Option.Some(word) { return -5 }
+    }
+    if fields.next().is_some() { return -6 }
+    {
+        let a = replace(text, "", "|") with (allocator = t) catch _ { return -7 }
+        let b = replace("aaa", "aa", "x") with (allocator = t) catch _ { return -8 }
+        let c = replace("aaa", 'a', "aa", limit = 1) with (allocator = t) catch _ { return -9 }
+        let d = replace("a", "a", "aa", limit = 0) with (allocator = t) catch _ { return -10 }
+        if a.as_str() != "|A|é|😀|" or b.as_str() != "xa" { return -11 }
+        if c.as_str() != "aaaa" or d.as_str() != "a" { return -12 }
+    }
+    if t.live() != 0 { return -13 }
+    var small: [4]u8 = 0
+    var u = Traced[Arena].new(Arena.new(small))
+    let failure = replace(text, "", "|") with (allocator = u)
+    if failure.is_ok() { return -14 }
+    if u.live() != 0 { return -15 }
+    42
+}
+test "empty patterns make progress" { assert_eq(check(), 42) }
+fn main() -> i32 { check() }
