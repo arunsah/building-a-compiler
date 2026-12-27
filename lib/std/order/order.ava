@@ -1,0 +1,89 @@
+@derive(Equal)
+pub enum Ordering { Less, Equal, Greater }
+
+pub trait Order {
+    fn compare(self: &Self, other: &Self) -> Ordering
+}
+
+impl Order for i8 {
+    fn compare(self: &Self, other: &Self) -> Ordering {
+        if self < other { return Ordering.Less }
+        if self > other { return Ordering.Greater }
+        Ordering.Equal
+    }
+}
+
+impl Order for i16 {
+    fn compare(self: &Self, other: &Self) -> Ordering {
+        if self < other { return Ordering.Less }
+        if self > other { return Ordering.Greater }
+        Ordering.Equal
+    }
+}
+
+impl Order for i32 {
+    fn compare(self: &Self, other: &Self) -> Ordering {
+        if self < other { return Ordering.Less }
+        if self > other { return Ordering.Greater }
+        Ordering.Equal
+    }
+}
+
+impl Order for i64 {
+    fn compare(self: &Self, other: &Self) -> Ordering {
+        if self < other { return Ordering.Less }
+        if self > other { return Ordering.Greater }
+        Ordering.Equal
+    }
+}
+
+impl Order for isize {
+    fn compare(self: &Self, other: &Self) -> Ordering {
+        if self < other { return Ordering.Less }
+        if self > other { return Ordering.Greater }
+        Ordering.Equal
+    }
+}
+
+impl Order for u8 {
+    fn compare(self: &Self, other: &Self) -> Ordering {
+        if self < other { return Ordering.Less }
+        if self > other { return Ordering.Greater }
+        Ordering.Equal
+    }
+}
+
+impl Order for u16 {
+    fn compare(self: &Self, other: &Self) -> Ordering {
+        if self < other { return Ordering.Less }
+        if self > other { return Ordering.Greater }
+        Ordering.Equal
+    }
+}
+
+impl Order for u32 {
+    fn compare(self: &Self, other: &Self) -> Ordering {
+        if self < other { return Ordering.Less }
+        if self > other { return Ordering.Greater }
+        Ordering.Equal
+    }
+}
+
+impl Order for u64 {
+    fn compare(self: &Self, other: &Self) -> Ordering {
+        if self < other { return Ordering.Less }
+        if self > other { return Ordering.Greater }
+        Ordering.Equal
+    }
+}
+
+impl Order for usize {
+    fn compare(self: &Self, other: &Self) -> Ordering {
+        if self < other { return Ordering.Less }
+        if self > other { return Ordering.Greater }
+        Ordering.Equal
+    }
+}
+
+pub fn ascending[T: Order](a: &T, b: &T) -> Ordering { a.compare(b) }
+pub fn descending[T: Order](a: &T, b: &T) -> Ordering { b.compare(a) }

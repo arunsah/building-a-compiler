@@ -1,0 +1,44 @@
+import "std/collections/fixed" as fixed
+import "std/collections" { List, BinaryHeap, PriorityQueue, StableHeap, InsertError }
+import "std/order" { Order, Ordering, ascending }
+import "std/memory" { Arena, AllocError, Box }
+import "std/testing" { assert_eq }
+
+fn main() -> i32 {
+    let data = fixed.List[i32, 7].from_array([7, 6, 5, 4, 3, 2, 1]) catch _ { return -1 }
+    var heap = fixed.BinaryHeap[i32, 7].from_list(data, ascending[i32])
+    let root = heap.pop() ?? { return -2 }
+    let rest = heap.into_iter().fold(0, fn(n, value) { n + value })
+    root * 15 + rest
+}
+
+test "removing the root repairs the shorter branch" -> Result[void, InsertError] {
+    var heap = fixed.BinaryHeap[i32, 7].from_array([7, 6, 5, 4, 3, 2, 1])?
+    let slots = heap.storage()
+    assert_eq(slots[0], 1)
+    for i in 1i32..8i32 { assert_eq(heap.pop(), Option.Some(i)) }
+    assert_eq(heap.pop(), Option[i32].None)
+    Result.Ok(())
+}
+
+fn higher(a: &Box[i32], b: &Box[i32]) -> Ordering {
+    let x = a.value()
+    let y = b.value()
+    y.compare(x)
+}
+
+test "compare borrowed owners and keep the winner" -> Result[void, InsertError] {
+    var space: [128]u8 = 0
+    var owner = Arena.new(space)
+    var heap = fixed.BinaryHeap[Box[i32], 7].by(higher)
+    for n in [19, 42, 23] {
+        heap.push(Box[i32].new(n) with (allocator = owner).map_err(InsertError.Allocation)?)?
+    }
+    let winner = heap.pop() ?? { return Result.Err(InsertError.Full) }
+    drop(heap)
+    assert_eq(owner.retired(), 2usize)
+    assert_eq(winner.value(), 42)
+    drop(winner)
+    assert_eq(owner.retired(), 3usize)
+    Result.Ok(())
+}

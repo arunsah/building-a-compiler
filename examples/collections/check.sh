@@ -8,6 +8,7 @@ trap 'rm -rf "$work"' EXIT
 native=false
 if [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ]; then native=true; fi
 "$ava" test "$dir"
+"$ava" test lib/std/collections/internal/fixed_heap_priority_queue.ava
 cp "$dir/absent.inc" "$work/absent.ava"
 absent() {
     status=0
@@ -46,6 +47,7 @@ done
 rejections=0
 for path in "$dir"/errors/*.ava; do
     case $(basename "$path" .ava) in
+        heap-peek) message="cannot write through a shared reference" ;;
         extent-mismatch) message="expected length 3usize, found 2usize" ;;
         inline-reset) message="access would invalidate" ;;
         stack-middle) message="unknown field 'insert'" ;;

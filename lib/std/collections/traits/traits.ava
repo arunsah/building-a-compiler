@@ -41,3 +41,15 @@ pub trait Deque[T] {
     fn pop_back(self: &mut Self) -> Option[T]
     fn pop_front(self: &mut Self) -> Option[T]
 }
+
+pub trait PriorityQueue[P, V] {
+    fn push(self: &mut Self, priority: P, value: V) -> Result[void, InsertError]
+    fn pop(self: &mut Self) -> Option[(P, V)]
+    fn peek(self: &Self) -> Option[(&P, &V)]
+}
+
+pub trait Heap[T] {
+    fn push(self: &mut Self, item: T) -> Result[void, InsertError]
+    fn pop(self: &mut Self) -> Option[T]
+    fn peek(self: &Self) -> Option[&T]
+}

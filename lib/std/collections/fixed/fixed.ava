@@ -10,3 +10,9 @@ pub import "../collections.ava" { FixedHashMap, FixedReadMap, FixedEditMap, Fixe
 pub import "../collections.ava" { FixedHashMap as Map }
 pub import "../collections.ava" { FixedHashSet, FixedDrainSet }
 pub import "../collections.ava" { FixedHashSet as Set }
+pub import "../collections.ava" { FixedHeapPriorityQueue, DrainFixedHeapPriorityQueue }
+pub import "../collections.ava" { FixedHeapPriorityQueue as PriorityQueue }
+pub import "../collections.ava" { FixedBinaryHeap, DrainFixedBinaryHeap }
+pub import "../collections.ava" { FixedBinaryHeap as BinaryHeap }
+pub import "../collections.ava" { FixedStableHeap, DrainFixedStableHeap }
+pub import "../collections.ava" { FixedStableHeap as StableHeap }

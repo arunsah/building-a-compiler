@@ -1,0 +1,130 @@
+import "../traits" as traits
+import "std/order" { Order, Ordering, ascending, descending }
+import "./iterator.ava" { Iterator, Iter, InsertError, Sink }
+import "./fixed_heap_priority_queue.ava" { FixedHeapPriorityQueue }
+
+pub struct FixedStableHeap[T: Storable, const N: usize] {
+    queue: FixedHeapPriorityQueue[T, void, N],
+}
+
+impl[T: Storable, const N: usize] FixedStableHeap[T, N] {
+    pub fn by(compare: fn(&T, &T) -> Ordering) -> Self {
+        Self { queue = FixedHeapPriorityQueue[T, void, N].by(compare) }
+    }
+    pub fn push(self: &mut Self, item: T) -> Result[void, InsertError] {
+        self.queue.push(item, ())
+    }
+    pub fn push_or_return(self: &mut Self, item: T) -> Result[void, (InsertError, T)] {
+        self.queue.push_or_return(item, ()) catch refused {
+            let (cause, original, _) = refused
+            return Result.Err((cause, original))
+        }
+        Result.Ok(())
+    }
+    pub fn peek(self: &Self) -> Option[&T] {
+        let (key, _) = self.queue.peek()?
+        Option.Some(key)
+    }
+    pub fn pop(self: &mut Self) -> Option[T] {
+        let (key, _) = self.queue.pop()?
+        Option.Some(key)
+    }
+}
+
+impl[T: Order + Storable, const N: usize] FixedStableHeap[T, N] {
+    pub fn init() -> Self { Self.by(ascending[T]) }
+    pub fn max() -> Self { Self.by(descending[T]) }
+}
+
+impl[T: Storable, const N: usize] FixedStableHeap[T, N] {
+    pub fn len(self: &Self) -> usize { self.queue.len() }
+    pub fn is_empty(self: &Self) -> bool { self.queue.is_empty() }
+    pub fn capacity(self: &Self) -> usize { self.queue.capacity() }
+    pub fn clear(self: &mut Self) -> void {
+        self.queue.clear()
+    }
+}
+
+pub struct DrainFixedStableHeap[T: Storable, const N: usize] { heap: FixedStableHeap[T, N] }
+
+impl[T: Storable, const N: usize] Iterator[T] for DrainFixedStableHeap[T, N] {
+    fn next(self: &mut Self) -> Option[T] { self.heap.pop() }
+}
+
+impl[T: Storable, const N: usize] FixedStableHeap[T, N] {
+    pub fn into_iter(self) -> Iter[DrainFixedStableHeap[T, N], T] {
+        Iter[DrainFixedStableHeap[T, N], T].new(DrainFixedStableHeap[T, N] { heap = self })
+    }
+    pub fn extend[I: Iterator[T]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
+        loop {
+            let item = input.next() ?? { break }
+            self.push(item)?
+        }
+        Result.Ok(())
+    }
+    pub fn extend_or_return[I: Iterator[T]](self: &mut Self, input: &mut I)
+        -> Result[void, (InsertError, T)]
+    {
+        loop {
+            let item = input.next() ?? { break }
+            self.push_or_return(item)?
+        }
+        Result.Ok(())
+    }
+}
+
+impl[T: Storable, const N: usize] Sink[T] for FixedStableHeap[T, N] {
+    fn accept_item(self: &mut Self, item: T) -> Result[void, InsertError] {
+        self.push(item)
+    }
+}
+
+impl[T: Order + Storable, const N: usize] FixedStableHeap[T, N] {
+    pub fn from_iter[I: Iterator[T]](var input: I) -> Result[Self, InsertError] {
+        var result = Self.init()
+        result.extend(input)?
+        Result.Ok(result)
+    }
+}
+
+impl[T: Order + Storable + Copy, const N: usize] FixedStableHeap[T, N] {
+    pub fn from_array[const M: usize](items: [M]T)
+        -> Result[Self, InsertError]
+    {
+        Self.from_slice(items)
+    }
+    pub fn from_slice(items: &[?]T) -> Result[Self, InsertError] {
+        var heap = Self.init()
+        for i in 0usize..items.len() { heap.push(items[i])? }
+        Result.Ok(heap)
+    }
+}
+
+impl[T: Storable, const N: usize] traits.Collection for FixedStableHeap[T, N] {
+    fn len(self: &Self) -> usize { self.len() }
+    fn is_empty(self: &Self) -> bool { self.is_empty() }
+}
+
+impl[T: Storable, const N: usize] traits.Heap[T] for FixedStableHeap[T, N] {
+    fn push(self: &mut Self, item: T) -> Result[void, InsertError] { self.push(item) }
+    fn pop(self: &mut Self) -> Option[T] { self.pop() }
+    fn peek(self: &Self) -> Option[&T] { self.peek() }
+}
+
+impl[T: Storable, const N: usize] FixedStableHeap[T, N] {
+    pub fn fill_from[I: Iterator[T]](self: &mut Self, input: &mut I) -> usize {
+        let start = self.len()
+        while self.queue.can_push() {
+            let item = input.next() ?? { break }
+            self.push(item) catch _ { break }
+        }
+        self.len() - start
+    }
+}
+
+impl[T: Storable, const N: usize] FixedStableHeap[T, N] {
+    pub fn entry_at(self: &Self, slot: usize) -> Option[&T] {
+        let (item, _) = self.queue.entry_at(slot)?
+        Option.Some(item)
+    }
+}

@@ -1,0 +1,172 @@
+import "std/memory" { Slice }
+import "../traits" as traits
+import "std/order" { Order, Ordering, ascending, descending }
+import "./iterator.ava" { Iterator, Iter, InsertError, Sink, Destination }
+import "std/memory" { Allocator, AllocError, ReservationSource }
+import "./array_list.ava" { ArrayList }
+
+pub struct BinaryHeap[T: Storable] {
+    items: ArrayList[T],
+    compare: fn(&T, &T) -> Ordering,
+}
+
+impl[T: Storable] BinaryHeap[T] {
+    pub fn by[A: Allocator](compare: fn(&T, &T) -> Ordering) -> Self with (allocator: &mut A) {
+        Self { items = ArrayList[T].init(), compare }
+    }
+    fn precedes(self: &Self, i: usize, j: usize) -> bool {
+        match self.compare(self.items[i], self.items[j]) {
+            Ordering.Less -> true,
+            _ -> false,
+        }
+    }
+    pub fn push_or_return(self: &mut Self, item: T) -> Result[void, (InsertError, T)] {
+        self.items.append_or_return(item)?
+        var i = self.items.len() - 1
+        while i > 0 {
+            let parent = (i - 1) / 2
+            if not self.precedes(i, parent) { break }
+            self.items.swap(i, parent)
+            i = parent
+        }
+        Result.Ok(())
+    }
+    pub fn push(self: &mut Self, item: T) -> Result[void, InsertError] {
+        self.push_or_return(item) catch rejected {
+            let (cause, _) = rejected
+            return Result.Err(cause)
+        }
+        Result.Ok(())
+    }
+    fn down(self: &mut Self, start: usize) -> void {
+        let n = self.items.len()
+        var i = start
+        while i < n / 2 {
+            let left = 2 * i + 1
+            let right = left + 1
+            let child = if right < n and self.precedes(right, left) { right } else { left }
+            if not self.precedes(child, i) { break }
+            self.items.swap(i, child)
+            i = child
+        }
+    }
+    pub fn peek(self: &Self) -> Option[&T] { self.items.get_ref(0) }
+    pub fn pop(self: &mut Self) -> Option[T] {
+        let root = self.items.swap_remove(0)?
+        self.down(0)
+        Option.Some(root)
+    }
+    pub fn from_list(items: ArrayList[T], compare: fn(&T, &T) -> Ordering) -> Self {
+        var heap = Self { items, compare }
+        var i = heap.items.len() / 2
+        while i > 0 {
+            i -= 1
+            heap.down(i)
+        }
+        heap
+    }
+}
+
+impl[T: Order + Storable] BinaryHeap[T] {
+    pub fn init[A: Allocator]() -> Self with (allocator: &mut A) { Self.by(ascending[T]) }
+    pub fn max[A: Allocator]() -> Self with (allocator: &mut A) { Self.by(descending[T]) }
+}
+
+impl[T: Storable] BinaryHeap[T] {
+    pub fn len(self: &Self) -> usize { self.items.len() }
+    pub fn is_empty(self: &Self) -> bool { self.items.is_empty() }
+    pub fn capacity(self: &Self) -> usize { self.items.capacity() }
+    pub fn clear(self: &mut Self) -> void {
+        self.items.clear()
+    }
+    pub fn reserve(self: &mut Self, n: usize) -> Result[void, AllocError] {
+        self.items.reserve(n)
+    }
+}
+
+pub struct DrainBinaryHeap[T: Storable] { heap: BinaryHeap[T] }
+
+impl[T: Storable] Iterator[T] for DrainBinaryHeap[T] {
+    fn next(self: &mut Self) -> Option[T] { self.heap.pop() }
+}
+
+impl[T: Storable] BinaryHeap[T] {
+    pub fn into_iter(self) -> Iter[DrainBinaryHeap[T], T] {
+        Iter[DrainBinaryHeap[T], T].new(DrainBinaryHeap[T] { heap = self })
+    }
+    pub fn extend[I: Iterator[T]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
+        loop {
+            let item = input.next() ?? { break }
+            self.push(item)?
+        }
+        Result.Ok(())
+    }
+    pub fn extend_or_return[I: Iterator[T]](self: &mut Self, input: &mut I)
+        -> Result[void, (InsertError, T)]
+    {
+        loop {
+            let item = input.next() ?? { break }
+            self.push_or_return(item)?
+        }
+        Result.Ok(())
+    }
+}
+
+impl[T: Storable] Sink[T] for BinaryHeap[T] {
+    fn accept_item(self: &mut Self, item: T) -> Result[void, InsertError] {
+        self.push(item)
+    }
+}
+
+impl[T: Order + Storable] BinaryHeap[T] {
+    pub fn with_capacity[A: Allocator](n: usize) -> Result[Self, AllocError] with (allocator: &mut A) {
+        var heap = Self.init()
+        heap.reserve(n)?
+        Result.Ok(heap)
+    }
+    pub fn from_iter[I: Iterator[T], A: Allocator](var input: I) -> Result[Self, InsertError] with (allocator: &mut A) {
+        var result = Self.init()
+        result.extend(input)?
+        Result.Ok(result)
+    }
+}
+
+impl[T: Order + Storable + Copy] BinaryHeap[T] {
+    pub fn from_array[const M: usize, A: Allocator](items: [M]T)
+        -> Result[Self, InsertError] with (allocator: &mut A)
+    {
+        Self.from_slice(items)
+    }
+    pub fn from_slice[A: Allocator](items: &[?]T) -> Result[Self, InsertError] with (allocator: &mut A) {
+        var heap = Self.init()
+        for i in 0usize..items.len() { heap.push(items[i])? }
+        Result.Ok(heap)
+    }
+}
+
+impl[T: Storable] traits.Collection for BinaryHeap[T] {
+    fn len(self: &Self) -> usize { self.len() }
+    fn is_empty(self: &Self) -> bool { self.is_empty() }
+}
+
+impl[T: Storable] traits.Heap[T] for BinaryHeap[T] {
+    fn push(self: &mut Self, item: T) -> Result[void, InsertError] { self.push(item) }
+    fn pop(self: &mut Self) -> Option[T] { self.pop() }
+    fn peek(self: &Self) -> Option[&T] { self.peek() }
+}
+
+impl[T: Order + Storable] BinaryHeap[T] {
+    pub fn with_source(source: ReservationSource) -> Self {
+        Self { items = ArrayList[T].with_source(source), compare = ascending[T] }
+    }
+}
+
+impl[T: Order + Storable] Destination[T] for BinaryHeap[T] {
+    fn empty(source: ReservationSource) -> Self { Self.with_source(source) }
+    fn accept(self: &mut Self, item: T) -> Result[void, InsertError] { self.push(item) }
+}
+
+impl[T: Storable] BinaryHeap[T] {
+    // The backing order is useful for inspection. Only the root is first.
+    pub fn storage(self: &Self) -> Slice[T] { self.items.as_slice() }
+}

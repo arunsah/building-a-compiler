@@ -1,0 +1,205 @@
+import "../traits" as traits
+import "std/order" { Order, Ordering, ascending, descending }
+import "./iterator.ava" { Iterator, Iter, InsertError, Sink }
+import "./fixed_list.ava" { FixedList }
+
+pub struct FixedHeapPriorityQueue[P: Storable, V: Storable, const N: usize] {
+    items: FixedList[(P, usize, V), N],
+    compare: fn(&P, &P) -> Ordering,
+    next: usize = 0,
+}
+
+impl[P: Order + Storable, V: Storable, const N: usize] FixedHeapPriorityQueue[P, V, N] {
+    pub fn init() -> Self {
+        Self.by(ascending[P])
+    }
+    pub fn max() -> Self {
+        Self.by(descending[P])
+    }
+}
+
+impl[P: Storable, V: Storable, const N: usize] FixedHeapPriorityQueue[P, V, N] {
+    pub fn by(compare: fn(&P, &P) -> Ordering) -> Self {
+        Self { items = FixedList[(P, usize, V), N].init(), compare }
+    }
+    fn precedes(self: &Self, i: usize, j: usize) -> bool {
+        match self.compare(self.items[i].0, self.items[j].0) {
+            Ordering.Less -> true,
+            Ordering.Greater -> false,
+            Ordering.Equal -> self.items[i].1 < self.items[j].1,
+        }
+    }
+    pub fn push_or_return(self: &mut Self, priority: P, value: V)
+        -> Result[void, (InsertError, P, V)]
+    {
+        if self.next == 0usize - 1 {
+            return Result.Err((InsertError.SequenceExhausted, priority, value))
+        }
+        self.items.append_or_return((priority, self.next, value)) catch refused {
+            let (cause, (p, _, v)) = refused
+            return Result.Err((cause, p, v))
+        }
+        self.next += 1
+        var i = self.items.len() - 1
+        while i > 0 {
+            let parent = (i - 1) / 2
+            if not self.precedes(i, parent) { break }
+            self.items.swap(i, parent)
+            i = parent
+        }
+        Result.Ok(())
+    }
+    pub fn push(self: &mut Self, priority: P, value: V) -> Result[void, InsertError] {
+        self.push_or_return(priority, value) catch refused {
+            let (cause, _, _) = refused
+            return Result.Err(cause)
+        }
+        Result.Ok(())
+    }
+    fn push_entry(self: &mut Self, entry: (P, V)) -> Result[void, InsertError] {
+        let (key, value) = entry
+        self.push(key, value)
+    }
+    pub fn push_by(self: &mut Self, value: V, key: fn(&V) -> P) -> Result[void, InsertError] {
+        let priority = key(value)
+        self.push(priority, value)
+    }
+    pub fn peek(self: &Self) -> Option[(&P, &V)] {
+        let row = self.items.get_ref(0)?
+        Option.Some((&row.0, &row.2))
+    }
+    pub fn pop(self: &mut Self) -> Option[(P, V)] {
+        let (priority, _, value) = self.items.swap_remove(0)?
+        let n = self.items.len()
+        if n == 0 { self.next = 0 }
+        var i = 0usize
+        while i < n / 2 {
+            let left = 2 * i + 1
+            let right = left + 1
+            let child = if right < n and self.precedes(right, left) { right } else { left }
+            if not self.precedes(child, i) { break }
+            self.items.swap(i, child)
+            i = child
+        }
+        Option.Some((priority, value))
+    }
+}
+
+impl[P: Storable, V: Storable, const N: usize] FixedHeapPriorityQueue[P, V, N] {
+    pub fn len(self: &Self) -> usize { self.items.len() }
+    pub fn is_empty(self: &Self) -> bool { self.items.is_empty() }
+    pub fn capacity(self: &Self) -> usize { self.items.capacity() }
+    pub fn clear(self: &mut Self) -> void {
+        self.items.clear()
+        self.next = 0
+    }
+}
+
+pub struct DrainFixedHeapPriorityQueue[P: Storable, V: Storable, const N: usize] { heap: FixedHeapPriorityQueue[P, V, N] }
+
+impl[P: Storable, V: Storable, const N: usize] Iterator[(P, V)] for DrainFixedHeapPriorityQueue[P, V, N] {
+    fn next(self: &mut Self) -> Option[(P, V)] { self.heap.pop() }
+}
+
+impl[P: Storable, V: Storable, const N: usize] FixedHeapPriorityQueue[P, V, N] {
+    pub fn into_iter(self) -> Iter[DrainFixedHeapPriorityQueue[P, V, N], (P, V)] {
+        Iter[DrainFixedHeapPriorityQueue[P, V, N], (P, V)].new(DrainFixedHeapPriorityQueue[P, V, N] { heap = self })
+    }
+    pub fn extend[I: Iterator[(P, V)]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
+        loop {
+            let item = input.next() ?? { break }
+            self.push_entry(item)?
+        }
+        Result.Ok(())
+    }
+    pub fn extend_or_return[I: Iterator[(P, V)]](self: &mut Self, input: &mut I)
+        -> Result[void, (InsertError, P, V)]
+    {
+        loop {
+            let item = input.next() ?? { break }
+            let (priority, value) = item
+            self.push_or_return(priority, value)?
+        }
+        Result.Ok(())
+    }
+}
+
+impl[P: Storable, V: Storable, const N: usize] Sink[(P, V)] for FixedHeapPriorityQueue[P, V, N] {
+    fn accept_item(self: &mut Self, item: (P, V)) -> Result[void, InsertError] {
+        let (priority, value) = item
+        self.push(priority, value)
+    }
+}
+
+impl[P: Order + Storable, V: Storable, const N: usize] FixedHeapPriorityQueue[P, V, N] {
+    pub fn from_iter[I: Iterator[(P, V)]](var input: I) -> Result[Self, InsertError] {
+        var result = Self.init()
+        result.extend(input)?
+        Result.Ok(result)
+    }
+}
+
+impl[P: Order + Storable + Copy, V: Storable + Copy, const N: usize] FixedHeapPriorityQueue[P, V, N] {
+    pub fn from_array[const M: usize](items: [M](P, V))
+        -> Result[Self, InsertError]
+    {
+        Self.from_slice(items)
+    }
+    pub fn from_slice(items: &[?](P, V)) -> Result[Self, InsertError] {
+        var heap = Self.init()
+        for i in 0usize..items.len() { heap.push_entry(items[i])? }
+        Result.Ok(heap)
+    }
+}
+
+impl[P: Storable, V: Storable, const N: usize] traits.Collection for FixedHeapPriorityQueue[P, V, N] {
+    fn len(self: &Self) -> usize { self.len() }
+    fn is_empty(self: &Self) -> bool { self.is_empty() }
+}
+
+impl[P: Storable, V: Storable, const N: usize] traits.PriorityQueue[P, V] for FixedHeapPriorityQueue[P, V, N] {
+    fn push(self: &mut Self, priority: P, value: V) -> Result[void, InsertError] { self.push(priority, value) }
+    fn pop(self: &mut Self) -> Option[(P, V)] { self.pop() }
+    fn peek(self: &Self) -> Option[(&P, &V)] { self.peek() }
+}
+
+impl[P: Storable, V: Storable, const N: usize] FixedHeapPriorityQueue[P, V, N] {
+    pub fn can_push(self: &Self) -> bool { self.len() < N and self.next != 0usize - 1 }
+}
+
+impl[P: Storable, V: Storable, const N: usize] FixedHeapPriorityQueue[P, V, N] {
+    pub fn fill_from[I: Iterator[(P, V)]](self: &mut Self, input: &mut I) -> usize {
+        let start = self.len()
+        while self.can_push() {
+            let item = input.next() ?? { break }
+            self.push_entry(item) catch _ { break }
+        }
+        self.len() - start
+    }
+}
+
+impl[P: Storable, V: Storable, const N: usize] FixedHeapPriorityQueue[P, V, N] {
+    pub fn entry_at(self: &Self, slot: usize) -> Option[(&P, &V)] {
+        let row = self.items.get_ref(slot)?
+        Option.Some((&row.0, &row.2))
+    }
+}
+
+// Inside the module we can reach the serial boundary without exposing a
+// setter or requiring 2^64 insertions. Check both routes back to zero.
+test "sequence refusal cannot reorder a live tie" -> Result[void, InsertError] {
+    var heap = FixedHeapPriorityQueue[i32, i32, 3].init()
+    heap.push(3, 19)?
+    heap.next = 0usize - 2
+    heap.push(3, 23)?
+    let failure = heap.push_or_return(1, 7).err() ?? { return Result.Err(InsertError.Full) }
+    if failure != (InsertError.SequenceExhausted, 1, 7) { return Result.Err(InsertError.Full) }
+    if heap.next != 0usize - 1 { return Result.Err(InsertError.Full) }
+    if (heap.pop() ?? (0, 0)) != (3, 19) { return Result.Err(InsertError.Full) }
+    if (heap.pop() ?? (0, 0)) != (3, 23) { return Result.Err(InsertError.Full) }
+    if heap.next != 0 { return Result.Err(InsertError.Full) }
+    heap.push(3, 4)?
+    heap.clear()
+    if heap.next != 0 { return Result.Err(InsertError.Full) }
+    Result.Ok(())
+}

@@ -18,6 +18,10 @@ pub import "./internal/array_queue.ava" { ArrayQueue as Queue }
 pub import "./internal/linked_list.ava" { LinkedList, ReadLinkedList, EditLinkedList, DrainLinkedList }
 pub import "./internal/linked_stack.ava" { LinkedStack, DrainLinkedStack }
 pub import "./internal/linked_queue.ava" { LinkedQueue, DrainLinkedQueue }
+pub import "./internal/heap_priority_queue.ava" { HeapPriorityQueue, DrainHeapPriorityQueue }
+pub import "./internal/heap_priority_queue.ava" { HeapPriorityQueue as PriorityQueue }
+pub import "./internal/binary_heap.ava" { BinaryHeap, DrainBinaryHeap }
+pub import "./internal/stable_heap.ava" { StableHeap, DrainStableHeap }
 
 // Concrete names have one published package identity. The fixed subpackage
 // offers the same declarations under their shorter names.
@@ -27,3 +31,6 @@ pub import "./internal/fixed_deque.ava" { FixedDeque, ReadFixedDeque, EditFixedD
 pub import "./internal/fixed_queue.ava" { FixedQueue, ReadFixedQueue, EditFixedQueue, DrainFixedQueue }
 pub import "./internal/fixed_hash_map.ava" { FixedHashMap, FixedReadMap, FixedEditMap, FixedMapKeys, FixedMapValues, FixedEditValues, FixedDrainMap }
 pub import "./internal/fixed_hash_set.ava" { FixedHashSet, FixedDrainSet }
+pub import "./internal/fixed_heap_priority_queue.ava" { FixedHeapPriorityQueue, DrainFixedHeapPriorityQueue }
+pub import "./internal/fixed_binary_heap.ava" { FixedBinaryHeap, DrainFixedBinaryHeap }
+pub import "./internal/fixed_stable_heap.ava" { FixedStableHeap, DrainFixedStableHeap }

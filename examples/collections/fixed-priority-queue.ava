@@ -1,0 +1,31 @@
+import "std/collections/fixed" as fixed
+import "std/collections" { List, BinaryHeap, PriorityQueue, StableHeap, InsertError }
+import "std/order" { Order, Ordering, ascending }
+import "std/memory" { Arena, AllocError, Box }
+import "std/testing" { assert_eq }
+
+fn main() -> i32 {
+    let queue = fixed.PriorityQueue[i32, i32, 7].from_array([(3, 2), (1, 4)]) catch _ { return -1 }
+    queue.into_iter().map(fn(entry) { entry.1 }).fold(0, fn(n, id) { n * 10 + id })
+}
+
+test "reverse priority only, keep arrival order" -> Result[void, InsertError] {
+    var queue = fixed.PriorityQueue[i32, i32, 7].max()
+    for (key, id) in [(3, 9), (1, 4), (3, 2)] { queue.push(key, id)? }
+    let (p, first) = queue.peek() ?? { return Result.Err(InsertError.Full) }
+    assert_eq(p, 3)
+    assert_eq(first, 9)
+    let order = queue.into_iter().map(fn(entry) { entry.1 }).fold(0, fn(n, id) { n * 10 + id })
+    assert_eq(order, 924)
+    Result.Ok(())
+}
+
+test "refusal does not displace the winner" -> Result[void, InsertError] {
+    var q = fixed.PriorityQueue[i32, i32, 1].init()
+    q.push(4, 19)?
+    assert_eq(q.push_or_return(2, 23).err(), Option.Some((InsertError.Full, 2, 23)))
+    assert_eq(q.pop(), Option.Some((4, 19)))
+    q.push(2, 23)?
+    assert_eq(q.pop(), Option.Some((2, 23)))
+    Result.Ok(())
+}

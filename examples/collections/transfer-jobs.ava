@@ -1,0 +1,52 @@
+import "std/collections" { LinkedQueue, InsertError, Queue, PriorityQueue }
+import "std/collections/fixed" as fixed
+import "std/memory" { Arena, Box }
+import "std/testing" { assert_eq }
+
+// Move the jobs, including the one that does not fit, without asking
+// either arena for a second copy of a job.
+fn serve() -> Result[i32, InsertError] {
+    var pages: [256]u8 = 0
+    var storage: [1024]u8 = 0
+    var owner = Arena.new(pages)
+    var provider = Arena.new(storage)
+    var pending = LinkedQueue[Box[i32]].init() with (allocator = provider)
+    for n in [19, 23, 7, 11] {
+        pending.enqueue(Box[i32].new(n) with (allocator = owner).map_err(InsertError.Allocation)?)?
+    }
+    var cursor = pending.into_iter()
+    var batch = fixed.Queue[Box[i32], 2].init()
+    batch.extend_or_return(cursor) catch failure {
+        let (cause, third) = failure
+        if cause != InsertError.Full or third.value() != 7 { return Result.Ok(-1) }
+        let last = cursor.next() ?? { return Result.Err(InsertError.Full) }
+        if last.value() != 11 { return Result.Ok(-2) }
+        let a = batch.dequeue() ?? { return Result.Err(InsertError.Full) }
+        let b = batch.dequeue() ?? { return Result.Err(InsertError.Full) }
+        drop(batch)
+        drop(third)
+        drop(last)
+        if owner.retired() != 2 { return Result.Ok(-3) }
+        let total = a.value() + b.value()
+        drop(a)
+        drop(b)
+        if owner.retired() != 4 { return Result.Ok(-4) }
+        return Result.Ok(total)
+    }
+    Result.Ok(-5)
+}
+
+fn main() -> i32 { serve() catch _ { -6 } }
+
+test "the third owner comes back and the fourth remains upstream" { assert_eq(main(), 42) }
+
+test "a full batch and an exhausted input are different" -> Result[void, InsertError] {
+    var storage: [256]u8 = 0
+    var provider = Arena.new(storage)
+    var input = Queue[i32].from_array([19, 23, 7, 11]) with (allocator = provider)?.into_iter()
+    var batch = fixed.Queue[i32, 2].init()
+    assert_eq(batch.fill_from(input), 2usize)
+    assert_eq(input.next(), Option.Some(7))
+    assert_eq(input.next(), Option.Some(11))
+    Result.Ok(())
+}

@@ -1,0 +1,36 @@
+import "std/collections/fixed" as fixed
+import "std/collections" { List, BinaryHeap, PriorityQueue, StableHeap, InsertError }
+import "std/order" { Order, Ordering, ascending }
+import "std/memory" { Arena, AllocError, Box }
+import "std/testing" { assert_eq }
+
+fn main() -> i32 {
+    var bytes: [1024]u8 = 0
+    var provider = Arena.new(bytes)
+    let queue = PriorityQueue[i32, i32].from_array([(3, 2), (1, 4)]) with (allocator = provider) catch _ { return -1 }
+    queue.into_iter().map(fn(entry) { entry.1 }).fold(0, fn(n, id) { n * 10 + id })
+}
+
+test "reverse priority only, keep arrival order" -> Result[void, InsertError] {
+    var bytes: [1024]u8 = 0
+    var provider = Arena.new(bytes)
+    var queue = PriorityQueue[i32, i32].max() with (allocator = provider)
+    for (key, id) in [(3, 9), (1, 4), (3, 2)] { queue.push(key, id)? }
+    let (p, first) = queue.peek() ?? { return Result.Err(InsertError.Full) }
+    assert_eq(p, 3)
+    assert_eq(first, 9)
+    let order = queue.into_iter().map(fn(entry) { entry.1 }).fold(0, fn(n, id) { n * 10 + id })
+    assert_eq(order, 924)
+    Result.Ok(())
+}
+
+test "cache a computed deadline and compare no payloads" -> Result[void, InsertError] {
+    var bytes: [512]u8 = 0
+    var provider = Arena.new(bytes)
+    var queue = PriorityQueue[i32, i32].init() with (allocator = provider)
+    for n in [9, 4, 2] { queue.push_by(n, fn(value) { value % 7 })? }
+    assert_eq(queue.pop(), Option.Some((2, 9)))
+    assert_eq(queue.pop(), Option.Some((2, 2)))
+    assert_eq(queue.pop(), Option.Some((4, 4)))
+    Result.Ok(())
+}

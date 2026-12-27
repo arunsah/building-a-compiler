@@ -1,0 +1,255 @@
+import "std/collections" { List, PriorityQueue, StableHeap, InsertError }
+import "std/collections/fixed" as fixed
+import "std/collections/traits" as traits
+import "std/order" { Order, Ordering }
+import "std/memory" { Arena, Allocator, AllocError, Box }
+import "std/testing" { assert_eq }
+
+struct Job {
+    id: i32,
+    deadline: i32,
+    tokens: i32,
+    changed: bool = true,
+}
+
+@derive(Equal)
+struct Report {
+    order: [3]i32,
+    batches: [2]usize,
+    total: i32,
+}
+
+fn changed(job: &Job) -> bool { job.changed }
+fn deadline(job: &Job) -> i32 { job.deadline }
+fn tokens(job: &Job) -> i32 { job.tokens }
+fn add(a: i32, b: i32) -> i32 { a + b }
+
+fn finish[Q: traits.Queue[Job]](batch: &mut Q, done: &mut List[Job])
+    -> Result[void, InsertError]
+{
+    loop {
+        let job = batch.dequeue() ?? { break }
+        done.append(job)?
+    }
+    Result.Ok(())
+}
+
+// One batch can hold two jobs. A build may have three distinct changed modules.
+fn schedule[A: Allocator](requests: &List[Job]) -> Result[Report, InsertError]
+    with (allocator: &mut A)
+{
+    var seen = fixed.Set[i32, 3].init()
+    var ready = PriorityQueue[i32, Job].init()
+    for job in requests.iter().filter(changed).copied() {
+        if seen.insert(job.id)? {
+            ready.push_by(job, deadline)?
+        }
+    }
+
+    var pending = ready.into_iter().map(fn(entry) { entry.1 })
+    var batch = fixed.Queue[Job, 2].init()
+    var done = List[Job].init()
+    var batches: [2]usize = 0
+    var count = 0usize
+    loop {
+        let n = batch.fill_from(pending)
+        if n == 0 { break }
+        batches[count] = n
+        count += 1
+        finish(batch, done)?
+    }
+
+    var order: [3]i32 = 0
+    for (i, id) in done.iter().map(fn(job) { job.id }).enumerate() { order[i] = id }
+    let total = done.iter().map(tokens).reduce(add) ?? 0
+    Result.Ok(Report { order, batches, total })
+}
+
+fn build() -> Result[Report, InsertError] {
+    var bytes: [2048]u8 = 0
+    var arena = Arena.new(bytes)
+    let requests = List[Job].from_array([
+        Job { id = 4, deadline = 0, tokens = 99, changed = false },
+        Job { id = 9, deadline = 3, tokens = 19 },
+        Job { id = 4, deadline = 1, tokens = 16 },
+        Job { id = 2, deadline = 3, tokens = 7 },
+        Job { id = 9, deadline = 0, tokens = 99 },
+    ]) with (allocator = arena)?
+    schedule(requests) with (allocator = arena)
+}
+
+fn main() -> i32 {
+    let report = build() catch _ { return -1 }
+    report.total
+}
+
+test "the first changed request wins and equal deadlines preserve arrival order"
+    -> Result[void, InsertError]
+{
+    let report = build()?
+    assert_eq(report.order, [4, 9, 2])
+    assert_eq(report.batches, [2usize, 1usize])
+    assert_eq(report.total, 42)
+    Result.Ok(())
+}
+
+test "an empty build never starts a batch" -> Result[void, InsertError] {
+    var bytes: [256]u8 = 0
+    var arena = Arena.new(bytes)
+    let requests = List[Job].init() with (allocator = arena)
+    let report = schedule(requests) with (allocator = arena)?
+    assert_eq(report, Report { order = [0, 0, 0], batches = [0, 0], total = 0 })
+    Result.Ok(())
+}
+
+test "reversing tied arrivals changes the trace but preserves the token count"
+    -> Result[void, InsertError]
+{
+    var bytes: [2048]u8 = 0
+    var arena = Arena.new(bytes)
+    let requests = List[Job].from_array([
+        Job { id = 2, deadline = 3, tokens = 7 },
+        Job { id = 4, deadline = 1, tokens = 16 },
+        Job { id = 9, deadline = 3, tokens = 19 },
+    ]) with (allocator = arena)?
+    let report = schedule(requests) with (allocator = arena)?
+    assert_eq(report.order, [4, 2, 9])
+    assert_eq(report.total, 42)
+    Result.Ok(())
+}
+
+test "three unique modules fit even with a duplicate, a fourth is refused"
+    -> Result[void, InsertError]
+{
+    var bytes: [2048]u8 = 0
+    var arena = Arena.new(bytes)
+    var requests = List[Job].init() with (allocator = arena)
+    for id in [3, 7, 11, 3] {
+        requests.append(Job { id, deadline = 1, tokens = 1 })?
+    }
+    let before = schedule(requests) with (allocator = arena)?
+    assert_eq(before.order, [3, 7, 11])
+    requests.append(Job { id = 15, deadline = 1, tokens = 1 })?
+    let after = schedule(requests) with (allocator = arena)
+    assert_eq(after.err(), Option.Some(InsertError.Full))
+    Result.Ok(())
+}
+
+fn earliest(a: &Job, b: &Job) -> Ordering { a.deadline.compare(b.deadline) }
+
+test "custom ordering and an undo log agree on completion order" -> Result[void, InsertError] {
+    var bytes: [512]u8 = 0
+    var arena = Arena.new(bytes)
+    var jobs = StableHeap[Job].by(earliest) with (allocator = arena)
+    jobs.push(Job { id = 9, deadline = 3, tokens = 19 })?
+    jobs.push(Job { id = 4, deadline = 1, tokens = 16 })?
+    jobs.push(Job { id = 2, deadline = 3, tokens = 7 })?
+
+    var counts = fixed.Map[i32, i32, 3].init()
+    var undo = fixed.Stack[i32, 3].init()
+    loop {
+        let job = jobs.pop() ?? { break }
+        let _ = counts.put(job.id, job.tokens)?
+        undo.push(job.id)?
+    }
+    assert_eq(counts.capacity(), 3usize)
+    assert_eq(counts.bucket_count(), 4usize)
+    let last = undo.pop() ?? { return Result.Err(InsertError.Full) }
+    assert_eq(last, 2)
+    assert_eq(counts.get(last), Option.Some(7))
+    assert_eq(undo.pop(), Option.Some(9))
+    assert_eq(undo.pop(), Option.Some(4))
+    Result.Ok(())
+}
+
+test "a rejected owned job can be retried on a different queue" -> Result[void, InsertError] {
+    var tiny: [1]u8 = 0
+    var space: [512]u8 = 0
+    var pages: [128]u8 = 0
+    var unavailable = Arena.new(tiny)
+    var fallback = Arena.new(space)
+    var objects = Arena.new(pages)
+    var primary = PriorityQueue[i32, Box[i32]].init() with (allocator = unavailable)
+    var reserve = PriorityQueue[i32, Box[i32]].init() with (allocator = fallback)
+    let job = Box[i32].new(42) with (allocator = objects).map_err(InsertError.Allocation)?
+    primary.push_or_return(1, job) catch rejected {
+        let (cause, priority, owned) = rejected
+        assert_eq(cause, InsertError.Allocation(AllocError.Full))
+        reserve.push(priority, owned)?
+    }
+    let (key, winner) = reserve.pop() ?? { return Result.Err(InsertError.Full) }
+    drop(reserve)
+    assert_eq(key, 1)
+    assert_eq(objects.retired(), 0usize)
+    assert_eq(winner.value(), 42)
+    drop(winner)
+    assert_eq(objects.retired(), 1usize)
+    Result.Ok(())
+}
+
+test "collect the execution trace and copy only its live prefix" -> Result[void, InsertError] {
+    var bytes: [1024]u8 = 0
+    var arena = Arena.new(bytes)
+    var q = PriorityQueue[i32, i32].init() with (allocator = arena)
+    q.push(3, 9)?
+    q.push(1, 4)?
+    q.push(3, 2)?
+    let trace = q.into_iter().map(fn(entry) { entry.1 }).collect_into(
+        List[i32].init() with (allocator = arena)
+    )?
+    var out = [-1, -1, -1, -1, -1]
+    assert_eq(trace.copy_into(out[1..4]), Option.Some(3usize))
+    assert_eq(out, [-1, 4, 9, 2, -1])
+    assert_eq(trace.copy_into(out[1..3]), Option[usize].None)
+    assert_eq(out, [-1, 4, 9, 2, -1])
+    Result.Ok(())
+}
+
+// A separate model assigns no heap positions or serial numbers. Scan the
+// surviving requests for the strictly earliest deadline at each step.
+fn reference(input: &[?]Job) -> Report {
+    var result = Report { order = [0, 0, 0], batches = [0, 0], total = 0 }
+    var count = 0usize
+    loop {
+        var best = input.len()
+        for i in 0usize..input.len() {
+            if not input[i].changed { continue }
+            var used = false
+            for j in 0usize..count { if result.order[j] == input[i].id { used = true } }
+            for j in 0usize..i {
+                if input[j].changed and input[j].id == input[i].id { used = true }
+            }
+            if used { continue }
+            if best == input.len() or input[i].deadline < input[best].deadline { best = i }
+        }
+        if best == input.len() { break }
+        result.order[count] = input[best].id
+        result.batches[count / 2] += 1
+        result.total += input[best].tokens
+        count += 1
+    }
+    result
+}
+
+test "all pairs of deadlines and all input masks agree with a linear scan"
+    -> Result[void, InsertError]
+{
+    for mask in 0usize..8usize {
+        for a in 0i32..3i32 {
+            for b in 0i32..3i32 {
+                var bytes: [2048]u8 = 0
+                var arena = Arena.new(bytes)
+                let input = [
+                    Job { id = 9, deadline = a, tokens = 19, changed = (mask & 1) != 0 },
+                    Job { id = 4, deadline = b, tokens = 16, changed = (mask & 2) != 0 },
+                    Job { id = 2, deadline = 1, tokens = 7, changed = (mask & 4) != 0 },
+                    Job { id = 9, deadline = 0, tokens = 99 },
+                ]
+                let requests = List[Job].from_slice(input) with (allocator = arena)?
+                let report = schedule(requests) with (allocator = arena)?
+                assert_eq(report, reference(input))
+            }
+        }
+    }
+    Result.Ok(())
+}
