@@ -1,0 +1,76 @@
+import "./frames.ava" { Token }
+import "std/encoding" { Compact, Problem, Framed, Failure }
+import "std/fs" { Source }
+import "std/io" { buffered, ByteSink, Error, ErrorKind }
+
+struct Parts { data: &[?]u8, at: usize = 0, stop: usize = 0usize - 1 }
+impl Source for Parts {
+    fn read(self: &mut Self, buffer: &mut [?]u8) -> Result[usize, Error] {
+        let bytes = self.data
+        if self.at == self.stop { return Result.Err(Error { kind = ErrorKind.WouldBlock }) }
+        if self.at == bytes.len() { return Result.Ok(0usize) }
+        buffer[0] = bytes[self.at]
+        self.at += 1
+        Result.Ok(1usize)
+    }
+}
+
+struct Short { data: [9]u8 = 0, sent: usize = 0, blocked: bool = false }
+impl ByteSink for Short {
+    fn transfer(self: &mut Self, data: &[?]u8) -> Result[usize, ErrorKind] {
+        if self.sent == 2 and not self.blocked {
+            self.blocked = true
+            return Result.Err(ErrorKind.WouldBlock)
+        }
+        self.data[self.sent] = data[0]
+        self.sent += 1
+        Result.Ok(1usize)
+    }
+}
+
+fn main() -> i32 {
+    let a = Token { kind = 7, offset = 127, length = 3 }
+    let b = Token { kind = 2, offset = 300, length = 1 }
+    var work: [12]u8 = 0
+    let first = Framed[Compact].write(a, &mut work) catch _ { return 1 }
+    let second = Framed[Compact].write(b, &mut work[first..]) catch _ { return 2 }
+    if first + second != 9 { return 3 }
+    var log = Short {}
+    {
+        var ready: [12]u8 = 0
+        var out = buffered(log, ready) catch _ { return 4 }
+        out.write_bytes(work[..9]) catch _ { return 5 }
+        let refused = out.flush()
+        if refused.err() != Option.Some(Error { kind = ErrorKind.WouldBlock, transferred = 2 }) { return 6 }
+        if out.pending() != 7 { return 7 }
+        out.flush() catch _ { return 8 }
+        if out.pending() != 0 { return 9 }
+    }
+    if log.sent != 9 { return 10 }
+    for i in 0usize..9 { if log.data[i] != work[i] { return 11 } }
+    var src = Parts { data = &log.data }
+    let x = Framed[Compact].next[Token](src, work, 11) catch _ { return 12 }
+    if x != Option.Some(a) or src.at != 4 { return 13 }
+    let y = Framed[Compact].next[Token](src, work, 11) catch _ { return 14 }
+    if y != Option.Some(b) or src.at != 9 { return 15 }
+    let end = Framed[Compact].next[Token](src, work, 11) catch _ { return 16 }
+    if end.is_some() { return 17 }
+    for n in 1usize..5 {
+        var cut = Parts { data = &log.data[4..4 + n] }
+        let bad = Framed[Compact].next[Token](cut, work, 11)
+        let eof = Error { kind = ErrorKind.UnexpectedEof, transferred = n }
+        if bad.err() != Option.Some(Failure.Input(eof)) { return 18 }
+    }
+    var blocked = Parts { data = &log.data, stop = 2 }
+    let wait = Framed[Compact].next[Token](blocked, work, 11)
+    let pause = Error { kind = ErrorKind.WouldBlock, transferred = 2 }
+    if wait.err() != Option.Some(Failure.Input(pause)) { return 19 }
+    let start = [0x80u8]
+    var partial = Parts { data = &start }
+    let nope = Framed[Compact].next[Token](partial, work, 11)
+    if nope.err() != Option.Some(Failure.Input(Error { kind = ErrorKind.UnexpectedEof, transferred = 1 })) { return 20 }
+    var capped = Parts { data = &log.data }
+    let refusal = Framed[Compact].next[Token](capped, work, 2)
+    if refusal.err() != Option.Some(Failure.Format(Problem.Limit)) or capped.at != 1 { return 21 }
+    42
+}

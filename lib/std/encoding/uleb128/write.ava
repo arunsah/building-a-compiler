@@ -1,0 +1,21 @@
+import "../formats.ava" { WriteError }
+pub fn encoded_len(var n: u32) -> usize {
+    var count = 1usize
+    while n >= 128 {
+        n = n >> 7
+        count += 1
+    }
+    count
+}
+
+pub fn write(var n: u32, dst: &mut [?]u8) -> Result[usize, WriteError] {
+    if encoded_len(n) > dst.len() { return Result.Err(WriteError.TooShort) }
+    var i = 0usize
+    while n >= 128 {
+        dst[i] = (n as u8) | 128
+        n = n >> 7
+        i += 1
+    }
+    dst[i] = n as u8
+    Result.Ok(i + 1)
+}

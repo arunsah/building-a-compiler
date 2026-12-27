@@ -1,0 +1,105 @@
+import "std/bytes" { ByteSpan }
+import "./decode.ava" { Decode, Compact, DecodeError }
+
+@derive(Equal)
+pub enum Issue { End, Outside, InvalidCount, Invalid(DecodeError) }
+@derive(Equal)
+pub struct ReadError { pub at: usize, pub cause: Issue }
+
+// On success return the absolute position of the next value.
+pub fn read_at[T: Decode[Format] + Storable, Format = Compact](bytes: &[?]u8, at: usize)
+    -> Result[(T, usize), ReadError]
+{
+    if at > bytes.len() { return Result.Err(ReadError { at, cause = Issue.Outside }) }
+    if at == bytes.len() { return Result.Err(ReadError { at, cause = Issue.End }) }
+    let (value, n) = T.read_from(bytes[at..]) catch e {
+        return Result.Err(ReadError { at, cause = Issue.Invalid(e) })
+    }
+    if n == 0 or n > bytes.len() - at { return Result.Err(ReadError { at, cause = Issue.InvalidCount }) }
+    Result.Ok((value, at + n))
+}
+
+pub struct ByteReader[DefaultFormat = Compact] { bytes: &[?]u8, at: usize = 0 }
+
+pub fn reader[Format = Compact](bytes: &[?]u8) -> ByteReader[Format] {
+    ByteReader[Format] { bytes = &bytes }
+}
+
+impl[DefaultFormat] ByteReader[DefaultFormat] {
+    pub fn position(self: &Self) -> usize { self.at }
+    pub fn remaining(self: &Self) -> usize {
+        let bytes = self.bytes
+        bytes.len() - self.at
+    }
+    pub fn read[T: Decode[Format] + Storable, Format = DefaultFormat](self: &mut Self)
+        -> Result[T, ReadError]
+    {
+        let bytes = self.bytes
+        let (value, after) = read_at[T, Format](bytes, self.at)?
+        self.at = after
+        Result.Ok(value)
+    }
+    pub fn read_next[T: Decode[Format] + Storable, Format = DefaultFormat](self: &mut Self)
+        -> Result[Option[T], ReadError]
+    {
+        if self.remaining() == 0 { return Result.Ok(Option.None) }
+        let value = self.read[T, Format]()?
+        Result.Ok(Option.Some(value))
+    }
+}
+impl[DefaultFormat] ByteReader[DefaultFormat] {
+    pub fn peek[T: Decode[Format] + Storable, Format = DefaultFormat](self: &Self)
+        -> Result[T, ReadError]
+    {
+        let bytes = self.bytes
+        let (value, _) = read_at[T, Format](bytes, self.at)?
+        Result.Ok(value)
+    }
+    pub fn skip[T: Decode[Format] + Storable, Format = DefaultFormat](self: &mut Self)
+        -> Result[void, ReadError]
+    {
+        let _ = self.read[T, Format]()?
+        Result.Ok(())
+    }
+    pub fn seek(self: &mut Self, position: usize) -> Result[void, ReadError] {
+        let bytes = self.bytes
+        if position > bytes.len() { return Result.Err(ReadError { at = position, cause = Issue.Outside }) }
+        self.at = position
+        Result.Ok(())
+    }
+    pub fn take_range(self: &mut Self, count: usize) -> Result[Range[usize], ReadError] {
+        if count > self.remaining() {
+            return Result.Err(ReadError { at = self.at, cause = Issue.Invalid(DecodeError.Truncated) })
+        }
+        let start = self.at
+        self.at += count
+        Result.Ok(start..self.at)
+    }
+    pub fn skip_bytes(self: &mut Self, count: usize) -> Result[void, ReadError] {
+        let _ = self.take_range(count)?
+        Result.Ok(())
+    }
+
+    pub fn fork(self: &Self) -> Self {
+        let bytes = self.bytes
+        Self { bytes = &bytes, at = self.at }
+    }
+}
+impl[DefaultFormat] ByteReader[DefaultFormat] {
+    pub fn attempt[T: Storable, E: Storable](self: &mut Self, parse: fn(&mut Self) -> Result[T, E])
+        -> Result[T, E]
+    {
+        var trial = self.fork()
+        let value = parse(trial)?
+        self.at = trial.position()
+        Result.Ok(value)
+    }
+}
+
+
+impl[DefaultFormat] ByteReader[DefaultFormat] {
+    pub fn span(self: &Self, bounds: Range[usize]) -> Option[ByteSpan] {
+        let bytes = self.bytes
+        ByteSpan.new(bytes, bounds)
+    }
+}

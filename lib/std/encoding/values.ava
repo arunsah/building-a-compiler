@@ -1,0 +1,19 @@
+import "./reader.ava" { reader, ByteReader, ReadError }
+import "./decode.ava" { Decode, Compact }
+
+pub struct Values[T, Format = Compact] { inner: ByteReader[Format], failed: bool = false }
+
+pub fn values[T: Decode[Format] + Storable, Format = Compact](bytes: &[?]u8) -> Values[T, Format] {
+    Values[T, Format] { inner = reader[Format](bytes) }
+}
+
+impl[T: Decode[Format] + Storable, Format] Values[T, Format] {
+    pub fn next(self: &mut Self) -> Option[Result[T, ReadError]] {
+        if self.failed or self.inner.remaining() == 0 { return Option.None }
+        let value = self.inner.read[T]() catch e {
+            self.failed = true
+            return Option.Some(Result.Err(e))
+        }
+        Option.Some(Result.Ok(value))
+    }
+}

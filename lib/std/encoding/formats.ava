@@ -1,0 +1,9 @@
+// Shared format names and errors. No import beyond core.
+pub struct Compact {}
+pub struct LittleEndian {}
+pub struct BigEndian {}
+
+@derive(Equal)
+pub enum WriteError { TooShort, WrongLength }
+@derive(Equal)
+pub enum DecodeError { Truncated, TooLong, OutOfRange, NonCanonical }

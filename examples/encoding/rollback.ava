@@ -1,0 +1,23 @@
+import "std/encoding"
+import "std/encoding" { BigEndian, Compact, ByteReader }
+
+fn main() -> i32 {
+    var raw: [4]u8 = [42, 172, 2, 7]
+    var r = encoding.reader(raw)
+    let mark = r.position()
+    var trial = r.fork()
+    let x = trial.read[u32]() catch _ { return 1 }
+    if x != 42 or trial.position() != 1 or r.position() != 0 { return 2 }
+    if trial.read[u32, BigEndian]().is_ok() or trial.position() != 1 { return 3 }
+    if r.position() != 0 { return 4 }
+    let y = trial.read[u32]() catch _ { return 5 }
+    if y != 300 { return 6 }
+    let end = trial.position()
+    r.seek(end) catch _ { return 12 }
+    if r.position() != 3 or (r.read[u32]() catch _ { return 7 }) != 7 { return 8 }
+    r.seek(mark) catch _ { return 11 }
+    if r.position() != 0 or size_of[ByteReader[Compact]]() != 16 { return 9 }
+    let a = r.read[u32]() catch _ { return 10 }
+    raw[0] = 0
+    a as i32
+}

@@ -1,0 +1,80 @@
+import "std/encoding" { Encode, Decode, DecodeError, WriteError, Compact, BigEndian, Problem, skip, write_frame, read_frame }
+import "std/encoding/uleb128"
+
+@derive(Equal)
+pub struct Token { pub kind: u8, pub offset: u32, pub length: u32 }
+
+impl Encode[Compact] for Token {
+    fn encoded_len(self: &Self) -> usize {
+        1 + uleb128.encoded_len(self.offset) + uleb128.encoded_len(self.length)
+    }
+    fn write_to(self: &Self, dst: &mut [?]u8) -> Result[usize, WriteError] {
+        if dst.len() < self.encoded_len() { return Result.Err(WriteError.TooShort) }
+        dst[0] = self.kind
+        let at = 1 + uleb128.write(self.offset, &mut dst[1..])?
+        let n = uleb128.write(self.length, &mut dst[at..])?
+        Result.Ok(at + n)
+    }
+}
+impl Decode[Compact] for Token {
+    fn read_from(src: &[?]u8) -> Result[(Token, usize), DecodeError] {
+        if src.len() == 0 { return Result.Err(DecodeError.Truncated) }
+        let (offset, a) = uleb128.read_u32(src[1..])?
+        let (length, b) = uleb128.read_u32(src[1 + a..])?
+        Result.Ok((Token { kind = src[0], offset, length }, 1 + a + b))
+    }
+}
+fn main() -> i32 {
+    let a = Token { kind = 7, offset = 127, length = 3 }
+    let b = Token { kind = 2, offset = 300, length = 1 }
+    let expected: [9]u8 = [3, 7, 127, 3, 4, 2, 172, 2, 1]
+    var buf: [9]u8 = 0
+    let n = write_frame[Compact, Token](a, &mut buf) catch _ { return 1 }
+    let m = write_frame[Compact, Token](b, &mut buf[n..]) catch _ { return 2 }
+    if n != 4 or n + m != 9 { return 3 }
+    for i in 0usize..9 { if buf[i] != expected[i] { return 4 } }
+    let first = skip(&buf, 11) catch _ { return 5 }
+    let (again, rest) = read_frame[Compact, Token](buf[first..], 11) catch _ { return 6 }
+    if first != n or rest != m or again != b { return 7 }
+    // Truncating a field inside a valid boundary must not take the next length.
+    buf[3] = 128
+    if read_frame[Compact, Token](&buf, 11).err() != Option.Some(Problem.Body(DecodeError.Truncated)) { return 8 }
+    let jump = skip(&buf, 11) catch _ { return 9 }
+    if jump != n { return 10 }
+    let (good, _) = read_frame[Compact, Token](buf[jump..], 11) catch _ { return 11 }
+    if good != b { return 12 }
+    // Without the boundary the first Token reader accepts the next byte as data.
+    let plain: [7]u8 = [7, 127, 128, 2, 172, 2, 1]
+    let (bad, used) = Decode[Compact, Self = Token].read_from(&plain) catch _ { return 13 }
+    if bad.length != 256 or used != 4 { return 14 }
+    let stray: [5]u8 = [4, 7, 127, 3, 0]
+    if read_frame[Compact, Token](&stray, 11).err() != Option.Some(Problem.LengthMismatch) { return 15 }
+    if skip(expected[..3], 11).err() != Option.Some(Problem.ShortPayload) { return 16 }
+    let huge: [5]u8 = [255, 255, 255, 255, 15]
+    if skip(&huge, 11).err() != Option.Some(Problem.Limit) { return 17 }
+    let padded: [2]u8 = [0x80, 0]
+    if skip(&padded, 11).err() != Option.Some(Problem.Prefix(DecodeError.NonCanonical)) { return 18 }
+    if skip(padded[..1], 11).err() != Option.Some(Problem.Prefix(DecodeError.Truncated)) { return 19 }
+    var tiny: [3]u8 = [42, 42, 42]
+    if write_frame[Compact, Token](a, &mut tiny).err() != Option.Some(Problem.ShortOutput) { return 20 }
+    for i in 0usize..3 { if tiny[i] != 42 { return 21 } }
+    // Format and boundary are independent.
+    let word = 300u32
+    let k = write_frame[BigEndian, u32](word, &mut buf) catch _ { return 22 }
+    if k != 5 or buf[0] != 4 or buf[4] != 0x2c { return 23 }
+    let (back, count) = read_frame[BigEndian, u32](&buf, 4) catch _ { return 24 }
+    if back != 300 or count != 5 { return 25 }
+    // At 128 payload bytes the length prefix itself grows to two bytes.
+    var block: [130]u8 = 0
+    block[0] = 127
+    if skip(&block, 128).ok() != Option.Some(128usize) { return 26 }
+    block[0] = 128
+    block[1] = 1
+    if skip(&block, 128).ok() != Option.Some(130usize) { return 27 }
+    // A corrupt but in-range prefix can point into the following record.
+    var damaged = expected
+    damaged[0] = 4
+    if skip(&damaged, 11).ok() != Option.Some(5usize) { return 28 }
+    if read_frame[Compact, Token](&damaged, 11).err() != Option.Some(Problem.LengthMismatch) { return 29 }
+    42
+}

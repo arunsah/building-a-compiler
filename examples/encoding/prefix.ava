@@ -1,0 +1,15 @@
+import "std/memory" { Arena, Buffer }
+fn take(bytes: &[?]u8) -> i32 { bytes[0] as i32 }
+fn main() -> i32 {
+    var store: [16]u8 = 0
+    var arena = Arena.new(store)
+    var buf = Buffer[u8].init(arena)
+    let empty = buf.as_view()
+    if empty.len() != 0 { return 1 }
+    buf.reserve(8) catch _ { return 2 }
+    buf.push(41)
+    let view = buf.as_view_mut()
+    if view.len() != 1 { return 3 }
+    view[0] += 1
+    take(buf.as_view())
+}

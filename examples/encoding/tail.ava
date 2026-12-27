@@ -1,0 +1,40 @@
+import "std/memory" { Buffer, Arena, AllocError, AppendError }
+
+@derive(Equal)
+enum Fault { Stop, Dirty }
+struct State { calls: usize = 0 }
+fn fill(state: &mut State, dst: &mut [?]u8) -> Result[usize, Fault] {
+    state.calls += 1
+    for b in dst { if b != 0 { return Result.Err(Fault.Dirty) } }
+    if dst.len() == 0 { return Result.Ok(0) }
+    dst[0] = 255
+    if state.calls == 1 { return Result.Err(Fault.Stop) }
+    if state.calls == 2 { return Result.Ok(dst.len() + 1) }
+    if state.calls == 3 { return Result.Ok(0) }
+    Result.Ok(1)
+}
+fn main() -> i32 {
+    var store: [7]u8 = 0
+    var arena = Arena.new(store)
+    var buf = Buffer[u8].init(arena)
+    buf.reserve(6) catch _ { return 1 }
+    buf.push(42)
+    var state = State {}
+    let failed = buf.append_with(5, &mut state, fill)
+    if failed.err() != Option.Some(AppendError[Fault].Writer(Fault.Stop)) { return 2 }
+    if buf.len() != 1 or buf.capacity() != 6 or buf.get(0) != Option.Some(42u8) { return 3 }
+    if arena.used() != 6 or arena.retired() != 0 or state.calls != 1 { return 4 }
+    let too_many = buf.append_with(5, &mut state, fill)
+    if too_many.err() != Option.Some(AppendError[Fault].BadCount) or buf.len() != 1 { return 5 }
+    if (buf.append_with(5, &mut state, fill) catch _ { return 6 }) != 0 or buf.len() != 1 { return 7 }
+    if (buf.append_with(5, &mut state, fill) catch _ { return 8 }) != 1 { return 9 }
+    if buf.len() != 2 or buf.get(1) != Option.Some(255u8) or buf.get(2).is_some() { return 10 }
+    let overflow = buf.append_with(0usize - 1, &mut state, fill)
+    if overflow.err() != Option.Some(AppendError[Fault].NoSpace) { return 11 }
+    let full = buf.append_with(5, &mut state, fill)
+    if full.err() != Option.Some(AppendError[Fault].NoSpace) { return 12 }
+    if state.calls != 4 or buf.len() != 2 or buf.capacity() != 6 { return 13 }
+    if (buf.append_with(0, &mut state, fill) catch _ { return 14 }) != 0 { return 15 }
+    if state.calls != 5 or buf.len() != 2 or buf.get(0) != Option.Some(42u8) { return 16 }
+    42
+}

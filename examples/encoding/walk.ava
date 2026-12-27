@@ -1,0 +1,21 @@
+import "std/encoding"
+import "std/encoding" { Values, ReadError }
+fn sum(bytes: &[?]u8) -> Result[u32, ReadError] {
+    var total = 0u32
+    for item in encoding.values[u32](bytes) {
+        total += item?
+    }
+    Result.Ok(total)
+}
+
+fn main() -> i32 {
+    let input: [6]u8 = [1, 127, 128, 1, 172, 2]
+    if (sum(input) catch _ { return 1 }) != 556 { return 2 }
+    let err = sum(input[..5]).err() ?? { return 3 }
+    if err.at != 4 { return 4 }
+    var one = encoding.values[u32](input[4..5])
+    let bad = one.next() ?? { return 5 }
+    if bad.is_ok() or one.next().is_some() { return 6 }
+    if size_of[Values[u32]]() != 24 { return 7 }
+    42
+}

@@ -1,0 +1,13 @@
+import "std/encoding"
+import "std/encoding" { ReadError }
+fn main() -> i32 {
+    let data: [3]u8 = [20, 22, 7]
+    var r = encoding.reader(data)
+    let sum = r.attempt(fn(r) -> Result[u32, ReadError] {
+        let a = r.read[u32]()?
+        let b = r.read[u32]()?
+        Result.Ok(a + b)
+    }) catch _ { return 1 }
+    if r.position() != 2 { return 2 }
+    sum as i32
+}

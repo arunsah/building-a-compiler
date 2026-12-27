@@ -1,0 +1,20 @@
+import "../formats.ava" { DecodeError }
+pub fn read_u32(src: &[?]u8) -> Result[(u32, usize), DecodeError] {
+    var value = 0u32
+    var i = 0usize
+    while i < 5 {
+        if i >= src.len() { return Result.Err(DecodeError.Truncated) }
+        let b = src[i]
+        if i == 4 {
+            if b >= 128 { return Result.Err(DecodeError.TooLong) }
+            if b > 15 { return Result.Err(DecodeError.OutOfRange) }
+        }
+        value = value | (((b & 127) as u32) << (i * 7))
+        if b < 128 {
+            if i > 0 and b == 0 { return Result.Err(DecodeError.NonCanonical) }
+            return Result.Ok((value, i + 1))
+        }
+        i += 1
+    }
+    Result.Err(DecodeError.TooLong)
+}

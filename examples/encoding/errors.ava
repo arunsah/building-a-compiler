@@ -1,0 +1,46 @@
+import "std/encoding/reader.ava" { reader, Issue, ReadError }
+import "std/encoding/decode.ava" { Decode, Compact, DecodeError }
+
+struct Stuck {}
+impl Decode[Compact] for Stuck {
+    fn read_from(src: &[?]u8) -> Result[(Self, usize), DecodeError] {
+        Result.Ok((Stuck {}, 0usize))
+    }
+}
+struct Oversized {}
+impl Decode[Compact] for Oversized {
+    fn read_from(src: &[?]u8) -> Result[(Self, usize), DecodeError] {
+        Result.Ok((Oversized {}, 0usize - 1))
+    }
+}
+fn failure(bytes: &[?]u8, cause: DecodeError) -> bool {
+    var r = reader(bytes)
+    let first = r.read[u32]() catch _ { return false }
+    let expected = Option.Some(ReadError { at = 1, cause = Issue.Invalid(cause) })
+    if first != 42 or r.read_next[u32]().err() != expected or r.position() != 1 { return false }
+    if r.read[u32]().err() != expected or r.position() != 1 { return false }
+    r.remaining() == bytes.len() - 1
+}
+
+fn main() -> i32 {
+    let none: [0]u8 = []
+    var empty = reader(none)
+    if (empty.read_next[u32]() catch _ { return 1 }).is_some() { return 2 }
+    if empty.read[u32]().err() != Option.Some(ReadError { at = 0, cause = Issue.End }) { return 3 }
+    let cut: [2]u8 = [42, 172]
+    let padded: [4]u8 = [42, 128, 0, 7]
+    let range: [6]u8 = [42, 255, 255, 255, 255, 16]
+    let long: [7]u8 = [42, 128, 128, 128, 128, 128, 1]
+    if not failure(cut, DecodeError.Truncated) { return 4 }
+    if not failure(padded, DecodeError.NonCanonical) { return 5 }
+    if not failure(range, DecodeError.OutOfRange) { return 6 }
+    if not failure(long, DecodeError.TooLong) { return 7 }
+    let data: [3]u8 = [1, 172, 2]
+    var r = reader(data)
+    if (r.read[u32]() catch _ { return 8 }) != 1 { return 9 }
+    let bad = Option.Some(ReadError { at = 1, cause = Issue.InvalidCount })
+    if r.read[Stuck]().err() != bad or r.position() != 1 { return 10 }
+    if r.read_next[Oversized]().err() != bad or r.position() != 1 { return 11 }
+    if (r.read[u32]() catch _ { return 12 }) != 300 or r.remaining() != 0 { return 13 }
+    42
+}

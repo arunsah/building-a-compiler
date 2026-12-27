@@ -1719,7 +1719,7 @@ typedef enum {
     INTRINSIC_PTR_FROM,
     INTRINSIC_PTR_FROM_MUT,
     INTRINSIC_PTR_DATA, INTRINSIC_PTR_DATA_MUT,
-    MEMORY_BASE, MEMORY_GRANT, MEMORY_RETIRE, MEMORY_INDEX, MEMORY_INIT, MEMORY_TAKE,
+    MEMORY_BASE, MEMORY_GRANT, MEMORY_RETIRE, MEMORY_INDEX, MEMORY_INIT, MEMORY_TAKE, MEMORY_LIVE,
     INTRINSIC_SIZE,
     INTRINSIC_ALIGN,
     INTRINSIC_OFFSET,
@@ -1828,6 +1828,7 @@ typedef struct {
     bool temporary_self, lends;
     size_t text_adjustment; // Two reserved expression slots for an implicit as_str call.
     bool text_bytes; // The caller supplies the borrowed byte descriptor.
+    bool live_prefix; // The same lifetime for a grant backed by a growable owner.
     TypeId pointer_source; // Before a conversion that removes outer write permission.
     bool is_binding;       // Resolved local leaf, even through a place projection.
     TypeId receiver_borrow;
@@ -1920,7 +1921,7 @@ static bool is_layout_query(IntrinsicKind kind) {
 }
 
 static bool memory_service(IntrinsicKind k) {
-    return k >= MEMORY_BASE && k <= MEMORY_TAKE;
+    return k >= MEMORY_BASE && k <= MEMORY_LIVE;
 }
 
 static bool benchmark_service(IntrinsicKind kind) {
@@ -2670,6 +2671,7 @@ typedef struct {
     TypeId shape_error, precondition_error;
     TypeId text, static_text;
     TypeId owned_text;
+    size_t buffer_owner;
     size_t wide_owner[2]; // UInt and Int, one-based declaration IDs.
     size_t piece_owner, format_owner, shared_field_owner;
     TextConstant *strings;
@@ -2763,6 +2765,12 @@ static TypeId view_element(const TypeTable *types, TypeId type) {
 static TypeId owned_view(const TypeTable *types, TypeId type) {
     const TypeEntry *e = type_entry(types, type);
     return e ? e->owned_view : TYPE_UNKNOWN;
+}
+
+static TypeId buffer_element(const TypeTable *t, TypeId type) {
+    const TypeEntry *e = type_entry(t, type);
+    return e && e->kind == KIND_STRUCTURE && e->index + 1 == t->buffer_owner &&
+           e->argument_count == 1 ? e->arguments[0] : TYPE_UNKNOWN;
 }
 
 static bool view_reference(const TypeTable *types, TypeId type) {
@@ -7260,7 +7268,10 @@ static bool parse_definition(Parser *parser, bool is_public, const ImplBlock *de
         const ImplBlock *block = &program->impls[parser->impl_id - 1];
         bool array_builtin = function.implementation == IMPL_INTRINSIC &&
                              type_node(&program->types, block->target)->kind == TYPE_SYNTAX_ARRAY;
-        if (function.abi != ABI_AVA || (function.implementation != IMPL_SOURCE && !array_builtin))
+        bool live_builtin = function.implementation == IMPL_INTRINSIC &&
+                            spelling_equals(source, &function.intrinsic_name, "\"memory.live\"");
+        if (function.abi != ABI_AVA ||
+            (function.implementation != IMPL_SOURCE && !array_builtin && !live_builtin))
             return declaration_error(source, first, "expected an Ava function body in impl");
         if (array_builtin && parser->current.kind != TOKEN_FN)
             return declaration_error(source, parser->current, "expected 'fn' after array builtin role");
@@ -8921,6 +8932,7 @@ static bool reserve_structures(Compilation *c) {
         if (standard_file(c, decl->module_id, "memory/memory.ava")) {
             decl->standard_memory = true;
             table->memory_module = decl->module_id + 1;
+            if (spelling_equals(src, &decl->name, "Buffer")) table->buffer_owner = i + 1;
             if (spelling_equals(src, &decl->name, "OwnedArray")) table->array_owner = i + 1;
             if (spelling_equals(src, &decl->name, "AllocError")) table->alloc_error_owner = i + 1;
         }
@@ -10019,10 +10031,11 @@ static bool check_input(const Source *source, Function *fn, ActiveBindings *acti
     bool marked = value->kind == EXPR_UNARY && value->token.kind == TOKEN_BIT_AND;
     Expression *place = marked ? &fn->expressions.nodes[value->operand] : value;
     // A byte descriptor is built in the caller. It already is a loan.
-    if (!exclusive && !marked && value->kind == EXPR_CALL &&
-        view_element(&c->types, referent) == TYPE_U8) {
+    if (!marked && value->kind == EXPR_CALL && view_element(&c->types, referent)) {
         const Expression *callee = &fn->expressions.nodes[value->callee_index];
-        if (callee->kind == EXPR_MEMBER && spelling_equals(source, &callee->token, "as_bytes")) {
+        if (callee->kind == EXPR_MEMBER &&
+            ((!exclusive && spelling_equals(source, &callee->token, "as_bytes")) ||
+             spelling_equals(source, &callee->token, exclusive ? "as_view_mut" : "as_view"))) {
             if (!visit_expected_expression(source, fn, active, arg->value_index, expected,
                                            "the byte view")) return false;
             if (infer) arg->borrow_type = value->type;
@@ -10181,6 +10194,8 @@ static bool check_direct_call(const Source *source, Function *caller,
     Compilation *c = active->compilation;
     const Sources *sources = &c->sources;
     const Function *callee = checked_callee(c, call);
+    if (callee->intrinsic_kind == MEMORY_LIVE && !call->has_receiver)
+        return declaration_error(source, call->token, "borrow a buffer view through its receiver");
     if (callee->is_unsafe && !active->allow_unsafe) {
         call_error(sources, call->token, "call to unsafe function", call->token);
         Token name = callee->name;
@@ -11040,6 +11055,7 @@ static bool check_call(const Source *source, Function *caller,
             Compilation *c = active->compilation;
             // During generic checking only the trait requirement may be known.
             const Function *fn = checked_callee(c, call);
+            call->live_prefix = fn->intrinsic_kind == MEMORY_LIVE;
             if (array_query(fn->intrinsic_kind))
                 return check_array_call(source, caller, active, call, fn);
             const TypeEntry *ref = reference_for(c, fn->parameters[0].type_kind);
@@ -15033,6 +15049,7 @@ static void identify_intrinsic(const Source *source, Function *function) {
         [MEMORY_INDEX] = "memory.index",
         [MEMORY_INIT] = "memory.init",
         [MEMORY_TAKE] = "memory.take",
+        [MEMORY_LIVE] = "memory.live",
         [INTRINSIC_SIZE] = "layout.size",
         [INTRINSIC_ALIGN] = "layout.align",
         [INTRINSIC_OFFSET] = "layout.offset",
@@ -15120,6 +15137,16 @@ static bool check_benchmark_service(const Compilation *c, const Function *fn) {
 
 static bool check_memory_service(const Compilation *c, const Function *f) {
     IntrinsicKind k = f->intrinsic_kind;
+    if (k == MEMORY_LIVE) {
+        const TypeEntry *a = f->parameter_count == 1 ? reference_for(c, f->parameters[0].type_kind) : NULL;
+        const TypeEntry *r = reference_for(c, f->result_kind);
+        TypeId element = a ? buffer_element(&c->types, a->referent) : 0;
+        return standard_file(c, f->module_id, "memory/memory.ava") &&
+               f->is_method && f->is_public && f->type_parameter_count == 1 &&
+               !f->is_unsafe && f->abi == ABI_AVA && element && r &&
+               a->exclusive == r->exclusive && view_element(&c->types, r->referent) == element &&
+               !type_entry(&c->types, r->referent)->index;
+    }
     bool typed = k == MEMORY_INIT || k == MEMORY_TAKE;
     if (f->is_public || f->is_unsafe || f->abi != ABI_AVA || f->impl_id || f->takes_path ||
         !standard_file(c, f->module_id, "memory/memory.ava") ||
@@ -17001,7 +17028,7 @@ static bool check_signature(Compilation *c, Function *function, const Signature 
             return declaration_error(source, name, "a C parameter cannot be an Ava reference");
         if (ref && (parameter->is_mutable ||
                     (function->implementation != IMPL_SOURCE && !is_external_ava(function) &&
-                     !pointer_builtin(function->intrinsic_kind))))
+                     !pointer_builtin(function->intrinsic_kind) && function->intrinsic_kind != MEMORY_LIVE)))
             return declaration_error(source, name, "invalid reference parameter");
         if (i == function->ordinary_parameter_count ||
             (function->pack_name.length && i == function->pack_fixed)) saw_default = false;
@@ -18620,7 +18647,7 @@ static bool solve_inputs(CallInference *m, const Source *source, Function *calle
             // as_bytes already produces a complete view descriptor. The
             // inferred reference participates in matching only. Lowering
             // it as a second borrow would require a nonexistent local.
-            if (node->text_bytes) next->borrow->borrow_type = TYPE_UNKNOWN;
+            if (node->text_bytes || node->live_prefix) next->borrow->borrow_type = TYPE_UNKNOWN;
             next->checked = true;
             continue;
         }
@@ -20735,7 +20762,7 @@ static void keep_place(BorrowFlow *g, const Expression *place, size_t dest, size
 
 static void keep_result(BorrowFlow *g, size_t index, size_t dest, size_t until) {
     const Expression *x = &g->nodes[index];
-    if (!g->failed && x->text_bytes && dest) {
+    if (!g->failed && (x->text_bytes || x->live_prefix) && dest) {
         // A descriptor made by this call lives in the present frame,
         // even when all of the underlying bytes are static.
         retention(g, g->fn->bindings.count + 1, dest, x->token, false);
@@ -25105,6 +25132,27 @@ static TypeId axis_leaf(const TypeTable *types, TypeId t) {
     return t;
 }
 
+// The selected memory module stores a reservation source, Storage and
+// used. Derive the two field locations separately for the interpreter's
+// component cells and the target's byte layout. Capacity is never length.
+static bool buffer_fields(const TypeTable *types, TypeId id, bool bytes,
+                          size_t *address, size_t *length) {
+    const AggregateType *b = aggregate_for(types, id);
+    if (!b || b->count != 3 || b->elements[2] != TYPE_USIZE) return false;
+    TypeId storage = b->elements[1];
+    const AggregateType *s = aggregate_for(types, storage);
+    if (!s || s->count != 3 || !pointer_for(types, s->elements[0])) return false;
+    if (bytes) {
+        const uint64_t *offsets = type_entry(types, id)->layout.offsets;
+        *address = offsets[1] + type_entry(types, storage)->layout.offsets[0];
+        *length = offsets[2];
+    } else {
+        *address = b->ranges[1].first + s->ranges[0].first;
+        *length = b->ranges[2].first;
+    }
+    return true;
+}
+
 static bool verify_view(const IrFunction *fn, const ControlFlow *flow, size_t pc) {
     const IrInstruction *op = &fn->instructions[pc];
     const TypeTable *types = fn->owner->types;
@@ -25119,6 +25167,14 @@ static bool verify_view(const IrFunction *fn, const ControlFlow *flow, size_t pc
     }
     const TypeEntry *source = ir_ref(fn->owner, input);
     if (!source) return false;
+    if (op->opcode == IR_VIEW_SHARED && buffer_element(types, source->referent)) {
+        const TypeEntry *target = ir_ref(fn->owner, op->type);
+        size_t address, length;
+        return target && source->exclusive == target->exclusive && !op->position &&
+               view_element(types, target->referent) == buffer_element(types, source->referent) &&
+               !type_entry(types, target->referent)->index &&
+               buffer_fields(types, source->referent, true, &address, &length);
+    }
     TypeId t = source->referent;
     size_t rank = view_rank(types, t);
     if (!rank || op->position >= rank) return false;
@@ -26408,40 +26464,56 @@ static const PointerRegion *live_region(const Interpreter *, uint64_t);
 
 // Decode the compact owner in its home frame. A grant is a checked place,
 // never a host address, and retirement invalidates its identity.
-static bool dense_view(Interpreter *vm, Value parent, TypeId owner, View *out, size_t rank) {
+static bool dense_view(Interpreter *vm, Value parent, TypeId owner, TypeId view, View *out, size_t rank) {
     if (parent.owner >= vm->count) return false;
     Frame *home = &vm->frames[parent.owner];
     if (parent.ref.slot >= home->function->local_count) return false;
     Value root = home->locals[parent.ref.slot];
     const TypeTable *types = home->function->owner->types;
-    size_t capacity = byte_size(types, root.type);
-    if (!stores_array(types, root.type) || parent.ref.offset > capacity ||
-        byte_size(types, owner) > capacity - parent.ref.offset) return false;
-    const unsigned char *p = home->bytes + root.first + parent.ref.offset;
-    uint64_t word = read_bits(p, 8);
+    bool prefix = buffer_element(types, owner) != 0;
+    bool packed = stores_array(types, root.type);
+    size_t capacity = packed ? byte_size(types, root.type) : cell_count(types, root.type);
+    size_t span = packed ? byte_size(types, owner) : cell_count(types, owner);
+    if (parent.ref.offset > capacity || span > capacity - parent.ref.offset) return false;
+    size_t address = 0, length = 0;
+    if (prefix && !buffer_fields(types, owner, packed, &address, &length)) return false;
+    const unsigned char *p = NULL;
+    uint64_t word, used = 0;
+    if (packed) {
+        p = home->bytes + root.first + parent.ref.offset;
+        word = read_bits(p + address, 8);
+        if (prefix) used = read_bits(p + length, 8);
+    } else {
+        if (!prefix) return false;
+        const Value *cells = component_data(home, &root) + parent.ref.offset;
+        word = cells[address].bits;
+        used = cells[length].bits;
+    }
     const PointerRegion *region = live_region(vm, word);
-    if (!region || !region->grant || (uint32_t)word) return false;
-    TypeId axis = owned_view(types, owner);
+    if (word || !prefix || used) {
+        if (!region || !region->grant || (uint32_t)word) return false;
+    }
+    TypeId axis = view;
     bool empty = false;
     for (size_t i = 0; i < rank; i++) {
         // A fixed-array seed contributes its own static suffix. Only
         // the leading dynamic axes occupy words in the owner.
         uint64_t length;
         if (!fixed_extent(types, axis, &length))
-            length = read_bits(p + 8 * (i + 1), 8);
+            length = prefix ? used : read_bits(p + 8 * (i + 1), 8);
         axis = axis_tail(types, axis);
         out[i] = (View){.length = length};
         if (!out[i].length) empty = true;
     }
-    size_t stride = empty ? 0 : byte_size(types, axis_leaf(types, owned_view(types, owner)));
+    size_t stride = empty ? 0 : byte_size(types, axis_leaf(types, view));
     for (size_t i = rank; i--;) {
         if (out[i].length > 1 && stride > INT64_MAX) return false;
         out[i].stride = out[i].length > 1 ? (int64_t)stride : 0;
-        if (stride && out[i].length > region->extent / stride) return false;
+        if (stride && (!region || out[i].length > region->extent / stride)) return false;
         stride *= out[i].length;
     }
-    out->base = region->path;
-    return stride == region->extent;
+    out->base = region ? region->path : (Value){0};
+    return prefix || stride == region->extent;
 }
 
 static bool derive_view(Interpreter *vm, const IrInstruction *op, const Source *source,
@@ -26469,7 +26541,8 @@ static bool derive_view(Interpreter *vm, const IrInstruction *op, const Source *
     }
     Value *handle = &values[op->result];
     TypeId t = ir_ref(program, parent.type)->referent;
-    size_t rank = view_rank(types, t);
+    bool prefix = op->opcode == IR_VIEW_SHARED && buffer_element(types, t);
+    size_t rank = view_rank(types, prefix ? ir_ref(program, op->type)->referent : t);
     size_t pos = op->dynamic_axis ? values[op->left].bits : op->position;
     if (pos >= rank) {
         vm->stop = TEST_FAULT;
@@ -26492,8 +26565,8 @@ static bool derive_view(Interpreter *vm, const IrInstruction *op, const Source *
         handle->owner = (uint32_t)(vm->count - 1);
         return check_descriptor(types, dst, out, false);
     }
-    if (op->opcode == IR_VIEW_SHARED && owned_view(types, t)) {
-        if (!dense_view(vm, parent, t, out, rank)) return false;
+    if (op->opcode == IR_VIEW_SHARED && (owned_view(types, t) || prefix)) {
+        if (!dense_view(vm, parent, t, prefix ? dst : owned_view(types, t), out, rank)) return false;
     } else if (op->opcode == IR_VIEW_SHARED) {
         for (size_t i = 0; i < rank; i++) {
             const ArrayType *a = array_for(types, t);
@@ -29173,6 +29246,11 @@ static bool lower_call(Lowering *lowering, const Expression *node, size_t *resul
         const IrFunction *fn = &caller->owner->functions[call.function_index];
         IntrinsicKind k = fn->intrinsic_kind;
         size_t data = call.arguments[0].index;
+        if (k == MEMORY_LIVE) {
+            free(call.arguments);
+            return emit_result(caller, (IrInstruction){.opcode = IR_VIEW_SHARED, .operand = data,
+                               .type = call.type, .token = call.token}, result);
+        }
         if (k == MEMORY_INDEX) {
             IrInstruction check = {.opcode = IR_CHECK_INDEX, .type = TYPE_USIZE, .token = node->token,
                                    .operand = data, .value_bound = true, .right = call.arguments[1].index};
@@ -33483,7 +33561,8 @@ static bool emit_view_descriptor(MachineProgram *m, const IrInstruction *op) {
     const TypeTable *t = m->types;
     TypeId from = type_entry(t, fn->value_types[op->operand])->referent;
     TypeId to = type_entry(t, op->type)->referent;
-    size_t rank = view_rank(t, from);
+    bool prefix = op->opcode == IR_VIEW_SHARED && buffer_element(t, from);
+    size_t rank = view_rank(t, prefix ? to : from);
     MachineOperand input = value_slot(fn, op->operand), output = value_slot(fn, op->result);
     if (op->opcode == IR_VIEW_AS) {
         VMOV(acc64, input);
@@ -33511,13 +33590,15 @@ static bool emit_view_descriptor(MachineProgram *m, const IrInstruction *op) {
         VMOV(view_word(home, stride_offset(0)), acc64);
         return region_address(m, X64_RAX, home) && emit2(m, X64_MOV, output, acc64);
     }
-    if (op->opcode == IR_VIEW_SHARED && owned_view(t, from)) {
+    if (op->opcode == IR_VIEW_SHARED && (owned_view(t, from) || prefix)) {
         // Read only the data word and extents. The release policy belongs
         // to the owner. Dense strides are derived from the innermost axis.
+        size_t address = 0, length_offset = 8;
+        if (prefix && !buffer_fields(t, from, true, &address, &length_offset)) return false;
         VMOV(dst64, input);
-        VIEW_EMIT(element_word(m, 0, 8, true));
+        VIEW_EMIT(element_word(m, address, 8, true));
         VMOV(view_word(home, 0), acc64);
-        TypeId axis = owned_view(t, from);
+        TypeId axis = prefix ? to : owned_view(t, from);
         VMOV(count64, imm(byte_size(t, axis_leaf(t, axis))));
         for (size_t j = 0; j < rank; j++) {
             MachineOperand nonempty = view_label(m);
@@ -33525,7 +33606,7 @@ static bool emit_view_descriptor(MachineProgram *m, const IrInstruction *op) {
             if (fixed_extent(t, axis, &length)) {
                 VMOV(acc64, imm(length));
             } else {
-                VIEW_EMIT(element_word(m, 8 * (1 + j), 8, true));
+                VIEW_EMIT(element_word(m, length_offset + 8 * j, 8, true));
             }
             axis = axis_tail(t, axis);
             VMOV(view_word(home, extent_offset(j)), acc64);

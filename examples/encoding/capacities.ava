@@ -1,0 +1,92 @@
+import "std/packed"
+import "std/packed" { Problem }
+import "std/encoding" { Encode, Decode, Compact, DecodeError, WriteError }
+import "std/encoding/uleb128"
+import "std/collections/fixed" as fixed
+import "std/memory" { Arena, AllocError }
+
+@derive(Equal)
+struct Token { kind: u8, offset: u32, length: u32 }
+
+impl Encode[Compact] for Token {
+    fn encoded_len(self: &Self) -> usize {
+        1 + uleb128.encoded_len(self.offset) + uleb128.encoded_len(self.length)
+    }
+    fn write_to(self: &Self, dst: &mut [?]u8) -> Result[usize, WriteError] {
+        if dst.len() < self.encoded_len() { return Result.Err(WriteError.TooShort) }
+        dst[0] = self.kind
+        let at = 1 + uleb128.write(self.offset, &mut dst[1..])?
+        let n = uleb128.write(self.length, &mut dst[at..])?
+        Result.Ok(at + n)
+    }
+}
+impl Decode[Compact] for Token {
+    fn read_from(src: &[?]u8) -> Result[(Token, usize), DecodeError] {
+        if src.len() == 0 { return Result.Err(DecodeError.Truncated) }
+        let (offset, a) = uleb128.read_u32(src[1..])?
+        let (length, b) = uleb128.read_u32(src[1 + a..])?
+        Result.Ok((Token { kind = src[0], offset, length }, 1 + a + b))
+    }
+}
+
+fn main() -> i32 {
+    var offsets = packed.FixedList[u32, 6].init()
+    for n in [1u32, 127, 128, 300] { offsets.append(n) catch _ { return 1 } }
+    if offsets.len() != 4 or offsets.byte_len() != 6 or offsets.byte_capacity() != 6 { return 2 }
+    if offsets.append(0).err() != Option.Some(Problem.Full) { return 3 }
+    let last = offsets.try_get(3) catch _ { return 4 }
+    if last != Option.Some(300u32) { return 5 }
+    var records = packed.FixedList[Token, 7].init()
+    let first = Token { kind = 7, offset = 127, length = 3 }
+    let second = Token { kind = 2, offset = 300, length = 1 }
+    records.append(first) catch _ { return 6 }
+    records.append(second) catch _ { return 7 }
+    if records.len() != 2 or records.byte_len() != 7 { return 8 }
+    let found = records.try_get(1) catch _ { return 9 }
+    if found != Option.Some(second) { return 10 }
+    if size_of[packed.FixedList[u32, 6]]() != 24 or size_of[fixed.List[u32, 4]]() != 24 { return 11 }
+    if size_of[packed.FixedList[u32, 32]]() != 48 or size_of[fixed.List[u32, 32]]() != 136 { return 12 }
+    var small = packed.FixedList[u32, 6].init()
+    for i in 0usize..6 { small.append(i as u32) catch _ { return 13 } }
+    if small.len() != 6 or small.byte_len() != 6 { return 14 }
+    var large = packed.FixedList[u32, 6].init()
+    large.append(0xffff_ffff) catch _ { return 15 }
+    if large.append(128).err() != Option.Some(Problem.Full) { return 16 }
+    if large.len() != 1 or large.byte_len() != 5 { return 17 }
+    large.append(42) catch _ { return 18 }
+    if large.len() != 2 or large.byte_len() != 6 { return 19 }
+    var tiny: [6]u8 = 0
+    var arena = Arena.new(tiny)
+    var exact = packed.List[u32].init() with (allocator = arena)
+    exact.reserve_bytes(6) catch _ { return 20 }
+    for n in [1u32, 127, 128, 300] { exact.append(n) catch _ { return 21 } }
+    if exact.append(0).err() != Option.Some(Problem.Storage(AllocError.Full)) { return 22 }
+    if exact.len() != 4 or exact.byte_len() != 6 or exact.byte_capacity() != 6 { return 23 }
+    if (exact.try_get(3) catch _ { return 24 }) != last { return 25 }
+    let original = [1u32, 127, 128, 300]
+    for i in 0usize..4 {
+        if (exact.try_get(i) catch _ { return 39 }) != Option.Some(original[i]) { return 40 }
+    }
+    var total = 0u32
+    for value in exact { total += value catch _ { return 41 } }
+    if total != 556 { return 43 }
+    var storage: [12]u8 = 0
+    var provider = Arena.new(storage)
+    var dynamic = packed.List[Token].init() with (allocator = provider)
+    dynamic.append(first) catch _ { return 26 }
+    if dynamic.byte_capacity() != 4 { return 27 }
+    dynamic.append(second) catch _ { return 28 }
+    if dynamic.byte_capacity() != 8 or dynamic.len() != 2 or dynamic.byte_len() != 7 { return 29 }
+    if (dynamic.try_get(1) catch _ { return 30 }) != found { return 31 }
+    if size_of[packed.List[u32]]() != 56 or size_of[packed.List[Token]]() != 56 { return 32 }
+    var compact = packed.FixedList[u32, 32].init()
+    var worst = packed.FixedList[u32, 160].init()
+    for i in 0usize..32 {
+        compact.append(i as u32) catch _ { return 33 }
+        worst.append(0xffff_ffff) catch _ { return 34 }
+    }
+    if compact.byte_len() != 32 or worst.byte_len() != 160 { return 35 }
+    if size_of[packed.FixedList[u32, 160]]() != 176 { return 36 }
+    if (worst.try_get(31) catch _ { return 37 }) != Option.Some(0xffff_ffffu32) { return 38 }
+    42
+}

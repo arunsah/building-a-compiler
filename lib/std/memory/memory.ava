@@ -1,3 +1,4 @@
+import "std/encoding/encode.ava" { Encode, Compact, WriteError }
 import "std/ptr"
 import "std/io/handle.ava" as io
 import "std/os/linux" { errors, mapping }
@@ -1549,5 +1550,65 @@ impl[T] Buffer[T] {
     // mutation, reallocation or release. Empty buffers may return null.
     pub unsafe fn read_data(self: &Self) -> *T {
         unsafe { self.storage.data as *T }
+    }
+}
+
+// The caller holds the descriptor and borrows only the live prefix.
+// The owner retains the full grant, including any spare capacity.
+impl[T] Buffer[T] {
+    pub builtin "memory.live" fn as_view(self: &Self) -> &[?]T
+    pub builtin "memory.live" fn as_view_mut(self: &mut Self) -> &mut [?]T
+}
+pub struct NoSpace {}
+impl Buffer[u8] {
+    pub fn append_bytes(self: &mut Self, src: &[?]u8) -> Result[void, NoSpace] {
+        if src.len() > self.capacity() - self.len() { return Result.Err(NoSpace {}) }
+        for b in src { self.push(b) }
+        Result.Ok(())
+    }
+}
+@derive(Equal)
+pub enum AppendError[E] { NoSpace, Writer(E), BadCount }
+
+impl Buffer[u8] {
+    pub fn append_with[S, E: Storable](self: &mut Self, room: usize, state: S,
+        write: fn(S, &mut [?]u8) -> Result[usize, E]) -> Result[usize, AppendError[E]]
+    {
+        let start = self.used
+        if room > self.storage.capacity - start { return Result.Err(AppendError.NoSpace) }
+        if room == 0 {
+            var empty: [0]u8 = []
+            let n = write(state, &mut empty).map_err(AppendError[E].Writer)?
+            if n > 0 { return Result.Err(AppendError.BadCount) }
+            return Result.Ok(0)
+        }
+        let end = start + room
+        // Readers may examine all the offered bytes. Publish only the reported prefix.
+        for _ in start..end { self.push(0) }
+        let outcome = {
+            let bytes = self.as_view_mut()
+            write(state, &mut bytes[start..end])
+        }
+        self.used = start
+        let n = outcome.map_err(AppendError[E].Writer)?
+        if n > room { return Result.Err(AppendError.BadCount) }
+        self.used = start + n
+        Result.Ok(n)
+    }
+}
+
+// append_with has already bounded dst to the reported encoded_len.
+fn encode_tail[F, T: Encode[F]](value: &T, dst: &mut [?]u8) -> Result[usize, WriteError] {
+    let n = value.write_to(dst)?
+    if n != dst.len() { return Result.Err(WriteError.WrongLength) }
+    Result.Ok(n)
+}
+
+impl Buffer[u8] {
+    pub fn append_encoded[T: Encode[Format], Format = Compact](self: &mut Self, value: &T)
+        -> Result[void, AppendError[WriteError]]
+    {
+        let _ = self.append_with(value.encoded_len(), &value, encode_tail[Format, T])?
+        Result.Ok(())
     }
 }

@@ -1,0 +1,22 @@
+import "std/encoding"
+import "std/encoding" { ByteReader, ReadError, BigEndian, Compact }
+fn long_pair(r: &mut ByteReader[Compact]) -> Result[u32, ReadError] {
+    let a = r.read[u32]()?
+    let b = r.read[u32, BigEndian]()?
+    Result.Ok(a + b)
+}
+fn pair(r: &mut ByteReader[Compact]) -> Result[u32, ReadError] {
+    let a = r.read[u32]()?
+    let b = r.read[u32]()?
+    Result.Ok(a + b)
+}
+fn main() -> i32 {
+    let packet: [4]u8 = [7, 20, 22, 1]
+    var r = encoding.reader(packet)
+    r.skip[u32]() catch _ { return 1 }
+    let e = r.attempt(long_pair).err() ?? { return 2 }
+    if r.position() != 1 or e.at != 2 { return 3 }
+    let answer = r.attempt(pair) catch _ { return 4 }
+    if r.position() != 3 { return 5 }
+    answer as i32
+}

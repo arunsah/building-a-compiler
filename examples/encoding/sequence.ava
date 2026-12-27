@@ -1,0 +1,20 @@
+import "std/encoding/reader.ava" { reader, ReadError }
+fn sum(bytes: &[?]u8) -> Result[u32, ReadError] {
+    var r = reader(bytes)
+    var total = 0u32
+    loop {
+        let n = r.read_next[u32]()? ?? { break }
+        total += n
+    }
+    Result.Ok(total)
+}
+fn main() -> i32 {
+    let values: [6]u8 = [1, 127, 128, 1, 172, 2]
+    if (sum(values) catch _ { return 1 }) != 556 { return 2 }
+    let strided: [12]u8 = [1, 0, 127, 0, 128, 0, 1, 0, 172, 0, 2, 0]
+    let picked = &strided[..].step_by(2)
+    if (sum(picked) catch _ { return 3 }) != 556 { return 4 }
+    let err = sum(values[..5]).err() ?? { return 5 }
+    if err.at != 4 { return 6 }
+    42
+}

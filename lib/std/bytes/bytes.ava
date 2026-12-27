@@ -1,0 +1,36 @@
+pub struct ByteSpan { source: &[?]u8, lo: usize, hi: usize }
+
+impl ByteSpan {
+    pub fn new(source: &[?]u8, r: Range[usize]) -> Option[Self] {
+        let n = source.len()
+        let (lo, last, inclusive) = match r {
+            Range.All -> (0usize, n, false),
+            Range.From(i) -> (i, n, false),
+            Range.To(i) -> (0usize, i, false),
+            Range.ToInclusive(i) -> (0usize, i, true),
+            Range.Until(i, j) -> (i, j, false),
+            Range.Through(i, j) -> (i, j, true),
+        }
+        if last > n or (inclusive and last == n) { return Option.None }
+        let hi = if inclusive { last + 1 } else { last }
+        if lo > hi { return Option.None }
+        Option.Some(Self { source = &source, lo, hi })
+    }
+    pub fn len(self: &Self) -> usize { self.hi - self.lo }
+    pub fn get(self: &Self, i: usize) -> Option[u8] {
+        if i >= self.len() { return Option.None }
+        let bytes = self.source
+        Option.Some(bytes[self.lo + i])
+    }
+    pub fn with_bytes[R: Storable](self: &Self, visit: fn(&[?]u8) -> R) -> R {
+        let bytes = self.source
+        visit(bytes[self.lo..self.hi])
+    }
+}
+impl Index[usize, u8] for ByteSpan {
+    fn index(self: &Self, key: &usize) -> Option[&u8] {
+        if key >= self.len() { return Option.None }
+        let bytes = self.source
+        Option.Some(&bytes[self.lo + key])
+    }
+}

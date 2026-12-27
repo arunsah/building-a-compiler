@@ -1,0 +1,120 @@
+import "std/memory" { AllocError, Allocator, Buffer }
+import "std/encoding" { Compact, Encode, Decode, DecodeError }
+
+@derive(Equal)
+pub enum Problem { Full, Storage(AllocError), BadLength, Rejected, Read(DecodeError) }
+
+pub fn put[T: Encode[F], F](item: &T, dst: &mut [?]u8) -> Result[usize, Problem] {
+    let n = item.encoded_len()
+    if n == 0 { return Result.Err(Problem.BadLength) }
+    if n > dst.len() { return Result.Err(Problem.Full) }
+    let actual = item.write_to(&mut dst[..n]) catch _ { return Result.Err(Problem.Rejected) }
+    if actual != n { return Result.Err(Problem.BadLength) }
+    Result.Ok(n)
+}
+
+pub fn take[T: Decode[F], F](src: &[?]u8) -> Result[(T, usize), Problem] {
+    let (value, n) = T.read_from(src).map_err(Problem.Read)?
+    if n == 0 or n > src.len() { return Result.Err(Problem.BadLength) }
+    Result.Ok((value, n))
+}
+
+pub struct FixedList[T, const Bytes: usize, F = Compact] {
+    data: [Bytes]u8 = 0,
+    used: usize = 0,
+    count: usize = 0,
+}
+
+impl[T, const Bytes: usize, F] FixedList[T, Bytes, F] {
+    pub fn init() -> Self { Self {} }
+    pub fn len(self: &Self) -> usize { self.count }
+    pub fn byte_len(self: &Self) -> usize { self.used }
+    pub fn byte_capacity(self: &Self) -> usize { Bytes }
+}
+
+impl[T: Encode[F] + Decode[F], const Bytes: usize, F] FixedList[T, Bytes, F] {
+    pub fn append(self: &mut Self, item: T) -> Result[void, Problem] {
+        let at = self.used
+        let n = put[T, F](&item, &mut self.data[at..])?
+        self.used += n
+        self.count += 1
+        Result.Ok(())
+    }
+
+    pub fn try_get(self: &Self, i: usize) -> Result[Option[T], Problem] {
+        if i >= self.count { return Result.Ok(Option.None) }
+        var at = 0usize
+        for _ in 0usize..i {
+            let (_, used) = take[T, F](self.data[at..self.used])?
+            at += used
+        }
+        let (value, _) = take[T, F](self.data[at..self.used])?
+        Result.Ok(Option.Some(value))
+    }
+}
+
+pub struct List[T, F = Compact] { data: Buffer[u8], count: usize = 0 }
+
+impl[T, F] List[T, F] {
+    pub fn init[A: Allocator]() -> Self with (allocator: &mut A) {
+        Self { data = Buffer[u8].init(allocator) }
+    }
+    pub fn len(self: &Self) -> usize { self.count }
+    pub fn byte_len(self: &Self) -> usize { self.data.len() }
+    pub fn byte_capacity(self: &Self) -> usize { self.data.capacity() }
+    pub fn reserve_bytes(self: &mut Self, total: usize) -> Result[void, Problem] {
+        self.data.reserve(total).map_err(Problem.Storage)
+    }
+}
+
+impl[T: Encode[F] + Decode[F], F] List[T, F] {
+    pub fn append(self: &mut Self, item: T) -> Result[void, Problem] {
+        let n = item.encoded_len()
+        if n == 0 { return Result.Err(Problem.BadLength) }
+        let limit = 0usize - 1
+        let used = self.byte_len()
+        if n > limit - used { return Result.Err(Problem.Storage(AllocError.Overflow)) }
+        let needed = used + n
+        var cap = self.byte_capacity()
+        if cap == 0 { cap = 4 }
+        while cap < needed {
+            if cap > limit / 2 { cap = needed; break }
+            cap *= 2
+        }
+        self.reserve_bytes(cap)?
+        self.data.append_encoded[Format = F](item) catch _ { return Result.Err(Problem.Rejected) }
+        self.count += 1
+        Result.Ok(())
+    }
+
+    pub fn try_get(self: &Self, i: usize) -> Result[Option[T], Problem] {
+        if i >= self.count { return Result.Ok(Option.None) }
+        let live = self.data.as_view()
+        var at = 0usize
+        for _ in 0usize..i {
+            let (_, used) = take[T, F](live[at..])?
+            at += used
+        }
+        let (value, _) = take[T, F](live[at..])?
+        Result.Ok(Option.Some(value))
+    }
+}
+
+// Hold the list, so each next call creates and consumes its descriptor locally.
+pub struct Cursor[T, F] { list: &List[T, F], at: usize = 0, failed: bool = false }
+impl[T: Decode[F] + Storable, F] List[T, F] {
+    pub fn iter(self: &Self) -> Cursor[T, F] { Cursor[T, F] { list = &self } }
+}
+impl[T: Decode[F] + Storable, F] Cursor[T, F] {
+    pub fn next(self: &mut Self) -> Option[Result[T, Problem]] {
+        let list = self.list
+        if self.failed or self.at == list.byte_len() { return Option.None }
+        let live = list.data.as_view()
+        let (value, n) = take[T, F](live[self.at..]) catch e {
+            self.failed = true
+            return Option.Some(Result.Err(e))
+        }
+        self.at += n
+        Option.Some(Result.Ok(value))
+    }
+}

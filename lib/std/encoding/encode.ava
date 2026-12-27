@@ -1,0 +1,285 @@
+pub import "./formats.ava" { WriteError, Compact, LittleEndian, BigEndian }
+import "./leb128/write.ava" as leb
+
+pub trait Encode[F] {
+    fn encoded_len(self: &Self) -> usize
+    fn write_to(self: &Self, dst: &mut [?]u8) -> Result[usize, WriteError]
+}
+
+// Generated below by tools/generate_codecs.py.
+
+impl Encode[Compact] for u8 {
+    fn encoded_len(self: &Self) -> usize { leb.length(self, false) }
+    fn write_to(self: &Self, dst: &mut [?]u8) -> Result[usize, WriteError] {
+        leb.write(self, dst, false)
+    }
+}
+
+impl Encode[LittleEndian] for u8 {
+    fn encoded_len(self: &Self) -> usize { 1 }
+    fn write_to(self: &Self, dst: &mut [?]u8) -> Result[usize, WriteError] {
+        self.write_le(dst) catch _ { return Result.Err(WriteError.TooShort) }
+        Result.Ok(1)
+    }
+}
+
+impl Encode[BigEndian] for u8 {
+    fn encoded_len(self: &Self) -> usize { 1 }
+    fn write_to(self: &Self, dst: &mut [?]u8) -> Result[usize, WriteError] {
+        self.write_be(dst) catch _ { return Result.Err(WriteError.TooShort) }
+        Result.Ok(1)
+    }
+}
+
+impl Encode[Compact] for u16 {
+    fn encoded_len(self: &Self) -> usize { leb.length(self, false) }
+    fn write_to(self: &Self, dst: &mut [?]u8) -> Result[usize, WriteError] {
+        leb.write(self, dst, false)
+    }
+}
+
+impl Encode[LittleEndian] for u16 {
+    fn encoded_len(self: &Self) -> usize { 2 }
+    fn write_to(self: &Self, dst: &mut [?]u8) -> Result[usize, WriteError] {
+        self.write_le(dst) catch _ { return Result.Err(WriteError.TooShort) }
+        Result.Ok(2)
+    }
+}
+
+impl Encode[BigEndian] for u16 {
+    fn encoded_len(self: &Self) -> usize { 2 }
+    fn write_to(self: &Self, dst: &mut [?]u8) -> Result[usize, WriteError] {
+        self.write_be(dst) catch _ { return Result.Err(WriteError.TooShort) }
+        Result.Ok(2)
+    }
+}
+
+impl Encode[Compact] for u32 {
+    fn encoded_len(self: &Self) -> usize { leb.length(self, false) }
+    fn write_to(self: &Self, dst: &mut [?]u8) -> Result[usize, WriteError] {
+        leb.write(self, dst, false)
+    }
+}
+
+impl Encode[LittleEndian] for u32 {
+    fn encoded_len(self: &Self) -> usize { 4 }
+    fn write_to(self: &Self, dst: &mut [?]u8) -> Result[usize, WriteError] {
+        self.write_le(dst) catch _ { return Result.Err(WriteError.TooShort) }
+        Result.Ok(4)
+    }
+}
+
+impl Encode[BigEndian] for u32 {
+    fn encoded_len(self: &Self) -> usize { 4 }
+    fn write_to(self: &Self, dst: &mut [?]u8) -> Result[usize, WriteError] {
+        self.write_be(dst) catch _ { return Result.Err(WriteError.TooShort) }
+        Result.Ok(4)
+    }
+}
+
+impl Encode[Compact] for u64 {
+    fn encoded_len(self: &Self) -> usize { leb.length(self, false) }
+    fn write_to(self: &Self, dst: &mut [?]u8) -> Result[usize, WriteError] {
+        leb.write(self, dst, false)
+    }
+}
+
+impl Encode[LittleEndian] for u64 {
+    fn encoded_len(self: &Self) -> usize { 8 }
+    fn write_to(self: &Self, dst: &mut [?]u8) -> Result[usize, WriteError] {
+        self.write_le(dst) catch _ { return Result.Err(WriteError.TooShort) }
+        Result.Ok(8)
+    }
+}
+
+impl Encode[BigEndian] for u64 {
+    fn encoded_len(self: &Self) -> usize { 8 }
+    fn write_to(self: &Self, dst: &mut [?]u8) -> Result[usize, WriteError] {
+        self.write_be(dst) catch _ { return Result.Err(WriteError.TooShort) }
+        Result.Ok(8)
+    }
+}
+
+impl Encode[Compact] for usize {
+    fn encoded_len(self: &Self) -> usize { leb.length(self, false) }
+    fn write_to(self: &Self, dst: &mut [?]u8) -> Result[usize, WriteError] {
+        leb.write(self, dst, false)
+    }
+}
+
+impl Encode[LittleEndian] for usize {
+    fn encoded_len(self: &Self) -> usize { 8 }
+    fn write_to(self: &Self, dst: &mut [?]u8) -> Result[usize, WriteError] {
+        self.write_le(dst) catch _ { return Result.Err(WriteError.TooShort) }
+        Result.Ok(8)
+    }
+}
+
+impl Encode[BigEndian] for usize {
+    fn encoded_len(self: &Self) -> usize { 8 }
+    fn write_to(self: &Self, dst: &mut [?]u8) -> Result[usize, WriteError] {
+        self.write_be(dst) catch _ { return Result.Err(WriteError.TooShort) }
+        Result.Ok(8)
+    }
+}
+
+impl[const Bits: usize] Encode[Compact] for UInt[Bits] {
+    fn encoded_len(self: &Self) -> usize { leb.length(self, false) }
+    fn write_to(self: &Self, dst: &mut [?]u8) -> Result[usize, WriteError] {
+        leb.write(self, dst, false)
+    }
+}
+
+impl[const Bits: usize] Encode[LittleEndian] for UInt[Bits] {
+    fn encoded_len(self: &Self) -> usize { Bits / 8 }
+    fn write_to(self: &Self, dst: &mut [?]u8) -> Result[usize, WriteError] {
+        self.write_le(dst) catch _ { return Result.Err(WriteError.TooShort) }
+        Result.Ok(Bits / 8)
+    }
+}
+
+impl[const Bits: usize] Encode[BigEndian] for UInt[Bits] {
+    fn encoded_len(self: &Self) -> usize { Bits / 8 }
+    fn write_to(self: &Self, dst: &mut [?]u8) -> Result[usize, WriteError] {
+        self.write_be(dst) catch _ { return Result.Err(WriteError.TooShort) }
+        Result.Ok(Bits / 8)
+    }
+}
+
+impl Encode[Compact] for i8 {
+    fn encoded_len(self: &Self) -> usize { leb.length(self, true) }
+    fn write_to(self: &Self, dst: &mut [?]u8) -> Result[usize, WriteError] {
+        leb.write(self, dst, true)
+    }
+}
+
+impl Encode[LittleEndian] for i8 {
+    fn encoded_len(self: &Self) -> usize { 1 }
+    fn write_to(self: &Self, dst: &mut [?]u8) -> Result[usize, WriteError] {
+        self.write_le(dst) catch _ { return Result.Err(WriteError.TooShort) }
+        Result.Ok(1)
+    }
+}
+
+impl Encode[BigEndian] for i8 {
+    fn encoded_len(self: &Self) -> usize { 1 }
+    fn write_to(self: &Self, dst: &mut [?]u8) -> Result[usize, WriteError] {
+        self.write_be(dst) catch _ { return Result.Err(WriteError.TooShort) }
+        Result.Ok(1)
+    }
+}
+
+impl Encode[Compact] for i16 {
+    fn encoded_len(self: &Self) -> usize { leb.length(self, true) }
+    fn write_to(self: &Self, dst: &mut [?]u8) -> Result[usize, WriteError] {
+        leb.write(self, dst, true)
+    }
+}
+
+impl Encode[LittleEndian] for i16 {
+    fn encoded_len(self: &Self) -> usize { 2 }
+    fn write_to(self: &Self, dst: &mut [?]u8) -> Result[usize, WriteError] {
+        self.write_le(dst) catch _ { return Result.Err(WriteError.TooShort) }
+        Result.Ok(2)
+    }
+}
+
+impl Encode[BigEndian] for i16 {
+    fn encoded_len(self: &Self) -> usize { 2 }
+    fn write_to(self: &Self, dst: &mut [?]u8) -> Result[usize, WriteError] {
+        self.write_be(dst) catch _ { return Result.Err(WriteError.TooShort) }
+        Result.Ok(2)
+    }
+}
+
+impl Encode[Compact] for i32 {
+    fn encoded_len(self: &Self) -> usize { leb.length(self, true) }
+    fn write_to(self: &Self, dst: &mut [?]u8) -> Result[usize, WriteError] {
+        leb.write(self, dst, true)
+    }
+}
+
+impl Encode[LittleEndian] for i32 {
+    fn encoded_len(self: &Self) -> usize { 4 }
+    fn write_to(self: &Self, dst: &mut [?]u8) -> Result[usize, WriteError] {
+        self.write_le(dst) catch _ { return Result.Err(WriteError.TooShort) }
+        Result.Ok(4)
+    }
+}
+
+impl Encode[BigEndian] for i32 {
+    fn encoded_len(self: &Self) -> usize { 4 }
+    fn write_to(self: &Self, dst: &mut [?]u8) -> Result[usize, WriteError] {
+        self.write_be(dst) catch _ { return Result.Err(WriteError.TooShort) }
+        Result.Ok(4)
+    }
+}
+
+impl Encode[Compact] for i64 {
+    fn encoded_len(self: &Self) -> usize { leb.length(self, true) }
+    fn write_to(self: &Self, dst: &mut [?]u8) -> Result[usize, WriteError] {
+        leb.write(self, dst, true)
+    }
+}
+
+impl Encode[LittleEndian] for i64 {
+    fn encoded_len(self: &Self) -> usize { 8 }
+    fn write_to(self: &Self, dst: &mut [?]u8) -> Result[usize, WriteError] {
+        self.write_le(dst) catch _ { return Result.Err(WriteError.TooShort) }
+        Result.Ok(8)
+    }
+}
+
+impl Encode[BigEndian] for i64 {
+    fn encoded_len(self: &Self) -> usize { 8 }
+    fn write_to(self: &Self, dst: &mut [?]u8) -> Result[usize, WriteError] {
+        self.write_be(dst) catch _ { return Result.Err(WriteError.TooShort) }
+        Result.Ok(8)
+    }
+}
+
+impl Encode[Compact] for isize {
+    fn encoded_len(self: &Self) -> usize { leb.length(self, true) }
+    fn write_to(self: &Self, dst: &mut [?]u8) -> Result[usize, WriteError] {
+        leb.write(self, dst, true)
+    }
+}
+
+impl Encode[LittleEndian] for isize {
+    fn encoded_len(self: &Self) -> usize { 8 }
+    fn write_to(self: &Self, dst: &mut [?]u8) -> Result[usize, WriteError] {
+        self.write_le(dst) catch _ { return Result.Err(WriteError.TooShort) }
+        Result.Ok(8)
+    }
+}
+
+impl Encode[BigEndian] for isize {
+    fn encoded_len(self: &Self) -> usize { 8 }
+    fn write_to(self: &Self, dst: &mut [?]u8) -> Result[usize, WriteError] {
+        self.write_be(dst) catch _ { return Result.Err(WriteError.TooShort) }
+        Result.Ok(8)
+    }
+}
+
+impl[const Bits: usize] Encode[Compact] for Int[Bits] {
+    fn encoded_len(self: &Self) -> usize { leb.length(self, true) }
+    fn write_to(self: &Self, dst: &mut [?]u8) -> Result[usize, WriteError] {
+        leb.write(self, dst, true)
+    }
+}
+
+impl[const Bits: usize] Encode[LittleEndian] for Int[Bits] {
+    fn encoded_len(self: &Self) -> usize { Bits / 8 }
+    fn write_to(self: &Self, dst: &mut [?]u8) -> Result[usize, WriteError] {
+        self.write_le(dst) catch _ { return Result.Err(WriteError.TooShort) }
+        Result.Ok(Bits / 8)
+    }
+}
+
+impl[const Bits: usize] Encode[BigEndian] for Int[Bits] {
+    fn encoded_len(self: &Self) -> usize { Bits / 8 }
+    fn write_to(self: &Self, dst: &mut [?]u8) -> Result[usize, WriteError] {
+        self.write_be(dst) catch _ { return Result.Err(WriteError.TooShort) }
+        Result.Ok(Bits / 8)
+    }
+}

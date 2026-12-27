@@ -1,0 +1,157 @@
+// Scratch u32 specialisation. Only complete canonical encodings enter the buffer.
+import "std/encoding/uleb128"
+import "std/memory" { Arena, AllocError, Buffer, Slice }
+
+@derive(Equal)
+enum EditError { Missing, Storage(AllocError), BrokenInvariant }
+struct PackedU32 { bytes: Buffer[u8], count: usize = 0 }
+struct Cursor { list: &PackedU32, at: usize = 0 }
+
+impl Cursor {
+    fn next(self: &mut Self) -> Option[u32] {
+        var word: [5]u8 = 0
+        for j in 0usize..5 {
+            let list = self.list
+            let b = list.bytes.get(self.at + j)?
+            word[j] = b
+            if b < 128 {
+                let (value, used) = uleb128.read_u32(word[..j + 1]) catch _ { return Option.None }
+                self.at += used
+                return Option.Some(value)
+            }
+        }
+        Option.None
+    }
+}
+
+impl PackedU32 {
+    fn init() -> Self with (allocator: &mut Arena) {
+        Self { bytes = Buffer[u8].init(allocator) }
+    }
+    fn len(self: &Self) -> usize { self.count }
+    fn byte_len(self: &Self) -> usize { self.bytes.len() }
+    fn as_bytes(self: &Self) -> Slice[u8] { self.bytes.as_slice() }
+    fn iter(self: &Self) -> Cursor { Cursor { list = &self } }
+
+    fn locate(self: &Self, i: usize) -> Option[(u32, usize, usize)] {
+        if i >= self.len() { return Option.None }
+        var cursor = self.iter()
+        for _ in 0usize..i { let _ = cursor.next()? }
+        let begin = cursor.at
+        let old = cursor.next()?
+        Option.Some((old, begin, cursor.at - begin))
+    }
+    fn get(self: &Self, i: usize) -> Option[u32] {
+        let (old, _, _) = self.locate(i)?
+        Option.Some(old)
+    }
+
+    // Encode before reserving. For this boundary probe reserve the exact total.
+    // A growing collection would normally use geometric capacity growth.
+    fn change(self: &mut Self, at: usize, old: usize, n: u32) -> Result[void, EditError] {
+        var word: [5]u8 = 0
+        let width = uleb128.write(n, &mut word) catch _ { return Result.Err(EditError.BrokenInvariant) }
+        let end = self.byte_len()
+        if width > old {
+            let extra = width - old
+            if extra > (0usize - 1) - end { return Result.Err(EditError.Storage(AllocError.Overflow)) }
+            self.bytes.reserve(end + extra).map_err(EditError.Storage)?
+            for _ in 0usize..extra { self.bytes.push(0) }
+            var i = end
+            while i > at + old {
+                i -= 1
+                let contents = self.as_bytes()
+                let b = contents[i]
+                let _ = self.bytes.replace(i + extra, b)
+            }
+        } else if width < old {
+            let gap = old - width
+            var i = at + old
+            while i < end {
+                let contents = self.as_bytes()
+                let b = contents[i]
+                let _ = self.bytes.replace(i - gap, b)
+                i += 1
+            }
+            for _ in 0usize..gap { let _ = self.bytes.pop() }
+        }
+        for i in 0usize..width { let _ = self.bytes.replace(at + i, word[i]) }
+        Result.Ok(())
+    }
+    fn append(self: &mut Self, n: u32) -> Result[void, EditError] {
+        let end = self.byte_len()
+        self.change(end, 0, n)?
+        self.count += 1
+        Result.Ok(())
+    }
+    fn replace(self: &mut Self, i: usize, n: u32) -> Result[u32, EditError] {
+        let (old, pos, width) = self.locate(i) ?? { return Result.Err(EditError.Missing) }
+        self.change(pos, width, n)?
+        Result.Ok(old)
+    }
+}
+
+fn trial(limit: usize) -> i32 {
+    var storage: [13]u8 = 0
+    var arena = Arena.new(storage[..limit])
+    var offsets = PackedU32.init() with (allocator = arena)
+    offsets.bytes.reserve(6) catch _ { return 1 }
+    for x in [1u32, 127, 128, 300] { offsets.append(x) catch _ { return 2 } }
+    if offsets.byte_len() != 6 or offsets.len() != 4 { return 3 }
+    if offsets.get(4).is_some() or offsets.replace(4, 20).err() != Option.Some(EditError.Missing) { return 4 }
+    let saved = offsets.get(1) ?? { return 5 }
+    let result = offsets.replace(1, 128)
+    if saved != 127 or offsets.len() != 4 { return 6 }
+    if limit == 12 {
+        if result.err() != Option.Some(EditError.Storage(AllocError.Full)) { return 7 }
+        if offsets.byte_len() != 6 or offsets.bytes.capacity() != 6 { return 8 }
+        let expected: [6]u8 = [1, 127, 128, 1, 172, 2]
+        let unchanged = offsets.as_bytes()
+        for i in 0usize..6 { if unchanged[i] != expected[i] { return 9 } }
+    } else {
+        if result.ok() != Option.Some(127u32) or offsets.byte_len() != 7 { return 10 }
+        if offsets.get(1) != Option.Some(128u32) { return 11 }
+        if offsets.replace(1, 129).ok() != Option.Some(128u32) { return 12 }
+        if offsets.replace(1, 127).ok() != Option.Some(129u32) { return 13 }
+        if offsets.byte_len() != 6 or offsets.bytes.capacity() != 7 { return 14 }
+    }
+    let expected = [1u32, 127, 128, 300]
+    var i = 0usize
+    for n in offsets {
+        if n != expected[i] or offsets.get(i) != Option.Some(n) { return 15 }
+        i += 1
+    }
+    if i != 4 { return 16 }
+    42
+}
+// Give the caller enough room for every width, then replace at each position.
+fn edits() -> bool {
+    var storage: [20]u8 = 0
+    var arena = Arena.new(storage)
+    var list = PackedU32.init() with (allocator = arena)
+    list.bytes.reserve(20) catch _ { return false }
+    var values = [1u32, 127, 128, 300]
+    for x in values { list.append(x) catch _ { return false } }
+    for i in 0usize..4 {
+        for x in [0u32, 128, 16384, 2097152, 268435456, 0xffff_ffff, 42] {
+            let old = list.replace(i, x) catch _ { return false }
+            if old != values[i] { return false }
+            values[i] = x
+            var width = 0usize
+            for j in 0usize..4 {
+                if list.get(j) != Option.Some(values[j]) { return false }
+                width += uleb128.encoded_len(values[j])
+            }
+            if list.byte_len() != width or list.len() != 4 { return false }
+        }
+    }
+    true
+}
+
+fn main() -> i32 {
+    if not edits() { return 18 }
+    if size_of[PackedU32]() != 56 { return 17 }
+    let failed = trial(12)
+    if failed != 42 { return failed }
+    trial(13)
+}

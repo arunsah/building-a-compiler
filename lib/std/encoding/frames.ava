@@ -1,0 +1,105 @@
+import "./encode.ava" { Encode }
+import "./decode.ava" { Decode, DecodeError }
+import "./uleb128"
+import "std/fs" { Source }
+import "std/io" { Error, ErrorKind }
+
+@derive(Equal)
+pub enum Failure { Format(Problem), Input(Error) }
+
+
+@derive(Equal)
+pub enum Problem { Prefix(DecodeError), ShortPayload, Limit, Body(DecodeError), LengthMismatch, ShortOutput, BadWrite }
+
+// One shortest unsigned u32 length counts only the following payload bytes.
+pub fn bounds(src: &[?]u8, limit: usize) -> Result[(usize, usize), Problem] {
+    let (size, header) = uleb128.read_u32(src).map_err(Problem.Prefix)?
+    let n = size as usize
+    if n > limit { return Result.Err(Problem.Limit) }
+    if n > src.len() - header { return Result.Err(Problem.ShortPayload) }
+    Result.Ok((header, header + n))
+}
+
+pub fn skip(src: &[?]u8, limit: usize) -> Result[usize, Problem] {
+    let (_, end) = bounds(src, limit)?
+    Result.Ok(end)
+}
+
+pub fn read_frame[F, T: Decode[F]](src: &[?]u8, limit: usize) -> Result[(T, usize), Problem] {
+    let (start, end) = bounds(src, limit)?
+    let (value, used) = T.read_from(src[start..end]).map_err(Problem.Body)?
+    if used != end - start { return Result.Err(Problem.LengthMismatch) }
+    Result.Ok((value, end))
+}
+
+pub fn write_frame[F, T: Encode[F]](item: &T, dst: &mut [?]u8) -> Result[usize, Problem] {
+    let n = item.encoded_len()
+    if n > 0xffff_ffffusize { return Result.Err(Problem.Limit) }
+    let k = uleb128.encoded_len(n as u32)
+    if dst.len() < k or n > dst.len() - k { return Result.Err(Problem.ShortOutput) }
+    let written = item.write_to(&mut dst[k..k + n]) catch _ { return Result.Err(Problem.BadWrite) }
+    if written != n { return Result.Err(Problem.BadWrite) }
+    let _ = uleb128.write(n as u32, &mut dst[..k]) catch _ { return Result.Err(Problem.BadWrite) }
+    Result.Ok(k + n)
+}
+
+pub struct Framed[F] {}
+impl[F] Framed[F] {
+    pub fn write[T: Encode[F]](item: &T, dst: &mut [?]u8) -> Result[usize, Problem] {
+        write_frame[F, T](item, dst)
+    }
+    pub fn read[T: Decode[F]](src: &[?]u8, limit: usize) -> Result[(T, usize), Problem] {
+        read_frame[F, T](src, limit)
+    }
+    pub fn encoded_len[T: Encode[F]](item: &T) -> Result[usize, Problem] {
+        let n = item.encoded_len()
+        if n > 0xffff_ffffusize { return Result.Err(Problem.Limit) }
+        let h = uleb128.encoded_len(n as u32)
+        if n > (0usize - 1) - h { return Result.Err(Problem.Limit) }
+        Result.Ok(h + n)
+    }
+}
+fn receive[S: Source](source: &mut S, dst: &mut [?]u8, prior: usize) -> Result[usize, Failure] {
+    let got = source.read(dst) catch e {
+        return Result.Err(Failure.Input(Error { kind = e.kind, transferred = prior }))
+    }
+    if got > dst.len() {
+        return Result.Err(Failure.Input(Error { kind = ErrorKind.NoProgress, transferred = prior }))
+    }
+    Result.Ok(got)
+}
+
+impl[F] Framed[F] {
+    pub fn next[T: Decode[F] + Storable, S: Source](source: &mut S, work: &mut [?]u8, limit: usize)
+        -> Result[Option[T], Failure] {
+        var k = 0usize
+        loop {
+            if k == work.len() { return Result.Err(Failure.Format(Problem.Limit)) }
+            let n = receive(source, work[k..k+1], k)?
+            if n == 0 {
+                if k == 0 { return Result.Ok(Option.None) }
+                return Result.Err(Failure.Input(Error { kind = ErrorKind.UnexpectedEof, transferred = k }))
+            }
+            k += 1
+            if work[k-1] < 128 or k == 5 { break }
+        }
+        let (size, _) = uleb128.read_u32(work[..k]) catch e {
+            return Result.Err(Failure.Format(Problem.Prefix(e)))
+        }
+        let length = size as usize
+        if length > limit or length > work.len() - k {
+            return Result.Err(Failure.Format(Problem.Limit))
+        }
+        let end = k + length
+        var at = k
+        while at < end {
+            let n = receive(source, work[at..end], at)?
+            if n == 0 {
+                return Result.Err(Failure.Input(Error { kind = ErrorKind.UnexpectedEof, transferred = at }))
+            }
+            at += n
+        }
+        let (value, _) = read_frame[F, T](work[..end], limit).map_err(Failure.Format)?
+        Result.Ok(Option.Some(value))
+    }
+}

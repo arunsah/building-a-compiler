@@ -1,0 +1,15 @@
+import "std/encoding/encode.ava" { Compact, Encode, WriteError }
+
+pub struct Token { pub kind: u8, pub offset: u32 }
+
+impl Encode[Compact] for Token {
+    fn encoded_len(self: &Self) -> usize {
+        1 + Encode[Compact].encoded_len(self.offset)
+    }
+    fn write_to(self: &Self, dst: &mut [?]u8) -> Result[usize, WriteError] {
+        if dst.len() < self.encoded_len() { return Result.Err(WriteError.TooShort) }
+        dst[0] = self.kind
+        let n = Encode[Compact].write_to(self.offset, &mut dst[1..])?
+        Result.Ok(1 + n)
+    }
+}

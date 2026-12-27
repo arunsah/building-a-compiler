@@ -1,0 +1,40 @@
+import "../formats.ava" { DecodeError }
+
+// Decode into a fixed result. A short final group must extend the destination sign.
+pub fn read[const Bytes: usize](src: &[?]u8, signed: bool) -> Result[([Bytes]u8, usize), DecodeError] {
+    var out: [Bytes]u8 = 0
+    let bits = Bytes * 8
+    for i in 0usize..((bits + 6) / 7) {
+        if i == src.len() { return Result.Err(DecodeError.Truncated) }
+        let byte = src[i]
+        let group = byte & 127
+        let pos = i * 7
+        let negative = signed and group >= 64
+        if bits - pos <= 7 {
+            if byte >= 128 { return Result.Err(DecodeError.TooLong) }
+            let keep = bits - pos - (if signed { 1usize } else { 0usize })
+            let mask = (127u8 << keep) & 127
+            let high = if negative { mask } else { 0u8 }
+            if (group & mask) != high { return Result.Err(DecodeError.OutOfRange) }
+        }
+        let start = pos / 8
+        let shift = pos % 8
+        out[start] |= group << shift
+        if shift > 1 and start + 1 < Bytes { out[start + 1] = group >> (8 - shift) }
+        if byte < 128 {
+            if i > 0 {
+                let prior = signed and (src[i - 1] & 64) != 0
+                if (group == 0 and not prior) or (group == 127 and prior) {
+                    return Result.Err(DecodeError.NonCanonical)
+                }
+            }
+            if negative and pos + 7 < bits {
+                let last = (pos + 7) / 8
+                out[last] |= 255u8 << ((pos + 7) % 8)
+                for j in (last + 1)..Bytes { out[j] = 255 }
+            }
+            return Result.Ok((out, i + 1))
+        }
+    }
+    Result.Err(DecodeError.TooLong)
+}

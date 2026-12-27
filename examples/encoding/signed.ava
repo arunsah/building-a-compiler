@@ -1,0 +1,43 @@
+import "std/memory" { Arena, Buffer }
+import "std/encoding" { reader, BigEndian, LittleEndian, Issue, DecodeError }
+
+fn main() -> i32 {
+    var storage: [128]u8 = 0
+    var arena = Arena.new(storage)
+    var buf = Buffer[u8].init(arena)
+    buf.reserve(128) catch _ { return 1 }
+    let a = -65i8
+    let b = -64i8
+    let c = 64i8
+    let d = 18446744073709551658u128
+    let e = i128.MIN
+    buf.append_encoded(a) catch _ { return 2 }
+    buf.append_encoded(b) catch _ { return 3 }
+    buf.append_encoded(c) catch _ { return 4 }
+    buf.append_encoded(d) catch _ { return 5 }
+    buf.append_encoded(e) catch _ { return 6 }
+    buf.append_encoded[Format = BigEndian](e) catch _ { return 7 }
+    buf.append_encoded[Format = LittleEndian](d) catch _ { return 8 }
+    if buf.len() != 66 { return 9 }
+    let live = buf.as_view()
+    let prefix: [5]u8 = [191, 127, 64, 192, 0]
+    for i in 0usize..5 { if live[i] != prefix[i] { return 10 } }
+    var r = reader(live)
+    if r.read[i8]().ok() != Option.Some(a) { return 11 }
+    if r.read[i8]().ok() != Option.Some(b) { return 12 }
+    if r.read[i8]().ok() != Option.Some(c) { return 13 }
+    if r.read[u128]().ok() != Option.Some(d) { return 14 }
+    if r.read[i128]().ok() != Option.Some(e) { return 15 }
+    if r.read[i128, BigEndian]().ok() != Option.Some(e) { return 16 }
+    if r.read[u128, LittleEndian]().ok() != Option.Some(d) { return 17 }
+    if r.remaining() != 0 { return 18 }
+    let invalid: [4]u8 = [255, 127, 128, 1]
+    var trial = reader(invalid)
+    let x = trial.read[i8]().err() ?? { return 19 }
+    if x.cause != Issue.Invalid(DecodeError.NonCanonical) or trial.position() != 0 { return 20 }
+    trial.seek(2) catch _ { return 21 }
+    let y = trial.read[i8]().err() ?? { return 22 }
+    if y.cause != Issue.Invalid(DecodeError.OutOfRange) { return 23 }
+    if trial.read[u8]().ok() != Option.Some(128u8) { return 24 }
+    42
+}

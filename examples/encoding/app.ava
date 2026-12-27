@@ -1,0 +1,18 @@
+import "std/memory" { Arena, Buffer }
+import "./token.ava" { Token }
+
+fn main() -> i32 {
+    var space: [7]u8 = 0
+    var arena = Arena.new(space)
+    var buf = Buffer[u8].init(arena)
+    buf.reserve(7) catch _ { return 1 }
+    let magic = "AV"
+    buf.append_bytes(magic.as_bytes()) catch _ { return 2 }
+    buf.append_encoded(300u32) catch _ { return 3 }
+    let tok = Token { kind = 7, offset = 300 }
+    buf.append_encoded(tok) catch _ { return 4 }
+    let want: [7]u8 = [65, 86, 172, 2, 7, 172, 2]
+    if buf.len() != 7 or arena.used() != 7 { return 5 }
+    for i in 0usize..7 { if buf.get(i) != Option.Some(want[i]) { return 6 } }
+    42
+}

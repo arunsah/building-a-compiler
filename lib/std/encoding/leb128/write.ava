@@ -1,0 +1,31 @@
+import "../formats.ava" { WriteError }
+
+fn group[T: Integer](value: &T, i: usize) -> u8 {
+    let word = i * 7 / 64
+    let offset = i * 7 % 64
+    var n = value.word(word) >> offset
+    if offset > 57 { n |= value.word(word + 1) << (64 - offset) }
+    (n as u8) & 127
+}
+
+pub fn length[T: Integer](value: &T, signed: bool) -> usize {
+    var n = (value.integer_bits() + 6) / 7
+    let negative = value.negative()
+    let extension: u8 = if negative { 127 } else { 0 }
+    while n > 1 {
+        if group(value, n - 1) != extension { break }
+        if signed and ((group(value, n - 2) >= 64) != negative) { break }
+        n -= 1
+    }
+    n
+}
+
+pub fn write[T: Integer](value: &T, dst: &mut [?]u8, signed: bool) -> Result[usize, WriteError] {
+    let n = length(value, signed)
+    if n > dst.len() { return Result.Err(WriteError.TooShort) }
+    for i in 0usize..n {
+        let marker: u8 = if i + 1 == n { 0 } else { 128 }
+        dst[i] = group(value, i) | marker
+    }
+    Result.Ok(n)
+}

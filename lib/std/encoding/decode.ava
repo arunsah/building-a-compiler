@@ -1,0 +1,260 @@
+pub import "./formats.ava" { DecodeError, Compact, LittleEndian, BigEndian }
+import "./leb128/read.ava" as leb
+
+pub trait Decode[F] {
+    fn read_from(src: &[?]u8) -> Result[(Self, usize), DecodeError]
+}
+
+// Generated below by tools/generate_codecs.py.
+
+impl Decode[Compact] for u8 {
+    fn read_from(src: &[?]u8) -> Result[(Self, usize), DecodeError] {
+        let (bytes, n) = leb.read[1](src, false)?
+        Result.Ok((Self.from_le_bytes(bytes), n))
+    }
+}
+
+impl Decode[LittleEndian] for u8 {
+    fn read_from(src: &[?]u8) -> Result[(Self, usize), DecodeError] {
+        let x = Self.read_le(src) catch _ { return Result.Err(DecodeError.Truncated) }
+        Result.Ok((x, 1))
+    }
+}
+
+impl Decode[BigEndian] for u8 {
+    fn read_from(src: &[?]u8) -> Result[(Self, usize), DecodeError] {
+        let x = Self.read_be(src) catch _ { return Result.Err(DecodeError.Truncated) }
+        Result.Ok((x, 1))
+    }
+}
+
+impl Decode[Compact] for u16 {
+    fn read_from(src: &[?]u8) -> Result[(Self, usize), DecodeError] {
+        let (bytes, n) = leb.read[2](src, false)?
+        Result.Ok((Self.from_le_bytes(bytes), n))
+    }
+}
+
+impl Decode[LittleEndian] for u16 {
+    fn read_from(src: &[?]u8) -> Result[(Self, usize), DecodeError] {
+        let x = Self.read_le(src) catch _ { return Result.Err(DecodeError.Truncated) }
+        Result.Ok((x, 2))
+    }
+}
+
+impl Decode[BigEndian] for u16 {
+    fn read_from(src: &[?]u8) -> Result[(Self, usize), DecodeError] {
+        let x = Self.read_be(src) catch _ { return Result.Err(DecodeError.Truncated) }
+        Result.Ok((x, 2))
+    }
+}
+
+impl Decode[Compact] for u32 {
+    fn read_from(src: &[?]u8) -> Result[(Self, usize), DecodeError] {
+        let (bytes, n) = leb.read[4](src, false)?
+        Result.Ok((Self.from_le_bytes(bytes), n))
+    }
+}
+
+impl Decode[LittleEndian] for u32 {
+    fn read_from(src: &[?]u8) -> Result[(Self, usize), DecodeError] {
+        let x = Self.read_le(src) catch _ { return Result.Err(DecodeError.Truncated) }
+        Result.Ok((x, 4))
+    }
+}
+
+impl Decode[BigEndian] for u32 {
+    fn read_from(src: &[?]u8) -> Result[(Self, usize), DecodeError] {
+        let x = Self.read_be(src) catch _ { return Result.Err(DecodeError.Truncated) }
+        Result.Ok((x, 4))
+    }
+}
+
+impl Decode[Compact] for u64 {
+    fn read_from(src: &[?]u8) -> Result[(Self, usize), DecodeError] {
+        let (bytes, n) = leb.read[8](src, false)?
+        Result.Ok((Self.from_le_bytes(bytes), n))
+    }
+}
+
+impl Decode[LittleEndian] for u64 {
+    fn read_from(src: &[?]u8) -> Result[(Self, usize), DecodeError] {
+        let x = Self.read_le(src) catch _ { return Result.Err(DecodeError.Truncated) }
+        Result.Ok((x, 8))
+    }
+}
+
+impl Decode[BigEndian] for u64 {
+    fn read_from(src: &[?]u8) -> Result[(Self, usize), DecodeError] {
+        let x = Self.read_be(src) catch _ { return Result.Err(DecodeError.Truncated) }
+        Result.Ok((x, 8))
+    }
+}
+
+impl Decode[Compact] for usize {
+    fn read_from(src: &[?]u8) -> Result[(Self, usize), DecodeError] {
+        let (bytes, n) = leb.read[8](src, false)?
+        Result.Ok((Self.from_le_bytes(bytes), n))
+    }
+}
+
+impl Decode[LittleEndian] for usize {
+    fn read_from(src: &[?]u8) -> Result[(Self, usize), DecodeError] {
+        let x = Self.read_le(src) catch _ { return Result.Err(DecodeError.Truncated) }
+        Result.Ok((x, 8))
+    }
+}
+
+impl Decode[BigEndian] for usize {
+    fn read_from(src: &[?]u8) -> Result[(Self, usize), DecodeError] {
+        let x = Self.read_be(src) catch _ { return Result.Err(DecodeError.Truncated) }
+        Result.Ok((x, 8))
+    }
+}
+
+impl[const Bits: usize] Decode[Compact] for UInt[Bits] {
+    fn read_from(src: &[?]u8) -> Result[(Self, usize), DecodeError] {
+        let (bytes, n) = leb.read[Bits / 8](src, false)?
+        Result.Ok((Self.from_le_bytes(bytes), n))
+    }
+}
+
+impl[const Bits: usize] Decode[LittleEndian] for UInt[Bits] {
+    fn read_from(src: &[?]u8) -> Result[(Self, usize), DecodeError] {
+        let x = Self.read_le(src) catch _ { return Result.Err(DecodeError.Truncated) }
+        Result.Ok((x, Bits / 8))
+    }
+}
+
+impl[const Bits: usize] Decode[BigEndian] for UInt[Bits] {
+    fn read_from(src: &[?]u8) -> Result[(Self, usize), DecodeError] {
+        let x = Self.read_be(src) catch _ { return Result.Err(DecodeError.Truncated) }
+        Result.Ok((x, Bits / 8))
+    }
+}
+
+impl Decode[Compact] for i8 {
+    fn read_from(src: &[?]u8) -> Result[(Self, usize), DecodeError] {
+        let (bytes, n) = leb.read[1](src, true)?
+        Result.Ok((Self.from_le_bytes(bytes), n))
+    }
+}
+
+impl Decode[LittleEndian] for i8 {
+    fn read_from(src: &[?]u8) -> Result[(Self, usize), DecodeError] {
+        let x = Self.read_le(src) catch _ { return Result.Err(DecodeError.Truncated) }
+        Result.Ok((x, 1))
+    }
+}
+
+impl Decode[BigEndian] for i8 {
+    fn read_from(src: &[?]u8) -> Result[(Self, usize), DecodeError] {
+        let x = Self.read_be(src) catch _ { return Result.Err(DecodeError.Truncated) }
+        Result.Ok((x, 1))
+    }
+}
+
+impl Decode[Compact] for i16 {
+    fn read_from(src: &[?]u8) -> Result[(Self, usize), DecodeError] {
+        let (bytes, n) = leb.read[2](src, true)?
+        Result.Ok((Self.from_le_bytes(bytes), n))
+    }
+}
+
+impl Decode[LittleEndian] for i16 {
+    fn read_from(src: &[?]u8) -> Result[(Self, usize), DecodeError] {
+        let x = Self.read_le(src) catch _ { return Result.Err(DecodeError.Truncated) }
+        Result.Ok((x, 2))
+    }
+}
+
+impl Decode[BigEndian] for i16 {
+    fn read_from(src: &[?]u8) -> Result[(Self, usize), DecodeError] {
+        let x = Self.read_be(src) catch _ { return Result.Err(DecodeError.Truncated) }
+        Result.Ok((x, 2))
+    }
+}
+
+impl Decode[Compact] for i32 {
+    fn read_from(src: &[?]u8) -> Result[(Self, usize), DecodeError] {
+        let (bytes, n) = leb.read[4](src, true)?
+        Result.Ok((Self.from_le_bytes(bytes), n))
+    }
+}
+
+impl Decode[LittleEndian] for i32 {
+    fn read_from(src: &[?]u8) -> Result[(Self, usize), DecodeError] {
+        let x = Self.read_le(src) catch _ { return Result.Err(DecodeError.Truncated) }
+        Result.Ok((x, 4))
+    }
+}
+
+impl Decode[BigEndian] for i32 {
+    fn read_from(src: &[?]u8) -> Result[(Self, usize), DecodeError] {
+        let x = Self.read_be(src) catch _ { return Result.Err(DecodeError.Truncated) }
+        Result.Ok((x, 4))
+    }
+}
+
+impl Decode[Compact] for i64 {
+    fn read_from(src: &[?]u8) -> Result[(Self, usize), DecodeError] {
+        let (bytes, n) = leb.read[8](src, true)?
+        Result.Ok((Self.from_le_bytes(bytes), n))
+    }
+}
+
+impl Decode[LittleEndian] for i64 {
+    fn read_from(src: &[?]u8) -> Result[(Self, usize), DecodeError] {
+        let x = Self.read_le(src) catch _ { return Result.Err(DecodeError.Truncated) }
+        Result.Ok((x, 8))
+    }
+}
+
+impl Decode[BigEndian] for i64 {
+    fn read_from(src: &[?]u8) -> Result[(Self, usize), DecodeError] {
+        let x = Self.read_be(src) catch _ { return Result.Err(DecodeError.Truncated) }
+        Result.Ok((x, 8))
+    }
+}
+
+impl Decode[Compact] for isize {
+    fn read_from(src: &[?]u8) -> Result[(Self, usize), DecodeError] {
+        let (bytes, n) = leb.read[8](src, true)?
+        Result.Ok((Self.from_le_bytes(bytes), n))
+    }
+}
+
+impl Decode[LittleEndian] for isize {
+    fn read_from(src: &[?]u8) -> Result[(Self, usize), DecodeError] {
+        let x = Self.read_le(src) catch _ { return Result.Err(DecodeError.Truncated) }
+        Result.Ok((x, 8))
+    }
+}
+
+impl Decode[BigEndian] for isize {
+    fn read_from(src: &[?]u8) -> Result[(Self, usize), DecodeError] {
+        let x = Self.read_be(src) catch _ { return Result.Err(DecodeError.Truncated) }
+        Result.Ok((x, 8))
+    }
+}
+
+impl[const Bits: usize] Decode[Compact] for Int[Bits] {
+    fn read_from(src: &[?]u8) -> Result[(Self, usize), DecodeError] {
+        let (bytes, n) = leb.read[Bits / 8](src, true)?
+        Result.Ok((Self.from_le_bytes(bytes), n))
+    }
+}
+
+impl[const Bits: usize] Decode[LittleEndian] for Int[Bits] {
+    fn read_from(src: &[?]u8) -> Result[(Self, usize), DecodeError] {
+        let x = Self.read_le(src) catch _ { return Result.Err(DecodeError.Truncated) }
+        Result.Ok((x, Bits / 8))
+    }
+}
+
+impl[const Bits: usize] Decode[BigEndian] for Int[Bits] {
+    fn read_from(src: &[?]u8) -> Result[(Self, usize), DecodeError] {
+        let x = Self.read_be(src) catch _ { return Result.Err(DecodeError.Truncated) }
+        Result.Ok((x, Bits / 8))
+    }
+}
