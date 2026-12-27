@@ -1,0 +1,154 @@
+import "std/testing" { assert }
+import "std/io" { Handle, Error, ErrorKind, ByteSink }
+import "std/os/linux" { io as linux }
+import "std/memory" { Allocator, AllocError, Buffer }
+import "std/strings" { String, TextError }
+import "std/ptr"
+
+@derive(Equal)
+pub enum Problem {
+    InteriorZero(usize), PathTooLong, Open(i32), Read(Error), Limit(usize),
+    Storage(AllocError), Text(TextError), Close(i32),
+}
+
+@derive(Equal)
+pub struct FileError {
+    pub cause: Problem,
+    pub close_error: Option[i32] = Option.None,
+}
+
+fn issue(cause: Problem) -> FileError { FileError { cause } }
+
+pub trait Source {
+    fn read(self: &mut Self, buffer: &mut [?]u8) -> Result[usize, Error]
+}
+
+// The owner never releases a copy of its handle to a caller. Its loan
+// lasts through any adapters that retain a reference to the file.
+pub struct File { fd: i32 }
+
+fn open(path: str, create: bool) -> Result[File, FileError] {
+    var terminated: [4096]u8 = 0
+    let n = path.byte_len()
+    if n >= terminated.len() { return Result.Err(issue(Problem.PathTooLong)) }
+    let bytes = path.as_bytes()
+    for i in 0usize..n {
+        if bytes[i] == 0 { return Result.Err(issue(Problem.InteriorZero(i))) }
+        terminated[i] = bytes[i]
+    }
+    // The zero at n belongs only to the path temporary.
+    let p = ptr.from(terminated[0])
+    loop {
+        let fd = unsafe { linux.open_at(p, create) }
+        if fd == -4 { continue }
+        if fd < 0 { return Result.Err(issue(Problem.Open((-fd) as i32))) }
+        return Result.Ok(File { fd = fd as i32 })
+    }
+}
+
+impl File {
+    pub fn open_read(path: str) -> Result[Self, FileError] { open(path, false) }
+    pub fn create_new(path: str) -> Result[Self, FileError] { open(path, true) }
+
+    fn handle(self: &Self) -> Handle { unsafe { Handle.from_fd(self.fd) } }
+    pub fn read(self: &mut Self, buffer: &mut [?]u8) -> Result[usize, Error] {
+        self.handle().read(buffer)
+    }
+    pub fn write(self: &mut Self, data: &[?]u8) -> Result[usize, Error] {
+        self.handle().write(data)
+    }
+    pub fn write_all(self: &mut Self, data: &[?]u8) -> Result[void, Error] {
+        self.handle().write_all(data)
+    }
+    // Disarm before the attempt, even on an error. Never retry close.
+    pub fn close(var self) -> Result[void, i32] {
+        let fd = self.fd
+        self.fd = -1
+        let n = unsafe { linux.close(fd) }
+        if n < 0 { return Result.Err((-n) as i32) }
+        Result.Ok(())
+    }
+}
+impl Drop for File {
+    fn drop(self: &mut Self) -> void {
+        if self.fd >= 0 { let _ = unsafe { linux.close(self.fd) } }
+    }
+}
+impl Source for File {
+    fn read(self: &mut Self, buffer: &mut [?]u8) -> Result[usize, Error] { self.read(buffer) }
+}
+impl ByteSink for File {
+    fn transfer(self: &mut Self, data: &[?]u8) -> Result[usize, ErrorKind] {
+        let n = self.write(data) catch e { return Result.Err(e.kind) }
+        Result.Ok(n)
+    }
+}
+
+// Never request more than the remaining allowance plus a one-byte
+// probe at the limit. A short successful read alone cannot establish EOF.
+pub fn read_from[S: Source, A: Allocator](source: &mut S, limit: usize)
+    -> Result[Buffer[u8], FileError] with (allocator: &mut A)
+{
+    var out = Buffer[u8].init(allocator)
+    var scratch: [1024]u8 = 0
+    loop {
+        let room = limit - out.len()
+        let ask = if room == 0 { 1usize } else { if room < scratch.len() { room } else { scratch.len() } }
+        let n = source.read(scratch[..ask]) catch e {
+            return Result.Err(issue(Problem.Read(Error { kind = e.kind, transferred = out.len() })))
+        }
+        if n == 0 { break }
+        if n > ask { return Result.Err(issue(Problem.Read(Error { kind = ErrorKind.NoProgress }))) }
+        if n > room { return Result.Err(issue(Problem.Limit(limit))) }
+        let needed = out.len() + n
+        if needed > out.capacity() {
+            let old = out.capacity()
+            let doubled = if old > limit / 2 { limit } else { old * 2 }
+            let size = if needed > doubled { needed } else { doubled }
+            out.reserve(size) catch e { return Result.Err(issue(Problem.Storage(e))) }
+        }
+        for i in 0usize..n { out.push(scratch[i]) }
+    }
+    Result.Ok(out)
+}
+
+fn finish[T](operation: Result[T, FileError], closing: Result[void, i32]) -> Result[T, FileError] {
+    match closing {
+        Result.Ok(_) -> operation,
+        Result.Err(code) -> match operation {
+            Result.Ok(_) -> Result.Err(issue(Problem.Close(code))),
+            Result.Err(e) -> Result.Err(FileError { cause = e.cause, close_error = Option.Some(code) }),
+        },
+    }
+}
+
+pub fn read_bytes[A: Allocator](path: str, limit: usize)
+    -> Result[Buffer[u8], FileError] with (allocator: &mut A)
+{
+    var file = File.open_read(path)?
+    let result = read_from(file, limit)
+    finish(result, file.close())
+}
+
+pub fn read_text[A: Allocator](path: str, limit: usize)
+    -> Result[String, FileError] with (allocator: &mut A)
+{
+    var file = File.open_read(path)?
+    let result = decode(read_from(file, limit))
+    finish(result, file.close())
+}
+
+fn decode(operation: Result[Buffer[u8], FileError]) -> Result[String, FileError] {
+    let bytes = operation?
+    let text = String.from_buffer(bytes) catch e { return Result.Err(issue(Problem.Text(e))) }
+    Result.Ok(text)
+}
+
+test "a close failure cannot replace an earlier read failure" {
+    let failed = Result[i32, FileError].Err(issue(Problem.Limit(2)))
+    let both = finish(failed, Result[void, i32].Err(5))
+    let wanted = FileError { cause = Problem.Limit(2), close_error = Option.Some(5) }
+    assert(both == Result.Err(wanted))
+    let close = finish(Result[i32, FileError].Ok(42), Result[void, i32].Err(9))
+    assert(close == Result.Err(issue(Problem.Close(9))))
+}

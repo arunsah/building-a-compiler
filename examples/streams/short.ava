@@ -1,0 +1,60 @@
+import "std/fs" { Source, Problem, read_from }
+import "std/io" { Error, ErrorKind }
+import "std/memory" { Arena, Traced }
+import "std/strings" { String, TextError }
+
+struct Chunks {
+    data: [5]u8 = [99, 97, 102, 195, 169],
+    first: usize,
+    at: usize = 0,
+    end: usize = 5,
+    fail: bool = false,
+}
+
+impl Source for Chunks {
+    fn read(self: &mut Self, buffer: &mut [?]u8) -> Result[usize, Error] {
+        if self.fail and self.at == self.first {
+            return Result.Err(Error { kind = ErrorKind.WouldBlock })
+        }
+        let stop = if self.at < self.first { self.first } else { self.end }
+        var n = 0usize
+        for i in 0usize..buffer.len() { buffer[i] = 255 }
+        while self.at < stop and n < buffer.len() {
+            buffer[n] = self.data[self.at]
+            self.at += 1
+            n += 1
+        }
+        Result.Ok(n)
+    }
+}
+
+fn main() -> i32 {
+    var bytes: [256]u8 = 0
+    var t = Traced[Arena].new(Arena.new(bytes))
+    for split in 0usize..=5 {
+        var src = Chunks { first = split }
+        let buffer = read_from(src, 5) with (allocator = t) catch _ { return -1 }
+        let name = String.from_buffer(buffer) catch _ { return -2 }
+        if name.as_str() != "café" { return -3 }
+    }
+    if t.live() != 0 { return -4 }
+    var truncated = Chunks { first = 4, end = 4 }
+    let short = read_from(truncated, 5) with (allocator = t) catch _ { return -5 }
+    match String.from_buffer(short) {
+        Result.Ok(_) -> { return -6 },
+        Result.Err(e) -> { if e != TextError.InvalidUtf8(3) { return -7 } },
+    }
+    var paused = Chunks { first = 4, fail = true }
+    match read_from(paused, 5) with (allocator = t) {
+        Result.Ok(_) -> { return -8 },
+        Result.Err(e) -> {
+            if e.cause != Problem.Read(Error { kind = ErrorKind.WouldBlock, transferred = 4 }) { return -9 }
+        },
+    }
+    var nonempty = Chunks { first = 1 }
+    if (read_from(nonempty, 0) with (allocator = t)).is_ok() { return -10 }
+    var empty = Chunks { first = 0, end = 0 }
+    if (read_from(empty, 0) with (allocator = t)).is_err() { return -11 }
+    if t.live() != 0 { return -12 }
+    42
+}

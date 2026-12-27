@@ -92,3 +92,9 @@ impl Handle {
         Result.Ok(())
     }
 }
+
+impl Handle {
+    /// The caller must restrict all uses to the lifetime and permissions
+    /// of the underlying descriptor. This value never closes it.
+    pub unsafe fn from_fd(fd: i32) -> Self { Self { fd } }
+}

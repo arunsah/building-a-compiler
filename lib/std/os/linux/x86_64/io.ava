@@ -23,3 +23,15 @@ pub fn decode(n: i64) -> Transfer {
     if n == -errors.EAGAIN { return Transfer.WouldBlock }
     Transfer.Os((-n) as i32)
 }
+
+/// The caller supplies a readable NUL-terminated path for this call.
+/// Keep the file private on creation and refuse an existing destination.
+pub unsafe fn open_at(path: *u8, create: bool) -> i64 {
+    let flags = if create { 193usize } else { 0usize } // WRONLY | CREAT | EXCL
+    unsafe { raw.syscall(numbers.OPENAT, -100i64, path, flags, 384usize) }
+}
+
+/// Consume the one outstanding close responsibility.
+pub unsafe fn close(fd: i32) -> i64 {
+    unsafe { raw.syscall(numbers.CLOSE, fd) }
+}

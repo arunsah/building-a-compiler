@@ -154,3 +154,24 @@ pub fn replace[P: TextPattern, A: Allocator](source: str, pattern: &P,
     output.append(suffix).map_err(ReplaceError.Storage)?
     Result.Ok(output)
 }
+
+// Consume a complete byte snapshot. Reuse its allocation only after
+// validation. Keep at most one encoded scalar in the local scratch array.
+impl String {
+    pub fn from_buffer(bytes: Buffer[u8]) -> Result[Self, TextError] {
+        var at = 0usize
+        var scalar: [4]u8 = 0
+        while at < bytes.len() {
+            let b = bytes.get(at) ?? { return Result.Err(TextError.InvalidUtf8(at)) }
+            if b < 128 { at += 1; continue }
+            let width = if b < 224 { 2usize } else { if b < 240 { 3usize } else { 4usize } }
+            if width > bytes.len() - at { return Result.Err(TextError.InvalidUtf8(at)) }
+            for i in 0usize..width {
+                scalar[i] = bytes.get(at + i) ?? { return Result.Err(TextError.InvalidUtf8(at)) }
+            }
+            validate(scalar[..width]) catch _ { return Result.Err(TextError.InvalidUtf8(at)) }
+            at += width
+        }
+        Result.Ok(Self { bytes })
+    }
+}
