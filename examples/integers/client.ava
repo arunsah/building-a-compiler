@@ -1,6 +1,7 @@
 import "./arith.ava"
 
 fn main() -> i32 {
+    if arith.defaults() != 42 { return 2 }
     let n: UInt[128] = 0xffffffffffffffff
     let extended = arith.inc(n) as UInt[192]
     let x = arith.next(extended)

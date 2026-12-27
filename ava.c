@@ -40589,6 +40589,27 @@ static bool write_default_value(FILE *out, const Compilation *c, const Function 
                                 Token at, const Expression *expr, Value value,
                                 const Value *components, bool compact) {
     const TypeTable *types = &c->types;
+    // Export a magnitude in the parameter's type context. Only core can
+    // name the private words. A negative minimum still needs a unary minus.
+    if (wide_integer(types, value.type)) {
+        if (out) {
+            const unsigned char *bytes = (const unsigned char *)components + value.first;
+            size_t size = byte_size(types, value.type);
+            bool negative = type_entry(types, value.type)->index + 1 == types->wide_owner[1] &&
+                            (bytes[size - 1] & 128);
+            unsigned char magnitude[MAX_INTEGER_BITS / 8];
+            unsigned carry = negative;
+            for (size_t i = 0; i < size; i++) {
+                unsigned v = (negative ? 255u - bytes[i] : bytes[i]) + carry;
+                magnitude[i] = (unsigned char)v;
+                carry = v >> 8;
+            }
+            while (size > 1 && !magnitude[size - 1]) size--;
+            fprintf(out, "%s0x%x", negative ? "-" : "", (unsigned)magnitude[--size]);
+            while (size) fprintf(out, "%02x", (unsigned)magnitude[--size]);
+        }
+        return true;
+    }
     const ArrayType *array = array_for(types, value.type);
     if (array) {
         size_t stride = byte_size(types, array->element);
