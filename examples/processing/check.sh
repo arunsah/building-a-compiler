@@ -6,7 +6,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 native=false
 if [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ]; then native=true; fi
-for name in query collisions patterns split nfc
+for name in query collisions patterns split nfc fields
 do
     file="$src/$name.ava"
     answer=$("$ava" run "$file")
@@ -23,6 +23,9 @@ done
 "$ava" test "$src/split.ava"
 sed 's/    let value: i32/    table.clear(); let value: i32/' "$src/query.ava" > "$work/live.ava"
 if "$ava" check "$work/live.ava" > "$work/log" 2>&1; then exit 1; fi
+grep -q 'live borrow' "$work/log"
+sed 's/    let (lo, hi)/    text.clear(); let (lo, hi)/' "$src/fields.ava" >"$work/no.ava"
+if "$ava" check "$work/no.ava" > "$work/log" 2>&1; then exit 1; fi
 grep -q 'live borrow' "$work/log"
 "$ava" build "$src/corpus.ava" "$work/corpus"
 if "$native" && [ -n "${CASES:-}" ]; then

@@ -32,7 +32,7 @@ def words(limit):
 with open(sys.argv[2], 'wb') as stream:
     def record(*fields):
         data = b'\xff'.join(s.encode() for s in fields)
-        assert 0 < len(data) < 2048 or len(fields) == 2
+        assert 0 < len(data) <= 2048
         stream.write(len(data).to_bytes(2, 'little') + data)
 
     for x, y in pairs:

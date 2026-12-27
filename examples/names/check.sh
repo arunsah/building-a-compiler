@@ -98,6 +98,15 @@ bad '1:8: cannot resolve import ./missing.ava' "$ava" check "$d/unresolved.ava"
 printf '// bad \303(\n' >"$d/invalid.ava"
 bad '1:8: invalid UTF-8 at byte 7' "$ava" show tokens "$d/invalid.ava"
 
+"$ava" build "$dir/malformed.ava" "$d/malformed"
+if "$native"; then
+    run malformed 0
+    expect '' 'invalid.ava:1:8: invalid UTF-8 at byte 7\n// bad \134xC3(\n'
+    printf 'ok\r\n\303\251\303(' >"$d/invalid.ava"
+    run malformed 0
+    expect '' 'invalid.ava:2:2: invalid UTF-8 at byte 6\n\134xC3\134xA9\134xC3(\n'
+fi
+
 # Save the first client. Each stage writes its own pair of output files.
 library() {
     "$ava" emit obj "$1" "$2.o" --as-library --module demo.math

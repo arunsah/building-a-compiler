@@ -1,0 +1,42 @@
+import "std/strings" { String }
+import "std/memory" { Arena, Traced }
+import "std/unicode"
+
+// One loan, many ranges. No borrowed key ever enters dynamic storage.
+struct Fields {
+    source: str,
+    spans: [4](usize, usize),
+}
+
+fn collect(source: str) -> Option[Fields] {
+    var offsets: [4](usize, usize) = (0usize, 0usize)
+    var index = 0usize
+    var start = 0usize
+    for field in source.split(',') {
+        if index == 4 { return Option.None }
+        let end = start + field.byte_len()
+        offsets[index] = (start, end)
+        index += 1
+        start = end + 1
+    }
+    if index != 4 { return Option.None }
+    Option.Some(Fields { source, spans = offsets })
+}
+
+fn main() -> i32 {
+    var bytes: [128]u8 = 0
+    var arena = Arena.new(bytes)
+    var text = String.from_str("A,é,,😀") with (allocator = arena) catch _ { return -1 }
+    let fields = collect(text) ?? { return -2 }
+    let wanted: [4](usize, usize) = [(0, 1), (2, 4), (5, 5), (6, 10)]
+    if fields.spans != wanted { return -3 }
+    let (lo, hi) = fields.spans[3]
+    let word = fields.source.slice_bytes(lo..hi) catch _ { return -4 }
+    if word != "😀" { return -5 }
+    text.clear()
+    var small: [64]u8 = 0
+    var t = Traced[Arena].new(Arena.new(small))
+    if (unicode.nfc("e\u{301}") with (allocator = t)).is_ok() { return -6 }
+    if t.live() != 0 or t.retired() != 1 { return -7 }
+    42
+}

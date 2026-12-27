@@ -37,6 +37,55 @@ if "$native"; then
         cmp binary copy
     )
 fi
+# Run an isolated copy of the same File implementation. Actually close the
+# descriptor, record one marker per attempt and then report an injected EIO.
+sed 's/linux.close(/observed_close(/g;s/{ Allocator, AllocError, Buffer }/{ Allocator, AllocError, Buffer, Arena }/' lib/std/fs/fs.ava > "$d/observe.ava"
+cat >> "$d/observe.ava" <<'AVA'
+
+unsafe fn observed_close(fd: i32) -> i64 {
+    let _ = unsafe { linux.close(fd) }
+    let _ = Handle.STDERR.write_all(".".as_bytes())
+    -5
+}
+
+fn abandon() -> i32 {
+    let file = File.open_read("binary") catch _ { return 1 }
+    0
+}
+
+fn main() -> i32 {
+    let file = File.open_read("binary") catch _ { return 1 }
+    if file.close() != Result.Err(5) { return 2 }
+    if abandon() != 0 { return 3 }
+    var storage: [32]u8 = 0
+    var arena = Arena.new(storage)
+    match read_bytes("binary", 1) with (allocator = arena) {
+        Result.Err(e) -> {
+            if e.cause != Problem.Limit(1) or e.close_error != Option.Some(5) { return 4 }
+        },
+        Result.Ok(_) -> { return 5 },
+    }
+    match read_bytes("binary", 8) with (allocator = arena) {
+        Result.Err(e) -> {
+            if e.cause != Problem.Close(5) or e.close_error.is_some() { return 6 }
+        },
+        Result.Ok(_) -> { return 7 },
+    }
+    0
+}
+AVA
+"$ava" build "$d/observe.ava" "$d/observe"
+if "$native"; then
+    (
+        cd "$d"
+        chmod +x observe
+        ./observe >out 2>err
+        test ! -s out
+        printf '....' >marks
+        cmp marks err
+    )
+fi
+
 bad() {
     if "$ava" check "$d/input.ava" > "$d/error" 2>&1 || ! grep -Fq "$1" "$d/error"; then
         cat "$d/error"
