@@ -14,7 +14,7 @@ run_native() {
         test "$status" = 42 || { echo "$1 exited with $status"; exit 1; }
     fi
 }
-for name in literals comparison arithmetic conversions constant kernel text roundtrip; do
+for name in literals comparison arithmetic conversions constant kernel text roundtrip rounding inference; do
     test "$("$ava" run "$src/$name.ava")" = 42
     "$ava" build "$src/$name.ava" "$work/$name"
     run_native "$name"

@@ -8588,6 +8588,20 @@ static bool needs_integer_type(Function *function, size_t index) {
 static bool decimal_group(Function *f, size_t i) {
     const Expression *x = &f->expressions.nodes[i];
     switch (x->kind) {
+    case EXPR_IF:
+        return x->has_else &&
+            ((expression_flow(f, x->then_index) != FLOW_EXITS && decimal_group(f, x->then_index)) ||
+             (expression_flow(f, x->else_index) != FLOW_EXITS && decimal_group(f, x->else_index)));
+    case EXPR_MATCH:
+        for (size_t j = 0; j < x->arm_count; j++) {
+            size_t arm = x->arms[j].body;
+            if (expression_flow(f, arm) != FLOW_EXITS && decimal_group(f, arm)) return true;
+        }
+        return false;
+    case EXPR_ARRAY:
+        for (size_t j = 0; j < x->tuple.count; j++)
+            if (decimal_group(f, x->tuple.elements[j])) return true;
+        return false;
     case EXPR_UNARY: return decimal_group(f, x->operand);
     case EXPR_BINARY: return decimal_group(f, x->left) || decimal_group(f, x->right);
     case EXPR_BLOCK: {
@@ -8596,6 +8610,12 @@ static bool decimal_group(Function *f, size_t i) {
     }
     default: return x->token.floating;
     }
+}
+
+static bool check_second_first(Function *f, size_t first, size_t second) {
+    return needs_integer_type(f, first) &&
+           (!needs_integer_type(f, second) ||
+            (!decimal_group(f, first) && decimal_group(f, second)));
 }
 
 static void supply_integer_type(Function *function, size_t index, TypeId type) {
@@ -8670,7 +8690,7 @@ static bool check_comparison_operands(const Source *source, Function *function,
     size_t first = node->left;
     size_t second = node->right;
     if (needs_pointer_type(function, first) ||
-        (needs_integer_type(function, first) && !needs_integer_type(function, second))) {
+        check_second_first(function, first, second)) {
         first = node->right;
         second = node->left;
     }
@@ -11374,6 +11394,18 @@ static bool check_array(const Source *source, Function *fn, ActiveBindings *acti
             }
         }
     }
+    // With only literals to guide us, [1, 2.5] and [2.5, 1] agree.
+    if (!element) {
+        for (size_t i = 0; i < count; i++) {
+            size_t item = node->tuple.elements[i];
+            if (expression_flow(fn, item) == FLOW_EXITS || !decimal_group(fn, item)) continue;
+            if (!visit_expected_expression(source, fn, active, item, TYPE_UNKNOWN,
+                                           "an array element")) return false;
+            anchor = i;
+            element = fn->expressions.nodes[item].type;
+            break;
+        }
+    }
     bool exits = false;
     for (size_t i = 0; i < count; i++) {
         if (i == anchor) continue;
@@ -13878,7 +13910,7 @@ static bool visit_node(const Source *source, Function *function, ActiveBindings 
 
         size_t first = node->left;
         size_t second = node->right;
-        if (needs_integer_type(function, first) && !needs_integer_type(function, second)) {
+        if (check_second_first(function, first, second)) {
             first = node->right;
             second = node->left;
         }
@@ -14010,7 +14042,7 @@ static bool visit_node(const Source *source, Function *function, ActiveBindings 
         if (expected == TYPE_UNKNOWN && has_tuple_literal(function, index))
             return infer_pair(source, function, active, first, second, &node->type);
         if (needs_pointer_type(function, first) ||
-            (needs_integer_type(function, first) && !needs_integer_type(function, second))) {
+            check_second_first(function, first, second)) {
             first = node->else_index;
             second = node->then_index;
         }
@@ -18881,7 +18913,8 @@ static bool solve_inputs(CallInference *m, const Source *source, Function *calle
             InferenceInput *in = &m->inputs[i];
             if (in->checked || in->reference) continue;
             InputStage stage = in->borrow ? READY_VALUE : input_stage(m, caller, in);
-            if (stage < best) {
+            if (stage < best || (stage == INTEGER_FALLBACK && best == stage && next &&
+                decimal_group(caller, in->value) && !decimal_group(caller, next->value))) {
                 next = in;
                 best = stage;
                 if (best == READY_VALUE) break;

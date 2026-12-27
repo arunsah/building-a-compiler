@@ -1,0 +1,13 @@
+fn right[T](x: T, y: T) -> T { y }
+fn main() -> i32 {
+    let a = if true { 1 } else { 2.0 }
+    let b = [1, 2.0]
+    let c = [2.0, 1]
+    let d = right(1, 2.0)
+    let e = match true { true -> 2, false -> 1.5 }
+    let f = fn() { if false { 2.0 } else { 1 } }
+    if a.to_bits() != 0x3f800000u32 or b[0] != c[1] { return 1 }
+    if d != e or f() != a { return 2 }
+    if 1 >= 2.0 or 1.0 <= 0 { return 3 }
+    42
+}

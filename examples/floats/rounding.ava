@@ -1,0 +1,14 @@
+fn main() -> i32 {
+    let first = 16777216.0
+    if first + 1 != first or first + 2 != 16777218.0 { return 1 }
+    if (first + 2) + 1 != 16777220.0 { return 2 }
+    if (16777217.0 as f64) == 16777217.0f64 { return 3 }
+    if 90000.0bf16 as i32 != 90112 { return 4 }
+    let x = 1.0001220703125f32
+    let y = 0.9998779296875f32
+    let separate = x * y - 1.0
+    let precise = (x as f64) * (y as f64) - 1.0
+    if separate != 0.0 or (precise as f32) != -0.00000001490116119384765625 { return 5 }
+    if 1 + 2.0 != 3.0 { return 6 }
+    42
+}
