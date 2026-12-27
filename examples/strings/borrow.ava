@@ -1,0 +1,20 @@
+import "std/memory" { Arena }
+import "std/strings" { String }
+fn view(text: str) -> str { text }
+fn identity[T](item: T) -> T { item }
+fn measure() -> usize with (text: str) { text.byte_len() }
+fn main() -> i32 {
+    var bytes: [16]u8 = 0
+    var arena = Arena.new(bytes)
+    let original = String.from_str("Aé😀") with (allocator = arena) catch _ { return -1 }
+    var name = identity(original)
+    let f = view
+    let a = view(text = name)
+    let b = f(name)
+    let c = identity[str](name)
+    let n = measure() with (text = name)
+    if a != b or b != c or n != 7 { return -2 }
+    name.clear()
+    if not name.is_empty() { return -3 }
+    42
+}

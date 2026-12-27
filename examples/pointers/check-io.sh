@@ -31,7 +31,7 @@ reject 'pointer representation requires native execution' run "$io/once.ava"
 {
     echo 'import "std/testing" { assert_eq, TestContext }'
     sed -e '/pub fn .*self,/s/Error] {/Error] with (script: \&mut Script) {/' \
-        -e 's/linux.read(/scripted_read(/' -e 's/linux.write(/scripted_write(/' lib/std/io/io.ava
+        -e 's/linux.read(/scripted_read(/' -e 's/linux.write(/scripted_write(/' lib/std/io/handle.ava
     cat <<'AVA'
 
 pub struct Script {
@@ -168,7 +168,7 @@ sed 's/var buffer/let buffer/' "$io/once.ava" > "$work/immutable.ava"
 reject 'cannot borrow an immutable binding exclusively' check "$work/immutable.ava"
 
 # Import the public interface with its private fd, then link against the object.
-./ava emit obj lib/std/io/io.ava "$work/io.o" --as-library --module ava.std.io
+./ava emit obj lib/std/io/handle.ava "$work/io.o" --as-library --module ava.std.io
 grep -Fq 'format=9 ' "$work/io.ava"
 printf '%s\n' 'import "std/io" { Handle }' 'fn main() -> i32 { Handle.STDIN.fd }' > "$work/private.ava"
 reject "private field 'fd'" check "$work/private.ava"

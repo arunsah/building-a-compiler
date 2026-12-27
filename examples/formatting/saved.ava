@@ -17,5 +17,6 @@ fn main() -> i32 {
         {label(n)}
         """
     io.println(paragraph.dedent())
+    io.print("\t A\n\t  B\n".dedent())
     0
 }

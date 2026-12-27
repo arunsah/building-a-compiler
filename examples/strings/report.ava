@@ -1,0 +1,23 @@
+import "../text/report.ava" { analyse }
+import "std/io"
+import "std/memory" { Arena, Allocator }
+import "std/strings" { String }
+
+fn explain[A: Allocator](left: str, right: str) -> Option[String] with (allocator: &mut A) {
+    let report = analyse(left.as_bytes(), right.as_bytes()) catch _ { return Option.None }
+    let message = "{left}{right} = {report.answer}"
+    let text = message.to_string() catch _ { return Option.None }
+    match report.first_repeat {
+        Option.Some(pair) -> io.eprintln("first repeat at bytes {pair.0} and {pair.1}"),
+        Option.None -> {},
+    }
+    Option.Some(text)
+}
+
+fn main() -> i32 {
+    var storage: [64]u8 = 0
+    var arena = Arena.new(storage)
+    let text = explain("21 + 2", "1") with (allocator = arena) ?? { return -1 }
+    io.println(text)
+    0
+}

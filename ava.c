@@ -1523,6 +1523,7 @@ typedef enum {
 
 typedef struct {
     TypeSyntaxKind kind;
+    bool impl_head;
     size_t mut_start; // Zero unless a prefix & is followed by mut.
     Token formula_op; // Shared syntax for value arguments, lengths and defaults.
     TypeSyntaxIndex arg1, arg2, arg3;
@@ -1802,6 +1803,7 @@ typedef struct {
     bool pointer_index;  // p[i] starts a new place, independent of the binding holding p.
     bool pointer_offset;
     bool temporary_self, lends;
+    size_t text_adjustment; // Two reserved expression slots for an implicit as_str call.
     bool text_bytes; // The caller supplies the borrowed byte descriptor.
     TypeId pointer_source; // Before a conversion that removes outer write permission.
     bool is_binding;       // Resolved local leaf, even through a place projection.
@@ -2621,6 +2623,7 @@ typedef struct {
     size_t error_owner, layout_error_owner, traversal_owner, array_owner, alloc_error_owner;
     TypeId shape_error, precondition_error;
     TypeId text, static_text;
+    TypeId owned_text;
     size_t piece_owner, format_owner, shared_field_owner;
     TextConstant *strings;
     size_t string_count, string_capacity;
@@ -4362,7 +4365,7 @@ static bool record_piece(Parser *p, Expression x, const size_t *children, size_t
 }
 
 static bool literal_piece(Parser *p, Token at, size_t begin, size_t end,
-                          size_t margin, bool initial, size_t *out) {
+                          size_t margin, bool initial, bool final, size_t *out) {
     const Literal *text = at.literal;
     size_t child[2];
     for (size_t k = 0; k < 2; k++) {
@@ -4373,12 +4376,20 @@ static bool literal_piece(Parser *p, Token at, size_t begin, size_t end,
         *head = part;
         part->bytes = malloc(end - begin + 1);
         if (!part->bytes) return false;
-        size_t left = initial && k ? margin : 0;
-        for (size_t i = begin; i < end; i++) {
-            unsigned char c = text->bytes[i];
-            if (left && (c == ' ' || c == '\t')) { left--; continue; }
+        bool at_start = initial;
+        for (size_t i = begin; i < end;) {
+            if (k && at_start) {
+                size_t j = i;
+                while (j < end && (text->bytes[j] == ' ' || text->bytes[j] == '\t')) j++;
+                // A field immediately after this piece makes the line nonblank.
+                bool blank = j == end ? final :
+                             text->bytes[j] == '\n' || text->bytes[j] == '\r';
+                i = blank || j - i < margin ? j : i + margin;
+                if (i == end) break;
+            }
+            unsigned char c = text->bytes[i++];
             part->bytes[part->length++] = c;
-            left = k && (c == '\n' || c == '\r') ? margin : 0;
+            at_start = c == '\n' || c == '\r';
         }
         part->bytes[part->length] = 0;
         Expression leaf = {.kind = EXPR_LEAF, .token = at};
@@ -4398,11 +4409,11 @@ static bool assemble_message(Parser *p, Token at, const size_t *fields, size_t *
     for (size_t i = 0; i < text->count; i++)
         if (text->marks[i].field) offsets[++n] = text->marks[i].offset;
     size_t tail;
-    if (!literal_piece(p, at, offsets[n], text->length, margin, false, &tail)) return false;
+    if (!literal_piece(p, at, offsets[n], text->length, margin, false, true, &tail)) return false;
     while (n) {
         n--;
         size_t values[3] = {0, fields[n], tail};
-        if (!literal_piece(p, at, offsets[n], offsets[n+1], margin, n == 0, &values[0])) return false;
+        if (!literal_piece(p, at, offsets[n], offsets[n+1], margin, n == 0, false, &values[0])) return false;
         Expression link = {.kind = EXPR_STRUCT, .token = at, .piece = FORMAT_PIECE,
                            .continuation = n != 0};
         Token site = p->expressions->nodes[fields[n]].token;
@@ -7320,6 +7331,7 @@ static bool parse_impl(Parser *parser, const Function *external) {
     if (!expect_token(parser, TOKEN_LEFT_BRACE, "expected '{' after the impl type")) return false;
     *slot = block;
     parser->impl_id = program->impl_count;
+    program->types.nodes[block.target].impl_head = true;
     while (parser->current.kind != TOKEN_RIGHT_BRACE) {
         if (parser->current.kind == TOKEN_EOF)
             return declaration_error(parser->lexer.source, parser->current,
@@ -8737,12 +8749,23 @@ static void identify_package(Compilation *c, size_t index) {
     }
 }
 
+static bool core_type(const Compilation *, const Structure *);
+
 static bool reserve_structures(Compilation *c) {
     TypeTable *table = &c->types;
     for (size_t i = 0; i < c->program.structure_count; i++) {
         Structure *decl = &c->program.structures[i];
         decl->representative = i;
         const Source *src = &c->sources.items[decl->name.source_id];
+        if (core_type(c, decl)) {
+            const Enumeration *e = decl->enumeration;
+            if (!e && decl->field_count == 2 && !decl->type_parameter_count &&
+                spelling_equals(src, &decl->name, "TextPiece")) c->types.piece_owner = i + 1;
+            if (!e && decl->field_count == 3 && decl->type_parameter_count == 2 &&
+                spelling_equals(src, &decl->name, "Format")) c->types.format_owner = i + 1;
+            if (!e && decl->field_count == 1 && decl->type_parameter_count == 1 &&
+                spelling_equals(src, &decl->name, "SharedField")) c->types.shared_field_owner = i + 1;
+        }
         if (standard_file(c, decl->module_id, "memory/memory.ava")) {
             decl->standard_memory = true;
             table->memory_module = decl->module_id + 1;
@@ -8800,6 +8823,9 @@ static bool reserve_structures(Compilation *c) {
             continue;
         }
         if (!intern_structure(table, i, NULL, 0, &decl->id)) return false;
+        if (spelling_equals(src, &decl->name, "String") &&
+            standard_file(c, decl->module_id, "strings/strings.ava"))
+            table->owned_text = decl->id;
     }
     return true;
 }
@@ -9149,6 +9175,25 @@ static void write_resolved_type(FILE *out, const Compilation *c, TypeId id, cons
             fprintf(out, "%s.", c->modules.items[decl->package_id].package_alias);
         Token name = decl->interface_name.length ? decl->interface_name : decl->name;
         fwrite(c->sources.items[name.source_id].bytes + name.start, 1, name.length, out);
+        if (entry->index + 1 == c->types.format_owner && entry->argument_count == 2) {
+            const TypeEntry *at = entry;
+            fputc('[', out);
+            for (;;) {
+                write_resolved_type(out, c, at->arguments[0], alias);
+                TypeId tail = at->arguments[1];
+                at = type_entry(&c->types, tail);
+                if (at && at->kind == KIND_STRUCTURE && at->index + 1 == c->types.piece_owner)
+                    break;
+                fputs(", ", out);
+                if (!at || at->kind != KIND_STRUCTURE || at->index + 1 != c->types.format_owner ||
+                    at->argument_count != 2) {
+                    write_resolved_type(out, c, tail, alias);
+                    break;
+                }
+            }
+            fputc(']', out);
+            return;
+        }
         if (entry->argument_count) {
             fputc('[', out);
             for (size_t i = 0; i < entry->argument_count; i++) {
@@ -12755,6 +12800,29 @@ static bool visit_expression(const Source *source, Function *function,
     function->type_scope.active = active;
     bool ok = visit_node(source, function, active, index, expected);
     Expression *node = &function->expressions.nodes[index];
+    TypeTable *types = &active->compilation->types;
+    if (ok && node->text_adjustment && expected && expected == types->text &&
+        node->type == types->owned_text && named_place(source, function, active, node)) {
+        // Desugar to an ordinary method call. The checked base retains its
+        // place and is visited only once, even with an indexed receiver.
+        size_t base = node->text_adjustment;
+        Expression *nodes = function->expressions.nodes;
+        Token at = node->token;
+        NameKey *key = malloc(sizeof *key + sizeof "as_str");
+        if (!key) return false;
+        key->length = 6;
+        memcpy(key->bytes, "as_str", 7);
+        key->next = source->text->keys;
+        source->text->keys = key;
+        at.key = key;
+        at.kind = TOKEN_IDENTIFIER;
+        nodes[base] = *node;
+        nodes[base].text_adjustment = 0;
+        nodes[base+1] = (Expression){.kind = EXPR_MEMBER, .token = at, .base_index = base,
+                                      .prepared_base = true};
+        *node = (Expression){.kind = EXPR_CALL, .token = at, .callee_index = base+1};
+        ok = visit_node(source, function, active, index, expected);
+    }
     if (ok) {
         Compilation *c = active->compilation;
         const TypeEntry *actual = type_entry(&c->types, node->type);
@@ -15445,6 +15513,24 @@ static bool resolve_application_body(Compilation *c, size_t module_id, TypeScope
     if (name->kind != NAME_STRUCTURE)
         return declaration_error(source, path->last, "expected a generic structure");
     const Structure *decl = &c->program.structures[name->target];
+    // A user names the field types in order. Only the implementation
+    // header abstracts over the recursive representation itself.
+    if (c->types.format_owner == name->target + 1 && !node->impl_head &&
+        c->types.piece_owner && node->argument_count) {
+        if (node->argument_count > 64)
+            return declaration_error(source, path->last, "too many fields in a single template");
+        TypeId rest = c->program.structures[c->types.piece_owner - 1].id;
+        for (size_t i = node->argument_count; i--;) {
+            TypeArgument a = node->arguments[i];
+            if (a.label.length)
+                return declaration_error(source, a.label, "expected positional field types");
+            TypeId args[2] = {0, rest};
+            if (!resolve_type(c, module_id, scope, a.type, args) ||
+                !intern_structure(&c->types, name->target, args, 2, &rest)) return false;
+        }
+        *id = rest;
+        return c->types.resolving_fields || prepare_shape(c, rest, 0);
+    }
     Function header = structure_header(decl);
     if (!check_type_defaults(c, &header)) return false;
     size_t count = decl->type_parameter_count;
@@ -19259,12 +19345,6 @@ static bool collect_outcome_roles(Compilation *c) {
         const Enumeration *e = decl->enumeration;
         if (core_type(c, decl)) {
             const Source *src = &c->sources.items[decl->name.source_id];
-            if (!e && decl->field_count == 2 && !decl->type_parameter_count &&
-                spelling_equals(src, &decl->name, "TextPiece")) c->types.piece_owner = i + 1;
-            if (!e && decl->field_count == 3 && decl->type_parameter_count == 2 &&
-                spelling_equals(src, &decl->name, "Format")) c->types.format_owner = i + 1;
-            if (!e && decl->field_count == 1 && decl->type_parameter_count == 1 &&
-                spelling_equals(src, &decl->name, "SharedField")) c->types.shared_field_owner = i + 1;
             if (!e && !decl->type_parameter_count && decl->field_count == 2 &&
                 decl->fields[0].type_kind == TYPE_USIZE) {
                 const TypeEntry *p = pointer_for(&c->types, decl->fields[1].type_kind);
@@ -19662,6 +19742,13 @@ static bool bind_impls(Compilation *c) {
             !same_spelling(&c->sources, decl->external_module, block->external_module))
             return declaration_error(&c->sources.items[target->last.source_id], target->last,
                                      "impl and structure must have the same external owner");
+        // Keep allocating methods out of the automatically imported core.
+        // Only the selected formatting library can complete these owners.
+        if (core_type(c, decl) && standard_file(c, block->module_id, "fmt/format.ava")) {
+            const Source *src = &c->sources.items[decl->name.source_id];
+            if (spelling_equals(src, &decl->name, "Format") ||
+                spelling_equals(src, &decl->name, "Dedented")) continue;
+        }
         if (decl->module_id != block->module_id) {
             name_error(&c->sources, target->last,
                        "error: impl belongs in the defining module of", target->last);
@@ -42870,6 +42957,32 @@ static bool demand_pack_width(Compilation *c, size_t index, size_t width) {
     return true;
 }
 
+// Checking holds pointers into the expression array. Reserve the receiver
+// and method slots before entering it, only for possible place arguments.
+static bool text_arguments(Compilation *c) {
+    if (!c->types.owned_text) return true;
+    for (size_t f = 0; f < c->program.count; f++) {
+        Expressions *list = &c->program.functions[f].expressions;
+        size_t count = list->count;
+        for (size_t i = 0; i < count; i++) {
+            Expression call = list->nodes[i];
+            if (call.kind != EXPR_CALL) continue;
+            for (size_t j = 0; j < call.argument_count; j++) {
+                size_t arg = call.arguments[j].value_index;
+                Expression *x = &list->nodes[arg];
+                if (!is_name_expression(x) && x->kind != EXPR_PROJECT && x->kind != EXPR_BRACKETS)
+                    continue;
+                x->text_adjustment = list->count;
+                size_t spare;
+                Expression empty = {.kind = EXPR_UNIT, .token = x->token};
+                if (!append_expression(list, empty, &spare) ||
+                    !append_expression(list, empty, &spare)) return false;
+            }
+        }
+    }
+    return true;
+}
+
 static bool expand_packs(Compilation *c) {
     Program *p = &c->program;
     size_t count = p->count;
@@ -43045,6 +43158,7 @@ static int process_program(Compilation *compilation, ParsedAction action,
         if (!collect_trait_roles(compilation)) return 1;
         if (!bind_module_names(compilation)) return 1;
         if (!expand_packs(compilation)) return 1;
+        if (!text_arguments(compilation)) return 1;
         for (size_t i = 1; i < compilation->modules.count; i++)
             identify_package(compilation, i);
         // Trait inputs can mention a concrete record before its fields have

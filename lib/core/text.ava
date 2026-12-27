@@ -1,3 +1,7 @@
+import "./core.ava" { Equal }
+import "./outcomes.ava" { Option, Result }
+import "./ranges.ava" { Range }
+
 // The length counts bytes. Only a validated, contiguous UTF-8 sequence
 // may enter either type. A StaticStr additionally has program lifetime.
 pub struct str {
@@ -186,4 +190,31 @@ pub struct Dedented[T] { pub message: &T }
 
 impl[T, Tail] Format[T, Tail] {
     pub fn dedent(self: &Self) -> Dedented[Self] { Dedented[Self] { message = &self } }
+}
+
+// Plain text can be borrowed as one fragment. Measure a common prefix
+// of bytes, so a tab and a space never cancel one another.
+pub struct IndentedText { pub text: str, pub margin: usize }
+impl str {
+    pub fn dedent(self) -> IndentedText {
+        var first = self.count
+        var margin = 0usize
+        var line = 0usize
+        while line < self.count {
+            var end = line
+            while end < self.count and (self.byte(end) == 32 or self.byte(end) == 9) { end += 1 }
+            if end == self.count { break }
+            if self.byte(end) != 10 and self.byte(end) != 13 {
+                if first == self.count { first = line; margin = end - line }
+                var n = 0usize
+                while n < margin and n < end - line and self.byte(first+n) == self.byte(line+n) {
+                    n += 1
+                }
+                margin = n
+            }
+            while end < self.count and self.byte(end) != 10 and self.byte(end) != 13 { end += 1 }
+            line = end + 1
+        }
+        IndentedText { text = self, margin }
+    }
 }

@@ -1,0 +1,16 @@
+import "std/memory" { Arena }
+import "std/strings" { String }
+
+fn main() -> i32 {
+    var storage: [64]u8 = 0
+    var arena = Arena.new(storage)
+    var name = String.from_str("Aé😀") with (allocator = arena) catch _ { return -1 }
+    let copy = name.clone() with (allocator = arena) catch _ { return -2 }
+    name.clear()
+    let other = copy
+    if other.as_str() != "Aé😀" { return -3 }
+    if other.as_str().as_bytes()[2] != 169 { return -4 }
+    let last = other.as_str().slice_chars(2..) catch _ { return -5 }
+    if last != "😀" { return -6 }
+    42
+}

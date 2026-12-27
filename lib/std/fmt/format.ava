@@ -1,3 +1,5 @@
+import "std/strings" { String }
+import "std/memory" { Allocator, AllocError }
 import "std/memory" { Scoped, Receiver, with_call }
 import "std/ptr"
 
@@ -322,5 +324,74 @@ impl Debug for usize {
 impl Debug for bool {
     fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
         self.display(out)
+    }
+}
+
+impl Display for String {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        out.write(self.as_str())
+    }
+}
+impl Debug for String {
+    fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        self.as_str().inspect(out)
+    }
+}
+impl TextSink[AllocError] for String {
+    fn send(self: &mut Self, fragment: str) -> Result[void, AllocError] {
+        self.append(fragment)
+    }
+}
+
+pub fn to_string[T: Display, A: Allocator](value: &T) -> Result[String, WriteError[AllocError]]
+    with (allocator: &mut A)
+{
+    var text = String.init()
+    write[String, AllocError, T](text, value)?
+    Result.Ok(text)
+}
+
+impl[T: Display, Tail: Pieces] Format[T, Tail] {
+    pub fn to_string[A: Allocator](self: &Self) -> Result[String, WriteError[AllocError]]
+        with (allocator: &mut A)
+    {
+        to_string(self)
+    }
+}
+
+impl[T: Pieces] Dedented[T] {
+    pub fn to_string[A: Allocator](self: &Self) -> Result[String, WriteError[AllocError]]
+        with (allocator: &mut A)
+    {
+        to_string(self)
+    }
+}
+
+impl Display for IndentedText {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        let text = self.text
+        let bytes = text.as_bytes()
+        var start = 0usize
+        while start < bytes.len() {
+            var left = self.margin
+            while start < bytes.len() and left != 0 and (bytes[start] == 32 or bytes[start] == 9) {
+                start += 1
+                left -= 1
+            }
+            var content = start
+            while content < bytes.len() and (bytes[content] == 32 or bytes[content] == 9) {
+                content += 1
+            }
+            if content == bytes.len() or bytes[content] == 10 or bytes[content] == 13 {
+                start = content
+            }
+            var end = content
+            while end < bytes.len() and bytes[end] != 10 and bytes[end] != 13 { end += 1 }
+            if end < bytes.len() { end += 1 }
+            let line = text.slice_bytes(start..end) catch _ { return Result.Err(FormatError.Invalid) }
+            out.write(line)?
+            start = end
+        }
+        Result.Ok(())
     }
 }

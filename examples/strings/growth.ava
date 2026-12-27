@@ -1,0 +1,23 @@
+import "std/memory" { Traced, Arena, AllocError }
+import "std/strings" { String }
+
+fn grow(limit: usize) -> i32 {
+    var backing: [12]u8 = 0
+    var t = Traced[Arena].new(Arena.new(backing[..limit]))
+    var name = String.with_capacity(4) with (allocator = t) catch _ { return -1 }
+    name.append("Aé") catch _ { return -2 }
+    let result = name.push('😀')
+    if limit == 11 {
+        if result != Result.Err(AllocError.Full) { return -3 }
+        if name.as_str() != "Aé" or name.capacity() != 4 or t.live() != 4 { return -4 }
+    } else {
+        if result != Result.Ok(()) { return -5 }
+        if name.as_str() != "Aé😀" or name.capacity() != 8 or t.live() != 8 { return -6 }
+    }
+    name.clear()
+    if not name.is_empty() { return -7 }
+    drop(name)
+    if t.live() != 0 { return -8 }
+    21
+}
+fn main() -> i32 { grow(11) + grow(12) }

@@ -7,13 +7,13 @@ enum Token { Invalid, Digit(i32), Plus }
 struct Entry { token: Token, offset: usize }
 
 @derive(Equal)
-enum Problem { Storage(InsertError), WrongCount, Unexpected(usize) }
+pub enum Problem { Storage(InsertError), WrongCount, Unexpected(usize) }
 
 @derive(Equal)
-struct Report {
-    answer: i32,
-    distinct: usize,
-    first_repeat: Option[(usize, usize)],
+pub struct Report {
+    pub answer: i32,
+    pub distinct: usize,
+    pub first_repeat: Option[(usize, usize)],
 }
 
 fn classify(byte: u8) -> Token {
@@ -79,7 +79,7 @@ fn evaluate[I: Iterator[Entry]](var input: I, positions: &mut HashMap[i32, Array
     Result.Ok(Report { answer, distinct = positions.len(), first_repeat = repeat })
 }
 
-fn analyse(first: &[?]u8, second: &[?]u8) -> Result[Report, Problem] {
+pub fn analyse(first: &[?]u8, second: &[?]u8) -> Result[Report, Problem] {
     var storage: [4096]u8 = 0
     var scratch: [256]u8 = 0
     var tables = Arena.new(storage)

@@ -1,0 +1,9 @@
+import "std/memory" { Arena }
+import "std/strings" { String }
+fn leak() -> str {
+    var bytes: [12]u8 = 0
+    var arena = Arena.new(bytes)
+    let s = String.from_str("42") with (allocator = arena) catch _ { return "" }
+    s.as_str()
+}
+fn main() -> i32 { leak().byte_len() as i32 }

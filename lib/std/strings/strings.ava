@@ -1,0 +1,119 @@
+import "std/memory" { Allocator, AllocError, Buffer }
+import "std/ptr"
+
+@derive(Equal)
+pub enum TextError { InvalidUtf8(usize), Storage(AllocError), NotContiguous }
+
+// Report the lead byte of the first ill-formed subsequence. Truncation,
+// overlong encodings, surrogates and values above U+10FFFF are distinct
+// from a valid encoding of the replacement character.
+pub fn validate(bytes: &[?]u8) -> Result[void, TextError] {
+    var i = 0usize
+    while i < bytes.len() {
+        let first = bytes[i]
+        if first < 128 { i += 1; continue }
+        let width = match first {
+            194..=223 -> 2usize,
+            224..=239 -> 3usize,
+            240..=244 -> 4usize,
+            _ -> { return Result.Err(TextError.InvalidUtf8(i)) },
+        }
+        if bytes.len() - i < width { return Result.Err(TextError.InvalidUtf8(i)) }
+        let b = bytes[i + 1]
+        if (first == 224 and b < 160) or (first == 237 and b >= 160) or
+            (first == 240 and b < 144) or (first == 244 and b >= 144) {
+            return Result.Err(TextError.InvalidUtf8(i))
+        }
+        for j in 1usize..width {
+            if bytes[i + j] < 128 or bytes[i + j] > 191 {
+                return Result.Err(TextError.InvalidUtf8(i))
+            }
+        }
+        i += width
+    }
+    Result.Ok(())
+}
+
+pub fn from_utf8(bytes: &[?]u8) -> Result[str, TextError] {
+    validate(bytes)?
+    let (p, n) = ptr.data(bytes) catch _ { return Result.Err(TextError.NotContiguous) }
+    Result.Ok(unsafe { str.from_raw_parts(p, n) })
+}
+
+pub struct String { bytes: Buffer[u8] }
+
+impl String {
+    pub fn init[A: Allocator]() -> Self with (allocator: &mut A) {
+        Self { bytes = Buffer[u8].init(allocator) }
+    }
+
+    pub fn with_capacity[A: Allocator](n: usize) -> Result[Self, AllocError]
+        with (allocator: &mut A)
+    {
+        var text = Self.init()
+        text.bytes.reserve(n)?
+        Result.Ok(text)
+    }
+
+    pub fn from_str[A: Allocator](source: str) -> Result[Self, AllocError]
+        with (allocator: &mut A)
+    {
+        var text = Self.with_capacity(source.byte_len())?
+        text.append(source)?
+        Result.Ok(text)
+    }
+
+    pub fn from_bytes[A: Allocator](source: &[?]u8) -> Result[Self, TextError]
+        with (allocator: &mut A)
+    {
+        validate(source)?
+        var text = Self.with_capacity(source.len()).map_err(TextError.Storage)?
+        for b in source { text.bytes.push(b) }
+        Result.Ok(text)
+    }
+
+    pub fn as_str(self: &Self) -> str {
+        // Each mutator maintains a complete UTF-8 prefix. The caller
+        // retains a shared loan for every use of the result.
+        unsafe { str.from_raw_parts(self.bytes.read_data(), self.bytes.len()) }
+    }
+    pub fn byte_len(self: &Self) -> usize { self.bytes.len() }
+    pub fn capacity(self: &Self) -> usize { self.bytes.capacity() }
+    pub fn is_empty(self: &Self) -> bool { self.byte_len() == 0 }
+    pub fn clear(self: &mut Self) -> void { self.bytes.clear() }
+    pub fn clone[A: Allocator](self: &Self) -> Result[Self, AllocError]
+        with (allocator: &mut A) { Self.from_str(self.as_str()) }
+
+    pub fn reserve(self: &mut Self, size: usize) -> Result[void, AllocError] {
+        self.bytes.reserve(size)
+    }
+
+    fn grow(self: &mut Self, extra: usize) -> Result[void, AllocError] {
+        let limit = 0usize - 1
+        let n = self.byte_len()
+        if extra > limit - n { return Result.Err(AllocError.Overflow) }
+        let needed = n + extra
+        var capacity = self.capacity()
+        if capacity >= needed { return Result.Ok(()) }
+        if capacity == 0 { capacity = 4 }
+        while capacity < needed {
+            if capacity > limit / 2 { capacity = needed; break }
+            capacity *= 2
+        }
+        self.bytes.reserve(capacity)
+    }
+
+    pub fn push(self: &mut Self, c: char) -> Result[void, AllocError] {
+        let (encoded, n) = c.encode_utf8()
+        self.grow(n)?
+        for i in 0usize..n { self.bytes.push(encoded[i]) }
+        Result.Ok(())
+    }
+
+    pub fn append(self: &mut Self, text: str) -> Result[void, AllocError] {
+        self.grow(text.byte_len())?
+        let bytes = text.as_bytes()
+        for b in bytes { self.bytes.push(b) }
+        Result.Ok(())
+    }
+}

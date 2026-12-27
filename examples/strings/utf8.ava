@@ -1,0 +1,25 @@
+import "std/strings" { String, validate, from_utf8, TextError }
+import "std/memory" { Arena }
+import "std/testing" { assert_eq }
+
+test "reject the lead offset even when a later byte establishes the error" {
+    let rows: [5, 4]u8 = [
+        [65, 128, 66, 67],
+        [65, 192, 175, 67],
+        [65, 237, 160, 128],
+        [65, 240, 159, 152],
+        [65, 244, 144, 128],
+    ]
+    for row in rows {
+        assert_eq(validate(row), Result[void, TextError].Err(TextError.InvalidUtf8(1)))
+    }
+}
+fn main() -> i32 {
+    var storage: [8]u8 = 0
+    var arena = Arena.new(storage)
+    let bytes: [8]u8 = [65, 0, 195, 169, 240, 159, 152, 128]
+    let a = from_utf8(bytes) catch _ { return -1 }
+    let b = String.from_bytes(bytes) with (allocator = arena) catch _ { return -2 }
+    if a != b.as_str() or a != "A\0é😀" { return -3 }
+    42
+}

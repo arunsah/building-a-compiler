@@ -1,0 +1,17 @@
+import "std/strings" { String }
+import "std/memory" { Arena }
+import "std/collections" { List }
+
+fn main() -> i32 {
+    var bytes: [1024]u8 = 0
+    var arena = Arena.new(bytes)
+    var names = List[String].init() with (allocator = arena)
+    var labels = List[StaticStr].init() with (allocator = arena)
+    labels.append("answer") catch _ { return -1 }
+    let owned = String.from_str("42") with (allocator = arena) catch _ { return -2 }
+    names.append(owned) catch _ { return -3 }
+    if labels[0usize].as_str() != "answer" { return -4 }
+    let name = &names[0usize]
+    if name.as_str() != "42" { return -5 }
+    42
+}

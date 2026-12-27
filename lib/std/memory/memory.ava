@@ -1543,3 +1543,11 @@ pub fn with_call[S: Receiver[A], A, V, U: Storable](
     }
     body(value, route)
 }
+
+impl[T] Buffer[T] {
+    // SAFETY: read at most len() elements and end every use before a
+    // mutation, reallocation or release. Empty buffers may return null.
+    pub unsafe fn read_data(self: &Self) -> *T {
+        unsafe { self.storage.data as *T }
+    }
+}

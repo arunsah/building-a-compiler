@@ -1,0 +1,36 @@
+import "std/fmt" { Formatter, Display, FormatError, WriteError }
+import "std/memory" { Arena, Traced, AllocError }
+import "std/strings" { String }
+import "std/io"
+
+struct Counted { number: i32 }
+
+impl Display for Counted {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        io.eprint(".")
+        self.number.display(out)
+    }
+}
+
+fn keep(arena: &mut Traced[Arena]) -> Result[String, WriteError[AllocError]] {
+    let field = Counted { number = 42 }
+    let msg = "sum = {field}"
+    msg.to_string() with (allocator = arena)
+}
+
+fn main() -> i32 {
+    var bytes: [32]u8 = 0
+    var t = Traced[Arena].new(Arena.new(bytes))
+    let text = keep(t) catch _ { return -1 }
+    io.println(text)
+    io.println(text)
+    drop(text)
+    if t.live() != 0 { return -3 }
+    {
+        let counted = Counted { number = 42 }
+        let msg = "sum = {counted}"
+        io.println(msg)
+        io.println(msg)
+    }
+    42
+}

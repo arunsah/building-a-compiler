@@ -1,0 +1,11 @@
+import "std/io"
+struct Banner { message: Format[i32, bool] }
+fn choose(n: i32, first: bool) -> Format[i32, bool] {
+    if first { "n={n}, first={first}" } else { "{n}: {first}" }
+}
+fn main() -> i32 {
+    let title = Banner { message = choose(42, true) }
+    io.println(title.message)
+    io.println(choose(12, false))
+    42
+}

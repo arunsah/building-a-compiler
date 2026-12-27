@@ -1,0 +1,15 @@
+import "std/memory" { Arena, Traced, AllocError }
+import "std/strings" { String }
+import "std/fmt" { WriteError }
+fn main() -> i32 {
+    var bytes: [11]u8 = 0
+    var t = Traced[Arena].new(Arena.new(bytes))
+    let number = 42
+    let message = "sum={number}"
+    let result = message.to_string() with (allocator = t)
+    if t.live() != 0 or t.retired() != 1 { return -1 }
+    match result {
+        Result.Err(e) -> if (e == WriteError[AllocError].Sink { accepted = 4, error = AllocError.Full }) { 42 } else { -2 },
+        Result.Ok(_) -> -3,
+    }
+}

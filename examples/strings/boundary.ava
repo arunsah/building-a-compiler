@@ -1,0 +1,13 @@
+import "std/ptr"
+import "std/strings" { String }
+unsafe extern "c" fn counted(data: *u8, count: usize) -> i32
+fn keep(a: i32, b: i32, c: i32, d: i32, e: i32, name: str) -> str {
+    if a + b + c + d + e != 15 { return "" }
+    name
+}
+fn main() -> i32 {
+    let name = keep(1, 2, 3, 4, 5, "A\0B")
+    let bytes = name.as_bytes()
+    let (p, n) = ptr.data(bytes) catch _ { return -1 }
+    unsafe { counted(p, n) }
+}
