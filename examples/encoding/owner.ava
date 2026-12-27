@@ -1,0 +1,12 @@
+import "std/memory" { Arena, Buffer }
+import "std/encoding"
+fn main() -> i32 {
+    var store: [16]u8 = 0
+    var arena = Arena.new(store)
+    var buf = Buffer[u8].init(arena)
+    buf.reserve(8) catch _ { return 1 }
+    buf.push(42)
+    var r = encoding.reader(buf.as_view())
+    let x = r.read[u8]() catch _ { return 2 }
+    x as i32
+}

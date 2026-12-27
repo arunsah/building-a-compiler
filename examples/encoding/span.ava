@@ -1,0 +1,15 @@
+import "std/encoding"
+fn main() -> i32 {
+    var input: [6]u8 = [99, 2, 20, 22, 172, 2]
+    let data = &input[1..]
+    var r = encoding.reader(data)
+    let n = r.read[u32]() catch _ { return 1 }
+    let bounds = r.take_range(n as usize) catch _ { return 2 }
+    let trailer = r.read[u32]() catch _ { return 3 }
+    if trailer != 300 or r.remaining() != 0 { return 4 }
+    let field = r.span(bounds) ?? { return 5 }
+    if field.len() != 2 { return 6 }
+    let total = (field[0] as i32) + (field[1] as i32)
+    input[2] = 0
+    total
+}
