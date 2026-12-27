@@ -1,0 +1,38 @@
+import "std/io" { ByteSink, buffered, BufferMode, Progress, ErrorKind }
+
+struct Pausing {
+    output: [9]u8 = 0,
+    count: usize = 0,
+    calls: usize = 0,
+}
+impl ByteSink for Pausing {
+    fn transfer(self: &mut Self, data: &[?]u8) -> Result[usize, ErrorKind] {
+        self.calls += 1
+        if self.calls == 2 or self.calls == 3 { return Result.Err(ErrorKind.WouldBlock) }
+        let n = if self.calls == 1 { 7usize } else { data.len() }
+        for i in 0usize..n { self.output[self.count + i] = data[i] }
+        self.count += n
+        Result.Ok(n)
+    }
+}
+
+fn main() -> i32 {
+    var device = Pausing {}
+    var storage: [8]u8 = 0
+    {
+        var out = buffered(device, storage, mode = BufferMode.Line) catch _ { return -1 }
+        out.write("ABCDEF") catch _ { return -2 }
+        let failure = out.write_bytes("G\nZ".as_bytes())
+        let expected = Progress { accepted = 2, transferred = 7, kind = ErrorKind.WouldBlock }
+        if failure != Result.Err(expected) or out.pending() != 1 { return -3 }
+        if out.flush().is_ok() or out.pending() != 1 { return -4 }
+        out.flush() catch _ { return -5 }
+        out.write("Z") catch _ { return -6 }
+        out.flush() catch _ { return -7 }
+        out.flush() catch _ { return -8 }
+    }
+    if device.calls != 5 or device.count != 9 { return -9 }
+    let wanted = "ABCDEFG\nZ".as_bytes()
+    for i in 0usize..9 { if device.output[i] != wanted[i] { return -10 } }
+    42
+}

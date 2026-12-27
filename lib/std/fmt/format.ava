@@ -164,9 +164,24 @@ fn render[T: Display](value: &T, cb: &mut Scoped[str]) -> Result[void, FormatErr
 pub fn write[S: TextSink[E], E, T: Display](device: &mut S, value: &T)
     -> Result[void, WriteError[E]]
 {
+    emit[S, E, T](device, value, false)
+}
+
+pub fn writeln[S: TextSink[E], E, T: Display](device: &mut S, value: &T)
+    -> Result[void, WriteError[E]]
+{
+    emit[S, E, T](device, value, true)
+}
+
+fn emit[S: TextSink[E], E, T: Display](device: &mut S, value: &T, line: bool)
+    -> Result[void, WriteError[E]]
+{
     var failure: Option[E] = Option.None
     var state = Frame[S, E] { device = &mut device, error = &mut failure }
     let result = with_call[Frame[S, E], str, T, Result[void, FormatError]](state, value, render[T])
+    if line and not state.stopped and result.is_ok() {
+        let _ = state.receive("\n")
+    }
     let accepted = state.accepted
     match failure {
         Option.Some(e) -> Result.Err(WriteError[E].Sink { accepted, error = e }),

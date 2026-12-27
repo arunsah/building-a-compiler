@@ -1,0 +1,84 @@
+import "std/io" { ByteSink, buffered, BufferMode, BufferError, ErrorKind }
+import "std/testing" { assert_eq }
+
+struct Log {
+    data: [32]u8 = 0,
+    count: usize = 0,
+    calls: usize = 0,
+    stops: [8]usize = 0,
+    scripted: bool = false,
+}
+impl ByteSink for Log {
+    fn transfer(self: &mut Self, data: &[?]u8) -> Result[usize, ErrorKind] {
+        let call = self.calls
+        self.calls += 1
+        if self.scripted and (call == 1 or call == 3) { return Result.Err(ErrorKind.WouldBlock) }
+        let limit = if self.scripted { if call == 0 { 4usize } else { 3usize - (if call == 2 { 1usize } else { 0usize }) } }
+                    else { 32usize }
+        let n = if data.len() < limit { data.len() } else { limit }
+        for i in 0usize..n { self.data[self.count + i] = data[i] }
+        self.count += n
+        self.stops[call] = self.count
+        Result.Ok(n)
+    }
+}
+
+fn trial(mode: BufferMode, per_call: bool) -> i32 {
+    var log = Log {}
+    var area: [8]u8 = 0
+    {
+        var out = buffered(log, area, mode) catch _ { return -1 }
+        for part in ["A", "B\nC", "D\n"] {
+            out.write(part) catch _ { return -2 }
+            if per_call { out.flush() catch _ { return -3 } }
+        }
+        out.flush() catch _ { return -4 }
+    }
+    if log.count != 6 { return -5 }
+    if per_call {
+        if log.calls != 3 or log.stops[0] != 1 or log.stops[1] != 4 { return -6 }
+    } else if mode == BufferMode.Line {
+        if log.calls != 2 or log.stops[0] != 3 { return -7 }
+    } else if log.calls != 1 { return -8 }
+    42
+}
+
+test "explicit, line and full policies" {
+    assert_eq(trial(BufferMode.Full, true), 42)
+    assert_eq(trial(BufferMode.Line, false), 42)
+    assert_eq(trial(BufferMode.Full, false), 42)
+}
+
+fn main() -> i32 {
+    var log = Log { scripted = true }
+    var area: [16]u8 = 0
+    let line = "abcéxyz\n"
+    {
+        var out = buffered(log, area) catch _ { return -1 }
+        out.write(line) catch _ { return -2 }
+        let first = out.flush() catch e {
+            if e.transferred != 4 or out.pending() != 5 { return -3 }
+        }
+        let second = out.flush() catch e {
+            if e.transferred != 2 or out.pending() != 3 { return -4 }
+        }
+        out.flush() catch _ { return -5 }
+        if out.pending() != 0 { return -6 }
+    }
+    if log.calls != 5 or log.count != 9 { return -7 }
+    let expected = line.as_bytes()
+    for i in 0usize..9 { if log.data[i] != expected[i] { return -8 } }
+    if trial(BufferMode.Line, false) != 42 or trial(BufferMode.Full, true) != 42 { return -9 }
+    var tiny: [2]u8 = 0
+    var short = Log {}
+    {
+        var out = buffered(short, tiny, BufferMode.Line) catch _ { return -10 }
+        out.writeln("A") catch _ { return -11 }
+        out.write("abcde") catch _ { return -12 }
+        out.flush() catch _ { return -13 }
+    }
+    if short.calls != 4 or short.count != 7 { return -14 }
+    var more = Log {}
+    if buffered(more, tiny[..0]).is_ok() { return -15 }
+    trial(BufferMode.Full, false)
+}

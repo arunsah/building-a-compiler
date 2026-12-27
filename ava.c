@@ -18098,6 +18098,10 @@ static bool solve_inputs(CallInference *m, const Source *source, Function *calle
             if (!check_input(source, caller, active, next->borrow, next->formal, INPUT_INFER) ||
                 !match_type(m, next->formal, next->borrow->borrow_type, node->token))
                 return false;
+            // as_bytes already produces a complete view descriptor. The
+            // inferred reference participates in matching only. Lowering
+            // it as a second borrow would require a nonexistent local.
+            if (node->text_bytes) next->borrow->borrow_type = TYPE_UNKNOWN;
             next->checked = true;
             continue;
         }

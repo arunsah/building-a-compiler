@@ -1,4 +1,5 @@
 pub import "./handle.ava" { Handle, Error, ErrorKind }
+pub import "./buffered.ava" { ByteSink, BufferMode, BufferError, Progress, Buffered, buffered }
 import "std/fmt" { Display, TextSink, write }
 import "std/os/linux" { raw, numbers }
 

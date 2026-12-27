@@ -1,0 +1,115 @@
+import "./handle.ava" { Handle, Error, ErrorKind }
+import "std/fmt" { Display, TextSink, WriteError, write, writeln }
+import "std/ptr"
+
+// One attempt. A successful nonempty attempt advances by 1..=data.len().
+// An error adds no bytes. Keep retries and queued storage in the adapter.
+pub trait ByteSink {
+    fn transfer(self: &mut Self, data: &[?]u8) -> Result[usize, ErrorKind]
+}
+
+impl ByteSink for Handle {
+    fn transfer(self: &mut Self, data: &[?]u8) -> Result[usize, ErrorKind] {
+        let n = self.write(data) catch e { return Result.Err(e.kind) }
+        Result.Ok(n)
+    }
+}
+
+@derive(Equal)
+pub enum BufferMode { Full, Line }
+@derive(Equal)
+pub enum BufferError { Empty, NotContiguous }
+
+@derive(Equal)
+pub struct Progress {
+    pub accepted: usize,
+    pub transferred: usize,
+    pub kind: ErrorKind,
+}
+
+pub struct Buffered[D: ByteSink] {
+    device: &mut D,
+    bytes: &mut [?]u8,
+    mode: BufferMode,
+    used: usize = 0,
+    sent: usize = 0,
+    blocked: bool = false,
+}
+
+pub fn buffered[D: ByteSink](device: &mut D, storage: &mut [?]u8, mode: BufferMode = BufferMode.Full)
+    -> Result[Buffered[D], BufferError]
+{
+    if storage.len() == 0 { return Result.Err(BufferError.Empty) }
+    let _ = ptr.data_mut(storage) catch _ { return Result.Err(BufferError.NotContiguous) }
+    Result.Ok(Buffered[D] { device = &mut device, bytes = &mut storage, mode })
+}
+
+impl[D] Buffered[D] {
+    pub fn pending(self: &Self) -> usize { self.used - self.sent }
+
+    pub fn flush(self: &mut Self) -> Result[void, Error] {
+        let initial = self.sent
+        let device = self.device
+        let bytes = self.bytes
+        while self.sent < self.used {
+            let n = device.transfer(bytes[self.sent..self.used]) catch reason {
+                self.blocked = true
+                return Result.Err(Error { kind = reason, transferred = self.sent - initial })
+            }
+            if n == 0 or n > self.used - self.sent {
+                self.blocked = true
+                return Result.Err(Error { kind = ErrorKind.NoProgress, transferred = self.sent - initial })
+            }
+            self.sent += n
+        }
+        self.blocked = false
+        self.sent = 0
+        self.used = 0
+        Result.Ok(())
+    }
+
+    // A blocked flush can leave half a scalar. Retain bytes until the
+    // suffix drains. Never try to turn that suffix back into a str.
+    pub fn write_bytes(self: &mut Self, data: &[?]u8) -> Result[void, Progress] {
+        var accepted = 0usize
+        var transferred = 0usize
+        if data.len() == 0 { return Result.Ok(()) }
+        let capacity = { let data_area = self.bytes; data_area.len() }
+        if self.blocked {
+            let pending = self.pending()
+            self.flush() catch e {
+                return Result.Err(Progress { accepted, transferred = e.transferred, kind = e.kind })
+            }
+            transferred = pending
+        }
+        for b in data {
+            {
+                let bytes = self.bytes
+                bytes[self.used] = b
+            }
+            self.used += 1
+            accepted += 1
+            if self.used == capacity or (b == 10 and self.mode == BufferMode.Line) {
+                let pending = self.pending()
+                self.flush() catch e {
+                    return Result.Err(Progress { accepted, transferred = transferred + e.transferred, kind = e.kind })
+                }
+                transferred += pending
+            }
+        }
+        Result.Ok(())
+    }
+
+    pub fn write[T: Display](self: &mut Self, value: &T) -> Result[void, WriteError[Progress]] {
+        write[Self, Progress, T](self, value)
+    }
+    pub fn writeln[T: Display](self: &mut Self, value: &T) -> Result[void, WriteError[Progress]] {
+        writeln[Self, Progress, T](self, value)
+    }
+}
+
+impl[D: ByteSink] TextSink[Progress] for Buffered[D] {
+    fn send(self: &mut Self, fragment: str) -> Result[void, Progress] {
+        self.write_bytes(fragment.as_bytes())
+    }
+}

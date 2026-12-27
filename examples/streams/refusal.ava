@@ -1,0 +1,45 @@
+import "std/fmt" { TextSink, Display, Formatter, FormatError, WriteError, writeln }
+
+@move_only
+struct Ticket { id: i32 }
+struct Device { quota: usize, calls: usize = 0 }
+impl TextSink[Ticket] for Device {
+    fn send(self: &mut Self, fragment: str) -> Result[void, Ticket] {
+        self.calls += 1
+        if self.calls > self.quota { return Result.Err(Ticket { id = 42 }) }
+        Result.Ok(())
+    }
+}
+
+struct Answer { valid: bool = true }
+impl Display for Answer {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        if not self.valid { return Result.Err(FormatError.Invalid) }
+        // Deliberately ignore a refusal. No later fragment may reach the sink.
+        let _ = out.write("4")
+        let _ = out.write("2")
+        Result.Ok(())
+    }
+}
+
+fn trial(quota: usize, valid: bool) -> i32 {
+    var device = Device { quota }
+    let result = writeln[Device, Ticket, Answer](device, Answer { valid })
+    match result {
+        Result.Ok(_) -> if device.calls == 3 { 0 } else { -1 },
+        Result.Err(error) -> match error {
+            WriteError.Format { accepted, error = cause } -> {
+                if accepted == 0 and device.calls == 0 and cause == FormatError.Invalid { 1 } else { -2 }
+            },
+            WriteError.Sink { accepted, error = ticket } -> {
+                if accepted != quota or device.calls != quota + 1 { return -3 }
+                ticket.id
+            },
+        },
+    }
+}
+fn main() -> i32 {
+    if trial(3, true) != 0 or trial(0, false) != 1 { return -1 }
+    if trial(1, true) != 42 or trial(2, true) != 42 { return -2 }
+    trial(0, true)
+}
