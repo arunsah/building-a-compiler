@@ -1,0 +1,45 @@
+import "std/collections" { List, Map, Set, InsertError, ArrayList }
+import "std/collections/traits" as traits
+import "std/memory" { Arena, Box }
+import "std/testing" { assert_eq }
+
+struct Entry[P: Storable, V: Storable] { key: P, value: V }
+struct Table[P: Storable, V: Storable] { rows: List[Entry[P, V]] }
+struct Job { id: i32 }
+
+fn count[C: traits.Collection](xs: &C) -> usize { xs.len() }
+fn main() -> i32 {
+    var data: [512]u8 = 0
+    var arena = Arena.new(data)
+    let jobs = List[Job].from_array([Job { id = 19 }, Job { id = 22 }]) with (allocator = arena) catch _ { return -1 }
+    var total = 0
+    for (i, job) in jobs.iter().enumerate() { total += i as i32 + job.id }
+    total
+}
+
+test "enumerating a lending cursor keeps the Job reference" { assert_eq(main(), 42) }
+
+test "a named nested record can contain a storable owner" -> Result[void, InsertError] {
+    var data: [512]u8 = 0
+    var arena = Arena.new(data)
+    var rows = Table[i32, Box[i32]] {
+        rows = ArrayList[Entry[i32, Box[i32]]].init() with (allocator = arena)
+    }
+    let owner = Box[i32].new(42) with (allocator = arena).map_err(InsertError.Allocation)?
+    rows.rows.append(Entry { key = 7, value = owner })?
+    assert_eq(rows.rows[0].value.value(), 42)
+    Result.Ok(())
+}
+
+test "the same pairs have different destinations" -> Result[void, InsertError] {
+    var data: [1024]u8 = 0
+    var arena = Arena.new(data)
+    let input = [(3, 10), (3, 19), (7, 23)]
+    let map = Map[i32, i32].from_array(input) with (allocator = arena)?
+    let keys = Set[i32].from_array([3, 3, 7]) with (allocator = arena)?
+    assert_eq(count(keys), 2usize)
+    assert_eq(map.capacity(), 6usize)
+    assert_eq(map.bucket_count(), 8usize)
+    assert_eq(map[3] + map[7], 42)
+    Result.Ok(())
+}

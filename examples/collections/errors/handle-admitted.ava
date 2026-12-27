@@ -1,0 +1,28 @@
+import "std/collections" { InsertError }
+import "std/collections" { ArrayList }
+import "std/memory" { AllocError, Box, Arena, Resettable }
+
+fn offer(xs: &mut ArrayList[Box[i32]], x: Box[i32]) -> Result[void, (InsertError, Box[i32])] {
+    xs.append_or_return(x)
+}
+
+fn probe() -> Result[i32, InsertError] {
+    var bytes: [1]u8 = 0
+    var values: [16]u8 = 0
+    var tables = Arena.new(bytes)
+    var items = Arena.new(values)
+    var list = ArrayList[Box[i32]].init() with (allocator = tables)
+    let item = Box[i32].new(42) with (allocator = items).map_err(InsertError.Allocation)?
+    offer(list, item) catch rejected {
+        let (cause, pending) = rejected
+        let answer = pending.value()
+        drop(pending)
+        items.reset()
+        if list.len() != 0 or cause != InsertError.Allocation(AllocError.Full) { return Result.Ok(-1) }
+        return Result.Ok(answer)
+    }
+    items.reset()
+    drop(list)
+    Result.Ok(-2)
+}
+fn main() -> i32 { probe() catch _ { -3 } }

@@ -46,6 +46,7 @@ done
 rejections=0
 for path in "$dir"/errors/*.ava; do
     case $(basename "$path" .ava) in
+        pending|later-key) message="write could invalidate a pending indexed location" ;;
         adapter) message="owner access conflicts with a live borrow" ;;
         destination) message="cannot infer type argument" ;;
         wrong-error) message="the propagated error type" ;;
@@ -63,7 +64,6 @@ for path in "$dir"/errors/*.ava; do
         claim) message="Storable is inferred" ;;
         append-move) message="used after being moved" ;;
         need-copy) message="requires Copy" ;;
-        pending|later-key) message="write could invalidate a pending indexed location" ;;
         need-storage) message="does not satisfy 'Storable'" ;;
         result-bound) message="does not satisfy 'Copy'" ;;
         raw-loan) message="cannot create a checked borrow" ;;
@@ -82,3 +82,5 @@ for path in "$dir"/errors/*.ava; do
     rejections=$((rejections + 1))
 done
 echo "Collections passed with $rejections expected diagnostics. Native execution on this host = $native."
+"$ava" bench "$dir/workload.ava" --check
+AVA="$ava" sh "$dir/check-boundary.sh"

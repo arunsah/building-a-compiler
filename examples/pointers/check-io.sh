@@ -34,7 +34,7 @@ reject 'pointer representation requires native execution' run "$io/once.ava"
         -e 's/linux.read(/scripted_read(/' -e 's/linux.write(/scripted_write(/' lib/std/io/io.ava
     cat <<'AVA'
 
-struct Script {
+pub struct Script {
     replies: [4]i64,
     calls: usize = 0,
     seen: [4]usize = [0,0,0,0],

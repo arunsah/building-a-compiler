@@ -1,0 +1,37 @@
+import "std/collections" { InsertError }
+import "std/benchmark" { measure }
+import "std/collections" { ArrayList }
+import "std/memory" { AllocError, Arena }
+import "std/testing" { assert_eq }
+
+struct Entry { ordinal: usize, value: usize }
+struct Workspace { alignment: u64 = 0, bytes: [4096]u8 = 0 }
+
+// Each invocation includes the workspace, insertions, scan and final drop.
+fn work(initial: usize, seed: i32) -> Result[(i32, usize, usize), InsertError] {
+    var w = Workspace {}
+    var arena = Arena.new(w.bytes)
+    var items = ArrayList[Entry].with_capacity(initial) with (allocator = arena).map_err(InsertError.Allocation)?
+    for i in 0usize..100usize {
+        items.append(Entry { ordinal = i, value = i + (seed as usize) })?
+    }
+    var total = 0
+    for entry in items { total += entry.value as i32 }
+    drop(items)
+    Result.Ok((total, arena.used(), arena.retired()))
+}
+
+fn exact(i: i32) -> i32 { (work(100, i) catch _ { return -1 }).0 }
+fn grow(i: i32) -> i32 { (work(0, i) catch _ { return -1 }).0 }
+
+fn valid() -> bool {
+    let x = work(100, 1) catch _ { return false }
+    let y = work(0, 1) catch _ { return false }
+    x == (5050, 1600usize, 1usize) and y == (5050, 4032usize, 6usize)
+}
+
+fn main() -> i32 { if valid() and exact(0) == 4950 and grow(0) == 4950 { 42 } else { 0 } }
+
+test "check the sum and the actual release counts" { assert_eq(main(), 42) }
+bench "reserve 100" { measure(exact, validate = valid) }
+bench "grow to 128" { measure(grow, validate = valid) }

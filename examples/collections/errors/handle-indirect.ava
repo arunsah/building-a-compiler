@@ -1,0 +1,15 @@
+import "std/memory" { AllocError, Arena, Box, Resettable }
+import "std/collections" { ArrayList }
+fn submit(call: fn(&mut ArrayList[Box[i32]], Box[i32]) -> Result[void, AllocError])
+    -> Result[void, AllocError] {
+    var a: [512]u8 = 0
+    var b: [32]u8 = 0
+    var tables = Arena.new(a)
+    var items = Arena.new(b)
+    var list = ArrayList[Box[i32]].init() with (allocator = tables)
+    call(list, Box[i32].new(42) with (allocator = items)?)?
+    items.reset()
+    drop(list)
+    Result.Ok(())
+}
+fn main() -> i32 { 0 }

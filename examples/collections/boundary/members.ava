@@ -1,0 +1,19 @@
+import "std/collections" { InsertError }
+import "std/collections" { HashSet }
+import "std/memory" { Arena, AllocError }
+import "./club.ava" { History, Scores, Members, count }
+
+fn roster() -> Result[i32, InsertError] {
+    var bytes: [512]u8 = 0
+    var arena = Arena.new(bytes)
+    var arrivals = History[i32].init() with (allocator = arena)
+    var scores = Scores[i32, i32].init() with (allocator = arena)
+    var members: HashSet[i32] = Members[i32].init() with (allocator = arena)
+    for id in [7, 15, 7] {
+        if members.insert(id)? { arrivals.append(id)? }
+        let _ = scores.put(id, 20)?
+    }
+    Result.Ok(scores[arrivals[0]] + scores[arrivals[1]] + count(members) as i32)
+}
+
+fn main() -> i32 { roster() catch _ { -1 } }

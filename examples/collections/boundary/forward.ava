@@ -1,0 +1,14 @@
+import "std/memory" { Box }
+
+pub fn relay(items: (Box[i32], Box[i32])) -> (Box[i32], Box[i32]) {
+    items
+}
+
+pub fn pair(left: Box[i32], right: Box[i32]) -> (Box[i32], Box[i32]) {
+    (left, right)
+}
+
+pub fn reverse(items: (Box[i32], Box[i32])) -> (Box[i32], Box[i32]) {
+    let (left, right) = items
+    (right, left)
+}

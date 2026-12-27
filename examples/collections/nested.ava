@@ -1,0 +1,26 @@
+import "std/collections" { InsertError }
+import "std/testing" { assert_eq }
+import "std/memory" { AllocError, Arena, Box, Resettable }
+import "std/collections" { ArrayList, HashMap }
+fn run() -> Result[i32, InsertError] {
+    var a: [2048]u8 = 0
+    var b: [512]u8 = 0
+    var c: [64]u8 = 0
+    var tables = Arena.new(a)
+    var rows = Arena.new(b)
+    var items = Arena.new(c)
+    var m = HashMap[i32, ArrayList[Box[i32]]].init() with (allocator = tables)
+    let list = ArrayList[Box[i32]].init() with (allocator = rows)
+    let _ = m.put(7, list)?
+    let item = Box[i32].new(42) with (allocator = items).map_err(InsertError.Allocation)?
+    m[7].append(item)?
+    m.clear()
+    items.reset()
+    drop(m)
+    Result.Ok(if items.retired() == 1 { 42 } else { -2 })
+}
+fn main() -> i32 { run() catch _ { -1 } }
+
+test "a whole clear releases an inserted box before the reset" {
+    assert_eq(main(), 42)
+}

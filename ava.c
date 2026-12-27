@@ -1439,6 +1439,7 @@ typedef enum { AVA_RECORD, C_OPAQUE, C_RECORD } RecordKind;
 typedef struct Structure {
     Token name;
     RecordKind record_kind;
+    size_t package_id;   // Public std/name entry point, or zero for a local type.
     bool standard_memory; // Reuse the selected std/memory declaration in interfaces.
     bool has_drop;
     bool move_only;
@@ -1737,6 +1738,8 @@ typedef struct {
     ModuleKind kind;
     char *canonical_path;
     ModuleState state;
+    char package[64], package_alias[48]; // Selected std/name/name.ava source packages.
+    bool package_used;
 
     // File modules retain their source and parser position.
     size_t source_id;
@@ -7636,6 +7639,41 @@ static bool duplicate_name(const Source *source, const char *kind,
 
 // A generic declaration has an open application over its own parameters.
 static bool standard_file(const Compilation *, size_t, const char *);
+// A concrete API may reuse public types from a selected source package.
+// Preserve the provider name across build directories. This grants no
+// builtin permissions and does not embed any of its generic method bodies.
+static void identify_package(Compilation *c, size_t index) {
+    Module *m = &c->modules.items[index];
+    if (!index || m->kind != MODULE_FILE || !m->canonical_path) return;
+    const char *file = strrchr(m->canonical_path, '/');
+    if (!file || m->package[0]) return;
+    file++;
+    size_t n = strcspn(file, ".");
+    if (!n || n >= sizeof m->package || strcmp(file + n, ".ava")) return;
+    for (size_t i = 0; i < n; i++)
+        if (!(file[i] >= 'a' && file[i] <= 'z') && file[i] != '_' &&
+            !(i && file[i] >= '0' && file[i] <= '9')) return;
+    char path[2 * sizeof m->package + 6];
+    snprintf(path, sizeof path, "%.*s/%s", (int)n, file, file);
+    if (!standard_file(c, index, path)) return;
+    memcpy(m->package, file, n);
+
+    // Names are bound now. A package may split its implementation among
+    // private files. Only its same-named, public types acquire its identity.
+    // Re-exporting a neighbour's declaration cannot change its owner.
+    size_t prefix = (size_t)(file - m->canonical_path);
+    for (size_t i = 0; i < m->name_count; i++) {
+        const ModuleName *entry = &m->names[i];
+        if (!entry->is_public || entry->kind != NAME_STRUCTURE) continue;
+        Structure *decl = &c->program.structures[entry->target];
+        const Module *source = &c->modules.items[decl->module_id];
+        if (!decl->external_module.length &&
+            same_spelling(&c->sources, decl->name, entry->name) &&
+            !strncmp(source->canonical_path, m->canonical_path, prefix))
+            decl->package_id = index;
+    }
+}
+
 static bool reserve_structures(Compilation *c) {
     TypeTable *table = &c->types;
     for (size_t i = 0; i < c->program.structure_count; i++) {
@@ -8044,6 +8082,8 @@ static void write_resolved_type(FILE *out, const Compilation *c, TypeId id, cons
         if (alias && *alias && core_type(c, decl)) fprintf(out, "%s.", alias);
         if (alias && decl->standard_memory && c->memory_alias[0])
             fprintf(out, "%s.", c->memory_alias);
+        if (alias && decl->package_id && c->modules.items[decl->package_id].package_alias[0])
+            fprintf(out, "%s.", c->modules.items[decl->package_id].package_alias);
         Token name = decl->interface_name.length ? decl->interface_name : decl->name;
         fwrite(c->sources.items[name.source_id].bytes + name.start, 1, name.length, out);
         if (entry->argument_count) {
@@ -18463,7 +18503,8 @@ static bool select_c_exports(Compilation *compilation) {
 // A source declaration gets its owner when first published. Re-exporting
 // an external declaration changes only the name used in this interface.
 static bool publish_structure(Compilation *c, Structure *decl, const Module *root) {
-    if (decl != structure_for(c, decl->id) || core_type(c, decl) || decl->standard_memory) return true;
+    if (decl != structure_for(c, decl->id) || core_type(c, decl) || decl->standard_memory ||
+        decl->package_id) return true;
     const ModuleName *first = NULL, *another = NULL, *original = NULL;
     Token preferred = decl->external_module.length ? decl->external_name : decl->name;
     for (size_t j = 0; j < root->name_count; j++) {
@@ -37819,6 +37860,10 @@ static bool symbol_owner(ByteBuffer *out, const Compilation *c, const Structure 
     if (decl->standard_memory) {
         if (!symbol_module(out, 'm', (const unsigned char *)MEMORY_MODULE,
                            sizeof MEMORY_MODULE - 1)) return false;
+    } else if (decl->package_id) {
+        char module[80];
+        snprintf(module, sizeof module, "ava.std.%s", c->modules.items[decl->package_id].package);
+        if (!symbol_module(out, 'm', (const unsigned char *)module, strlen(module))) return false;
     } else if (core_type(c, decl)) {
         if (!symbol_module(out, 'm', (const unsigned char *)CORE_MODULE,
                            sizeof CORE_MODULE - 1)) return false;
@@ -38496,6 +38541,9 @@ static bool include_interface_type(Compilation *c, TypeId type) {
             // This also preserves nominal identity when clients import std/memory.
             c->needs_memory = true;
             if (decl->has_drop) c->interface_format = INTERFACE_OWNERS;
+        } else if (decl->package_id) {
+            c->modules.items[decl->package_id].package_used = true;
+            if (decl->has_drop) c->interface_format = INTERFACE_OWNERS;
         } else if (core_type(c, decl)) c->needs_core = true;
         else if (!decl->interface_name.length) decl->interface_name = decl->name;
         // An argument can be absent from every field and still name a type.
@@ -38653,6 +38701,14 @@ static bool plan_interface(Compilation *c) {
         do {
             snprintf(c->memory_alias, sizeof c->memory_alias, "memory%zu", suffix++);
         } while (alias_taken(c, c->memory_alias));
+    }
+    size_t serial = 0;
+    for (size_t i = 0; i < c->modules.count; i++) {
+        Module *m = &c->modules.items[i];
+        if (!m->package_used) continue;
+        do {
+            snprintf(m->package_alias, sizeof m->package_alias, "package%zu", serial++);
+        } while (alias_taken(c, m->package_alias));
     }
     if (c->needs_core || c->needs_layout_alias) {
         const char *prefix = c->needs_core ? "core" : "layout";
@@ -38986,6 +39042,10 @@ static bool write_interface(FILE *out, const Compilation *c,
     bool first = true;
 
     fprintf(out, "%s%s\n", interface_prefixes[c->interface_format], c->target->name);
+    for (size_t i = 0; i < c->modules.count; i++) {
+        const Module *m = &c->modules.items[i];
+        if (m->package_used) fprintf(out, "import \"std/%s\" as %s\n", m->package, m->package_alias);
+    }
     if (c->memory_alias[0])
         fprintf(out, "import \"std/memory\" as %s\n", c->memory_alias);
     if (c->core_alias[0])
@@ -38994,8 +39054,11 @@ static bool write_interface(FILE *out, const Compilation *c,
         const ModuleName *n = &root->names[i];
         if (!n->is_public || n->kind != NAME_STRUCTURE) continue;
         const Structure *decl = structure_for(c, owner_type(c, n));
-        if (!core_type(c, decl) && !decl->standard_memory) continue;
-        fprintf(out, "pub import \"%s\" { ", decl->standard_memory ? "std/memory" : "core");
+        if (decl->package_id)
+            fprintf(out, "pub import \"std/%s\" { ", c->modules.items[decl->package_id].package);
+        else if (core_type(c, decl))
+            fputs("pub import \"core\" { ", out);
+        else continue;
         write_interface_name(out, &c->sources, decl->name);
         if (!same_spelling(&c->sources, decl->name, n->name)) {
             fputs(" as ", out);
@@ -40064,6 +40127,7 @@ typedef struct {
 
 typedef struct {
     Origins input, after;   // Symbolic contents at entry and at a normal return.
+    Origins outcome[2];     // Possible writes for each variant of a checked outcome.
     size_t index;           // Slot of the referred state within an activation.
     bool writable;
 } ProviderInput;
@@ -40073,6 +40137,8 @@ typedef struct {
     ProviderInput *inputs;
     size_t count;
     ProviderEffects effects;
+    OriginSet lends;        // Symbolic input paths reached by returned loans.
+    bool split;             // A writable input and a two-way Option or Result.
     bool trusted;
 } ProviderSummary;
 
@@ -40175,6 +40241,11 @@ static Origins origin_part(ProviderAnalysis *a, Origins v, size_t i) {
     if (v.count == 1) { v.type = shape->elements[i]; return v; }
     size_t start = 0;
     for (size_t j = 0; j < i; j++) start += origin_width(a, shape->elements[j]);
+    if (start > v.count || width > v.count - start) {
+        // Different alternatives can lend into one joined abstract region.
+        v.type = shape->elements[i];
+        return v;
+    }
     return (Origins){.type = shape->elements[i], .count = width, .parts = v.parts + start};
 }
 
@@ -40207,7 +40278,15 @@ static bool provider_inputs(ProviderAnalysis *a, const IrFunction *f, ProviderSu
         if (!init_origins(a, &item->input, type)) return false;
         for (size_t k = 0; k < item->input.count; k++)
             item->input.parts[k].roots = origin_bit(ref || k ? next++ : j, false);
-        if (item->writable && !init_origins(a, &item->after, type)) return false;
+        if (!item->writable || !item->input.count) continue;
+        if (!init_origins(a, &item->after, type)) return false;
+        const TypeTable *types = &a->c->types;
+        const TypeEntry *result = type_entry(types, f->result_kind);
+        if (has_role(result, types->result, 2) || has_role(result, types->option, 1)) {
+            s->split = true;
+            for (size_t b = 0; b < 2; b++)
+                if (!init_origins(a, &item->outcome[b], type)) return false;
+        }
     }
     return true;
 }
@@ -40245,11 +40324,50 @@ static void substitute_origins(Origins dest, Origins formal, const OriginPart *a
     }
 }
 
+// A projected loan can pass through an Option, tuple or wrapper. At a
+// join use a covering range and weak writes. The region is never an
+// additional runtime field or permission to perform a strong clear.
+static bool join_loan(Origins *out, Origins source) {
+    if (!source.start) return false;
+    size_t lo = source.start, hi = lo + source.span;
+    if (out->start && out->start < lo) lo = out->start;
+    if (out->start && out->start + out->span > hi) hi = out->start + out->span;
+    bool changed = out->start != lo || out->span != hi - lo || (source.place & ~out->place);
+    out->place |= source.place;
+    out->start = lo;
+    out->span = hi - lo;
+    out->partial = true;
+    return changed;
+}
+
+static bool loan_from_call(const IrInstruction *op, const ProviderSummary *callee,
+                           const Origins *slots, Origins *out) {
+    bool changed = false;
+    for (size_t j = 0; j < op->argument_count; j++) {
+        if (op->arguments[j].kind != IR_ARGUMENT_VALUE) continue;
+        Origins arg = slots[op->arguments[j].index];
+        if (!arg.start) continue;
+        if (!callee) { changed |= join_loan(out, arg); continue; }
+        if (j >= callee->count) continue;
+        Origins in = callee->inputs[j].input;
+        for (size_t k = 0; k < in.count; k++) {
+            if (!(in.parts[k].roots & callee->lends)) continue;
+            Origins selected = arg;
+            if (arg.span == in.count) {
+                selected.start += k;
+                selected.span = 1;
+            }
+            changed |= join_loan(out, selected);
+        }
+    }
+    return changed;
+}
+
 // Snapshot all arguments before applying any postcondition. This matters
 // when a moved item comes from a different provider than its destination.
 static bool provider_call(const IrFunction *f, const IrInstruction *op,
                           const ProviderSummary *callee, Origins *slots, Origins out,
-                          OriginPart *state, ProviderEffects *effects) {
+                          OriginPart *state, ProviderEffects *effects, size_t outcome) {
     OriginPart actual[ORIGIN_HALF] = {0};
     bool changed = false;
     for (size_t j = 0; j < op->argument_count; j++) {
@@ -40282,14 +40400,35 @@ static bool provider_call(const IrFunction *f, const IrInstruction *op,
                 if (param.parts[k].roots & origin_bit(b, false)) merge_part(&actual[b], part);
         }
     }
-    if (!callee) return changed;
+    if (!callee) {
+        // An unknown callback may put any incoming owner into a writable
+        // argument. It cannot certify a clear, even when it returns void.
+        for (size_t i = 0; i < op->argument_count; i++) {
+            if (op->arguments[i].kind != IR_ARGUMENT_VALUE) continue;
+            Origins dst = slots[op->arguments[i].index];
+            const TypeEntry *ref = ir_ref(f->owner, dst.type);
+            if (!ref || !ref->exclusive || !dst.span) continue;
+            Origins value = pointed_at(dst, state, ref->referent);
+            for (size_t j = 0; j < op->argument_count; j++) {
+                if (i == j || op->arguments[j].kind != IR_ARGUMENT_VALUE) continue;
+                Origins src = slots[op->arguments[j].index];
+                const TypeEntry *from = ir_ref(f->owner, src.type);
+                OriginPart possible = combined_origins(from ? pointed_at(src, state, from->referent) : src);
+                if (from && from->exclusive) possible.roots |= src.place;
+                add_origins(value, possible);
+            }
+        }
+        return changed;
+    }
     for (size_t i = 0; i < out.count; i++)
         changed |= merge_part(&out.parts[i], instantiate_origins(callee->result.parts[i], actual));
     effects->invalidates |= instantiate_origins((OriginPart){.roots = callee->effects.invalidates}, actual).roots;
     effects->grows |= instantiate_origins((OriginPart){.roots = callee->effects.grows}, actual).roots;
     for (size_t j = 0; j < op->argument_count && j < callee->count; j++) {
         if (op->arguments[j].kind != IR_ARGUMENT_VALUE || !callee->inputs[j].writable) continue;
-        Origins arg = slots[op->arguments[j].index], after = callee->inputs[j].after;
+        const ProviderInput *param = &callee->inputs[j];
+        Origins arg = slots[op->arguments[j].index];
+        Origins after = callee->split && outcome < 2 ? param->outcome[outcome] : param->after;
         if (!after.count) continue;
         Origins dest = pointed_at(arg, state, after.type);
         substitute_origins(dest, after, actual, arg.partial);
@@ -40441,9 +40580,37 @@ static bool check_live_origins(const IrFunction *f, const Origins *v, const Prov
     return ok;
 }
 
+// For a function returning one SSA value, a jump carrying that value to
+// the return block can select an outcome before shared cleanup. Restrict
+// only the final, non-repeating join. All unknown paths enter both runs.
+static size_t outcome_join(const IrFunction *f) {
+    size_t result = IR_NO_VALUE;
+    for (size_t i = 0; i < f->count; i++) {
+        const IrInstruction *op = &f->instructions[i];
+        if (op->opcode != IR_RETURN) continue;
+        if (result != IR_NO_VALUE) return IR_NO_VALUE;
+        result = op->operand;
+    }
+    if (result == IR_NO_VALUE) return IR_NO_VALUE;
+    size_t join = IR_NO_VALUE;
+    for (size_t i = 0; i < f->count; i++) {
+        const IrInstruction *op = &f->instructions[i];
+        if (op->opcode == IR_BLOCK && op->result == result) join = i;
+        if (join != IR_NO_VALUE && ((op->opcode == IR_JUMP && op->target <= i) ||
+            (op->opcode == IR_BRANCH && (op->target <= i || op->otherwise <= i))))
+            return IR_NO_VALUE;
+    }
+    return join;
+}
+
+static bool passes_result(const IrInstruction *op, size_t join) {
+    return op->opcode == IR_RETURN || (op->opcode == IR_JUMP && op->target == join);
+}
+
 static bool analyse_provider(ProviderAnalysis *a, const IrFunction *f, ProviderSummary *summary,
-                             bool verify, bool *updated) {
+                             bool verify, bool *updated, size_t outcome) {
     if (!f->count || summary->trusted) return true;
+    const size_t join = outcome < 2 ? outcome_join(f) : IR_NO_VALUE;
     const IrProgram *ir = f->owner;
     size_t n = f->value_count + f->local_count;
     Origins *v = calloc(n + 1, sizeof *v);
@@ -40490,6 +40657,11 @@ static bool analyse_provider(ProviderAnalysis *a, const IrFunction *f, ProviderS
             Origins *out = ir_result_type(op) ? &v[op->result] : &v[n];
             IrLocation loc = op->location;
             OriginSet harm = 0;
+            if (outcome < 2 && pc && passes_result(op, join)) {
+                const IrInstruction *value = op - 1;
+                if (value->opcode == IR_VARIANT && value->result == op->operand &&
+                    value->variant != outcome) continue;
+            }
             switch (op->opcode) {
             case IR_PARAM: {
                 ProviderInput *in = &summary->inputs[op->parameter_index];
@@ -40547,6 +40719,7 @@ static bool analyse_provider(ProviderAnalysis *a, const IrFunction *f, ProviderS
                 break;
             case IR_PROJECT: case IR_PAYLOAD: {
                 Origins from = v[op->operand];
+                if (borrowed_parts(a->c, out->type)) changed |= join_loan(out, from);
                 if (op->opcode == IR_PAYLOAD) {
                     const AggregateType *s = ir_aggregate(ir, op->enum_type);
                     from = origin_part(a, from, s->alternatives->variants[op->variant].first + op->position);
@@ -40556,6 +40729,13 @@ static bool analyse_provider(ProviderAnalysis *a, const IrFunction *f, ProviderS
                 break;
             }
             case IR_AGGREGATE: case IR_VARIANT: case IR_ARRAY: case IR_FILL: {
+                if (borrowed_parts(a->c, out->type)) {
+                    for (size_t j = 0; j < op->argument_count; j++) {
+                        IrArgument arg = op->arguments[j];
+                        if (arg.kind == IR_ARGUMENT_VALUE)
+                            changed |= join_loan(out, v[arg.index]);
+                    }
+                }
                 if (!out->count) break;
                 size_t start = op->opcode == IR_VARIANT
                     ? ir_aggregate(ir, op->type)->alternatives->variants[op->variant].first : 0;
@@ -40571,16 +40751,34 @@ static bool analyse_provider(ProviderAnalysis *a, const IrFunction *f, ProviderS
                 size_t target = op->opcode == IR_CALL ? op->function_index + 1 : v[op->operand].function;
                 if (target && (ir->functions[target - 1].count || a->summaries[target - 1].trusted))
                     callee = &a->summaries[target - 1];
-                changed |= provider_call(f, op, callee, v, *out, state, &effects[pc]);
+                if (borrowed_parts(a->c, out->type))
+                    changed |= loan_from_call(op, callee, v, out);
+                size_t selected = IR_NO_VALUE;
+                if (outcome < 2 && pc + 1 < f->count && passes_result(op + 1, join) &&
+                    op[1].operand == op->result) selected = outcome;
+                changed |= provider_call(f, op, callee, v, *out, state, &effects[pc], selected);
                 break;
             }
             case IR_JUMP:
-                if (op->type && op->type != TYPE_UNIT)
-                    changed |= merge_origins(v[f->instructions[op->target].result], v[op->operand]);
+                if (op->type && op->type != TYPE_UNIT) {
+                    Origins *target = &v[f->instructions[op->target].result];
+                    changed |= merge_origins(*target, v[op->operand]);
+                    if (borrowed_parts(a->c, target->type)) changed |= join_loan(target, v[op->operand]);
+                }
                 break;
             case IR_RETURN:
                 for (size_t j = 0; j < summary->count; j++) {
                     ProviderInput in = summary->inputs[j];
+                    if (in.index && borrowed_parts(a->c, f->result_kind)) {
+                        Origins loan = v[op->operand];
+                        for (size_t k = 0; k < in.input.count; k++) {
+                            size_t pos = in.index + k;
+                            if (pos < loan.start || pos - loan.start >= loan.span) continue;
+                            OriginSet origin = in.input.parts[k].roots;
+                            *updated |= (origin & ~summary->lends) != 0;
+                            summary->lends |= origin;
+                        }
+                    }
                     if (!in.writable || !in.index) continue;
                     Origins after = in.after;
                     after.parts = state + in.index - 1;
@@ -40589,7 +40787,7 @@ static bool analyse_provider(ProviderAnalysis *a, const IrFunction *f, ProviderS
                         ok = provider_error(f, op, "borrowed destination would retain a local allocation");
                         goto done;
                     }
-                    *updated |= merge_origins(in.after, after);
+                    *updated |= merge_origins(outcome < 2 ? in.outcome[outcome] : in.after, after);
                 }
                 if (summary->result.count) {
                     Origins src = v[op->operand];
@@ -40617,6 +40815,21 @@ static bool analyse_provider(ProviderAnalysis *a, const IrFunction *f, ProviderS
             for (size_t j = 0; j < (op->opcode == IR_BRANCH ? 2u : 1u); j++) {
                 size_t dst = edges[j];
                 if (!reachable[dst]) changed = reachable[dst] = true;
+                // Only the immediate call/test/branch sequence guarantees no
+                // intervening write. Replay its receiver update from the
+                // original row, never from the joined state after the call.
+                if (width && op->opcode == IR_BRANCH && pc >= 2 &&
+                    op[-1].opcode == IR_IS_VARIANT && op->operand == op[-1].result &&
+                    op[-2].opcode == IR_CALL && op[-1].operand == op[-2].result) {
+                    const IrInstruction *call = op - 2;
+                    const ProviderSummary *callee = &a->summaries[call->function_index];
+                    if (callee->split && (ir->functions[call->function_index].count || callee->trusted)) {
+                        memcpy(state, states.rows + (pc - 2) * width, width * sizeof *state);
+                        size_t arm = j ? 1 - op[-1].variant : op[-1].variant;
+                        changed |= provider_call(f, call, callee, v, v[call->result], state,
+                                                 &effects[pc - 2], arm);
+                    }
+                }
                 for (size_t k = 0; k < width; k++)
                     changed |= merge_part(&states.rows[dst * width + k], state[k]);
             }
@@ -40656,6 +40869,16 @@ static bool contract_mask(OwnershipCodec *codec, char tag, OriginSet *bits, Orig
 
 static bool result_contract(ProviderAnalysis *a, OwnershipCodec *codec, Origins value) {
     if (!value.count) return true;
+    if (memory_type(a, value.type, "Buffer") || memory_type(a, value.type, "Slots")) {
+        // These two paths are semantic. Neither depends on field offsets.
+        if (value.count != 2 || !symbol_text(&codec->text, ".store")) return false;
+        for (size_t i = 0; i < value.count; i++) {
+            OriginPart *p = value.parts + i;
+            if (!contract_mask(codec, 'r', &p->roots, codec->available) ||
+                !contract_mask(codec, 't', &p->tails, p->roots)) return false;
+        }
+        return symbol_text(&codec->text, ".end");
+    }
     const TypeTable *types = &a->c->types;
     const ArrayType *array = array_for(types, value.type);
     if (array)
@@ -40692,13 +40915,30 @@ static bool result_contract(ProviderAnalysis *a, OwnershipCodec *codec, Origins 
     return true;
 }
 
+static bool has_storage_contract(ProviderAnalysis *a, TypeId type) {
+    if (!origin_width(a, type) || origin_leaf(a, type)) return false;
+    if (memory_type(a, type, "Buffer") || memory_type(a, type, "Slots")) return true;
+    const TypeTable *types = &a->c->types;
+    const ArrayType *array = array_for(types, type);
+    if (array) return has_storage_contract(a, array->element);
+    const AggregateType *product = aggregate_for(types, type);
+    if (product) for (size_t i = 0; i < product->count; i++)
+        if (has_storage_contract(a, product->elements[i])) return true;
+    return false;
+}
+
 static bool provider_contract(ProviderAnalysis *a, Function *fn, ProviderSummary *s) {
     if (fn->destruction_entry) return true;
     Token text = fn->ownership_text;
     const Source *src = &a->c->sources.items[fn->name.source_id];
     bool needed = s->result.count != 0;
     OwnershipCodec codec = {0};
-    OriginSet writable = 0;
+    // Format 11 can carry both contracts. v1 suffices for flat parameters
+    // and unchanged allocator identities. v2 numbers the other input paths
+    // after the parameters and records every writable output and loan.
+    bool paths = has_storage_contract(a, s->result.type);
+    size_t next = fn->parameter_count;
+    OriginSet writable = 0, loanable = 0, extra = 0;
     for (size_t j = 0; j < fn->parameter_count; j++) {
         TypeId type = fn->parameters[j].type_kind;
         const TypeEntry *ref = reference_for(a->c, type);
@@ -40706,11 +40946,18 @@ static bool provider_contract(ProviderAnalysis *a, Function *fn, ProviderSummary
         if (ref && width) needed = true;
         if (ref || width) codec.available |= origin_bit(j, false);
         if (ref && ref->exclusive) writable |= origin_bit(j, false);
+        if (width > 1 || (ref && width && (!memory_type(a, ref->referent, "Arena") &&
+            !memory_type(a, ref->referent, "PageAllocator")))) paths = true;
+        for (size_t k = 0; k < width; k++) {
+            OriginSet bit = s->inputs[j].input.parts[k].roots;
+            if (ref || k) { next++; extra |= bit; }
+            if (ref) loanable |= bit;
+        }
     }
     if (!needed && !text.length) return true;
     // Local analysis may coalesce high positions. Never publish that as an
     // exact contract for a new call across a library boundary.
-    if (fn->parameter_count > ORIGIN_HALF)
+    if (next > ORIGIN_HALF)
         return declaration_error(src, fn->name, "too many parameters for an ownership contract");
     if (is_external_ava(fn) && !text.length)
         return declaration_error(src, fn->name, "missing ownership contract on external Ava function");
@@ -40726,12 +40973,51 @@ static bool provider_contract(ProviderAnalysis *a, Function *fn, ProviderSummary
     // Only exclusive parameters can authorise invalidation or growth.
     s->effects.invalidates &= writable;
     s->effects.grows &= writable;
-    bool ok = needed && symbol_text(&codec.text, "v1") &&
+    if (s->lends || (all_origins(s->result) & extra) || (input && !strncmp(input, "v2.", 3)))
+        paths = true;
+    if (paths) codec.available |= extra;
+    else if (input) s->split = false; // A flat import only promises the joined write.
+    bool ok = needed && symbol_text(&codec.text, paths ? "v2" : "v1") &&
               contract_mask(&codec, 'i', &s->effects.invalidates, writable) &&
-              contract_mask(&codec, 'g', &s->effects.grows, writable) &&
-              result_contract(a, &codec, s->result) &&
-              (!input || (codec.text.count == codec.length && !memcmp(input, codec.text.bytes, codec.length))) &&
-              emit_byte(&codec.text, 0);
+              contract_mask(&codec, 'g', &s->effects.grows, writable);
+    if (ok && paths) {
+        ok = contract_mask(&codec, 'l', &s->lends,
+                           borrowed_parts(a->c, fn->result_kind) ? loanable : 0);
+        for (size_t j = 0; ok && j < s->count; j++) {
+            const ProviderInput *arg = &s->inputs[j];
+            if (!arg->writable || !arg->after.count) continue;
+            ok = symbol_count_field(&codec.text, 'w', j) &&
+                 result_contract(a, &codec, arg->after);
+            // Retain the compact encoding when both outcomes coincide.
+            bool distinct = false;
+            if (s->split && !input) {
+                for (size_t k = 0; k < arg->after.count; k++) {
+                    OriginPart x = arg->outcome[0].parts[k], y = arg->outcome[1].parts[k];
+                    distinct |= x.roots != y.roots || x.tails != y.tails;
+                }
+            }
+            if (s->split && input && ok)
+                distinct = codec.text.count < codec.length &&
+                           !strncmp(input + codec.text.count, ".u0.", 4);
+            if (ok && s->split && distinct) {
+                for (size_t b = 0; ok && b < 2; b++)
+                    ok = symbol_count_field(&codec.text, 'u', b) &&
+                         result_contract(a, &codec, arg->outcome[b]) && symbol_text(&codec.text, ".end");
+                for (size_t k = 0; ok && k < arg->after.count; k++) {
+                    OriginPart both = arg->outcome[0].parts[k];
+                    merge_part(&both, arg->outcome[1].parts[k]);
+                    OriginPart all = arg->after.parts[k];
+                    ok = !(both.roots & ~all.roots) && !(both.tails & ~all.tails);
+                }
+            } else if (s->split && input) {
+                for (size_t b = 0; b < 2; b++) merge_origins(arg->outcome[b], arg->after);
+            }
+            ok = ok && symbol_text(&codec.text, ".end");
+        }
+    }
+    ok = ok && result_contract(a, &codec, s->result) &&
+         (!input || (codec.text.count == codec.length && !memcmp(input, codec.text.bytes, codec.length))) &&
+         emit_byte(&codec.text, 0);
     free(input);
     if (!ok) {
         free(codec.text.bytes);
@@ -40776,6 +41062,7 @@ static bool check_providers(Compilation *c, const IrProgram *ir) {
             continue;
         }
         if (fn->module_id != module) continue;
+        s->split = false; // Trusted storage effects always use their declared upper bound.
         // The private provider implementation establishes the fresh-grant
         // contract. Only its constructors retain actual arguments.
         s->trusted = true;
@@ -40805,6 +41092,7 @@ static bool check_providers(Compilation *c, const IrProgram *ir) {
         if (receiver && (memory_type(&a, receiver->referent, "Buffer") ||
                          memory_type(&a, receiver->referent, "Slots"))) {
             ProviderInput buffer = s->inputs[0];
+            if (borrowed_parts(c, f->result_kind)) s->lends = buffer.input.parts[1].roots;
             if (spelling_equals(src, &f->name, "reserve"))
                 s->effects.grows |= buffer.input.parts[0].roots;
             else if (spelling_equals(src, &f->name, "clear"))
@@ -40835,8 +41123,12 @@ static bool check_providers(Compilation *c, const IrProgram *ir) {
     bool updated = true;
     while (ok && updated) {
         updated = false;
-        for (size_t i = 0; ok && i < ir->function_count; i++)
-            ok = analyse_provider(&a, &ir->functions[i], &a.summaries[i], false, &updated);
+        for (size_t i = 0; ok && i < ir->function_count; i++) {
+            ProviderSummary *s = &a.summaries[i];
+            ok = analyse_provider(&a, &ir->functions[i], s, false, &updated, IR_NO_VALUE);
+            if (s->split) for (size_t b = 0; ok && b < 2; b++)
+                ok = analyse_provider(&a, &ir->functions[i], s, false, &updated, b);
+        }
     }
     for (size_t i = 0; ok && i < ir->function_count; i++) {
         const Function *fn = &c->program.functions[i];
@@ -40848,7 +41140,7 @@ static bool check_providers(Compilation *c, const IrProgram *ir) {
                                    "reserve must preserve existing allocations");
             break;
         }
-        ok = analyse_provider(&a, &ir->functions[i], &a.summaries[i], true, &updated);
+        ok = analyse_provider(&a, &ir->functions[i], &a.summaries[i], true, &updated, IR_NO_VALUE);
         if (ok && fn->is_ava_export) {
             ok = provider_contract(&a, &c->program.functions[i], &a.summaries[i]);
             if (fn->ownership) c->interface_format = INTERFACE_OWNERS;
@@ -40859,6 +41151,7 @@ static bool check_providers(Compilation *c, const IrProgram *ir) {
         for (size_t j = 0; s->inputs && j < s->count; j++) {
             free(s->inputs[j].input.parts);
             free(s->inputs[j].after.parts);
+            for (size_t b = 0; b < 2; b++) free(s->inputs[j].outcome[b].parts);
         }
         free(s->inputs);
         free(s->result.parts);
@@ -40969,6 +41262,8 @@ static int process_program(Compilation *compilation, ParsedAction action,
         if (!reserve_structures(compilation)) return 1;
         if (!collect_trait_roles(compilation)) return 1;
         if (!bind_module_names(compilation)) return 1;
+        for (size_t i = 1; i < compilation->modules.count; i++)
+            identify_package(compilation, i);
         if (!bind_impls(compilation)) return 1;
         if (!resolve_structures(compilation)) return 1;
         if (!collect_outcome_roles(compilation)) return 1;

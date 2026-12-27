@@ -1,0 +1,17 @@
+import "./indices.ava" { index }
+import "std/memory" { Arena, Resettable }
+
+fn main() -> i32 {
+    let first: [6]u8 = [50, 49, 32, 43, 32, 50]
+    let last: [1]u8 = [49]
+    var a: [4096]u8 = 0
+    var b: [256]u8 = 0
+    var tables = Arena.new(a)
+    var offsets = Arena.new(b)
+    var positions = index(first, last) with (tables = tables, offsets = offsets) catch _ { return -1 }
+    if positions[2][1] != 5 or positions[1][1] != 6 { return -2 }
+    positions.clear()
+    offsets.reset()
+    drop(positions)
+    42
+}

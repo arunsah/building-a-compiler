@@ -1,0 +1,16 @@
+import "std/memory" { Buffer, Box }
+
+pub fn clear_all(buffer: &mut Buffer[Box[i32]]) -> void {
+    buffer.clear()
+}
+
+pub fn peek(buffer: &Buffer[Box[i32]], i: usize) -> Option[&Box[i32]] {
+    buffer.get_ref(i)
+}
+
+pub fn install(buffer: &mut Buffer[Box[i32]], x: Box[i32], enabled: bool)
+    -> Result[void, u8] {
+    if not enabled { return Result.Err(1u8) }
+    buffer.push(x)
+    Result.Ok(())
+}

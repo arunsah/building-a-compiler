@@ -1,0 +1,72 @@
+import "std/collections" { InsertError }
+import "std/collections" { ArrayList }
+import "std/memory" { AllocError, Box, Arena, Resettable }
+import "std/testing" { assert_eq }
+
+fn offer(xs: &mut ArrayList[Box[i32]], x: Box[i32]) -> Result[void, (InsertError, Box[i32])] {
+    xs.append_or_return(x)
+}
+
+fn probe() -> Result[i32, InsertError] {
+    var bytes: [1]u8 = 0
+    var values: [16]u8 = 0
+    var tables = Arena.new(bytes)
+    var items = Arena.new(values)
+    var list = ArrayList[Box[i32]].init() with (allocator = tables)
+    let item = Box[i32].new(42) with (allocator = items).map_err(InsertError.Allocation)?
+    offer(list, item) catch rejected {
+        let (cause, pending) = rejected
+        let answer = pending.value()
+        drop(pending)
+        items.reset()
+        if list.len() != 0 or cause != InsertError.Allocation(AllocError.Full) { return Result.Ok(-1) }
+        return Result.Ok(answer)
+    }
+    Result.Ok(-2)
+}
+fn main() -> i32 { probe() catch _ { -3 } }
+test "on refusal the candidate never entered the receiver" { assert_eq(main(), 42) }
+
+fn discard(xs: &mut ArrayList[Box[i32]], x: Box[i32]) -> Result[void, InsertError] {
+    xs.append(x)
+}
+
+test "refusal by a consuming operation retires the candidate" -> Result[void, InsertError] {
+    var a: [1]u8 = 0
+    var b: [32]u8 = 0
+    var storage = Arena.new(a)
+    var objects = Arena.new(b)
+    var xs = ArrayList[Box[i32]].init() with (allocator = storage)
+    let x = Box[i32].new(7) with (allocator = objects).map_err(InsertError.Allocation)?
+    discard(xs, x) catch cause {
+        assert_eq(cause, InsertError.Allocation(AllocError.Full))
+        objects.reset()
+        assert_eq(xs.is_empty(), true)
+        assert_eq(objects.retired(), 1usize)
+        return Result.Ok(())
+    }
+    Result.Err(InsertError.Allocation(AllocError.WrongLayout))
+}
+
+fn transient(xs: &mut ArrayList[Box[i32]], x: Box[i32]) -> Option[i32] {
+    defer { xs.clear() }
+    xs.append(x) catch _ { return Option.Some(-1) }
+    Option.None
+}
+
+test "the deferred clear runs before the caller observes None" -> Result[void, InsertError] {
+    var a: [128]u8 = 0
+    var b: [32]u8 = 0
+    var storage = Arena.new(a)
+    var objects = Arena.new(b)
+    var xs = ArrayList[Box[i32]].init() with (allocator = storage)
+    let x = Box[i32].new(42) with (allocator = objects).map_err(InsertError.Allocation)?
+    let n = transient(xs, x) ?? {
+        objects.reset()
+        assert_eq(xs.is_empty(), true)
+        assert_eq(objects.retired(), 1usize)
+        42
+    }
+    assert_eq(n, 42)
+    Result.Ok(())
+}
