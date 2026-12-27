@@ -145,3 +145,34 @@ impl str {
         h
     }
 }
+
+
+impl str {
+    /// The caller keeps count readable bytes of valid UTF-8 alive and
+    /// unchanged for as long as any copy of this result is in use.
+    pub unsafe fn from_raw_parts(data: *u8, count: usize) -> str {
+        str { count, data }
+    }
+}
+
+impl char {
+    pub fn encode_utf8(self) -> ([4]u8, usize) {
+        var bytes: [4]u8 = 0
+        var code = self as u32
+        if code < 128 {
+            bytes[0] = code as u8
+            return (bytes, 1usize)
+        }
+        let (length, prefix) = if code < 2048 { (2usize, 192u8) } else {
+            if code < 65536 { (3usize, 224u8) } else { (4usize, 240u8) }
+        }
+        var i = length
+        while i > 1 {
+            i -= 1
+            bytes[i] = 128 + ((code & 63) as u8)
+            code /= 64
+        }
+        bytes[0] = prefix + (code as u8)
+        (bytes, length)
+    }
+}

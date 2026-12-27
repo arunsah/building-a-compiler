@@ -1,0 +1,54 @@
+import "std/memory" { Arena, Traced, Box, AllocError, EventKind }
+
+@derive(Equal)
+enum Problem { Storage(AllocError), Stopped }
+
+fn render(a: &Box[i32], b: &Box[i32], stop: bool, calls: &mut i32) -> Result[i32, Problem] {
+    calls += 1
+    if stop { return Result.Err(Problem.Stopped) }
+    Result.Ok(a.value() + b.value())
+}
+
+// No named owners. Failure of the second new must retire the first.
+fn attempt(t: &mut Traced[Arena], stop: bool, calls: &mut i32) -> Result[i32, Problem] {
+    let result = render(
+        (Box[i32].new(19) with (allocator = t)).map_err(Problem.Storage)?,
+        (Box[i32].new(23) with (allocator = t)).map_err(Problem.Storage)?,
+        stop, calls,
+    )
+    if t.live() != 0 { return Result.Ok(-1) }
+    result
+}
+
+fn check(limit: usize, stop: bool) -> i32 {
+    var backing: [8]u8 = 0
+    var t = Traced[Arena].new(Arena.new(backing[..limit]))
+    var calls = 0
+    let result = attempt(t, stop, calls)
+    if t.live() != 0 { return -2 }
+    if limit == 4 {
+        if calls != 0 or result != Result.Err(Problem.Storage(AllocError.Full)) { return -3 }
+        if t.retired() != 1 { return -4 }
+        let last = t.event(2) ?? { return -5 }
+        if last.kind != EventKind.Retired or last.id != 1 { return -6 }
+        return 0
+    }
+    if calls != 1 or t.retired() != 2 { return -7 }
+    let first = t.event(2) ?? { return -8 }
+    let last = t.event(3) ?? { return -9 }
+    if first.kind != EventKind.Retired or first.id != 2 { return -10 }
+    if last.kind != EventKind.Retired or last.id != 1 { return -11 }
+    if stop {
+        if result != Result.Err(Problem.Stopped) { return -12 }
+        return 0
+    }
+    result catch _ { -13 }
+}
+
+fn main() -> i32 {
+    let failure = check(4, false)
+    if failure != 0 { return failure }
+    let stopped = check(8, true)
+    if stopped != 0 { return stopped }
+    check(8, false)
+}

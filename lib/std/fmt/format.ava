@@ -1,0 +1,176 @@
+import "std/memory" { Scoped, Receiver, with_call }
+import "std/ptr"
+
+@derive(Equal)
+pub enum FormatError { Stopped, Invalid }
+
+pub trait Display {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError]
+}
+
+// The route exists for one synchronous call. Only its caller sees the
+// destination type and keeps the first concrete error.
+pub struct Formatter { route: &mut Scoped[str] }
+
+impl Formatter {
+    pub fn write(self: &mut Self, fragment: str) -> Result[void, FormatError] {
+        let cb = self.route
+        if cb.call(fragment) { Result.Ok(()) } else { Result.Err(FormatError.Stopped) }
+    }
+
+    // Called only for freshly encoded scalars and ASCII digits. The caller
+    // keeps storage alive and the sink cannot keep the fragment.
+    fn encoded(self: &mut Self, bytes: &[?]u8) -> Result[void, FormatError] {
+        let (p, n) = ptr.data(bytes) catch _ { return Result.Err(FormatError.Invalid) }
+        let text = unsafe { str.from_raw_parts(p, n) }
+        self.write(text)
+    }
+
+    pub fn put(self: &mut Self, c: char) -> Result[void, FormatError] {
+        let (bytes, n) = c.encode_utf8()
+        self.encoded(bytes[..n])
+    }
+
+    fn decimal(self: &mut Self, var n: u64, negative: bool) -> Result[void, FormatError] {
+        var buf: [21]u8 = 0
+        var i = 21usize
+        loop {
+            i -= 1
+            buf[i] = 48 + ((n % 10) as u8)
+            n /= 10
+            if n == 0 { break }
+        }
+        if negative {
+            i -= 1
+            buf[i] = 45
+        }
+        self.encoded(buf[i..])
+    }
+}
+
+impl Display for str {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] { out.write(self) }
+}
+impl Display for StaticStr {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] { out.write(self.as_str()) }
+}
+impl Display for char {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] { out.put(self) }
+}
+impl Display for bool {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        out.write(if self { "true" } else { "false" })
+    }
+}
+
+fn signed(n: i64, out: &mut Formatter) -> Result[void, FormatError] {
+    // Subtract in the unsigned domain so the magnitude of i64.min fits.
+    let word = n as u64
+    if n < 0 { out.decimal(0u64 - word, true) } else { out.decimal(word, false) }
+}
+
+impl Display for i8 {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        signed(self as i64, out)
+    }
+}
+impl Display for i16 {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        signed(self as i64, out)
+    }
+}
+impl Display for i32 {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        signed(self as i64, out)
+    }
+}
+impl Display for i64 {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        signed(self as i64, out)
+    }
+}
+impl Display for isize {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        signed(self as i64, out)
+    }
+}
+impl Display for u8 {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        out.decimal(self as u64, false)
+    }
+}
+impl Display for u16 {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        out.decimal(self as u64, false)
+    }
+}
+impl Display for u32 {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        out.decimal(self as u64, false)
+    }
+}
+impl Display for u64 {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        out.decimal(self as u64, false)
+    }
+}
+impl Display for usize {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        out.decimal(self as u64, false)
+    }
+}
+
+// One send accepts the entire fragment or reports an error. Devices with
+// partial transfers can keep further progress in their own error type.
+pub trait TextSink[E] {
+    fn send(self: &mut Self, fragment: str) -> Result[void, E]
+}
+
+@derive(Equal)
+pub enum WriteError[E] {
+    Format { accepted: usize, error: FormatError },
+    Sink { accepted: usize, error: E },
+}
+
+struct Frame[S, E] {
+    device: &mut S,
+    error: &mut Option[E],
+    accepted: usize = 0,
+    stopped: bool = false,
+}
+
+impl[S: TextSink[E], E] Receiver[str] for Frame[S, E] {
+    fn receive(self: &mut Self, input: str) -> bool {
+        if self.stopped { return false }
+        let device = self.device
+        device.send(input) catch e {
+            let failure = self.error
+            failure = Option.Some(e)
+            self.stopped = true
+            return false
+        }
+        self.accepted += input.byte_len()
+        true
+    }
+}
+
+fn render[T: Display](value: &T, cb: &mut Scoped[str]) -> Result[void, FormatError] {
+    var out = Formatter { route = &mut cb }
+    value.display(out)
+}
+
+pub fn write[S: TextSink[E], E, T: Display](device: &mut S, value: &T)
+    -> Result[void, WriteError[E]]
+{
+    var failure: Option[E] = Option.None
+    var state = Frame[S, E] { device = &mut device, error = &mut failure }
+    let result = with_call[Frame[S, E], str, T, Result[void, FormatError]](state, value, render[T])
+    let accepted = state.accepted
+    match failure {
+        Option.Some(e) -> Result.Err(WriteError[E].Sink { accepted, error = e }),
+        Option.None -> match result {
+            Result.Err(e) -> Result.Err(WriteError[E].Format { accepted, error = e }),
+            Result.Ok(_) -> Result.Ok(()),
+        },
+    }
+}

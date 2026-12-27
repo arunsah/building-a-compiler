@@ -1,0 +1,16 @@
+import "std/memory" { Scoped, with_call, Receiver }
+struct Counter { value: i32 = 0 }
+impl Receiver[i32] for Counter {
+    fn receive(self: &mut Self, input: i32) -> bool {
+        self.value += input
+        true
+    }
+}
+struct Held { route: &mut Scoped[i32] }
+fn retain(n: &i32, route: &mut Scoped[i32]) -> Held { Held { route = &mut route } }
+fn main() -> i32 {
+    var count = Counter {}
+    let n = 21
+    let saved = with_call[Counter, i32, i32, Held](count, n, retain)
+    count.value
+}

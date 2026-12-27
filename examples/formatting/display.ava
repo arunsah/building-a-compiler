@@ -1,0 +1,60 @@
+import "std/fmt" { Display, Formatter, FormatError, TextSink, WriteError, write }
+import "std/testing" { assert_eq }
+
+struct Span { start: i32, end: i32 }
+
+impl Display for Span {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        out.write("[")?
+        self.start.display(out)?
+        out.write(", ")?
+        self.end.display(out)?
+        out.write(")")
+    }
+}
+
+// Validate each fragment before accepting it. The expected text can
+// come from a literal or any other valid view.
+@derive(Equal)
+enum Failure { Refused(usize), Mismatch }
+struct Compare { expected: str, used: usize = 0, calls: usize = 0, quota: usize = 100 }
+
+impl TextSink[Failure] for Compare {
+    fn send(self: &mut Self, fragment: str) -> Result[void, Failure] {
+        self.calls += 1
+        let end = self.used + fragment.byte_len()
+        if end > self.quota { return Result.Err(Failure.Refused(self.used)) }
+        let part = self.expected.slice_bytes(self.used..end) catch _ {
+            return Result.Err(Failure.Mismatch)
+        }
+        if part != fragment { return Result.Err(Failure.Mismatch) }
+        self.used = end
+        Result.Ok(())
+    }
+}
+
+fn agrees[T: Display](value: &T, text: str) -> bool {
+    var cmp = Compare { expected = text }
+    write[Compare, Failure, T](cmp, value).is_ok() and cmp.used == text.byte_len()
+}
+
+fn main() -> i32 {
+    if not agrees(Span { start = 22, end = 40 }, "[22, 40)") { return 1 }
+    if not agrees(0, "0") { return 2 }
+    if not agrees(-9223372036854775808i64, "-9223372036854775808") { return 3 }
+    if not agrees(18446744073709551615u64, "18446744073709551615") { return 4 }
+    if not agrees(true, "true") or not agrees(false, "false") { return 5 }
+    if not agrees('é', "é") or not agrees('😀', "😀") { return 6 }
+    if not agrees('λ', "λ") or not agrees('क', "क") { return 7 }
+    if not agrees("A\0B", "A\0B") { return 8 }
+    42
+}
+
+test "the first refusal stops delivery before the end field" {
+    var limited = Compare { expected = "[22, 40)", quota = 3 }
+    let result = write[Compare, Failure, Span](limited, Span { start = 22, end = 40 })
+    let error = WriteError[Failure].Sink { accepted = 3, error = Failure.Refused(3) }
+    assert_eq(result, Result[void, WriteError[Failure]].Err(error))
+    assert_eq(limited.used, 3usize)
+    assert_eq(limited.calls, 3usize)
+}

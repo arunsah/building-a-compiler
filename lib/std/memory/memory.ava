@@ -1,5 +1,5 @@
 import "std/ptr"
-import "std/io"
+import "std/io/io.ava" as io
 import "std/os/linux" { errors, mapping }
 
 // Only this module can issue a grant, initialise a fresh place or take its
@@ -1502,4 +1502,44 @@ impl[L, R, const B: usize] InlineSlots[L, R, B] {
 
 impl[L, R, const B: usize] Drop for InlineSlots[L, R, B] {
     fn drop(self: &mut Self) -> void { self.clear() }
+}
+
+// A synchronous callback. The private state address may only be used during the call.
+pub trait Receiver[A] {
+    fn receive(self: &mut Self, input: A) -> bool
+}
+
+@move_only
+pub struct Scoped[A] {
+    state: *mut u8,
+    invoke: fn(*mut u8, A) -> bool,
+}
+
+impl[A] Scoped[A] {
+    pub fn call(self: &mut Self, input: A) -> bool {
+        let invoke = self.invoke
+        invoke(self.state, input)
+    }
+}
+
+fn deliver[S: Receiver[A], A](state: &mut S, input: A) -> bool {
+    state.receive(input)
+}
+
+fn forward_scoped[S: Receiver[A], A](address: *mut u8, input: A) -> bool {
+    // SAFETY: with_call lends this local route only to its synchronous body.
+    let state = unsafe { address as *mut S }
+    unsafe { deliver[S, A](&mut *state, input) }
+}
+
+pub fn with_call[S: Receiver[A], A, V, U: Storable](
+    state: &mut S,
+    value: &V,
+    body: fn(&V, &mut Scoped[A]) -> U
+) -> U {
+    var route = Scoped[A] {
+        state = unsafe { ptr.from_mut(state) as *mut u8 },
+        invoke = forward_scoped[S, A],
+    }
+    body(value, route)
 }

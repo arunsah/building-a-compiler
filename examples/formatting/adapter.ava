@@ -1,0 +1,15 @@
+import "std/memory" { Arena, Traced, Box }
+
+struct Preview { item: &Box[i32] }
+fn preview(item: &Box[i32]) -> Preview { Preview { item = &item } }
+fn read(view: &Preview) -> i32 {
+    let item = view.item
+    item.value()
+}
+fn main() -> i32 {
+    var backing: [4]u8 = 0
+    var t = Traced[Arena].new(Arena.new(backing))
+    let answer = read(preview(Box[i32].new(42) with (allocator = t) catch _ { return -1 }))
+    if t.live() != 0 or t.retired() != 1 { return -2 }
+    answer
+}

@@ -1,0 +1,30 @@
+import "std/memory" { Arena, Traced, Box }
+
+fn read(item: &Box[i32]) -> i32 { item.value() }
+
+fn add(a: i32, b: i32) -> i32 { a + b }
+
+fn main() -> i32 {
+    var backing: [8]u8 = 0
+    var t = Traced[Arena].new(Arena.new(backing))
+    let early = add(
+        read(Box[i32].new(19) with (allocator = t) catch _ { return -1 }),
+        {
+            if t.live() != 0 { return -3 }
+            read(Box[i32].new(23) with (allocator = t) catch _ { return -4 })
+        },
+    )
+    if t.live() != 0 or t.retired() != 2 { return -6 }
+
+    var other: [8]u8 = 0
+    var u = Traced[Arena].new(Arena.new(other))
+    let late = {
+        let a = Box[i32].new(19) with (allocator = u) catch _ { return -7 }
+        let x = read(a)
+        let b = Box[i32].new(23) with (allocator = u) catch _ { return -8 }
+        if u.live() != 8 { return -9 }
+        add(x, read(b))
+    }
+    if u.live() != 0 or u.retired() != 2 or late != early { return -10 }
+    early
+}
