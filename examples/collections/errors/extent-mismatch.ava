@@ -1,0 +1,6 @@
+struct Row[const N: usize] { data: [N]i32 }
+fn check[const N: usize](evidence: Row[N], row: Row[N + 1]) -> usize { row.data.len() }
+fn main() -> i32 {
+    let row = Row[2] { data = [1, 2] }
+    check(row, row) as i32
+}

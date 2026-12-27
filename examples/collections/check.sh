@@ -46,6 +46,7 @@ done
 rejections=0
 for path in "$dir"/errors/*.ava; do
     case $(basename "$path" .ava) in
+        extent-mismatch) message="expected length 3usize, found 2usize" ;;
         inline-reset) message="access would invalidate" ;;
         stack-middle) message="unknown field 'insert'" ;;
         pending|later-key) message="write could invalidate a pending indexed location" ;;

@@ -1,0 +1,30 @@
+import "std/collections/fixed" as fixed
+import "std/collections" { InsertError }
+import "std/testing" { assert_eq }
+
+fn main() -> i32 {
+    let seen = fixed.Set[i32, 2].from_array([19, 23, 19]) catch _ { return -1 }
+    seen.into_iter().fold(0, fn(a, b) { a + b })
+}
+
+test "duplicate requests cost no extra slot" -> Result[void, InsertError] {
+    var seen = fixed.Set[usize, 3].from_array([3usize, 7, 11, 3])?
+    assert_eq(seen.insert(7)?, false)
+    assert_eq(seen.insert(15).err(), Option.Some(InsertError.Full))
+    let (first, middle, last) = (3usize, 7usize, 11usize)
+    assert_eq(seen.remove(first), true)
+    assert_eq(seen.insert(15)?, true)
+    assert_eq(seen.contains(middle), true)
+    assert_eq(seen.contains(last), true)
+    assert_eq(seen.len(), 3usize)
+    Result.Ok(())
+}
+
+test "zero capacity never computes a remainder with zero" {
+    var seen = fixed.Set[i32, 0].init()
+    assert_eq(seen.bucket_count(), 0usize)
+    let key = 0
+    assert_eq(seen.contains(key), false)
+    assert_eq(seen.insert(0).err(), Option.Some(InsertError.Full))
+    assert_eq(seen.remove(key), false)
+}

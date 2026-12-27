@@ -1,0 +1,308 @@
+import "../traits" as traits
+import "std/memory" { InlineSlots }
+import "./hash_key.ava" { HashKey }
+import "./iterator.ava" { Iterator, Iter, Sink, InsertError }
+
+pub struct FixedHashMap[K: HashKey + Storable, V: Storable, const N: usize] {
+    slots: InlineSlots[K, V, N + (N + 2) / 3],
+}
+
+fn distance(home: usize, i: usize, size: usize) -> usize {
+    if i >= home { i - home } else { size - home + i }
+}
+
+impl[K, V, const N: usize] FixedHashMap[K, V, N] {
+    pub fn init() -> Self {
+        Self { slots = InlineSlots[K, V, N + (N + 2) / 3].empty() }
+    }
+
+    pub fn len(self: &Self) -> usize { self.slots.len() }
+    pub fn bucket_count(self: &Self) -> usize { self.slots.capacity() }
+    pub fn capacity(self: &Self) -> usize { N }
+    pub fn is_empty(self: &Self) -> bool { self.len() == 0 }
+
+    // A vacant position is valid only until the next structural change.
+    fn probe(self: &Self, key: &K, hash: usize) -> (usize, bool) {
+        let n = self.bucket_count()
+        if n == 0 { return (0usize, false) }
+        var i = hash % n
+        for step in 0usize..n {
+            if not self.slots.occupied(i) { return (i, false) }
+            if self.slots.code(i) == hash {
+                let stored = self.slots.first(i)
+                if stored.same_key(key) { return (i, true) }
+            }
+            i = (i + 1) % n
+        }
+        (n, false)
+    }
+
+    fn find(self: &Self, key: &K) -> Option[usize] {
+        let (i, found) = self.probe(key, key.hash())
+        if found { Option.Some(i) } else { Option.None }
+    }
+
+    pub fn contains_key(self: &Self, key: &K) -> bool { self.find(key).is_some() }
+
+    pub fn get_ref(self: &Self, key: &K) -> Option[&V] {
+        let i = self.find(key) ?? { return Option.None }
+        Option.Some(self.slots.second(i))
+    }
+
+    pub fn get_mut(self: &mut Self, key: &K) -> Option[&mut V] {
+        let i = self.find(key) ?? { return Option.None }
+        Option.Some(self.slots.second_mut(i))
+    }
+
+    pub fn put_or_return(self: &mut Self, key: K, value: V)
+        -> Result[Option[V], (InsertError, K, V)]
+    {
+        let hash = key.hash()
+        let (i, found) = self.probe(key, hash)
+        if found { return Result.Ok(Option.Some(self.slots.replace(i, value))) }
+        if self.len() == N { return Result.Err((InsertError.Full, key, value)) }
+        self.slots.install(i, hash, key, value)
+        Result.Ok(Option.None)
+    }
+
+    pub fn put(self: &mut Self, key: K, value: V) -> Result[Option[V], InsertError] {
+        let prior = self.put_or_return(key, value) catch rejected {
+            let (cause, _, _) = rejected
+            return Result.Err(cause)
+        }
+        Result.Ok(prior)
+    }
+
+    pub fn remove(self: &mut Self, key: &K) -> Option[V] {
+        let pos = self.find(key) ?? { return Option.None }
+        let (old, value) = self.slots.withdraw(pos)
+        var hole = pos
+        let n = self.bucket_count()
+        var j = (pos + 1) % n
+        for step in 0usize..n {
+            if not self.slots.occupied(j) { break }
+            let hash = self.slots.code(j)
+            let home = hash % n
+            if distance(home, hole, n) < distance(home, j, n) {
+                let (k, v) = self.slots.withdraw(j)
+                self.slots.install(hole, hash, k, v)
+                hole = j
+            }
+            j = (j + 1) % n
+        }
+        drop(old)
+        Option.Some(value)
+    }
+
+    pub fn clear(self: &mut Self) -> void { self.slots.clear() }
+}
+
+impl[K, V: Copy, const N: usize] FixedHashMap[K, V, N] {
+    pub fn get(self: &Self, key: &K) -> Option[V] {
+        let i = self.find(key) ?? { return Option.None }
+        let v = self.slots.second(i)
+        Option.Some(v)
+    }
+}
+
+impl[K, V, const N: usize] Index[K, V] for FixedHashMap[K, V, N] {
+    fn index(self: &Self, key: &K) -> Option[&V] { self.get_ref(key) }
+}
+
+impl[K, V, const N: usize] IndexMut[K, V] for FixedHashMap[K, V, N] {
+    fn index_mut(self: &mut Self, key: &K) -> Option[&mut V] { self.get_mut(key) }
+}
+
+impl[K, V, const N: usize] FixedHashMap[K, V, N] {
+    fn occupied_from(self: &Self, start: usize) -> Option[usize] {
+        for i in start..self.bucket_count() {
+            if self.slots.occupied(i) { return Option.Some(i) }
+        }
+        Option.None
+    }
+}
+
+pub struct FixedReadMap[K: HashKey + Storable, V: Storable, const N: usize] {
+    map: &FixedHashMap[K, V, N], pos: usize = 0,
+}
+
+impl[K: HashKey + Storable, V: Storable, const N: usize] Iterator[(&K, &V)] for FixedReadMap[K, V, N] {
+    fn next(self: &mut Self) -> Option[(&K, &V)] {
+        let map = self.map
+        let i = map.occupied_from(self.pos) ?? { return Option.None }
+        self.pos = i + 1
+        Option.Some(map.slots.pair(i))
+    }
+}
+
+impl[K, V, const N: usize] FixedHashMap[K, V, N] {
+    pub fn iter(self: &Self) -> Iter[FixedReadMap[K, V, N], (&K, &V)] {
+        Iter[FixedReadMap[K, V, N], (&K, &V)].new(FixedReadMap[K, V, N] { map = &self })
+    }
+}
+
+pub struct FixedEditMap[K: HashKey + Storable, V: Storable, const N: usize] {
+    map: &mut FixedHashMap[K, V, N], pos: usize = 0,
+}
+
+impl[K: HashKey + Storable, V: Storable, const N: usize] Iterator[(&K, &mut V)] for FixedEditMap[K, V, N] {
+    fn next(self: &mut Self) -> Option[(&K, &mut V)] {
+        let map = self.map
+        let i = map.occupied_from(self.pos) ?? { return Option.None }
+        self.pos = i + 1
+        Option.Some(map.slots.pair_mut(i))
+    }
+}
+
+impl[K, V, const N: usize] FixedHashMap[K, V, N] {
+    pub fn iter_mut(self: &mut Self) -> Iter[FixedEditMap[K, V, N], (&K, &mut V)] {
+        Iter[FixedEditMap[K, V, N], (&K, &mut V)].new(FixedEditMap[K, V, N] { map = &mut self })
+    }
+}
+
+pub struct FixedMapKeys[K: HashKey + Storable, V: Storable, const N: usize] {
+    map: &FixedHashMap[K, V, N], pos: usize = 0,
+}
+
+impl[K: HashKey + Storable, V: Storable, const N: usize] Iterator[&K] for FixedMapKeys[K, V, N] {
+    fn next(self: &mut Self) -> Option[&K] {
+        let map = self.map
+        let i = map.occupied_from(self.pos) ?? { return Option.None }
+        self.pos = i + 1
+        Option.Some(map.slots.first(i))
+    }
+}
+
+impl[K, V, const N: usize] FixedHashMap[K, V, N] {
+    pub fn keys(self: &Self) -> Iter[FixedMapKeys[K, V, N], &K] {
+        Iter[FixedMapKeys[K, V, N], &K].new(FixedMapKeys[K, V, N] { map = &self })
+    }
+}
+
+pub struct FixedMapValues[K: HashKey + Storable, V: Storable, const N: usize] {
+    map: &FixedHashMap[K, V, N], pos: usize = 0,
+}
+
+impl[K: HashKey + Storable, V: Storable, const N: usize] Iterator[&V] for FixedMapValues[K, V, N] {
+    fn next(self: &mut Self) -> Option[&V] {
+        let map = self.map
+        let i = map.occupied_from(self.pos) ?? { return Option.None }
+        self.pos = i + 1
+        Option.Some(map.slots.second(i))
+    }
+}
+
+impl[K, V, const N: usize] FixedHashMap[K, V, N] {
+    pub fn values(self: &Self) -> Iter[FixedMapValues[K, V, N], &V] {
+        Iter[FixedMapValues[K, V, N], &V].new(FixedMapValues[K, V, N] { map = &self })
+    }
+}
+
+pub struct FixedEditValues[K: HashKey + Storable, V: Storable, const N: usize] {
+    map: &mut FixedHashMap[K, V, N], pos: usize = 0,
+}
+
+impl[K: HashKey + Storable, V: Storable, const N: usize] Iterator[&mut V] for FixedEditValues[K, V, N] {
+    fn next(self: &mut Self) -> Option[&mut V] {
+        let map = self.map
+        let i = map.occupied_from(self.pos) ?? { return Option.None }
+        self.pos = i + 1
+        Option.Some(map.slots.second_mut(i))
+    }
+}
+
+impl[K, V, const N: usize] FixedHashMap[K, V, N] {
+    pub fn values_mut(self: &mut Self) -> Iter[FixedEditValues[K, V, N], &mut V] {
+        Iter[FixedEditValues[K, V, N], &mut V].new(FixedEditValues[K, V, N] { map = &mut self })
+    }
+}
+
+// Never use ordinary deletion while consuming. Repair could shift a live
+// resident behind pos. A consuming cursor no longer supports lookup.
+pub fn drain_next[K: HashKey + Storable, V: Storable, const N: usize](map: &mut FixedHashMap[K, V, N], pos: &mut usize)
+    -> Option[(K, V)]
+{
+    let i = map.occupied_from(pos) ?? { return Option.None }
+    pos = i + 1
+    Option.Some(map.slots.withdraw(i))
+}
+
+pub struct FixedDrainMap[K: HashKey + Storable, V: Storable, const N: usize] {
+    map: FixedHashMap[K, V, N], pos: usize = 0,
+}
+
+impl[K: HashKey + Storable, V: Storable, const N: usize] Iterator[(K, V)] for FixedDrainMap[K, V, N] {
+    fn next(self: &mut Self) -> Option[(K, V)] {
+        drain_next(self.map, self.pos)
+    }
+}
+
+impl[K, V, const N: usize] FixedHashMap[K, V, N] {
+    pub fn into_iter(self) -> Iter[FixedDrainMap[K, V, N], (K, V)] {
+        Iter[FixedDrainMap[K, V, N], (K, V)].new(FixedDrainMap[K, V, N] { map = self })
+    }
+}
+
+impl[K, V, const N: usize] FixedHashMap[K, V, N] {
+    pub fn from_iter[I: Iterator[(K, V)]](var input: I) -> Result[Self, InsertError]
+    {
+        var result = Self.init()
+        result.extend(input)?
+        Result.Ok(result)
+    }
+
+    pub fn extend[I: Iterator[(K, V)]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
+        loop {
+            let item = input.next() ?? { break }
+            self.accept_item(item)?
+        }
+        Result.Ok(())
+    }
+}
+
+impl[K, V, const N: usize] Sink[(K, V)] for FixedHashMap[K, V, N] {
+    fn accept_item(self: &mut Self, item: (K, V)) -> Result[void, InsertError] {
+        let (key, value) = item
+        drop(self.put(key, value)?)
+        Result.Ok(())
+    }
+}
+
+impl[K, V, const N: usize] FixedHashMap[K, V, N] {
+    pub fn extend_or_return[I: Iterator[(K, V)]](self: &mut Self, input: &mut I)
+        -> Result[void, (InsertError, K, V)]
+    {
+        loop {
+            let item = input.next() ?? { break }
+            let (key, value) = item
+            drop(self.put_or_return(key, value)?)
+        }
+        Result.Ok(())
+    }
+}
+
+impl[K: Copy + Storable + HashKey, V: Copy + Storable, const N: usize] FixedHashMap[K, V, N] {
+    pub fn from_array[const M: usize](items: [M](K, V))
+        -> Result[Self, InsertError]
+    {
+        Self.from_slice(items)
+    }
+    pub fn from_slice(items: &[?](K, V))
+        -> Result[Self, InsertError]
+    {
+        var result = Self.init()
+        for j in 0usize..items.len() { let pair = items[j]; drop(result.put(pair.0, pair.1)?) }
+        Result.Ok(result)
+    }
+}
+
+impl[K, V, const N: usize] traits.Collection for FixedHashMap[K, V, N] {
+    fn len(self: &Self) -> usize { self.len() }
+    fn is_empty(self: &Self) -> bool { self.is_empty() }
+}
+
+impl[K, V, const N: usize] traits.Map[K, V] for FixedHashMap[K, V, N] {
+    fn put(self: &mut Self, key: K, value: V) -> Result[Option[V], InsertError] { self.put(key, value) }
+    fn get_ref(self: &Self, key: &K) -> Option[&V] { self.get_ref(key) }
+    fn remove(self: &mut Self, key: &K) -> Option[V] { self.remove(key) }
+}

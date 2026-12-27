@@ -16046,6 +16046,18 @@ static bool inference_slot(TypeScope scope, TypeId type) {
     return type >= scope.first && type - scope.first < scope.count;
 }
 
+// A dependent value in a structure argument needs the same substitution
+// as one in an array length. Neither is an equation solver.
+static bool defer_extent(CallInference *m, TypeId formula, TypeId value, Token at) {
+    if (m->pending_count == m->pending_capacity) {
+        PendingExtent *items = grow_type_array(m->pending, &m->pending_capacity, sizeof *items);
+        if (!items) return false;
+        m->pending = items;
+    }
+    m->pending[m->pending_count++] = (PendingExtent){formula, value, at};
+    return true;
+}
+
 static bool check_pending_extents(const CallInference *m) {
     for (size_t i = 0; i < m->pending_count; i++) {
         PendingExtent p = m->pending[i];
@@ -16135,6 +16147,8 @@ static bool match_type(CallInference *m, TypeId formal, TypeId actual, Token at)
 
     const TypeEntry *formal_entry = type_entry(&c->types, formal);
     const TypeEntry *actual_entry = type_entry(&c->types, actual);
+    if (formal_entry && formal_entry->kind == KIND_FORMULA)
+        return defer_extent(m, formal, actual, at);
     if (view_element(&c->types, formal) && view_element(&c->types, actual)) {
         TypeId f = formal_entry->referent, a = actual_entry->referent;
         TypeId symbol = formal_entry->array.symbolic, value = actual_entry->array.symbolic;
@@ -16167,12 +16181,7 @@ static bool match_type(CallInference *m, TypeId formal, TypeId actual, Token at)
         if (!value && !intern_value(c, TYPE_USIZE, a.length, &value)) return false;
         const TypeEntry *symbol = type_entry(&c->types, f.symbolic);
         if (symbol && symbol->kind == KIND_FORMULA) {
-            if (m->pending_count == m->pending_capacity) {
-                PendingExtent *items = grow_type_array(m->pending, &m->pending_capacity, sizeof *items);
-                if (!items) return false;
-                m->pending = items;
-            }
-            m->pending[m->pending_count++] = (PendingExtent){f.symbolic, value, at};
+            if (!defer_extent(m, f.symbolic, value, at)) return false;
         } else if (f.symbolic && inference_slot(m->scope, f.symbolic)) {
             if (!match_dimension(m, f.symbolic, value, at)) return false;
         } else if (f.symbolic != a.symbolic || f.length != a.length)
@@ -40168,7 +40177,8 @@ static bool memory_type(const ProviderAnalysis *a, TypeId t, const char *name) {
 // An inline container moves with its residents. Its address is only a
 // temporary loan, never the provider of an item taken out of a live slot.
 static bool inline_storage(const ProviderAnalysis *a, TypeId t) {
-    return memory_type(a, t, "InlineBuffer") || memory_type(a, t, "InlineRing");
+    return memory_type(a, t, "InlineBuffer") || memory_type(a, t, "InlineRing") ||
+           memory_type(a, t, "InlineSlots");
 }
 
 // Stop at the public owner. Its policy and private fields are implementation

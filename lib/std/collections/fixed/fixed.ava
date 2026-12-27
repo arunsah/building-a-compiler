@@ -6,3 +6,7 @@ pub import "../collections.ava" { FixedDeque, ReadFixedDeque, EditFixedDeque, Dr
 pub import "../collections.ava" { FixedDeque as Deque }
 pub import "../collections.ava" { FixedQueue, ReadFixedQueue, EditFixedQueue, DrainFixedQueue }
 pub import "../collections.ava" { FixedQueue as Queue }
+pub import "../collections.ava" { FixedHashMap, FixedReadMap, FixedEditMap, FixedMapKeys, FixedMapValues, FixedEditValues, FixedDrainMap }
+pub import "../collections.ava" { FixedHashMap as Map }
+pub import "../collections.ava" { FixedHashSet, FixedDrainSet }
+pub import "../collections.ava" { FixedHashSet as Set }

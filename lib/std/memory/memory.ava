@@ -1420,3 +1420,86 @@ impl[T] Buffer[T] {
         self.run(0, self.used)
     }
 }
+
+// Parallel columns share one occupancy bit per complete pair. No slot
+// stores a pointer to this object, so the entire table can move.
+pub struct InlineSlots[L: Storable, R: Storable, const B: usize] {
+    keys: InlineStorage[L, B],
+    values: InlineStorage[R, B],
+    codes: [B]usize = 0,
+    live: [B]bool = false,
+    used: usize = 0,
+}
+
+impl[L, R, const B: usize] InlineSlots[L, R, B] {
+    pub fn empty() -> Self {
+        Self { keys = InlineStorage[L, B].empty(), values = InlineStorage[R, B].empty() }
+    }
+    pub fn len(self: &Self) -> usize { self.used }
+    pub fn capacity(self: &Self) -> usize { B }
+    pub fn occupied(self: &Self, i: usize) -> bool { self.live[i] }
+    fn require(self: &Self, i: usize) -> void {
+        if not self.live[i] { let _ = checked_index(i, 0) }
+    }
+    pub fn code(self: &Self, i: usize) -> usize {
+        self.require(i)
+        self.codes[i]
+    }
+    pub fn first(self: &Self, i: usize) -> &L {
+        self.require(i)
+        let p = self.keys.read_address(i)
+        unsafe { & *p }
+    }
+    pub fn second(self: &Self, i: usize) -> &R {
+        self.require(i)
+        let p = self.values.read_address(i)
+        unsafe { & *p }
+    }
+    pub fn second_mut(self: &mut Self, i: usize) -> &mut R {
+        self.require(i)
+        let p = self.values.address(i)
+        unsafe { &mut *p }
+    }
+    pub fn install(self: &mut Self, i: usize, code: usize, a: L, b: R) -> void {
+        if self.live[i] { let _ = checked_index(i, 0) }
+        initialise[L](self.keys.address(i), a)
+        initialise[R](self.values.address(i), b)
+        self.codes[i] = code
+        self.live[i] = true
+        self.used += 1
+    }
+    pub fn replace(self: &mut Self, i: usize, item: R) -> R {
+        self.require(i)
+        let p = self.values.address(i)
+        let old = take[R](p)
+        initialise[R](p, item)
+        old
+    }
+    pub fn withdraw(self: &mut Self, i: usize) -> (L, R) {
+        self.require(i)
+        self.live[i] = false
+        self.used -= 1
+        (take[L](self.keys.address(i)), take[R](self.values.address(i)))
+    }
+    pub fn clear(self: &mut Self) -> void {
+        for i in 0usize..B {
+            if self.live[i] { drop(self.withdraw(i)) }
+        }
+    }
+    pub fn pair(self: &Self, i: usize) -> (&L, &R) {
+        self.require(i)
+        let a = self.keys.read_address(i)
+        let b = self.values.read_address(i)
+        unsafe { (& *a, & *b) }
+    }
+    pub fn pair_mut(self: &mut Self, i: usize) -> (&L, &mut R) {
+        self.require(i)
+        let a = self.keys.read_address(i)
+        let b = self.values.address(i)
+        unsafe { (& *a, &mut *b) }
+    }
+}
+
+impl[L, R, const B: usize] Drop for InlineSlots[L, R, B] {
+    fn drop(self: &mut Self) -> void { self.clear() }
+}

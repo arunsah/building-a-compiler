@@ -1,0 +1,104 @@
+import "std/collections/fixed" as fixed
+import "std/collections" { InsertError }
+import "std/memory" { Arena, Box }
+import "std/testing" { assert_eq }
+
+fn main() -> i32 {
+    var line = fixed.Map[usize, i32, 3].init()
+    for key in [3usize, 7, 11] { let _ = line.put(key, 20) catch _ { return -1 } }
+    let _ = line.put(11, 22) catch _ { return -2 }
+    let home = 3usize
+    let _ = line.remove(home)
+    line[7] + line[11]
+}
+
+test "an occupied home can cross the last bucket" -> Result[void, InsertError] {
+    var line = fixed.Map[usize, i32, 3].init()
+    for key in [3usize, 7, 11] { let _ = line.put(key, 20)? }
+    assert_eq(line.capacity(), 3usize)
+    assert_eq(line.bucket_count(), 4usize)
+    assert_eq(line.put(11, 22)?, Option.Some(20))
+    assert_eq(line.put_or_return(15, 7).err(), Option.Some((InsertError.Full, 15usize, 7)))
+    let home = 3usize
+    let last = 11usize
+    assert_eq(line.remove(home), Option.Some(20))
+    let _ = line.put(15, 7)?
+    for v in line.values_mut() { v += 1 }
+    assert_eq(line.values().copied().fold(0, fn(a, b) { a + b }), 52)
+    assert_eq(line.get(last), Option.Some(23))
+    line.clear()
+    assert_eq(line.len(), 0usize)
+    Result.Ok(())
+}
+
+test "keep a rejected owner, transfer a displaced owner and clear only live values"
+    -> Result[void, InsertError]
+{
+    var space: [128]u8 = 0
+    var provider = Arena.new(space)
+    var line = fixed.Map[i32, Box[i32], 1].init()
+    let first = Box[i32].new(19) with (allocator = provider).map_err(InsertError.Allocation)?
+    let _ = line.put(1, first)?
+    let second = Box[i32].new(23) with (allocator = provider).map_err(InsertError.Allocation)?
+    let _ = line.put_or_return(2, second) catch failure {
+        let (cause, key, value) = failure
+        assert_eq(cause, InsertError.Full)
+        assert_eq(key, 2)
+        let prior = line.put(1, value)? ?? { return Result.Err(InsertError.Full) }
+        let original = 1
+        let current = line.get_ref(original) ?? { return Result.Err(InsertError.Full) }
+        assert_eq(prior.value() + current.value(), 42)
+        line.clear()
+        assert_eq(provider.retired(), 1usize)
+        drop(prior)
+        assert_eq(provider.retired(), 2usize)
+        return Result.Ok(())
+    }
+    Result.Err(InsertError.Full)
+}
+
+test "the final physical bucket remains visible at usable capacity 32"
+    -> Result[void, InsertError]
+{
+    var map = fixed.Map[usize, usize, 32].init()
+    assert_eq(map.bucket_count(), 43usize)
+    for i in 0usize..32usize {
+        let _ = map.put(42 + i * 43, i)?
+    }
+    assert_eq(map.values().copied().fold(0usize, fn(a, b) { a + b }), 496usize)
+    for i in 0usize..32usize {
+        let key = 42 + i * 43
+        assert_eq(map.remove(key), Option.Some(i))
+    }
+    assert_eq(map.len(), 0usize)
+    Result.Ok(())
+}
+
+test "compare every small update against a direct-address table" -> Result[void, InsertError] {
+    for seed in 0usize..64usize {
+        var model: [4]bool = false
+        var n = 0usize
+        var map = fixed.Map[usize, usize, 3].init()
+        var digits = seed
+        for step in 0usize..3usize {
+            let pick = digits % 4
+            digits /= 4
+            let key = 3 + pick * 4
+            let _ = map.put(key, pick)?
+            if not model[pick] { n += 1 }
+            model[pick] = true
+        }
+        for pick in 0usize..4usize {
+            let key = 3 + pick * 4
+            assert_eq(map.remove(key).is_some(), model[pick])
+            if model[pick] { n -= 1 }
+            model[pick] = false
+            assert_eq(map.len(), n)
+            for j in 0usize..4usize {
+                let query = 3 + j * 4
+                assert_eq(map.contains_key(query), model[j])
+            }
+        }
+    }
+    Result.Ok(())
+}

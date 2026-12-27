@@ -25,3 +25,5 @@ pub import "./internal/fixed_list.ava" { FixedList, ReadFixedList, EditFixedList
 pub import "./internal/fixed_stack.ava" { FixedStack, ReadFixedStack, EditFixedStack, DrainFixedStack }
 pub import "./internal/fixed_deque.ava" { FixedDeque, ReadFixedDeque, EditFixedDeque, DrainFixedDeque }
 pub import "./internal/fixed_queue.ava" { FixedQueue, ReadFixedQueue, EditFixedQueue, DrainFixedQueue }
+pub import "./internal/fixed_hash_map.ava" { FixedHashMap, FixedReadMap, FixedEditMap, FixedMapKeys, FixedMapValues, FixedEditValues, FixedDrainMap }
+pub import "./internal/fixed_hash_set.ava" { FixedHashSet, FixedDrainSet }
