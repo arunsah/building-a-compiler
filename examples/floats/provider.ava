@@ -1,0 +1,6 @@
+pub fn scale(input: f32, factor: f32 = 0.5) -> f32 { input * factor }
+pub fn precise(input: f128) -> f128 { input + 1.0 }
+pub fn raw(x: f128 = f128.from_bits(0x7fff8000000000000000000000000042)) -> u128 {
+    x.to_bits()
+}
+pub fn zero(x: f32 = -0.0) -> u32 { x.to_bits() }

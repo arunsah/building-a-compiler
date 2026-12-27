@@ -1,0 +1,11 @@
+fn ratio(x: f128, y: f128) -> f128 { x / y }
+fn identity[T](x: T) -> T { x }
+fn main() -> i32 {
+    const answer = ratio(1.0, 3.0)
+    if answer.to_bits() != 0x3ffd5555555555555555555555555555 { return 1 }
+    if answer != ratio(1.0, 3.0) { return 2 }
+    let x = identity(1.25)
+    if x.to_bits() != 0x3fa00000u32 { return 3 }
+    let f = fn() { 21.0 + 21.0 }
+    f() as i32
+}

@@ -1,0 +1,15 @@
+fn main() -> i32 {
+    if (300.0 as u8) != 255 or (-1.0 as u8) != 0 { return 1 }
+    if (f64.NAN as i64) != 0 or f64.NAN.try_to_i64().is_ok() { return 2 }
+    if (-128.75).try_to_i8().ok() != Option.Some(-128i8) { return 3 }
+    if 128.0.try_to_i8().is_ok() { return 4 }
+    if (42 as f32) != 42.0 { return 5 }
+    if (-23i32 as f64) != -23.0 { return 6 }
+    if (16777217u32 as f32) != 16777216.0 { return 7 }
+    if (i64.MIN as f128) != -9223372036854775808.0 { return 8 }
+    let wide = f128.from_integer(18446744073709551658u128)
+    if (18446744073709551658u128 as f128) != wide { return 11 }
+    if wide != 18446744073709551658.0 { return 9 }
+    if (wide as u64) != u64.MAX { return 10 }
+    (42.75bf16 as i32)
+}

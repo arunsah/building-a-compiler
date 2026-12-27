@@ -1,5 +1,176 @@
 import "./core.ava" { Equal }
-import "./wide.ava" { UInt }
+import "./wide.ava" { UInt, Int }
+import "./integer_ops.ava" { ConversionError, Integer }
+import "./outcomes.ava" { Result }
+
+// Arithmetic uses the stored fields and one common rounding rule.
+// A finite nonzero magnitude is significand * 2^(exponent - fraction).
+struct BinaryFormat { fraction: usize, bias: i32 }
+struct Finite { significand: u128, exponent: i32 }
+
+impl BinaryFormat {
+    fn hidden(self) -> u128 { 1u128 << self.fraction }
+    fn infinity(self) -> u128 { ((self.bias * 2 + 1) as u128) << self.fraction }
+    fn sign(self) -> u128 { self.infinity() + self.hidden() }
+    fn nan(self) -> u128 { self.infinity() | (self.hidden() >> 1) }
+
+    fn unpack(self, x: u128) -> Finite {
+        let field = (x >> self.fraction) as i32
+        if field != 0 {
+            let significand = self.hidden() | (x & (self.hidden() - 1))
+            return Finite { significand, exponent = field - self.bias }
+        }
+        var significand = x
+        var exponent = 1 - self.bias
+        if x != 0 {
+            let shift = self.fraction + x.leading_zeros() - 127
+            significand <<= shift
+            exponent -= shift as i32
+        }
+        Finite { significand, exponent }
+    }
+
+    // The exact input is n * 2^power, plus a possible nonzero tail below bit zero.
+    fn round(self, n: u256, power: i32, tail: bool) -> u128 {
+        if n == 0 { return 0 }
+        let top = 255 - (n.leading_zeros() as i32)
+        var exponent = power + top
+        if exponent > self.bias { return self.infinity() }
+        if exponent < 1 - self.bias { exponent = 1 - self.bias }
+        let discard = exponent - (self.fraction as i32) - power
+        if discard > 256 { return 0 }
+        var kept = 0u128
+        if discard <= 0 {
+            kept = (n as u128) << ((-discard) as usize)
+        } else {
+            let count = discard as usize
+            if count < 256 { kept = (n >> count) as u128 }
+            let half = 1u256 << (count - 1)
+            let sticky = tail or (n & (half - 1)) != 0
+            if (n & half) != 0 and (sticky or (kept & 1) != 0) { kept += 1 }
+        }
+        // Add the leading bit back to the biased exponent. This also handles
+        // subnormals and a rounding carry into the next exponent field.
+        let field = (exponent + self.bias - 1) as u128
+        (field << self.fraction) + kept
+    }
+
+    fn convert(self, x: u128, target: BinaryFormat) -> u128 {
+        let sign = if x >= self.sign() { target.sign() } else { 0u128 }
+        let value = x & (self.sign() - 1)
+        if value > self.infinity() { return target.nan() }
+        if value == self.infinity() { return sign | target.infinity() }
+        let v = self.unpack(value)
+        sign | target.round(v.significand as u256, v.exponent - (self.fraction as i32), false)
+    }
+
+    fn sum(self, left: u128, right: u128) -> u128 {
+        let mask = self.sign() - 1
+        let x = left & mask
+        let y = right & mask
+        if y > x { return self.sum(right, left) }
+        let sign = left & self.sign()
+        let differs = sign != (right & self.sign())
+        if x > self.infinity() { return self.nan() }
+        if x == self.infinity() {
+            if x == y and differs { return self.nan() }
+            return left
+        }
+        if x == y and differs { return 0 }
+        if y == 0 { return left }
+        let a = self.unpack(x)
+        let b = self.unpack(y)
+        let gap = (a.exponent - b.exponent) as usize
+        let high = a.significand << 3
+        let low = b.significand << 3
+        var aligned = 1u128
+        if gap < 128 {
+            aligned = low >> gap
+            if (aligned << gap) != low { aligned |= 1 }
+        }
+        let n = if differs { high - aligned } else { high + aligned }
+        sign | self.round(n as u256, a.exponent - (self.fraction as i32) - 3, false)
+    }
+
+    fn product(self, left: u128, right: u128, divide: bool) -> u128 {
+        let sign = (left ^ right) & self.sign()
+        let x = left & (self.sign() - 1)
+        let y = right & (self.sign() - 1)
+        let inf = self.infinity()
+        if x > inf or y > inf { return self.nan() }
+        if divide {
+            if (x == 0 and y == 0) or (x == inf and y == inf) { return self.nan() }
+            if x == inf or y == 0 { return sign | inf }
+            if x == 0 or y == inf { return sign }
+        } else {
+            if (x == inf and y == 0) or (x == 0 and y == inf) { return self.nan() }
+            if x == inf or y == inf { return sign | inf }
+            if x == 0 or y == 0 { return sign }
+        }
+        let a = self.unpack(x)
+        let b = self.unpack(y)
+        if divide {
+            let shift = self.fraction + 3
+            let numerator = (a.significand as u256) << shift
+            let (q, r) = numerator.div_rem(b.significand as u256)
+            return sign | self.round(q, a.exponent - b.exponent - (shift as i32), r != 0)
+        }
+        let n = a.significand.wide_mul(b.significand)
+        sign | self.round(n, a.exponent + b.exponent - 2 * (self.fraction as i32), false)
+    }
+
+    // Read only the leading 256 bits. Any discarded word contributes to sticky.
+    fn integer[T: Integer](self, value: &T) -> u128 {
+        let negative = value.negative()
+        let sign = if negative { self.sign() } else { 0u128 }
+        var words: [4]u64 = 0
+        var power = 0
+        var sticky = false
+        var carry = negative
+        var high = 0usize
+        for i in 0..((value.integer_bits() + 63) / 64) {
+            var word = value.word(i)
+            if negative {
+                word = ~word
+                if carry { word += 1; carry = word == 0 }
+            }
+            if word != 0 {
+                while high < i {
+                    sticky = sticky or words[0] != 0
+                    words = [words[1], words[2], words[3], 0]
+                    high += 1
+                    power += 64
+                }
+                words[3] = word
+            }
+        }
+        let upper = (words[3] as u256) << 192 | (words[2] as u256) << 128
+        let lower = (words[1] as u256) << 64 | (words[0] as u256)
+        sign | self.round(upper | lower, power - 192, sticky)
+    }
+
+    // Truncate towards zero before testing the destination interval.
+    fn truncated(self, x: u128, bits: usize, signed: bool) -> Result[u64, ConversionError] {
+        let value = x & (self.sign() - 1)
+        if value >= self.infinity() { return Result.Err(ConversionError.OutOfRange) }
+        let v = self.unpack(value)
+        if v.exponent < 0 { return Result.Ok(0u64) }
+        let neg = x >= self.sign()
+        if (neg and not signed) or v.exponent >= (bits as i32) {
+            return Result.Err(ConversionError.OutOfRange)
+        }
+        let exponent = v.exponent as usize
+        let n = if exponent >= self.fraction {
+            v.significand << (exponent - self.fraction)
+        } else { v.significand >> (self.fraction - exponent) }
+        if signed {
+            let edge = 1u128 << (bits - 1)
+            if n > edge or (n == edge and not neg) { return Result.Err(ConversionError.OutOfRange) }
+        }
+        if neg { return Result.Ok(0u64 - (n as u64)) }
+        Result.Ok(n as u64)
+    }
+}
 
 // Generated below by tools/generate_floats.py.
 
@@ -28,6 +199,127 @@ impl f16 {
     fn less_equal(self, other: Self) -> bool { self.less(other) or self == other }
     fn greater(self, other: Self) -> bool { other.less(self) }
     fn greater_equal(self, other: Self) -> bool { other.less_equal(self) }
+    fn format_of() -> BinaryFormat { BinaryFormat { fraction = 10, bias = 15 } }
+    fn add(self, b: Self) -> Self {
+        Self.from_bits(Self.format_of().sum(self.to_bits() as u128, b.to_bits() as u128) as u16)
+    }
+    fn subtract(self, b: Self) -> Self { self.add(b.negate()) }
+    fn multiply(self, b: Self) -> Self {
+        Self.from_bits(Self.format_of().product(self.to_bits() as u128, b.to_bits() as u128, false) as u16)
+    }
+    fn divide(self, b: Self) -> Self {
+        Self.from_bits(Self.format_of().product(self.to_bits() as u128, b.to_bits() as u128, true) as u16)
+    }
+    pub fn from_integer[T: Integer](value: T) -> Self {
+        Self.from_bits(Self.format_of().integer(value) as u16)
+    }
+    fn from_signed(value: i64) -> Self { Self.from_integer(value) }
+    fn from_unsigned(value: u64) -> Self { Self.from_integer(value) }
+    fn to_f16(self) -> f16 { self }
+    fn to_bf16(self) -> bf16 { bf16.from_bits(Self.format_of().convert(self.to_bits() as u128, bf16.format_of()) as u16) }
+    fn to_f32(self) -> f32 { f32.from_bits(Self.format_of().convert(self.to_bits() as u128, f32.format_of()) as u32) }
+    fn to_f64(self) -> f64 { f64.from_bits(Self.format_of().convert(self.to_bits() as u128, f64.format_of()) as u64) }
+    fn to_f128(self) -> f128 { f128.from_bits(Self.format_of().convert(self.to_bits() as u128, f128.format_of()) as u128) }
+    pub fn try_to_i8(self) -> Result[i8, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 8, true)?
+        Result.Ok(n as i8)
+    }
+    fn to_i8(self) -> i8 {
+        self.try_to_i8() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { i8.MIN } else { i8.MAX }
+        }
+    }
+    pub fn try_to_i16(self) -> Result[i16, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 16, true)?
+        Result.Ok(n as i16)
+    }
+    fn to_i16(self) -> i16 {
+        self.try_to_i16() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { i16.MIN } else { i16.MAX }
+        }
+    }
+    pub fn try_to_i32(self) -> Result[i32, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 32, true)?
+        Result.Ok(n as i32)
+    }
+    fn to_i32(self) -> i32 {
+        self.try_to_i32() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { i32.MIN } else { i32.MAX }
+        }
+    }
+    pub fn try_to_i64(self) -> Result[i64, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 64, true)?
+        Result.Ok(n as i64)
+    }
+    fn to_i64(self) -> i64 {
+        self.try_to_i64() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { i64.MIN } else { i64.MAX }
+        }
+    }
+    pub fn try_to_isize(self) -> Result[isize, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 64, true)?
+        Result.Ok(n as isize)
+    }
+    fn to_isize(self) -> isize {
+        self.try_to_isize() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { isize.MIN } else { isize.MAX }
+        }
+    }
+    pub fn try_to_u8(self) -> Result[u8, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 8, false)?
+        Result.Ok(n as u8)
+    }
+    fn to_u8(self) -> u8 {
+        self.try_to_u8() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { u8.MIN } else { u8.MAX }
+        }
+    }
+    pub fn try_to_u16(self) -> Result[u16, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 16, false)?
+        Result.Ok(n as u16)
+    }
+    fn to_u16(self) -> u16 {
+        self.try_to_u16() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { u16.MIN } else { u16.MAX }
+        }
+    }
+    pub fn try_to_u32(self) -> Result[u32, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 32, false)?
+        Result.Ok(n as u32)
+    }
+    fn to_u32(self) -> u32 {
+        self.try_to_u32() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { u32.MIN } else { u32.MAX }
+        }
+    }
+    pub fn try_to_u64(self) -> Result[u64, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 64, false)?
+        Result.Ok(n as u64)
+    }
+    fn to_u64(self) -> u64 {
+        self.try_to_u64() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { u64.MIN } else { u64.MAX }
+        }
+    }
+    pub fn try_to_usize(self) -> Result[usize, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 64, false)?
+        Result.Ok(n as usize)
+    }
+    fn to_usize(self) -> usize {
+        self.try_to_usize() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { usize.MIN } else { usize.MAX }
+        }
+    }
 }
 
 impl Equal for f16 {
@@ -62,6 +354,127 @@ impl bf16 {
     fn less_equal(self, other: Self) -> bool { self.less(other) or self == other }
     fn greater(self, other: Self) -> bool { other.less(self) }
     fn greater_equal(self, other: Self) -> bool { other.less_equal(self) }
+    fn format_of() -> BinaryFormat { BinaryFormat { fraction = 7, bias = 127 } }
+    fn add(self, b: Self) -> Self {
+        Self.from_bits(Self.format_of().sum(self.to_bits() as u128, b.to_bits() as u128) as u16)
+    }
+    fn subtract(self, b: Self) -> Self { self.add(b.negate()) }
+    fn multiply(self, b: Self) -> Self {
+        Self.from_bits(Self.format_of().product(self.to_bits() as u128, b.to_bits() as u128, false) as u16)
+    }
+    fn divide(self, b: Self) -> Self {
+        Self.from_bits(Self.format_of().product(self.to_bits() as u128, b.to_bits() as u128, true) as u16)
+    }
+    pub fn from_integer[T: Integer](value: T) -> Self {
+        Self.from_bits(Self.format_of().integer(value) as u16)
+    }
+    fn from_signed(value: i64) -> Self { Self.from_integer(value) }
+    fn from_unsigned(value: u64) -> Self { Self.from_integer(value) }
+    fn to_f16(self) -> f16 { f16.from_bits(Self.format_of().convert(self.to_bits() as u128, f16.format_of()) as u16) }
+    fn to_bf16(self) -> bf16 { self }
+    fn to_f32(self) -> f32 { f32.from_bits(Self.format_of().convert(self.to_bits() as u128, f32.format_of()) as u32) }
+    fn to_f64(self) -> f64 { f64.from_bits(Self.format_of().convert(self.to_bits() as u128, f64.format_of()) as u64) }
+    fn to_f128(self) -> f128 { f128.from_bits(Self.format_of().convert(self.to_bits() as u128, f128.format_of()) as u128) }
+    pub fn try_to_i8(self) -> Result[i8, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 8, true)?
+        Result.Ok(n as i8)
+    }
+    fn to_i8(self) -> i8 {
+        self.try_to_i8() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { i8.MIN } else { i8.MAX }
+        }
+    }
+    pub fn try_to_i16(self) -> Result[i16, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 16, true)?
+        Result.Ok(n as i16)
+    }
+    fn to_i16(self) -> i16 {
+        self.try_to_i16() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { i16.MIN } else { i16.MAX }
+        }
+    }
+    pub fn try_to_i32(self) -> Result[i32, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 32, true)?
+        Result.Ok(n as i32)
+    }
+    fn to_i32(self) -> i32 {
+        self.try_to_i32() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { i32.MIN } else { i32.MAX }
+        }
+    }
+    pub fn try_to_i64(self) -> Result[i64, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 64, true)?
+        Result.Ok(n as i64)
+    }
+    fn to_i64(self) -> i64 {
+        self.try_to_i64() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { i64.MIN } else { i64.MAX }
+        }
+    }
+    pub fn try_to_isize(self) -> Result[isize, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 64, true)?
+        Result.Ok(n as isize)
+    }
+    fn to_isize(self) -> isize {
+        self.try_to_isize() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { isize.MIN } else { isize.MAX }
+        }
+    }
+    pub fn try_to_u8(self) -> Result[u8, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 8, false)?
+        Result.Ok(n as u8)
+    }
+    fn to_u8(self) -> u8 {
+        self.try_to_u8() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { u8.MIN } else { u8.MAX }
+        }
+    }
+    pub fn try_to_u16(self) -> Result[u16, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 16, false)?
+        Result.Ok(n as u16)
+    }
+    fn to_u16(self) -> u16 {
+        self.try_to_u16() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { u16.MIN } else { u16.MAX }
+        }
+    }
+    pub fn try_to_u32(self) -> Result[u32, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 32, false)?
+        Result.Ok(n as u32)
+    }
+    fn to_u32(self) -> u32 {
+        self.try_to_u32() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { u32.MIN } else { u32.MAX }
+        }
+    }
+    pub fn try_to_u64(self) -> Result[u64, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 64, false)?
+        Result.Ok(n as u64)
+    }
+    fn to_u64(self) -> u64 {
+        self.try_to_u64() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { u64.MIN } else { u64.MAX }
+        }
+    }
+    pub fn try_to_usize(self) -> Result[usize, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 64, false)?
+        Result.Ok(n as usize)
+    }
+    fn to_usize(self) -> usize {
+        self.try_to_usize() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { usize.MIN } else { usize.MAX }
+        }
+    }
 }
 
 impl Equal for bf16 {
@@ -96,6 +509,127 @@ impl f32 {
     fn less_equal(self, other: Self) -> bool { self.less(other) or self == other }
     fn greater(self, other: Self) -> bool { other.less(self) }
     fn greater_equal(self, other: Self) -> bool { other.less_equal(self) }
+    fn format_of() -> BinaryFormat { BinaryFormat { fraction = 23, bias = 127 } }
+    fn add(self, b: Self) -> Self {
+        Self.from_bits(Self.format_of().sum(self.to_bits() as u128, b.to_bits() as u128) as u32)
+    }
+    fn subtract(self, b: Self) -> Self { self.add(b.negate()) }
+    fn multiply(self, b: Self) -> Self {
+        Self.from_bits(Self.format_of().product(self.to_bits() as u128, b.to_bits() as u128, false) as u32)
+    }
+    fn divide(self, b: Self) -> Self {
+        Self.from_bits(Self.format_of().product(self.to_bits() as u128, b.to_bits() as u128, true) as u32)
+    }
+    pub fn from_integer[T: Integer](value: T) -> Self {
+        Self.from_bits(Self.format_of().integer(value) as u32)
+    }
+    fn from_signed(value: i64) -> Self { Self.from_integer(value) }
+    fn from_unsigned(value: u64) -> Self { Self.from_integer(value) }
+    fn to_f16(self) -> f16 { f16.from_bits(Self.format_of().convert(self.to_bits() as u128, f16.format_of()) as u16) }
+    fn to_bf16(self) -> bf16 { bf16.from_bits(Self.format_of().convert(self.to_bits() as u128, bf16.format_of()) as u16) }
+    fn to_f32(self) -> f32 { self }
+    fn to_f64(self) -> f64 { f64.from_bits(Self.format_of().convert(self.to_bits() as u128, f64.format_of()) as u64) }
+    fn to_f128(self) -> f128 { f128.from_bits(Self.format_of().convert(self.to_bits() as u128, f128.format_of()) as u128) }
+    pub fn try_to_i8(self) -> Result[i8, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 8, true)?
+        Result.Ok(n as i8)
+    }
+    fn to_i8(self) -> i8 {
+        self.try_to_i8() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { i8.MIN } else { i8.MAX }
+        }
+    }
+    pub fn try_to_i16(self) -> Result[i16, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 16, true)?
+        Result.Ok(n as i16)
+    }
+    fn to_i16(self) -> i16 {
+        self.try_to_i16() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { i16.MIN } else { i16.MAX }
+        }
+    }
+    pub fn try_to_i32(self) -> Result[i32, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 32, true)?
+        Result.Ok(n as i32)
+    }
+    fn to_i32(self) -> i32 {
+        self.try_to_i32() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { i32.MIN } else { i32.MAX }
+        }
+    }
+    pub fn try_to_i64(self) -> Result[i64, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 64, true)?
+        Result.Ok(n as i64)
+    }
+    fn to_i64(self) -> i64 {
+        self.try_to_i64() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { i64.MIN } else { i64.MAX }
+        }
+    }
+    pub fn try_to_isize(self) -> Result[isize, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 64, true)?
+        Result.Ok(n as isize)
+    }
+    fn to_isize(self) -> isize {
+        self.try_to_isize() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { isize.MIN } else { isize.MAX }
+        }
+    }
+    pub fn try_to_u8(self) -> Result[u8, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 8, false)?
+        Result.Ok(n as u8)
+    }
+    fn to_u8(self) -> u8 {
+        self.try_to_u8() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { u8.MIN } else { u8.MAX }
+        }
+    }
+    pub fn try_to_u16(self) -> Result[u16, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 16, false)?
+        Result.Ok(n as u16)
+    }
+    fn to_u16(self) -> u16 {
+        self.try_to_u16() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { u16.MIN } else { u16.MAX }
+        }
+    }
+    pub fn try_to_u32(self) -> Result[u32, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 32, false)?
+        Result.Ok(n as u32)
+    }
+    fn to_u32(self) -> u32 {
+        self.try_to_u32() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { u32.MIN } else { u32.MAX }
+        }
+    }
+    pub fn try_to_u64(self) -> Result[u64, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 64, false)?
+        Result.Ok(n as u64)
+    }
+    fn to_u64(self) -> u64 {
+        self.try_to_u64() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { u64.MIN } else { u64.MAX }
+        }
+    }
+    pub fn try_to_usize(self) -> Result[usize, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 64, false)?
+        Result.Ok(n as usize)
+    }
+    fn to_usize(self) -> usize {
+        self.try_to_usize() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { usize.MIN } else { usize.MAX }
+        }
+    }
 }
 
 impl Equal for f32 {
@@ -130,6 +664,127 @@ impl f64 {
     fn less_equal(self, other: Self) -> bool { self.less(other) or self == other }
     fn greater(self, other: Self) -> bool { other.less(self) }
     fn greater_equal(self, other: Self) -> bool { other.less_equal(self) }
+    fn format_of() -> BinaryFormat { BinaryFormat { fraction = 52, bias = 1023 } }
+    fn add(self, b: Self) -> Self {
+        Self.from_bits(Self.format_of().sum(self.to_bits() as u128, b.to_bits() as u128) as u64)
+    }
+    fn subtract(self, b: Self) -> Self { self.add(b.negate()) }
+    fn multiply(self, b: Self) -> Self {
+        Self.from_bits(Self.format_of().product(self.to_bits() as u128, b.to_bits() as u128, false) as u64)
+    }
+    fn divide(self, b: Self) -> Self {
+        Self.from_bits(Self.format_of().product(self.to_bits() as u128, b.to_bits() as u128, true) as u64)
+    }
+    pub fn from_integer[T: Integer](value: T) -> Self {
+        Self.from_bits(Self.format_of().integer(value) as u64)
+    }
+    fn from_signed(value: i64) -> Self { Self.from_integer(value) }
+    fn from_unsigned(value: u64) -> Self { Self.from_integer(value) }
+    fn to_f16(self) -> f16 { f16.from_bits(Self.format_of().convert(self.to_bits() as u128, f16.format_of()) as u16) }
+    fn to_bf16(self) -> bf16 { bf16.from_bits(Self.format_of().convert(self.to_bits() as u128, bf16.format_of()) as u16) }
+    fn to_f32(self) -> f32 { f32.from_bits(Self.format_of().convert(self.to_bits() as u128, f32.format_of()) as u32) }
+    fn to_f64(self) -> f64 { self }
+    fn to_f128(self) -> f128 { f128.from_bits(Self.format_of().convert(self.to_bits() as u128, f128.format_of()) as u128) }
+    pub fn try_to_i8(self) -> Result[i8, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 8, true)?
+        Result.Ok(n as i8)
+    }
+    fn to_i8(self) -> i8 {
+        self.try_to_i8() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { i8.MIN } else { i8.MAX }
+        }
+    }
+    pub fn try_to_i16(self) -> Result[i16, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 16, true)?
+        Result.Ok(n as i16)
+    }
+    fn to_i16(self) -> i16 {
+        self.try_to_i16() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { i16.MIN } else { i16.MAX }
+        }
+    }
+    pub fn try_to_i32(self) -> Result[i32, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 32, true)?
+        Result.Ok(n as i32)
+    }
+    fn to_i32(self) -> i32 {
+        self.try_to_i32() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { i32.MIN } else { i32.MAX }
+        }
+    }
+    pub fn try_to_i64(self) -> Result[i64, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 64, true)?
+        Result.Ok(n as i64)
+    }
+    fn to_i64(self) -> i64 {
+        self.try_to_i64() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { i64.MIN } else { i64.MAX }
+        }
+    }
+    pub fn try_to_isize(self) -> Result[isize, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 64, true)?
+        Result.Ok(n as isize)
+    }
+    fn to_isize(self) -> isize {
+        self.try_to_isize() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { isize.MIN } else { isize.MAX }
+        }
+    }
+    pub fn try_to_u8(self) -> Result[u8, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 8, false)?
+        Result.Ok(n as u8)
+    }
+    fn to_u8(self) -> u8 {
+        self.try_to_u8() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { u8.MIN } else { u8.MAX }
+        }
+    }
+    pub fn try_to_u16(self) -> Result[u16, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 16, false)?
+        Result.Ok(n as u16)
+    }
+    fn to_u16(self) -> u16 {
+        self.try_to_u16() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { u16.MIN } else { u16.MAX }
+        }
+    }
+    pub fn try_to_u32(self) -> Result[u32, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 32, false)?
+        Result.Ok(n as u32)
+    }
+    fn to_u32(self) -> u32 {
+        self.try_to_u32() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { u32.MIN } else { u32.MAX }
+        }
+    }
+    pub fn try_to_u64(self) -> Result[u64, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 64, false)?
+        Result.Ok(n as u64)
+    }
+    fn to_u64(self) -> u64 {
+        self.try_to_u64() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { u64.MIN } else { u64.MAX }
+        }
+    }
+    pub fn try_to_usize(self) -> Result[usize, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 64, false)?
+        Result.Ok(n as usize)
+    }
+    fn to_usize(self) -> usize {
+        self.try_to_usize() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { usize.MIN } else { usize.MAX }
+        }
+    }
 }
 
 impl Equal for f64 {
@@ -164,6 +819,127 @@ impl f128 {
     fn less_equal(self, other: Self) -> bool { self.less(other) or self == other }
     fn greater(self, other: Self) -> bool { other.less(self) }
     fn greater_equal(self, other: Self) -> bool { other.less_equal(self) }
+    fn format_of() -> BinaryFormat { BinaryFormat { fraction = 112, bias = 16383 } }
+    fn add(self, b: Self) -> Self {
+        Self.from_bits(Self.format_of().sum(self.to_bits() as u128, b.to_bits() as u128) as u128)
+    }
+    fn subtract(self, b: Self) -> Self { self.add(b.negate()) }
+    fn multiply(self, b: Self) -> Self {
+        Self.from_bits(Self.format_of().product(self.to_bits() as u128, b.to_bits() as u128, false) as u128)
+    }
+    fn divide(self, b: Self) -> Self {
+        Self.from_bits(Self.format_of().product(self.to_bits() as u128, b.to_bits() as u128, true) as u128)
+    }
+    pub fn from_integer[T: Integer](value: T) -> Self {
+        Self.from_bits(Self.format_of().integer(value) as u128)
+    }
+    fn from_signed(value: i64) -> Self { Self.from_integer(value) }
+    fn from_unsigned(value: u64) -> Self { Self.from_integer(value) }
+    fn to_f16(self) -> f16 { f16.from_bits(Self.format_of().convert(self.to_bits() as u128, f16.format_of()) as u16) }
+    fn to_bf16(self) -> bf16 { bf16.from_bits(Self.format_of().convert(self.to_bits() as u128, bf16.format_of()) as u16) }
+    fn to_f32(self) -> f32 { f32.from_bits(Self.format_of().convert(self.to_bits() as u128, f32.format_of()) as u32) }
+    fn to_f64(self) -> f64 { f64.from_bits(Self.format_of().convert(self.to_bits() as u128, f64.format_of()) as u64) }
+    fn to_f128(self) -> f128 { self }
+    pub fn try_to_i8(self) -> Result[i8, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 8, true)?
+        Result.Ok(n as i8)
+    }
+    fn to_i8(self) -> i8 {
+        self.try_to_i8() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { i8.MIN } else { i8.MAX }
+        }
+    }
+    pub fn try_to_i16(self) -> Result[i16, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 16, true)?
+        Result.Ok(n as i16)
+    }
+    fn to_i16(self) -> i16 {
+        self.try_to_i16() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { i16.MIN } else { i16.MAX }
+        }
+    }
+    pub fn try_to_i32(self) -> Result[i32, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 32, true)?
+        Result.Ok(n as i32)
+    }
+    fn to_i32(self) -> i32 {
+        self.try_to_i32() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { i32.MIN } else { i32.MAX }
+        }
+    }
+    pub fn try_to_i64(self) -> Result[i64, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 64, true)?
+        Result.Ok(n as i64)
+    }
+    fn to_i64(self) -> i64 {
+        self.try_to_i64() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { i64.MIN } else { i64.MAX }
+        }
+    }
+    pub fn try_to_isize(self) -> Result[isize, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 64, true)?
+        Result.Ok(n as isize)
+    }
+    fn to_isize(self) -> isize {
+        self.try_to_isize() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { isize.MIN } else { isize.MAX }
+        }
+    }
+    pub fn try_to_u8(self) -> Result[u8, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 8, false)?
+        Result.Ok(n as u8)
+    }
+    fn to_u8(self) -> u8 {
+        self.try_to_u8() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { u8.MIN } else { u8.MAX }
+        }
+    }
+    pub fn try_to_u16(self) -> Result[u16, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 16, false)?
+        Result.Ok(n as u16)
+    }
+    fn to_u16(self) -> u16 {
+        self.try_to_u16() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { u16.MIN } else { u16.MAX }
+        }
+    }
+    pub fn try_to_u32(self) -> Result[u32, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 32, false)?
+        Result.Ok(n as u32)
+    }
+    fn to_u32(self) -> u32 {
+        self.try_to_u32() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { u32.MIN } else { u32.MAX }
+        }
+    }
+    pub fn try_to_u64(self) -> Result[u64, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 64, false)?
+        Result.Ok(n as u64)
+    }
+    fn to_u64(self) -> u64 {
+        self.try_to_u64() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { u64.MIN } else { u64.MAX }
+        }
+    }
+    pub fn try_to_usize(self) -> Result[usize, ConversionError] {
+        let n = Self.format_of().truncated(self.to_bits() as u128, 64, false)?
+        Result.Ok(n as usize)
+    }
+    fn to_usize(self) -> usize {
+        self.try_to_usize() catch _ {
+            if self.is_nan() { return 0 }
+            if self.is_sign_negative() { usize.MIN } else { usize.MAX }
+        }
+    }
 }
 
 impl Equal for f128 {

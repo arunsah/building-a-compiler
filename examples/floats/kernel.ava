@@ -1,0 +1,22 @@
+fn squares(values: &[?]f32) -> f32 {
+    var total = 0.0
+    for x in values { total += x * x }
+    total
+}
+fn wider(values: &[?]f16) -> f32 {
+    var total = 0.0
+    for x in values {
+        let y = x as f32
+        total += y * y
+    }
+    total
+}
+fn main() -> i32 {
+    let values = [1.5, -2.0, 0.5]
+    if squares(values) != 6.5 { return 1 }
+    let matrix: [2, 2]f16 = [[300.0, 2.0], [4.0, 3.0]]
+    if wider(matrix[0]) != 90004.0 { return 2 }
+    if wider(matrix[.., 1]) != 13.0 { return 3 }
+    let apply = fn(x: f32) { x * 2.0 }
+    apply(21.0) as i32
+}

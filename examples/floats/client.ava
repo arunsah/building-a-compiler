@@ -1,0 +1,9 @@
+import "./scales.ava"
+
+fn main() -> i32 {
+    if scales.raw() != 0x7fff8000000000000000000000000042 or scales.zero() != 0x80000000 { return 2 }
+    let a = scales.scale(42.0)
+    let b = scales.precise(18446744073709551636.0)
+    if b != 18446744073709551637.0 { return 1 }
+    (a + (b - 18446744073709551616.0) as f32) as i32
+}

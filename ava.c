@@ -12941,6 +12941,8 @@ static bool number_cast(Compilation *c, Function *fn, Expression *x, TypeId from
         char method[32];
         if (src && dst)
             snprintf(method, sizeof method, "to_%s", formats[dst].name);
+        else if (dst && wide_integer(&c->types, from))
+            return number_method(c, fn, x, x->token, to, "from_integer", from, from, 0, to);
         else if (src && is_integer(to))
             snprintf(method, sizeof method, "to_%s", type_names[to]);
         else if (dst && is_integer(from)) {
@@ -20791,6 +20793,15 @@ static bool interface_data(const Compilation *c, const Function *scope, size_t i
         for (size_t i = 0; i < node->tuple.count; i++)
             if (!interface_data(c, scope, node->tuple.elements[i])) return false;
         return true;
+    case EXPR_CALL:
+        if (!node->is_indirect && !node->alternative && !node->bound_trait &&
+            precision_of(&c->types, node->type) && node->argument_count == 1) {
+            const Function *fn = checked_callee(c, node);
+            if (fn->receiver_type == node->type && is_core_source(c, fn->module_id) &&
+                spelling_equals(&c->sources.items[fn->name.source_id], &fn->name, "from_bits"))
+                return interface_data(c, scope, node->arguments[0].value_index);
+        }
+        break;
     case EXPR_STRUCT:
         for (size_t i = 0; i < node->argument_count; i++)
             if (!interface_data(c, scope, node->arguments[i].value_index)) return false;
@@ -40840,6 +40851,18 @@ static bool write_default_value(FILE *out, const Compilation *c, const Function 
                                 Token at, const Expression *expr, Value value,
                                 const Value *components, bool compact) {
     const TypeTable *types = &c->types;
+    // A decimal spelling alone cannot preserve an arbitrary NaN payload.
+    if (precision_of(types, value.type)) {
+        if (out) {
+            const unsigned char *bytes = (const unsigned char *)components + value.first;
+            write_resolved_type(out, c, value.type, c->core_alias);
+            fputs(".from_bits(0x", out);
+            for (size_t i = byte_size(types, value.type); i-- > 0;)
+                fprintf(out, "%02x", (unsigned)bytes[i]);
+            fputc(')', out);
+        }
+        return true;
+    }
     // Export a magnitude in the parameter's type context. Only core can
     // name the private words. A negative minimum still needs a unary minus.
     if (wide_integer(types, value.type)) {

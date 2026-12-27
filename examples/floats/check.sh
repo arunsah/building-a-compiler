@@ -14,11 +14,16 @@ run_native() {
         test "$status" = 42 || { echo "$1 exited with $status"; exit 1; }
     fi
 }
-for name in literals comparison; do
+for name in literals comparison arithmetic conversions constant kernel; do
     test "$("$ava" run "$src/$name.ava")" = 42
     "$ava" build "$src/$name.ava" "$work/$name"
     run_native "$name"
 done
+"$ava" emit obj "$src/provider.ava" "$work/scales.o" --as-library --module acme.scales
+cp "$src/client.ava" "$work/"
+"$ava" emit obj "$work/client.ava" "$work/client.o"
+"$ava" link "$work/client.o" "$work/scales.o" "$work/client"
+run_native client
 reject() {
     printf 'fn main() -> i32 { let x = %s; 0 }\n' "$1" >"$work/error.ava"
     if "$ava" check "$work/error.ava" >"$work/log" 2>&1; then exit 1; fi

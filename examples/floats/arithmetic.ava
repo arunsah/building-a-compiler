@@ -1,0 +1,22 @@
+fn main() -> i32 {
+    let lost = 16777216.0 + 1.0
+    let kept: f64 = 16777216.0 + 1.0
+    if lost != 16777216.0 or kept != 16777217.0 { return 1 }
+    let direct: f16 = 1.0004883
+    let twice = 1.0004883 as f16
+    if direct.to_bits() != 0x3c01 or twice.to_bits() != 0x3c00 { return 2 }
+    let third = 1.0 / 3.0
+    if third.to_bits() != 0x3eaaaaab { return 3 }
+    let n = 1.5f128 * 3.0
+    if n != 4.5 { return 4 }
+    let sub = f16.from_bits(1)
+    if (sub * 0.5).to_bits() != 0 or (sub * 1.5).to_bits() != 2 { return 5 }
+    if (1.0 / -0.0) != -f32.INFINITY { return 6 }
+    if not (0.0 / 0.0).is_nan() { return 7 }
+    if (-0.0 + -0.0).to_bits() != 0x80000000 { return 8 }
+    if (n - n).to_bits() != 0 { return 9 }
+    let coarse = 300.0f16
+    if not (coarse * coarse).is_infinite() { return 10 }
+    if (coarse as f32) * (coarse as f32) != 90000.0 { return 11 }
+    42
+}
