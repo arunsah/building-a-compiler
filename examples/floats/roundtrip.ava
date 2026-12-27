@@ -1,0 +1,18 @@
+import "std/fmt" { to_string }
+import "std/memory" { Arena }
+
+fn main() -> i32 {
+    var store: [2048]u8 = 0
+    var arena = Arena.new(store)
+    let a = 0.1
+    let message = "stored {a} in {f32.BITS} bits"
+    let output = message.to_string() with (allocator = arena) catch _ { return 1 }
+    if output.as_str() != "stored 0.1 in 32 bits" { return 2 }
+    let cases = [f128.MAX, f128.MIN_POSITIVE, f128.from_bits(1), 1.0f128 / 3.0, -0.0f128]
+    for x in cases {
+        let text = to_string(x) with (allocator = arena) catch _ { return 3 }
+        let restored = f128.parse(text.as_str()) catch _ { return 4 }
+        if restored.to_bits() != x.to_bits() { return 5 }
+    }
+    42
+}

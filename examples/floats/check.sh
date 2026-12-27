@@ -14,7 +14,7 @@ run_native() {
         test "$status" = 42 || { echo "$1 exited with $status"; exit 1; }
     fi
 }
-for name in literals comparison arithmetic conversions constant kernel; do
+for name in literals comparison arithmetic conversions constant kernel text roundtrip; do
     test "$("$ava" run "$src/$name.ava")" = 42
     "$ava" build "$src/$name.ava" "$work/$name"
     run_native "$name"
@@ -33,4 +33,7 @@ reject '65520.0f16' 'out of range'
 reject '1e+' 'expected a decimal digit'
 reject '1.0u32' 'invalid floating suffix'
 reject '1.0 & 1.0' 'operator requires an integer'
+reject '1.0f64 + 2.0f32' 'right operand'
+reject 'fn() { if true { 1i32 } else { 2.0 } }' 'floating literal requires a floating result'
+reject 'fn() { let y: i32 = 1.25; y }' "found 'f32'"
 echo "ok — floating point (native $native)"

@@ -1,0 +1,36 @@
+import "std/fmt" { Display, TextSink, write, debug }
+
+enum Failure { Mismatch }
+struct Compare { expected: str, used: usize = 0 }
+impl TextSink[Failure] for Compare {
+    fn send(self: &mut Self, fragment: str) -> Result[void, Failure] {
+        let end = self.used + fragment.byte_len()
+        let part = self.expected.slice_bytes(self.used..end) catch _ {
+            return Result.Err(Failure.Mismatch)
+        }
+        if part != fragment { return Result.Err(Failure.Mismatch) }
+        self.used = end
+        Result.Ok(())
+    }
+}
+fn agrees[T: Display](value: &T, text: str) -> bool {
+    var cmp = Compare { expected = text }
+    write[Compare, Failure, T](cmp, value).is_ok() and cmp.used == text.byte_len()
+}
+
+fn main() -> i32 {
+    let a = f16.parse("1.0004883") catch _ { return 1 }
+    if a.to_bits() != 0x3c01 or not agrees(a, "1.001") { return 2 }
+    if not agrees(0.1, "0.1") or not agrees(-0.0, "-0.0") { return 3 }
+    if not agrees(6.5, "6.5") or not agrees(42.0, "42.0") { return 4 }
+    if not agrees(f64.MAX, "1.7976931348623157e308") { return 5 }
+    if not agrees(debug(f32.NAN), "NaN") or not agrees(-f32.INFINITY, "-inf") { return 6 }
+    if not agrees(f32.from_bits(1), "1e-45") { return 7 }
+    if not agrees(1e-4f64, "0.0001") { return 8 }
+    if not agrees(1.0bf16 / 3.0, "0.334") { return 9 }
+    if f32.parse("1.0e+").is_ok() or f16.parse("65520").is_ok() { return 10 }
+    if f32.parse("-0").ok() != Option.Some(-0.0f32) { return 11 }
+    let tiny = f128.parse("6e-4966") catch _ { return 12 }
+    if tiny.to_bits() != 1 or not agrees(tiny, "6e-4966") { return 13 }
+    42
+}

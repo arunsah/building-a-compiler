@@ -11,5 +11,12 @@ fn main() -> i32 {
     if (18446744073709551658u128 as f128) != wide { return 11 }
     if wide != 18446744073709551658.0 { return 9 }
     if (wide as u64) != u64.MAX { return 10 }
+    if (wide as u128) != 18446744073709551658 { return 12 }
+    if (-wide as Int[192]) != -18446744073709551658 { return 13 }
+    if (f128.INFINITY as i128) != i128.MAX { return 14 }
+    if (f128.NAN as u256) != 0 { return 15 }
+    if (f128.MAX as u4096) != u4096.MAX { return 16 }
+    if f128.MAX.try_to_int[256]().is_ok() { return 17 }
+    if 42.75f64.try_to_int[8]().ok() != Option.Some(42i8) { return 18 }
     (42.75bf16 as i32)
 }

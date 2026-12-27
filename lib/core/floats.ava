@@ -1,3 +1,5 @@
+import "./text.ava" { str }
+import "./integer_ops.ava" { ParseError }
 import "./core.ava" { Equal }
 import "./wide.ava" { UInt, Int }
 import "./integer_ops.ava" { ConversionError, Integer }
@@ -172,6 +174,261 @@ impl BinaryFormat {
     }
 }
 
+// Public widths end at 4096. Decimal conversion also needs to represent the
+// exact halfway point below the first subnormal of a binary128 number.
+// 17000 significant decimal digits occupy fewer than 1800 32-bit words.
+struct Natural { words: [2048]u32 = 0, used: usize = 0 }
+
+impl Natural {
+    fn small(n: u32) -> Self {
+        var out = Self {}
+        out.scale(1, n)
+        out
+    }
+    fn scale(self: &mut Self, factor: u32, digit: u32) -> void {
+        var carry = digit as u64
+        for i in 0..self.used {
+            let x = (self.words[i] as u64) * (factor as u64) + carry
+            self.words[i] = x as u32
+            carry = x >> 32
+        }
+        if carry != 0 {
+            self.words[self.used] = carry as u32
+            self.used += 1
+        }
+    }
+    fn shift(self: &mut Self, count: usize) -> void {
+        if self.used == 0 { return () }
+        let slots = count / 32
+        if slots != 0 {
+            var i = self.used
+            while i > 0 {
+                i -= 1
+                self.words[i + slots] = self.words[i]
+            }
+            for j in 0..slots { self.words[j] = 0 }
+            self.used += slots
+        }
+        if count % 32 != 0 { self.scale(1u32 << (count % 32), 0) }
+    }
+    fn power5(self: &mut Self, var times: i32) -> void {
+        while times >= 13 {
+            self.scale(1220703125, 0)
+            times -= 13
+        }
+        while times > 0 {
+            self.scale(5, 0)
+            times -= 1
+        }
+    }
+    fn power10(self: &mut Self, times: i32) -> void {
+        self.power5(times)
+        self.shift(times as usize)
+    }
+    fn width(self: &Self) -> i32 {
+        ((32 * self.used) - self.words[self.used - 1].leading_zeros()) as i32
+    }
+    fn compare(self: &Self, other: &Self) -> i32 {
+        if self.used != other.used { return (self.used as i32) - (other.used as i32) }
+        var i = self.used
+        while i > 0 {
+            i -= 1
+            if self.words[i] < other.words[i] { return -1 }
+            if self.words[i] > other.words[i] { return 1 }
+        }
+        0
+    }
+    fn subtract(self: &mut Self, other: &Self) -> void {
+        var borrow = 0u64
+        for i in 0..self.used {
+            var n = (self.words[i] as u64) - borrow
+            if i < other.used { n -= other.words[i] as u64 }
+            self.words[i] = n as u32
+            borrow = n >> 63
+        }
+        while self.used > 0 and self.words[self.used - 1] == 0 { self.used -= 1 }
+    }
+}
+
+fn digit_at(bytes: &[?]u8, i: usize) -> bool {
+    i < bytes.len() and bytes[i] >= 48 and bytes[i] <= 57
+}
+
+impl BinaryFormat {
+    fn parse(self, text: str) -> Result[u128, ParseError] {
+        if text.is_empty() { return Result.Err(ParseError.Empty) }
+        if text == "inf" or text == "+inf" { return Result.Ok(self.infinity()) }
+        if text == "-inf" { return Result.Ok(self.sign() | self.infinity()) }
+        if text == "NaN" { return Result.Ok(self.nan()) }
+        let bytes = text.as_bytes()
+        var i = 0usize
+        let sign = if bytes[0] == 45 { self.sign() } else { 0u128 }
+        if bytes[0] == 45 or bytes[0] == 43 { i += 1 }
+        if not digit_at(bytes, i) { return Result.Err(ParseError.InvalidDigit(i)) }
+        var a = Natural.small(0)
+        var b = Natural.small(1)
+        var power = 0i64
+        var digits = 0
+        var point = false
+        var tail = false
+        while i < bytes.len() {
+            if bytes[i] == 46 and not point {
+                i += 1
+                if not digit_at(bytes, i) { return Result.Err(ParseError.InvalidDigit(i)) }
+                point = true
+            }
+            if not digit_at(bytes, i) { break }
+            let d = (bytes[i] - 48) as u32
+            i += 1
+            if point { power -= 1 }
+            if digits == 0 and d == 0 { continue }
+            if digits == 17000 {
+                power += 1
+                tail = tail or d != 0
+            } else {
+                a.scale(10, d)
+                digits += 1
+            }
+        }
+        if i < bytes.len() and (bytes[i] == 69 or bytes[i] == 101) {
+            i += 1
+            let neg = i < bytes.len() and bytes[i] == 45
+            if neg or (i < bytes.len() and bytes[i] == 43) { i += 1 }
+            if not digit_at(bytes, i) { return Result.Err(ParseError.InvalidDigit(i)) }
+            var e = 0i64
+            while digit_at(bytes, i) {
+                if e < 100000000000000000 { e = e * 10 + ((bytes[i] - 48) as i64) }
+                i += 1
+            }
+            if neg { power -= e } else { power += e }
+        }
+        if i != bytes.len() { return Result.Err(ParseError.InvalidDigit(i)) }
+        let magnitude = power + (digits as i64)
+        if digits == 0 or magnitude < -5000 { return Result.Ok(sign) }
+        if magnitude > 5000 { return Result.Err(ParseError.Overflow(i)) }
+        if power < 0 { b.power5((-power) as i32) } else { a.power5(power as i32) }
+        var shift = a.width() - b.width()
+        if shift < 0 { a.shift((-shift) as usize) } else { b.shift(shift as usize) }
+        if a.compare(b) < 0 { a.scale(2, 0); shift -= 1 }
+        var q = 0u128
+        for _ in 0..(self.fraction + 3) {
+            q <<= 1
+            if a.compare(b) >= 0 {
+                q |= 1
+                a.subtract(b)
+            }
+            a.scale(2, 0)
+        }
+        let exponent = (power as i32) + shift - (self.fraction as i32) - 2
+        let answer = self.round(q as u256, exponent, tail or a.used != 0)
+        if answer == self.infinity() { return Result.Err(ParseError.Overflow(i)) }
+        Result.Ok(sign | answer)
+    }
+}
+
+// A finite magnitude is between the midpoints to its two neighbours.
+// Stop at the first decimal prefix with a rounded value in that interval.
+impl BinaryFormat {
+    fn shortest(self, x: u128) -> ([40]u8, usize, i32) {
+        var digits: [40]u8 = 0
+        if x == 0 { return (digits, 1usize, 0) }
+        let field = (x >> self.fraction) as i32
+        let hidden = self.hidden()
+        let fraction = x & (hidden - 1)
+        let m = if field == 0 { fraction } else { fraction + hidden }
+        let power = (if field == 0 { 1 } else { field }) - self.bias - (self.fraction as i32)
+        let even = (m & 1) == 0
+        // Use a quarter ulp as the unit. Only a normal power of two above
+        // the lowest binade has a closer neighbour on the lower side.
+        var low = Natural.small(if field > 1 and fraction == 0 { 1 } else { 2 })
+        var high = Natural.small(2)
+        var a = Natural.small(0)
+        for byte in m.to_be_bytes() { a.scale(256, byte as u32) }
+        a.scale(4, 0)
+        var b = Natural.small(4)
+        if power < 0 { b.shift((-power) as usize) }
+        else {
+            a.shift(power as usize)
+            low.shift(power as usize)
+            high.shift(power as usize)
+        }
+        // Estimate the decimal exponent from below. Exact comparisons fix it.
+        let binary = a.width() - b.width()
+        var k = (binary * 30103) / 100000 - 2
+        if k < 0 {
+            a.power10(-k)
+            low.power10(-k)
+            high.power10(-k)
+        } else { b.power10(k) }
+        loop {
+            var ten = b
+            ten.scale(10, 0)
+            if a.compare(ten) < 0 { break }
+            b = ten
+            k += 1
+        }
+        var count = 0usize
+        loop {
+            var digit = 0u8
+            while a.compare(b) >= 0 {
+                a.subtract(b)
+                digit += 1
+            }
+            digits[count] = digit
+            count += 1
+            var gap = b
+            gap.subtract(a)
+            let lower = a.compare(low)
+            let upper = gap.compare(high)
+            let down = lower < 0 or (even and lower == 0)
+            let up = upper < 0 or (even and upper == 0)
+            if down or up {
+                let nearer = a.compare(gap)
+                if up and (not down or nearer > 0 or (nearer == 0 and digit % 2 == 1)) {
+                    while count > 0 and digits[count - 1] == 9 { count -= 1 }
+                    if count == 0 {
+                        digits[0] = 1
+                        count = 1
+                        k += 1
+                    } else { digits[count - 1] += 1 }
+                }
+                return (digits, count, k)
+            }
+            a.scale(10, 0)
+            low.scale(10, 0)
+            high.scale(10, 0)
+        }
+    }
+}
+
+
+impl BinaryFormat {
+    // The same truncation rule for a multiword destination. Materialise the
+    // bits at their final positions so a large exponent never shifts a u128
+    // past its end.
+    fn to_words[const Bits: usize](self, x: u128, signed: bool) -> Result[UInt[Bits], ConversionError] {
+        if Bits <= 64 {
+            let word = self.truncated(x, Bits, signed)?
+            return Result.Ok(word as UInt[Bits])
+        }
+        let value = x & (self.sign() - 1)
+        if value >= self.infinity() { return Result.Err(ConversionError.OutOfRange) }
+        let v = self.unpack(value)
+        if v.exponent < 0 { return Result.Ok(UInt[Bits].MIN) }
+        let negative = x >= self.sign()
+        let e = v.exponent as usize
+        if e >= Bits or (negative and not signed) { return Result.Err(ConversionError.OutOfRange) }
+        if signed and e == Bits - 1 and (not negative or v.significand != self.hidden()) {
+            return Result.Err(ConversionError.OutOfRange)
+        }
+        var n = v.significand as UInt[Bits]
+        if e >= self.fraction { n <<= e - self.fraction }
+        else { n >>= self.fraction - e }
+        if negative { n = -n }
+        Result.Ok(n)
+    }
+}
+
 // Generated below by tools/generate_floats.py.
 
 pub struct f16 { storage: [1]u16 }
@@ -180,8 +437,19 @@ impl f16 {
     pub const BITS: usize = 16
     pub const INFINITY: Self = Self.from_bits(0x7c00)
     pub const NAN: Self = Self.from_bits(0x7e00)
+    pub const NEG_INFINITY: Self = Self.from_bits(0xfc00)
+    pub const MIN: Self = Self.from_bits(0xfbff)
+    pub const EPSILON: Self = Self.from_bits(0x1400)
+    pub const MIN_SUBNORMAL: Self = Self.from_bits(1)
     pub const MAX: Self = Self.from_bits(0x7bff)
     pub const MIN_POSITIVE: Self = Self.from_bits(0x400)
+    pub fn decimal_digits(self) -> ([40]u8, usize, i32) {
+        Self.format_of().shortest(self.abs().to_bits() as u128)
+    }
+    pub fn parse(text: str) -> Result[Self, ParseError] {
+        let value = Self.format_of().parse(text)?
+        Result.Ok(Self.from_bits(value as u16))
+    }
     pub fn from_bits(bits: u16) -> Self { Self { storage = [bits] } }
     pub fn to_bits(self) -> u16 { self.storage[0] }
     pub fn is_nan(self) -> bool { (self.to_bits() & 0x7fff) > 0x7c00 }
@@ -212,6 +480,24 @@ impl f16 {
     }
     pub fn from_integer[T: Integer](value: T) -> Self {
         Self.from_bits(Self.format_of().integer(value) as u16)
+    }
+    pub fn try_to_uint[const Bits: usize](self) -> Result[UInt[Bits], ConversionError] {
+        Self.format_of().to_words[Bits](self.to_bits() as u128, false)
+    }
+    pub fn try_to_int[const Bits: usize](self) -> Result[Int[Bits], ConversionError] {
+        let n = Self.format_of().to_words[Bits](self.to_bits() as u128, true)?
+        Result.Ok(n as Int[Bits])
+    }
+    fn to_uint[const Bits: usize](self) -> UInt[Bits] {
+        self.try_to_uint[Bits]() catch _ {
+            if self.is_nan() or self.is_sign_negative() { UInt[Bits].MIN } else { UInt[Bits].MAX }
+        }
+    }
+    fn to_int[const Bits: usize](self) -> Int[Bits] {
+        self.try_to_int[Bits]() catch _ {
+            if self.is_nan() { return UInt[Bits].MIN as Int[Bits] }
+            if self.is_sign_negative() { Int[Bits].MIN } else { Int[Bits].MAX }
+        }
     }
     fn from_signed(value: i64) -> Self { Self.from_integer(value) }
     fn from_unsigned(value: u64) -> Self { Self.from_integer(value) }
@@ -335,8 +621,19 @@ impl bf16 {
     pub const BITS: usize = 16
     pub const INFINITY: Self = Self.from_bits(0x7f80)
     pub const NAN: Self = Self.from_bits(0x7fc0)
+    pub const NEG_INFINITY: Self = Self.from_bits(0xff80)
+    pub const MIN: Self = Self.from_bits(0xff7f)
+    pub const EPSILON: Self = Self.from_bits(0x3c00)
+    pub const MIN_SUBNORMAL: Self = Self.from_bits(1)
     pub const MAX: Self = Self.from_bits(0x7f7f)
     pub const MIN_POSITIVE: Self = Self.from_bits(0x80)
+    pub fn decimal_digits(self) -> ([40]u8, usize, i32) {
+        Self.format_of().shortest(self.abs().to_bits() as u128)
+    }
+    pub fn parse(text: str) -> Result[Self, ParseError] {
+        let value = Self.format_of().parse(text)?
+        Result.Ok(Self.from_bits(value as u16))
+    }
     pub fn from_bits(bits: u16) -> Self { Self { storage = [bits] } }
     pub fn to_bits(self) -> u16 { self.storage[0] }
     pub fn is_nan(self) -> bool { (self.to_bits() & 0x7fff) > 0x7f80 }
@@ -367,6 +664,24 @@ impl bf16 {
     }
     pub fn from_integer[T: Integer](value: T) -> Self {
         Self.from_bits(Self.format_of().integer(value) as u16)
+    }
+    pub fn try_to_uint[const Bits: usize](self) -> Result[UInt[Bits], ConversionError] {
+        Self.format_of().to_words[Bits](self.to_bits() as u128, false)
+    }
+    pub fn try_to_int[const Bits: usize](self) -> Result[Int[Bits], ConversionError] {
+        let n = Self.format_of().to_words[Bits](self.to_bits() as u128, true)?
+        Result.Ok(n as Int[Bits])
+    }
+    fn to_uint[const Bits: usize](self) -> UInt[Bits] {
+        self.try_to_uint[Bits]() catch _ {
+            if self.is_nan() or self.is_sign_negative() { UInt[Bits].MIN } else { UInt[Bits].MAX }
+        }
+    }
+    fn to_int[const Bits: usize](self) -> Int[Bits] {
+        self.try_to_int[Bits]() catch _ {
+            if self.is_nan() { return UInt[Bits].MIN as Int[Bits] }
+            if self.is_sign_negative() { Int[Bits].MIN } else { Int[Bits].MAX }
+        }
     }
     fn from_signed(value: i64) -> Self { Self.from_integer(value) }
     fn from_unsigned(value: u64) -> Self { Self.from_integer(value) }
@@ -490,8 +805,19 @@ impl f32 {
     pub const BITS: usize = 32
     pub const INFINITY: Self = Self.from_bits(0x7f800000)
     pub const NAN: Self = Self.from_bits(0x7fc00000)
+    pub const NEG_INFINITY: Self = Self.from_bits(0xff800000)
+    pub const MIN: Self = Self.from_bits(0xff7fffff)
+    pub const EPSILON: Self = Self.from_bits(0x34000000)
+    pub const MIN_SUBNORMAL: Self = Self.from_bits(1)
     pub const MAX: Self = Self.from_bits(0x7f7fffff)
     pub const MIN_POSITIVE: Self = Self.from_bits(0x800000)
+    pub fn decimal_digits(self) -> ([40]u8, usize, i32) {
+        Self.format_of().shortest(self.abs().to_bits() as u128)
+    }
+    pub fn parse(text: str) -> Result[Self, ParseError] {
+        let value = Self.format_of().parse(text)?
+        Result.Ok(Self.from_bits(value as u32))
+    }
     pub fn from_bits(bits: u32) -> Self { Self { storage = [bits] } }
     pub fn to_bits(self) -> u32 { self.storage[0] }
     pub fn is_nan(self) -> bool { (self.to_bits() & 0x7fffffff) > 0x7f800000 }
@@ -522,6 +848,24 @@ impl f32 {
     }
     pub fn from_integer[T: Integer](value: T) -> Self {
         Self.from_bits(Self.format_of().integer(value) as u32)
+    }
+    pub fn try_to_uint[const Bits: usize](self) -> Result[UInt[Bits], ConversionError] {
+        Self.format_of().to_words[Bits](self.to_bits() as u128, false)
+    }
+    pub fn try_to_int[const Bits: usize](self) -> Result[Int[Bits], ConversionError] {
+        let n = Self.format_of().to_words[Bits](self.to_bits() as u128, true)?
+        Result.Ok(n as Int[Bits])
+    }
+    fn to_uint[const Bits: usize](self) -> UInt[Bits] {
+        self.try_to_uint[Bits]() catch _ {
+            if self.is_nan() or self.is_sign_negative() { UInt[Bits].MIN } else { UInt[Bits].MAX }
+        }
+    }
+    fn to_int[const Bits: usize](self) -> Int[Bits] {
+        self.try_to_int[Bits]() catch _ {
+            if self.is_nan() { return UInt[Bits].MIN as Int[Bits] }
+            if self.is_sign_negative() { Int[Bits].MIN } else { Int[Bits].MAX }
+        }
     }
     fn from_signed(value: i64) -> Self { Self.from_integer(value) }
     fn from_unsigned(value: u64) -> Self { Self.from_integer(value) }
@@ -645,8 +989,19 @@ impl f64 {
     pub const BITS: usize = 64
     pub const INFINITY: Self = Self.from_bits(0x7ff0000000000000)
     pub const NAN: Self = Self.from_bits(0x7ff8000000000000)
+    pub const NEG_INFINITY: Self = Self.from_bits(0xfff0000000000000)
+    pub const MIN: Self = Self.from_bits(0xffefffffffffffff)
+    pub const EPSILON: Self = Self.from_bits(0x3cb0000000000000)
+    pub const MIN_SUBNORMAL: Self = Self.from_bits(1)
     pub const MAX: Self = Self.from_bits(0x7fefffffffffffff)
     pub const MIN_POSITIVE: Self = Self.from_bits(0x10000000000000)
+    pub fn decimal_digits(self) -> ([40]u8, usize, i32) {
+        Self.format_of().shortest(self.abs().to_bits() as u128)
+    }
+    pub fn parse(text: str) -> Result[Self, ParseError] {
+        let value = Self.format_of().parse(text)?
+        Result.Ok(Self.from_bits(value as u64))
+    }
     pub fn from_bits(bits: u64) -> Self { Self { storage = [bits] } }
     pub fn to_bits(self) -> u64 { self.storage[0] }
     pub fn is_nan(self) -> bool { (self.to_bits() & 0x7fffffffffffffff) > 0x7ff0000000000000 }
@@ -677,6 +1032,24 @@ impl f64 {
     }
     pub fn from_integer[T: Integer](value: T) -> Self {
         Self.from_bits(Self.format_of().integer(value) as u64)
+    }
+    pub fn try_to_uint[const Bits: usize](self) -> Result[UInt[Bits], ConversionError] {
+        Self.format_of().to_words[Bits](self.to_bits() as u128, false)
+    }
+    pub fn try_to_int[const Bits: usize](self) -> Result[Int[Bits], ConversionError] {
+        let n = Self.format_of().to_words[Bits](self.to_bits() as u128, true)?
+        Result.Ok(n as Int[Bits])
+    }
+    fn to_uint[const Bits: usize](self) -> UInt[Bits] {
+        self.try_to_uint[Bits]() catch _ {
+            if self.is_nan() or self.is_sign_negative() { UInt[Bits].MIN } else { UInt[Bits].MAX }
+        }
+    }
+    fn to_int[const Bits: usize](self) -> Int[Bits] {
+        self.try_to_int[Bits]() catch _ {
+            if self.is_nan() { return UInt[Bits].MIN as Int[Bits] }
+            if self.is_sign_negative() { Int[Bits].MIN } else { Int[Bits].MAX }
+        }
     }
     fn from_signed(value: i64) -> Self { Self.from_integer(value) }
     fn from_unsigned(value: u64) -> Self { Self.from_integer(value) }
@@ -800,8 +1173,19 @@ impl f128 {
     pub const BITS: usize = 128
     pub const INFINITY: Self = Self.from_bits(0x7fff0000000000000000000000000000)
     pub const NAN: Self = Self.from_bits(0x7fff8000000000000000000000000000)
+    pub const NEG_INFINITY: Self = Self.from_bits(0xffff0000000000000000000000000000)
+    pub const MIN: Self = Self.from_bits(0xfffeffffffffffffffffffffffffffff)
+    pub const EPSILON: Self = Self.from_bits(0x3f8f0000000000000000000000000000)
+    pub const MIN_SUBNORMAL: Self = Self.from_bits(1)
     pub const MAX: Self = Self.from_bits(0x7ffeffffffffffffffffffffffffffff)
     pub const MIN_POSITIVE: Self = Self.from_bits(0x10000000000000000000000000000)
+    pub fn decimal_digits(self) -> ([40]u8, usize, i32) {
+        Self.format_of().shortest(self.abs().to_bits() as u128)
+    }
+    pub fn parse(text: str) -> Result[Self, ParseError] {
+        let value = Self.format_of().parse(text)?
+        Result.Ok(Self.from_bits(value as u128))
+    }
     pub fn from_bits(bits: u128) -> Self { Self { storage = [bits] } }
     pub fn to_bits(self) -> u128 { self.storage[0] }
     pub fn is_nan(self) -> bool { (self.to_bits() & 0x7fffffffffffffffffffffffffffffff) > 0x7fff0000000000000000000000000000 }
@@ -832,6 +1216,24 @@ impl f128 {
     }
     pub fn from_integer[T: Integer](value: T) -> Self {
         Self.from_bits(Self.format_of().integer(value) as u128)
+    }
+    pub fn try_to_uint[const Bits: usize](self) -> Result[UInt[Bits], ConversionError] {
+        Self.format_of().to_words[Bits](self.to_bits() as u128, false)
+    }
+    pub fn try_to_int[const Bits: usize](self) -> Result[Int[Bits], ConversionError] {
+        let n = Self.format_of().to_words[Bits](self.to_bits() as u128, true)?
+        Result.Ok(n as Int[Bits])
+    }
+    fn to_uint[const Bits: usize](self) -> UInt[Bits] {
+        self.try_to_uint[Bits]() catch _ {
+            if self.is_nan() or self.is_sign_negative() { UInt[Bits].MIN } else { UInt[Bits].MAX }
+        }
+    }
+    fn to_int[const Bits: usize](self) -> Int[Bits] {
+        self.try_to_int[Bits]() catch _ {
+            if self.is_nan() { return UInt[Bits].MIN as Int[Bits] }
+            if self.is_sign_negative() { Int[Bits].MIN } else { Int[Bits].MAX }
+        }
     }
     fn from_signed(value: i64) -> Self { Self.from_integer(value) }
     fn from_unsigned(value: u64) -> Self { Self.from_integer(value) }

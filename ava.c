@@ -8583,6 +8583,21 @@ static bool needs_integer_type(Function *function, size_t index) {
     return false;
 }
 
+// An unsuffixed point or exponent constrains the entire literal group.
+// An explicit type still wins. This also covers an integer on the left of +.
+static bool decimal_group(Function *f, size_t i) {
+    const Expression *x = &f->expressions.nodes[i];
+    switch (x->kind) {
+    case EXPR_UNARY: return decimal_group(f, x->operand);
+    case EXPR_BINARY: return decimal_group(f, x->left) || decimal_group(f, x->right);
+    case EXPR_BLOCK: {
+        const Statement *last = block_result(&x->block);
+        return last && decimal_group(f, last->value_index);
+    }
+    default: return x->token.floating;
+    }
+}
+
 static void supply_integer_type(Function *function, size_t index, TypeId type) {
     Expression *literal = unsuffixed_integer(function, index);
     if (literal != NULL) {
@@ -12935,7 +12950,7 @@ static bool number_cast(Compilation *c, Function *fn, Expression *x, TypeId from
     x->type = to;
     if (!integer_context(&c->types, from) || !integer_context(&c->types, to))
         return declaration_error(&c->sources.items[x->token.source_id], x->token,
-                                 "a wide conversion requires two integer types");
+                                 "a numeric conversion needs two numeric types");
     int src = precision_of(&c->types, from), dst = precision_of(&c->types, to);
     if (src || dst) {
         char method[32];
@@ -12943,6 +12958,12 @@ static bool number_cast(Compilation *c, Function *fn, Expression *x, TypeId from
             snprintf(method, sizeof method, "to_%s", formats[dst].name);
         else if (dst && wide_integer(&c->types, from))
             return number_method(c, fn, x, x->token, to, "from_integer", from, from, 0, to);
+        else if (src && wide_integer(&c->types, to)) {
+            const TypeEntry *result = type_entry(&c->types, to);
+            bool sign = result->index + 1 == c->types.wide_owner[1];
+            return number_method(c, fn, x, x->token, from, sign ? "to_int" : "to_uint",
+                                 result->arguments[0], from, 0, to);
+        }
         else if (src && is_integer(to))
             snprintf(method, sizeof method, "to_%s", type_names[to]);
         else if (dst && is_integer(from)) {
@@ -14033,7 +14054,8 @@ static bool visit_expected_expression(const Source *source, Function *function,
                                       TypeId expected, const char *role) {
     Expression *value = &function->expressions.nodes[index];
     if (needs_integer_type(function, index)) {
-        TypeId literal_type = TYPE_I32;
+        TypeId literal_type = decimal_group(function, index)
+                            ? active->compilation->types.floating[DEFAULT_PRECISION] : TYPE_I32;
         if (integer_context(&active->compilation->types, expected)) {
             literal_type = expected;
         }
@@ -14123,7 +14145,7 @@ static bool check_initial_value(const Source *source, Function *fn, ActiveBindin
         !needs_integer_type(fn, index))
         hint = TYPE_UNKNOWN;
     if (needs_integer_type(fn, index))
-        supply_integer_type(fn, index, integer_context(&c->types, leaf) ? leaf : TYPE_I32);
+        supply_integer_type(fn, index, integer_context(&c->types, leaf) ? leaf : decimal_group(fn, index) ? c->types.floating[DEFAULT_PRECISION] : TYPE_I32);
     if (!visit_expression(source, fn, active, index, hint)) return false;
     if (expression_flow(fn, index) == FLOW_EXITS || value->type == expected) return true;
     if (fn->type_scope.arguments && fn->syntax && fn->template_index < c->program.count &&
@@ -14693,6 +14715,11 @@ static bool finish_position(const Source *source, ActiveBindings *active, size_t
     }
     if (p->target) p->target->type = p->type;
     for (PendingResult *item = p->pending; item; item = item->next) {
+        if (item->node->token.floating &&
+            !precision_of(&active->compilation->types, p->type)) {
+            note_position(active, index, p->first);
+            return declaration_error(source, item->node->token, "floating literal requires a floating result");
+        }
         item->node->type = p->type;
         if (numeric_record(&active->compilation->types, p->type) &&
             (item->node->kind == EXPR_BINARY || item->node->kind == EXPR_UNARY) &&
@@ -18804,7 +18831,7 @@ static bool infer_value_input(CallInference *m, const Source *source, Function *
         TypeId hint;
         if (!input_hint(m, next->formal, next->syntax, &hint)) return false;
         if (needs_integer_type(caller, next->value))
-            supply_integer_type(caller, next->value, integer_context(&m->c->types, hint) ? hint : TYPE_I32);
+            supply_integer_type(caller, next->value, integer_context(&m->c->types, hint) ? hint : decimal_group(caller, next->value) ? m->c->types.floating[DEFAULT_PRECISION] : TYPE_I32);
         // A qualified constructor may know its input even when the
         // callback's result is still an open type parameter.
         bool member = node->kind == EXPR_MEMBER && !node->inferred_variant &&
