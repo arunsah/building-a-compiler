@@ -1,3 +1,4 @@
+import "std/memory" { Slice }
 import "../traits" as traits
 import "./iterator.ava" { Iterator, Iter, InsertError, Sink }
 import "std/memory" { InlineBuffer }
@@ -185,4 +186,8 @@ impl[T, const N: usize] traits.List[T] for FixedList[T, N] {
     fn get_ref(self: &Self, i: usize) -> Option[&T] { self.get_ref(i) }
     fn insert(self: &mut Self, i: usize, item: T) -> Result[void, InsertError] { self.insert(i, item) }
     fn remove(self: &mut Self, i: usize) -> Option[T] { self.remove(i) }
+}
+
+impl[T, const N: usize] FixedList[T, N] {
+    pub fn as_slice(self: &Self) -> Slice[T] { self.buffer.as_slice() }
 }

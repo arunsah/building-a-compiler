@@ -1,0 +1,27 @@
+import "std/collections" { InsertError, ArrayQueue }
+import "std/collections/fixed" as fixed
+import "std/memory" { Arena, AllocError, Box }
+import "std/testing" { assert_eq }
+
+fn main() -> i32 {
+    var q = fixed.Queue[i32, 2].from_array([9, 40]) catch _ { return -1 }
+    let _ = q.dequeue()
+    q.enqueue(2) catch _ { return -2 }
+    q.into_iter().fold(0, fn(a, b) { a + b })
+}
+
+test "a full batch has not requested the next item" -> Result[void, InsertError] {
+    var space: [128]u8 = 0
+    var provider = Arena.new(space)
+    var requests = ArrayQueue[i32].from_array([19, 23, 7, 11]) with (allocator = provider)?.into_iter()
+    var batch = fixed.Queue[i32, 2].init()
+    assert_eq(batch.fill_from(requests), 2usize)
+    assert_eq(batch.fill_from(requests), 0usize)
+    assert_eq(batch.dequeue(), Option.Some(19))
+    assert_eq(batch.dequeue(), Option.Some(23))
+    assert_eq(batch.fill_from(requests), 2usize)
+    assert_eq(batch.dequeue(), Option.Some(7))
+    assert_eq(batch.dequeue(), Option.Some(11))
+    assert_eq(requests.next(), Option[i32].None)
+    Result.Ok(())
+}

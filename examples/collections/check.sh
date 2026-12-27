@@ -57,7 +57,7 @@ for path in "$dir"/errors/*.ava; do
         ambiguous-result) message="ambiguous returned loan origin" ;;
         hidden-result|propagated-loan) message="cannot return a loan of local storage" ;;
         wrong-source) message="must come from the receiver" ;;
-        grow-borrowed|same-place|window) message="owner access conflicts with a live borrow" ;;
+        grow-borrowed|live-slice|same-place|window) message="owner access conflicts with a live borrow" ;;
         hole) message="taking an indexed element requires Copy" ;;
         advance) message="owner access conflicts with a live borrow" ;;
         walk-clear|temporary-walk) message="access conflicts with cursor traversal" ;;

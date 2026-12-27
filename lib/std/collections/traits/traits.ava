@@ -29,3 +29,15 @@ pub trait Stack[T] {
     fn push(self: &mut Self, item: T) -> Result[void, InsertError]
     fn pop(self: &mut Self) -> Option[T]
 }
+
+pub trait Queue[T] {
+    fn enqueue(self: &mut Self, item: T) -> Result[void, InsertError]
+    fn dequeue(self: &mut Self) -> Option[T]
+}
+
+pub trait Deque[T] {
+    fn push_back(self: &mut Self, item: T) -> Result[void, InsertError]
+    fn push_front(self: &mut Self, item: T) -> Result[void, InsertError]
+    fn pop_back(self: &mut Self) -> Option[T]
+    fn pop_front(self: &mut Self) -> Option[T]
+}

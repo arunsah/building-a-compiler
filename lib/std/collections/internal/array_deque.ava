@@ -1,0 +1,215 @@
+import "std/memory" { Slice }
+import "../traits" as traits
+import "./iterator.ava" { Iterator, Iter, InsertError, Sink, Destination }
+import "std/memory" { Allocator, AllocError, ReservationSource }
+import "std/memory" { RingBuffer }
+
+pub struct ArrayDeque[T: Storable] { buffer: RingBuffer[T] }
+
+impl[T] ArrayDeque[T] {
+    pub fn init[A: Allocator]() -> Self with (allocator: &mut A) {
+        Self { buffer = RingBuffer[T].init(allocator) }
+    }
+
+    pub fn with_capacity[A: Allocator](n: usize) -> Result[Self, AllocError]
+        with (allocator: &mut A)
+    {
+        var list = Self.init()
+        list.reserve(n)?
+        Result.Ok(list)
+    }
+
+    pub fn len(self: &Self) -> usize { self.buffer.len() }
+    pub fn capacity(self: &Self) -> usize { self.buffer.capacity() }
+    pub fn is_empty(self: &Self) -> bool { self.len() == 0 }
+
+    pub fn reserve(self: &mut Self, n: usize) -> Result[void, AllocError] {
+        self.buffer.reserve(n)
+    }
+
+    pub fn reserve_additional(self: &mut Self, extra: usize) -> Result[void, AllocError] {
+        if extra > (0usize - 1) - self.len() { return Result.Err(AllocError.Overflow) }
+        self.reserve(self.len() + extra)
+    }
+
+    fn prepare(self: &mut Self) -> Result[void, AllocError] {
+        let capacity = self.capacity()
+        if self.len() < capacity { return Result.Ok(()) }
+        if capacity > (0usize - 1) / 2 { return Result.Err(AllocError.Overflow) }
+        self.reserve(if capacity == 0 { 4usize } else { capacity * 2 })
+    }
+
+
+    pub fn with_source(source: ReservationSource) -> Self {
+        Self { buffer = RingBuffer[T].with_source(source) }
+    }
+    pub fn clear(self: &mut Self) -> void { self.buffer.clear() }
+    pub fn get_ref(self: &Self, i: usize) -> Option[&T] { self.buffer.get_ref(i) }
+    pub fn get_mut(self: &mut Self, i: usize) -> Option[&mut T] { self.buffer.get_mut(i) }
+    pub fn push_front(self: &mut Self, item: T) -> Result[void, InsertError] {
+        self.prepare().map_err(InsertError.Allocation)?
+        self.buffer.push_front(item)
+        Result.Ok(())
+    }
+    pub fn push_front_or_return(self: &mut Self, item: T) -> Result[void, (InsertError, T)] {
+        self.prepare() catch e { return Result.Err((InsertError.Allocation(e), item)) }
+        self.buffer.push_front(item)
+        Result.Ok(())
+    }
+    pub fn pop_front(self: &mut Self) -> Option[T] { self.buffer.pop_front() }
+    pub fn front(self: &Self) -> Option[&T] {
+        if self.is_empty() { return Option.None }
+        self.get_ref(0)
+    }
+    pub fn push_back(self: &mut Self, item: T) -> Result[void, InsertError] {
+        self.prepare().map_err(InsertError.Allocation)?
+        self.buffer.push_back(item)
+        Result.Ok(())
+    }
+    pub fn push_back_or_return(self: &mut Self, item: T) -> Result[void, (InsertError, T)] {
+        self.prepare() catch e { return Result.Err((InsertError.Allocation(e), item)) }
+        self.buffer.push_back(item)
+        Result.Ok(())
+    }
+    pub fn pop_back(self: &mut Self) -> Option[T] { self.buffer.pop_back() }
+    pub fn back(self: &Self) -> Option[&T] {
+        if self.is_empty() { return Option.None }
+        self.get_ref(self.len() - 1)
+    }
+    pub fn push(self: &mut Self, item: T) -> Result[void, InsertError] { self.push_back(item) }
+    pub fn pop(self: &mut Self) -> Option[T] { self.pop_back() }
+    pub fn enqueue(self: &mut Self, item: T) -> Result[void, InsertError] { self.push_back(item) }
+    pub fn dequeue(self: &mut Self) -> Option[T] { self.pop_front() }
+}
+
+pub struct ReadArrayDeque[T: Storable] { items: &ArrayDeque[T], pos: usize = 0 }
+
+impl[T: Storable] Iterator[&T] for ReadArrayDeque[T] {
+    fn next(self: &mut Self) -> Option[&T] {
+        let items = self.items
+        if self.pos == items.len() { return Option.None }
+        let i = self.pos
+        self.pos += 1
+        items.get_ref(i)
+    }
+}
+
+impl[T] ArrayDeque[T] {
+    pub fn iter(self: &Self) -> Iter[ReadArrayDeque[T], &T] {
+        Iter[ReadArrayDeque[T], &T].new(ReadArrayDeque[T] { items = &self })
+    }
+}
+
+pub struct EditArrayDeque[T: Storable] { items: &mut ArrayDeque[T], pos: usize = 0 }
+
+impl[T: Storable] Iterator[&mut T] for EditArrayDeque[T] {
+    fn next(self: &mut Self) -> Option[&mut T] {
+        let items = self.items
+        if self.pos == items.len() { return Option.None }
+        let i = self.pos
+        self.pos += 1
+        items.get_mut(i)
+    }
+}
+
+impl[T] ArrayDeque[T] {
+    pub fn iter_mut(self: &mut Self) -> Iter[EditArrayDeque[T], &mut T] {
+        Iter[EditArrayDeque[T], &mut T].new(EditArrayDeque[T] { items = &mut self })
+    }
+}
+
+pub struct DrainArrayDeque[T: Storable] { items: ArrayDeque[T] }
+
+impl[T: Storable] Iterator[T] for DrainArrayDeque[T] {
+    fn next(self: &mut Self) -> Option[T] {
+        self.items.pop_front()
+    }
+}
+
+impl[T] ArrayDeque[T] {
+    pub fn into_iter(self) -> Iter[DrainArrayDeque[T], T] {
+        Iter[DrainArrayDeque[T], T].new(DrainArrayDeque[T] { items = self })
+    }
+}
+
+impl[T] ArrayDeque[T] {
+    pub fn from_iter[I: Iterator[T], A: Allocator](var input: I) -> Result[Self, InsertError] with (allocator: &mut A) {
+        var result = Self.init()
+        result.extend(input)?
+        Result.Ok(result)
+    }
+    pub fn extend[I: Iterator[T]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
+        loop {
+            let item = input.next() ?? { break }
+            self.push_back(item)?
+        }
+        Result.Ok(())
+    }
+    pub fn extend_or_return[I: Iterator[T]](self: &mut Self, input: &mut I)
+        -> Result[void, (InsertError, T)]
+    {
+        loop {
+            let item = input.next() ?? { break }
+            self.push_back_or_return(item)?
+        }
+        Result.Ok(())
+    }
+}
+
+impl[T: Copy + Storable] ArrayDeque[T] {
+    pub fn from_array[const M: usize, A: Allocator](items: [M]T) -> Result[Self, InsertError] with (allocator: &mut A) {
+        Self.from_slice(items)
+    }
+    pub fn from_slice[A: Allocator](items: &[?]T) -> Result[Self, InsertError] with (allocator: &mut A) {
+        var result = Self.with_capacity(items.len()).map_err(InsertError.Allocation)?
+        for i in 0usize..items.len() { result.push_back(items[i])? }
+        Result.Ok(result)
+    }
+    pub fn copy_into(self: &Self, out: &mut [?]T) -> Option[usize] {
+        if out.len() < self.len() { return Option.None }
+        var i = 0usize
+        var cursor = self.iter()
+        for value in cursor {
+            out[i] = value
+            i += 1
+        }
+        Option.Some(i)
+    }
+}
+
+impl[T] Sink[T] for ArrayDeque[T] {
+    fn accept_item(self: &mut Self, item: T) -> Result[void, InsertError] {
+        self.push_back(item)
+    }
+}
+
+impl[T] Destination[T] for ArrayDeque[T] {
+    fn empty(source: ReservationSource) -> Self { Self.with_source(source) }
+    fn accept(self: &mut Self, item: T) -> Result[void, InsertError] { self.push_back(item) }
+}
+
+impl[T] traits.Collection for ArrayDeque[T] {
+    fn len(self: &Self) -> usize { self.len() }
+    fn is_empty(self: &Self) -> bool { self.is_empty() }
+}
+
+impl[T] traits.Queue[T] for ArrayDeque[T] {
+    fn enqueue(self: &mut Self, item: T) -> Result[void, InsertError] { self.enqueue(item) }
+    fn dequeue(self: &mut Self) -> Option[T] { self.dequeue() }
+}
+
+impl[T] traits.Stack[T] for ArrayDeque[T] {
+    fn push(self: &mut Self, item: T) -> Result[void, InsertError] { self.push(item) }
+    fn pop(self: &mut Self) -> Option[T] { self.pop() }
+}
+
+impl[T] traits.Deque[T] for ArrayDeque[T] {
+    fn push_back(self: &mut Self, item: T) -> Result[void, InsertError] { self.push_back(item) }
+    fn push_front(self: &mut Self, item: T) -> Result[void, InsertError] { self.push_front(item) }
+    fn pop_back(self: &mut Self) -> Option[T] { self.pop_back() }
+    fn pop_front(self: &mut Self) -> Option[T] { self.pop_front() }
+}
+
+impl[T] ArrayDeque[T] {
+    pub fn as_slices(self: &Self) -> (Slice[T], Slice[T]) { self.buffer.as_slices() }
+}

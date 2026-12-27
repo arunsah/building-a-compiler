@@ -11,8 +11,17 @@ pub import "./internal/hash_set.ava" { HashSet as Set }
 pub import "./internal/iterator.ava" { InsertError, Sink }
 pub import "./internal/array_stack.ava" { ArrayStack, ReadArrayStack, EditArrayStack, DrainArrayStack }
 pub import "./internal/array_stack.ava" { ArrayStack as Stack }
+pub import "./internal/array_deque.ava" { ArrayDeque, ReadArrayDeque, EditArrayDeque, DrainArrayDeque }
+pub import "./internal/array_deque.ava" { ArrayDeque as Deque }
+pub import "./internal/array_queue.ava" { ArrayQueue, ReadArrayQueue, EditArrayQueue, DrainArrayQueue }
+pub import "./internal/array_queue.ava" { ArrayQueue as Queue }
+pub import "./internal/linked_list.ava" { LinkedList, ReadLinkedList, EditLinkedList, DrainLinkedList }
+pub import "./internal/linked_stack.ava" { LinkedStack, DrainLinkedStack }
+pub import "./internal/linked_queue.ava" { LinkedQueue, DrainLinkedQueue }
 
 // Concrete names have one published package identity. The fixed subpackage
 // offers the same declarations under their shorter names.
 pub import "./internal/fixed_list.ava" { FixedList, ReadFixedList, EditFixedList, DrainFixedList }
 pub import "./internal/fixed_stack.ava" { FixedStack, ReadFixedStack, EditFixedStack, DrainFixedStack }
+pub import "./internal/fixed_deque.ava" { FixedDeque, ReadFixedDeque, EditFixedDeque, DrainFixedDeque }
+pub import "./internal/fixed_queue.ava" { FixedQueue, ReadFixedQueue, EditFixedQueue, DrainFixedQueue }

@@ -1,0 +1,26 @@
+import "std/collections" { InsertError, Deque }
+import "std/collections/fixed" as fixed
+import "std/memory" { Arena, AllocError, Box }
+import "std/testing" { assert_eq }
+
+fn main() -> i32 {
+    var space: [128]u8 = 0
+    var provider = Arena.new(space)
+    var line = Deque[i32].from_array([10, 20]) with (allocator = provider) catch _ { return -1 }
+    let _ = line.pop_front()
+    line.push_back(12) catch _ { return -2 }
+    line.push_front(10) catch _ { return -3 }
+    line.into_iter().fold(0, fn(a, b) { a + b })
+}
+
+test "refusing wrapped growth preserves both runs" -> Result[void, InsertError] {
+    var space: [12]u8 = 0
+    var provider = Arena.new(space)
+    var line = Deque[i32].from_array([10, 20]) with (allocator = provider)?
+    assert_eq(line.pop_front(), Option.Some(10))
+    line.push_back(12)?
+    assert_eq(line.push_front_or_return(10).err(), Option.Some((InsertError.Allocation(AllocError.Full), 10)))
+    assert_eq(line.pop_front(), Option.Some(20))
+    assert_eq(line.pop_back(), Option.Some(12))
+    Result.Ok(())
+}

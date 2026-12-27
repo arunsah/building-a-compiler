@@ -1,3 +1,4 @@
+import "std/memory" { Slice }
 import "../traits" as traits
 import "std/memory" { Allocator, AllocError, Buffer, ReservationSource }
 import "./iterator.ava" { Iterator, Iter, Destination, transfer, Sink, InsertError }
@@ -206,4 +207,8 @@ impl[T] ArrayList[T] {
     pub fn with_source(source: ReservationSource) -> Self {
         Self { buffer = Buffer[T].with_source(source) }
     }
+}
+
+impl[T] ArrayList[T] {
+    pub fn as_slice(self: &Self) -> Slice[T] { self.buffer.as_slice() }
 }

@@ -2,3 +2,7 @@ pub import "../collections.ava" { FixedList, ReadFixedList, EditFixedList, Drain
 pub import "../collections.ava" { FixedList as List }
 pub import "../collections.ava" { FixedStack, ReadFixedStack, EditFixedStack, DrainFixedStack }
 pub import "../collections.ava" { FixedStack as Stack }
+pub import "../collections.ava" { FixedDeque, ReadFixedDeque, EditFixedDeque, DrainFixedDeque }
+pub import "../collections.ava" { FixedDeque as Deque }
+pub import "../collections.ava" { FixedQueue, ReadFixedQueue, EditFixedQueue, DrainFixedQueue }
+pub import "../collections.ava" { FixedQueue as Queue }

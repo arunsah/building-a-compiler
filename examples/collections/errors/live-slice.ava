@@ -1,0 +1,8 @@
+import "std/collections/fixed" as fixed
+
+fn main() -> i32 {
+    var list = fixed.List[i32, 2].from_array([42]) catch _ { return -1 }
+    let view = list.as_slice()
+    list.clear()
+    view[0]
+}

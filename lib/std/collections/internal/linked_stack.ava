@@ -1,0 +1,107 @@
+import "../traits" as traits
+import "./iterator.ava" { Iterator, Iter, InsertError, Sink, Destination }
+import "std/memory" { Allocator, AllocError, ReservationSource }
+import "./linked_list.ava" { LinkedList, ReadLinkedList, EditLinkedList }
+
+pub struct LinkedStack[T: Storable] { items: LinkedList[T] }
+
+impl[T] LinkedStack[T] {
+    pub fn init[A: Allocator]() -> Self with (allocator: &mut A) {
+        Self { items = LinkedList[T].init() }
+    }
+    pub fn len(self: &Self) -> usize { self.items.len() }
+    pub fn is_empty(self: &Self) -> bool { self.items.is_empty() }
+    pub fn clear(self: &mut Self) -> void { self.items.clear() }
+    pub fn push(self: &mut Self, item: T) -> Result[void, InsertError] {
+        self.items.push_back(item)
+    }
+    pub fn push_or_return(self: &mut Self, item: T) -> Result[void, (InsertError, T)] {
+        self.items.push_back_or_return(item)
+    }
+    pub fn peek(self: &Self) -> Option[&T] {
+        if self.is_empty() { return Option.None }
+        self.items.get_ref(self.len() - 1)
+    }
+    pub fn peek_mut(self: &mut Self) -> Option[&mut T] {
+        if self.is_empty() { return Option.None }
+        let index = self.len() - 1
+        self.items.get_mut(index)
+    }
+    pub fn pop(self: &mut Self) -> Option[T] { self.items.pop_back() }
+}
+
+pub struct DrainLinkedStack[T: Storable] { items: LinkedStack[T] }
+impl[T: Storable] Iterator[T] for DrainLinkedStack[T] {
+    fn next(self: &mut Self) -> Option[T] { self.items.pop() }
+}
+impl[T] LinkedStack[T] {
+    pub fn iter(self: &Self) -> Iter[ReadLinkedList[T], &T] { self.items.rev_iter() }
+    pub fn iter_mut(self: &mut Self) -> Iter[EditLinkedList[T], &mut T] { self.items.rev_iter_mut() }
+    pub fn into_iter(self) -> Iter[DrainLinkedStack[T], T] { Iter[DrainLinkedStack[T], T].new(DrainLinkedStack[T] { items = self }) }
+}
+
+impl[T] LinkedStack[T] {
+    pub fn from_iter[I: Iterator[T], A: Allocator](var input: I) -> Result[Self, InsertError] with (allocator: &mut A) {
+        var result = Self.init()
+        result.extend(input)?
+        Result.Ok(result)
+    }
+    pub fn extend[I: Iterator[T]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
+        loop {
+            let item = input.next() ?? { break }
+            self.push(item)?
+        }
+        Result.Ok(())
+    }
+    pub fn extend_or_return[I: Iterator[T]](self: &mut Self, input: &mut I)
+        -> Result[void, (InsertError, T)]
+    {
+        loop {
+            let item = input.next() ?? { break }
+            self.push_or_return(item)?
+        }
+        Result.Ok(())
+    }
+}
+
+impl[T: Copy + Storable] LinkedStack[T] {
+    pub fn from_array[const M: usize, A: Allocator](items: [M]T) -> Result[Self, InsertError] with (allocator: &mut A) {
+        Self.from_slice(items)
+    }
+    pub fn from_slice[A: Allocator](items: &[?]T) -> Result[Self, InsertError] with (allocator: &mut A) {
+        var result = Self.init()
+        for i in 0usize..items.len() { result.push(items[i])? }
+        Result.Ok(result)
+    }
+    pub fn copy_into(self: &Self, out: &mut [?]T) -> Option[usize] {
+        if out.len() < self.len() { return Option.None }
+        var i = 0usize
+        var cursor = self.iter()
+        for value in cursor {
+            out[i] = value
+            i += 1
+        }
+        Option.Some(i)
+    }
+}
+
+impl[T] Sink[T] for LinkedStack[T] {
+    fn accept_item(self: &mut Self, item: T) -> Result[void, InsertError] {
+        self.push(item)
+    }
+}
+
+impl[T] Destination[T] for LinkedStack[T] {
+    fn empty(source: ReservationSource) -> Self { Self { items = LinkedList[T].with_source(source) } }
+    fn accept(self: &mut Self, item: T) -> Result[void, InsertError] { self.push(item) }
+}
+
+impl[T] traits.Collection for LinkedStack[T] {
+    fn len(self: &Self) -> usize { self.len() }
+    fn is_empty(self: &Self) -> bool { self.is_empty() }
+}
+
+impl[T] traits.Stack[T] for LinkedStack[T] {
+    fn push(self: &mut Self, item: T) -> Result[void, InsertError] { self.push(item) }
+    fn pop(self: &mut Self) -> Option[T] { self.pop() }
+}

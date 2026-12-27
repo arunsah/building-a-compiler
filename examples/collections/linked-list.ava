@@ -1,0 +1,44 @@
+import "std/collections" { InsertError, LinkedList }
+import "std/collections/fixed" as fixed
+import "std/memory" { Arena, AllocError, Box }
+import "std/testing" { assert_eq }
+
+fn main() -> i32 {
+    var space: [256]u8 = 0
+    var provider = Arena.new(space)
+    var line = LinkedList[i32].from_array([10, 30]) with (allocator = provider) catch _ { return -1 }
+    line.insert(1, 20) catch _ { return -2 }
+    let _ = line.pop_front()
+    let _ = line.pop_back()
+    line.append(22) catch _ { return -3 }
+    line.into_iter().fold(0, fn(a, b) { a + b })
+}
+
+test "unlink an adjacent last slot and reuse the pool" -> Result[void, InsertError] {
+    var space: [256]u8 = 0
+    var provider = Arena.new(space)
+    var line = LinkedList[i32].from_array([10, 30]) with (allocator = provider)?
+    line.insert(1, 20)?
+    assert_eq(line.pop_front(), Option.Some(10))
+    line.push_front(9)?
+    var out = [0, 0, 0]
+    assert_eq(line.copy_into(out), Option.Some(3usize))
+    assert_eq(out, [9, 20, 30])
+    for item in line.iter_mut() { item += 1 }
+    assert_eq(line.rev_iter().copied().fold(0, fn(a, b) { a * 100 + b }), 312110)
+    assert_eq(line.remove(1), Option.Some(21))
+    assert_eq(line.pop_back(), Option.Some(31))
+    assert_eq(line.pop_back(), Option.Some(10))
+    line.append(42)?
+    assert_eq(line.pop_front(), Option.Some(42))
+    Result.Ok(())
+}
+
+test "refuse a middle edit without changing any link" -> Result[void, InsertError] {
+    var space: [112]u8 = 0
+    var provider = Arena.new(space)
+    var line = LinkedList[i32].from_array([1, 2, 3, 4]) with (allocator = provider)?
+    assert_eq(line.insert_or_return(2, 9).err(), Option.Some((InsertError.Allocation(AllocError.Full), 9)))
+    assert_eq(line.into_iter().fold(0, fn(n, d) { 10 * n + d }), 1234)
+    Result.Ok(())
+}

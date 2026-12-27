@@ -1,0 +1,252 @@
+import "../traits" as traits
+import "./iterator.ava" { Iterator, Iter, InsertError, Sink, Destination }
+import "std/memory" { Allocator, AllocError, ReservationSource }
+import "./array_list.ava" { ArrayList }
+
+// Nodes form a dense pool. The two indices are previous and next in
+// traversal order. No external handle survives removal or reallocation.
+const END: usize = 0usize - 1
+pub struct LinkedList[T: Storable] {
+    nodes: ArrayList[(usize, usize, T)],
+    head: usize = END,
+    tail: usize = END,
+}
+
+impl[T] LinkedList[T] {
+    pub fn init[A: Allocator]() -> Self with (allocator: &mut A) {
+        Self { nodes = ArrayList[(usize, usize, T)].init() }
+    }
+    pub fn with_source(source: ReservationSource) -> Self {
+        Self { nodes = ArrayList[(usize, usize, T)].with_source(source) }
+    }
+    pub fn len(self: &Self) -> usize { self.nodes.len() }
+    pub fn is_empty(self: &Self) -> bool { self.nodes.is_empty() }
+    pub fn clear(self: &mut Self) -> void {
+        self.nodes.clear()
+        self.head = END
+        self.tail = END
+    }
+
+    fn locate(self: &Self, index: usize) -> usize {
+        if index >= self.len() { return END }
+        if index <= self.len() / 2 {
+            var at = self.head
+            for _ in 0usize..index { at = self.nodes[at].1 }
+            return at
+        }
+        var at = self.tail
+        for _ in (index + 1)..self.len() { at = self.nodes[at].0 }
+        at
+    }
+
+    fn connect(self: &mut Self, left: usize, right: usize) -> void {
+        if left == END { self.head = right } else { self.nodes[left].1 = right }
+        if right == END { self.tail = left } else { self.nodes[right].0 = left }
+    }
+
+    pub fn insert_or_return(self: &mut Self, i: usize, item: T) -> Result[void, (InsertError, T)] {
+        if i > self.len() { let _ = self.nodes[i].0 }
+        let next = self.locate(i)
+        let prev = if next == END { self.tail } else { self.nodes[next].0 }
+        let n = self.len()
+        self.nodes.append_or_return((prev, next, item)) catch failure {
+            let (cause, (_, _, rejected)) = failure
+            return Result.Err((cause, rejected))
+        }
+        self.connect(prev, n)
+        self.connect(n, next)
+        Result.Ok(())
+    }
+    pub fn insert(self: &mut Self, i: usize, item: T) -> Result[void, InsertError] {
+        self.insert_or_return(i, item) catch failure {
+            let (cause, _) = failure
+            return Result.Err(cause)
+        }
+        Result.Ok(())
+    }
+    pub fn remove(self: &mut Self, i: usize) -> Option[T] {
+        let at = self.locate(i)
+        if at == END { return Option.None }
+        let prev = self.nodes[at].0
+        let next = self.nodes[at].1
+        self.connect(prev, next)
+        // Read links after unlinking. The moved node may be a neighbour.
+        let (_, _, value) = self.nodes.swap_remove(at)?
+        if at < self.len() {
+            let left = self.nodes[at].0
+            let right = self.nodes[at].1
+            self.connect(left, at)
+            self.connect(at, right)
+        }
+        Option.Some(value)
+    }
+    pub fn get_ref(self: &Self, i: usize) -> Option[&T] {
+        let node = self.nodes.get_ref(self.locate(i))?
+        Option.Some(&node.2)
+    }
+    pub fn get_mut(self: &mut Self, i: usize) -> Option[&mut T] {
+        let at = self.locate(i)
+        let node = self.nodes.get_mut(at)?
+        Option.Some(&mut node.2)
+    }
+    pub fn append(self: &mut Self, item: T) -> Result[void, InsertError] { self.push_back(item) }
+    pub fn append_or_return(self: &mut Self, item: T) -> Result[void, (InsertError, T)] {
+        self.push_back_or_return(item)
+    }
+    pub fn push_front(self: &mut Self, item: T) -> Result[void, InsertError] { self.insert(0, item) }
+    pub fn push_back(self: &mut Self, item: T) -> Result[void, InsertError] {
+        let end = self.len()
+        self.insert(end, item)
+    }
+    pub fn push_front_or_return(self: &mut Self, item: T) -> Result[void, (InsertError, T)] {
+        self.insert_or_return(0, item)
+    }
+    pub fn push_back_or_return(self: &mut Self, item: T) -> Result[void, (InsertError, T)] {
+        let end = self.len()
+        self.insert_or_return(end, item)
+    }
+    pub fn pop_front(self: &mut Self) -> Option[T] { self.remove(0) }
+    pub fn pop_back(self: &mut Self) -> Option[T] {
+        if self.is_empty() { return Option.None }
+        let end = self.len() - 1
+        self.remove(end)
+    }
+    pub fn front(self: &Self) -> Option[&T] { self.get_ref(0) }
+    pub fn back(self: &Self) -> Option[&T] {
+        if self.is_empty() { return Option.None }
+        self.get_ref(self.len() - 1)
+    }
+}
+
+pub struct ReadLinkedList[T: Storable] { list: &LinkedList[T], reverse: bool, at: usize }
+impl[T: Storable] Iterator[&T] for ReadLinkedList[T] {
+    fn next(self: &mut Self) -> Option[&T] {
+        let items = self.list
+        let node = items.nodes.get_ref(self.at)?
+        self.at = if self.reverse { node.0 } else { node.1 }
+        Option.Some(&node.2)
+    }
+}
+
+impl[T] LinkedList[T] {
+    pub fn iter(self: &Self) -> Iter[ReadLinkedList[T], &T] {
+        let at = self.head
+        Iter[ReadLinkedList[T], &T].new(ReadLinkedList[T] { list = &self, reverse = false, at })
+    }
+    pub fn rev_iter(self: &Self) -> Iter[ReadLinkedList[T], &T] {
+        let at = self.tail
+        Iter[ReadLinkedList[T], &T].new(ReadLinkedList[T] { list = &self, reverse = true, at })
+    }
+}
+
+pub struct EditLinkedList[T: Storable] { list: &mut LinkedList[T], reverse: bool, at: usize }
+impl[T: Storable] Iterator[&mut T] for EditLinkedList[T] {
+    fn next(self: &mut Self) -> Option[&mut T] {
+        let items = self.list
+        let node = items.nodes.get_mut(self.at)?
+        self.at = if self.reverse { node.0 } else { node.1 }
+        Option.Some(&mut node.2)
+    }
+}
+
+impl[T] LinkedList[T] {
+    pub fn iter_mut(self: &mut Self) -> Iter[EditLinkedList[T], &mut T] {
+        let at = self.head
+        Iter[EditLinkedList[T], &mut T].new(EditLinkedList[T] { list = &mut self, reverse = false, at })
+    }
+    pub fn rev_iter_mut(self: &mut Self) -> Iter[EditLinkedList[T], &mut T] {
+        let at = self.tail
+        Iter[EditLinkedList[T], &mut T].new(EditLinkedList[T] { list = &mut self, reverse = true, at })
+    }
+}
+
+pub struct DrainLinkedList[T: Storable] { list: LinkedList[T], reverse: bool }
+impl[T: Storable] Iterator[T] for DrainLinkedList[T] {
+    fn next(self: &mut Self) -> Option[T] {
+        if self.reverse { self.list.pop_back() } else { self.list.pop_front() }
+    }
+}
+
+impl[T] LinkedList[T] {
+    pub fn into_iter(self) -> Iter[DrainLinkedList[T], T] {
+        Iter[DrainLinkedList[T], T].new(DrainLinkedList[T] { list = self, reverse = false })
+    }
+    pub fn rev_into_iter(self) -> Iter[DrainLinkedList[T], T] {
+        Iter[DrainLinkedList[T], T].new(DrainLinkedList[T] { list = self, reverse = true })
+    }
+}
+
+impl[T] LinkedList[T] {
+    pub fn from_iter[I: Iterator[T], A: Allocator](var input: I) -> Result[Self, InsertError] with (allocator: &mut A) {
+        var result = Self.init()
+        result.extend(input)?
+        Result.Ok(result)
+    }
+    pub fn extend[I: Iterator[T]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
+        loop {
+            let item = input.next() ?? { break }
+            self.append(item)?
+        }
+        Result.Ok(())
+    }
+    pub fn extend_or_return[I: Iterator[T]](self: &mut Self, input: &mut I)
+        -> Result[void, (InsertError, T)]
+    {
+        loop {
+            let item = input.next() ?? { break }
+            self.append_or_return(item)?
+        }
+        Result.Ok(())
+    }
+}
+
+impl[T: Copy + Storable] LinkedList[T] {
+    pub fn from_array[const M: usize, A: Allocator](items: [M]T) -> Result[Self, InsertError] with (allocator: &mut A) {
+        Self.from_slice(items)
+    }
+    pub fn from_slice[A: Allocator](items: &[?]T) -> Result[Self, InsertError] with (allocator: &mut A) {
+        var result = Self.init()
+        for i in 0usize..items.len() { result.append(items[i])? }
+        Result.Ok(result)
+    }
+    pub fn copy_into(self: &Self, out: &mut [?]T) -> Option[usize] {
+        if out.len() < self.len() { return Option.None }
+        var i = 0usize
+        var cursor = self.iter()
+        for value in cursor {
+            out[i] = value
+            i += 1
+        }
+        Option.Some(i)
+    }
+}
+
+impl[T] Sink[T] for LinkedList[T] {
+    fn accept_item(self: &mut Self, item: T) -> Result[void, InsertError] {
+        self.append(item)
+    }
+}
+
+impl[T] Destination[T] for LinkedList[T] {
+    fn empty(source: ReservationSource) -> Self { Self.with_source(source) }
+    fn accept(self: &mut Self, item: T) -> Result[void, InsertError] { self.append(item) }
+}
+
+impl[T] traits.Collection for LinkedList[T] {
+    fn len(self: &Self) -> usize { self.len() }
+    fn is_empty(self: &Self) -> bool { self.is_empty() }
+}
+
+impl[T] traits.List[T] for LinkedList[T] {
+    fn append(self: &mut Self, item: T) -> Result[void, InsertError] { self.append(item) }
+    fn get_ref(self: &Self, i: usize) -> Option[&T] { self.get_ref(i) }
+    fn insert(self: &mut Self, i: usize, item: T) -> Result[void, InsertError] { self.insert(i, item) }
+    fn remove(self: &mut Self, i: usize) -> Option[T] { self.remove(i) }
+}
+
+impl[T] traits.Deque[T] for LinkedList[T] {
+    fn push_back(self: &mut Self, item: T) -> Result[void, InsertError] { self.push_back(item) }
+    fn push_front(self: &mut Self, item: T) -> Result[void, InsertError] { self.push_front(item) }
+    fn pop_back(self: &mut Self) -> Option[T] { self.pop_back() }
+    fn pop_front(self: &mut Self) -> Option[T] { self.pop_front() }
+}

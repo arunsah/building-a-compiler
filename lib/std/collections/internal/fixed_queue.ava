@@ -1,0 +1,156 @@
+import "std/memory" { Slice }
+import "../traits" as traits
+import "./iterator.ava" { Iterator, Iter, InsertError, Sink }
+import "./fixed_deque.ava" { FixedDeque }
+
+pub struct FixedQueue[T: Storable, const N: usize] { items: FixedDeque[T, N] }
+
+impl[T, const N: usize] FixedQueue[T, N] {
+    pub fn init() -> Self {
+        Self { items = FixedDeque[T, N].init() }
+    }
+    pub fn capacity(self: &Self) -> usize { self.items.capacity() }
+    pub fn len(self: &Self) -> usize { self.items.len() }
+    pub fn is_empty(self: &Self) -> bool { self.items.is_empty() }
+    pub fn clear(self: &mut Self) -> void { self.items.clear() }
+    pub fn enqueue(self: &mut Self, item: T) -> Result[void, InsertError] {
+        self.items.push_back(item)
+    }
+    pub fn enqueue_or_return(self: &mut Self, item: T) -> Result[void, (InsertError, T)] {
+        self.items.push_back_or_return(item)
+    }
+    pub fn peek(self: &Self) -> Option[&T] {
+        if self.is_empty() { return Option.None }
+        self.items.get_ref(0usize)
+    }
+    pub fn peek_mut(self: &mut Self) -> Option[&mut T] {
+        if self.is_empty() { return Option.None }
+        let index = 0usize
+        self.items.get_mut(index)
+    }
+    pub fn dequeue(self: &mut Self) -> Option[T] { self.items.pop_front() }
+}
+
+pub struct ReadFixedQueue[T: Storable, const N: usize] { items: &FixedQueue[T, N], pos: usize = 0 }
+
+impl[T: Storable, const N: usize] Iterator[&T] for ReadFixedQueue[T, N] {
+    fn next(self: &mut Self) -> Option[&T] {
+        let items = self.items
+        if self.pos == items.len() { return Option.None }
+        let i = self.pos
+        self.pos += 1
+        items.items.get_ref(i)
+    }
+}
+
+impl[T, const N: usize] FixedQueue[T, N] {
+    pub fn iter(self: &Self) -> Iter[ReadFixedQueue[T, N], &T] {
+        Iter[ReadFixedQueue[T, N], &T].new(ReadFixedQueue[T, N] { items = &self })
+    }
+}
+
+pub struct EditFixedQueue[T: Storable, const N: usize] { items: &mut FixedQueue[T, N], pos: usize = 0 }
+
+impl[T: Storable, const N: usize] Iterator[&mut T] for EditFixedQueue[T, N] {
+    fn next(self: &mut Self) -> Option[&mut T] {
+        let items = self.items
+        if self.pos == items.len() { return Option.None }
+        let i = self.pos
+        self.pos += 1
+        items.items.get_mut(i)
+    }
+}
+
+impl[T, const N: usize] FixedQueue[T, N] {
+    pub fn iter_mut(self: &mut Self) -> Iter[EditFixedQueue[T, N], &mut T] {
+        Iter[EditFixedQueue[T, N], &mut T].new(EditFixedQueue[T, N] { items = &mut self })
+    }
+}
+
+pub struct DrainFixedQueue[T: Storable, const N: usize] { items: FixedQueue[T, N] }
+
+impl[T: Storable, const N: usize] Iterator[T] for DrainFixedQueue[T, N] {
+    fn next(self: &mut Self) -> Option[T] {
+        self.items.dequeue()
+    }
+}
+
+impl[T, const N: usize] FixedQueue[T, N] {
+    pub fn into_iter(self) -> Iter[DrainFixedQueue[T, N], T] {
+        Iter[DrainFixedQueue[T, N], T].new(DrainFixedQueue[T, N] { items = self })
+    }
+}
+
+impl[T, const N: usize] FixedQueue[T, N] {
+    pub fn from_iter[I: Iterator[T]](var input: I) -> Result[Self, InsertError] {
+        var result = Self.init()
+        result.extend(input)?
+        Result.Ok(result)
+    }
+    pub fn extend[I: Iterator[T]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
+        loop {
+            let item = input.next() ?? { break }
+            self.enqueue(item)?
+        }
+        Result.Ok(())
+    }
+    pub fn extend_or_return[I: Iterator[T]](self: &mut Self, input: &mut I)
+        -> Result[void, (InsertError, T)]
+    {
+        loop {
+            let item = input.next() ?? { break }
+            self.enqueue_or_return(item)?
+        }
+        Result.Ok(())
+    }
+    // Stop at capacity before asking the cursor for another owner.
+    pub fn fill_from[I: Iterator[T]](self: &mut Self, input: &mut I) -> usize {
+        let start = self.len()
+        while self.len() < N {
+            let item = input.next() ?? { break }
+            self.enqueue(item) catch _ { break }
+        }
+        self.len() - start
+    }
+}
+
+impl[T: Copy + Storable, const N: usize] FixedQueue[T, N] {
+    pub fn from_array[const M: usize](items: [M]T) -> Result[Self, InsertError] {
+        Self.from_slice(items)
+    }
+    pub fn from_slice(items: &[?]T) -> Result[Self, InsertError] {
+        var result = Self.init()
+        for i in 0usize..items.len() { result.enqueue(items[i])? }
+        Result.Ok(result)
+    }
+    pub fn copy_into(self: &Self, out: &mut [?]T) -> Option[usize] {
+        if out.len() < self.len() { return Option.None }
+        var i = 0usize
+        var cursor = self.iter()
+        for value in cursor {
+            out[i] = value
+            i += 1
+        }
+        Option.Some(i)
+    }
+}
+
+impl[T, const N: usize] Sink[T] for FixedQueue[T, N] {
+    fn accept_item(self: &mut Self, item: T) -> Result[void, InsertError] {
+        self.enqueue(item)
+    }
+}
+
+impl[T, const N: usize] traits.Collection for FixedQueue[T, N] {
+    fn len(self: &Self) -> usize { self.len() }
+    fn is_empty(self: &Self) -> bool { self.is_empty() }
+}
+
+impl[T, const N: usize] traits.Queue[T] for FixedQueue[T, N] {
+    fn enqueue(self: &mut Self, item: T) -> Result[void, InsertError] { self.enqueue(item) }
+    fn dequeue(self: &mut Self) -> Option[T] { self.dequeue() }
+}
+
+impl[T, const N: usize] FixedQueue[T, N] {
+    pub fn as_slices(self: &Self) -> (Slice[T], Slice[T]) { self.items.as_slices() }
+}

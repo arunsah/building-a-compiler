@@ -40168,7 +40168,7 @@ static bool memory_type(const ProviderAnalysis *a, TypeId t, const char *name) {
 // An inline container moves with its residents. Its address is only a
 // temporary loan, never the provider of an item taken out of a live slot.
 static bool inline_storage(const ProviderAnalysis *a, TypeId t) {
-    return memory_type(a, t, "InlineBuffer");
+    return memory_type(a, t, "InlineBuffer") || memory_type(a, t, "InlineRing");
 }
 
 // Stop at the public owner. Its policy and private fields are implementation
@@ -40190,7 +40190,7 @@ static size_t origin_width(ProviderAnalysis *a, TypeId t) {
     size_t n = 0;
     const ArrayType *arr = array_for(types, t);
     const AggregateType *shape = aggregate_for(types, t);
-    if (memory_type(a, t, "Buffer") || memory_type(a, t, "Slots")) n = 2; // Storage and residents.
+    if ((memory_type(a, t, "Buffer") || memory_type(a, t, "RingBuffer")) || memory_type(a, t, "Slots")) n = 2; // Storage and residents.
     else if (origin_leaf(a, t)) n = 1;
     else if (arr) n = origin_width(a, arr->element);
     else if (shape) {
@@ -40885,7 +40885,7 @@ static bool contract_mask(OwnershipCodec *codec, char tag, OriginSet *bits, Orig
 
 static bool result_contract(ProviderAnalysis *a, OwnershipCodec *codec, Origins value) {
     if (!value.count) return true;
-    if (memory_type(a, value.type, "Buffer") || memory_type(a, value.type, "Slots")) {
+    if ((memory_type(a, value.type, "Buffer") || memory_type(a, value.type, "RingBuffer")) || memory_type(a, value.type, "Slots")) {
         // These two paths are semantic. Neither depends on field offsets.
         if (value.count != 2 || !symbol_text(&codec->text, ".store")) return false;
         for (size_t i = 0; i < value.count; i++) {
@@ -40933,7 +40933,7 @@ static bool result_contract(ProviderAnalysis *a, OwnershipCodec *codec, Origins 
 
 static bool has_storage_contract(ProviderAnalysis *a, TypeId type) {
     if (!origin_width(a, type) || origin_leaf(a, type)) return false;
-    if (memory_type(a, type, "Buffer") || memory_type(a, type, "Slots")) return true;
+    if ((memory_type(a, type, "Buffer") || memory_type(a, type, "RingBuffer")) || memory_type(a, type, "Slots")) return true;
     const TypeTable *types = &a->c->types;
     const ArrayType *array = array_for(types, type);
     if (array) return has_storage_contract(a, array->element);
@@ -41086,7 +41086,7 @@ static bool check_providers(Compilation *c, const IrProgram *ir) {
         if (spelling_equals(src, &f->name, "reset")) s->effects.invalidates = origin_bit(0, false);
         // The trusted buffer exposes only a dense live prefix. Its
         // constructor retains the request source, never the vacant slots.
-        if (memory_type(&a, f->result_kind, "Buffer") && s->result.count == 2 &&
+        if ((memory_type(&a, f->result_kind, "Buffer") || memory_type(&a, f->result_kind, "RingBuffer")) && s->result.count == 2 &&
             (spelling_equals(src, &f->name, "init") || spelling_equals(src, &f->name, "with_source"))) {
             s->result.parts[0].roots = origin_bit(0, false);
             continue;
@@ -41118,7 +41118,7 @@ static bool check_providers(Compilation *c, const IrProgram *ir) {
             }
             continue;
         }
-        if (receiver && (memory_type(&a, receiver->referent, "Buffer") ||
+        if (receiver && ((memory_type(&a, receiver->referent, "Buffer") || memory_type(&a, receiver->referent, "RingBuffer")) ||
                          memory_type(&a, receiver->referent, "Slots"))) {
             ProviderInput buffer = s->inputs[0];
             if (borrowed_parts(c, f->result_kind)) s->lends = buffer.input.parts[1].roots;

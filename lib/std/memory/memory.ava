@@ -1198,3 +1198,225 @@ impl[T, const N: usize] InlineBuffer[T, N] {
         }
     }
 }
+
+// Convert a checked logical index to a physical slot without wrapping usize.
+fn ring_slot(head: usize, index: usize, capacity: usize) -> usize {
+    let tail = capacity - head
+    if index < tail { head + index } else { index - tail }
+}
+
+// The live interval starts at head and runs for used positions, modulo capacity.
+pub struct InlineRing[T: Storable, const N: usize] {
+    storage: InlineStorage[T, N],
+    head: usize = 0,
+    used: usize,
+}
+
+impl[T, const N: usize] InlineRing[T, N] {
+    pub fn init() -> Self { Self { storage = InlineStorage[T, N].empty(), used = 0 } }
+    pub fn len(self: &Self) -> usize { self.used }
+    pub fn capacity(self: &Self) -> usize { N }
+
+    pub fn push_back(self: &mut Self, item: T) -> void {
+        let next = checked_index(self.used, N)
+        let slot = ring_slot(self.head, next, N)
+        initialise[T](self.storage.address(slot), item)
+        self.used += 1
+    }
+    pub fn push_front(self: &mut Self, item: T) -> void {
+        let _ = checked_index(self.used, N)
+        let slot = if self.head == 0 { N - 1 } else { self.head - 1 }
+        initialise[T](self.storage.address(slot), item)
+        self.head = slot
+        self.used += 1
+    }
+    pub fn pop_front(self: &mut Self) -> Option[T] {
+        if self.used == 0 { return Option.None }
+        let slot = self.head
+        self.used -= 1
+        self.head = if self.used == 0 or slot + 1 == N { 0 } else { slot + 1 }
+        Option.Some(take[T](self.storage.address(slot)))
+    }
+    pub fn pop_back(self: &mut Self) -> Option[T] {
+        if self.used == 0 { return Option.None }
+        self.used -= 1
+        let slot = ring_slot(self.head, self.used, N)
+        if self.used == 0 { self.head = 0 }
+        Option.Some(take[T](self.storage.address(slot)))
+    }
+    pub fn get_ref(self: &Self, i: usize) -> Option[&T] {
+        if i >= self.used { return Option.None }
+        let slot = ring_slot(self.head, i, N)
+        let p = self.storage.read_address(slot)
+        unsafe { Option.Some(& *p) }
+    }
+    pub fn get_mut(self: &mut Self, i: usize) -> Option[&mut T] {
+        if i >= self.used { return Option.None }
+        let slot = ring_slot(self.head, i, N)
+        let p = self.storage.address(slot)
+        unsafe { Option.Some(&mut *p) }
+    }
+    pub fn clear(self: &mut Self) -> void {
+        while self.used > 0 { drop(self.pop_back()) }
+    }
+}
+
+impl[T, const N: usize] Drop for InlineRing[T, N] {
+    fn drop(self: &mut Self) -> void { self.clear() }
+}
+
+// The live interval starts at head and runs for used positions, modulo capacity.
+pub struct RingBuffer[T: Storable] {
+    source: ReservationSource,
+    storage: Storage[T],
+    head: usize = 0,
+    used: usize,
+}
+
+impl[T] RingBuffer[T] {
+    pub fn init[A: Allocator](provider: &mut A) -> Self {
+        let storage = Storage[T] { data = null, capacity = 0, policy = null }
+        Self { source = ReservationSource.capture(provider), storage, used = 0 }
+    }
+
+    pub fn len(self: &Self) -> usize { self.used }
+    pub fn capacity(self: &Self) -> usize { self.storage.capacity }
+
+    pub fn reserve(self: &mut Self, n: usize) -> Result[void, AllocError] {
+        if n <= self.storage.capacity { return Result.Ok(()) }
+        var fresh = Storage[T].fresh(self.source, n)?
+        // There are no callbacks or fallible operations in this loop.
+        for i in 0usize..self.used {
+            initialise[T](fresh.address(i), take[T](self.storage.address(ring_slot(self.head, i, self.capacity()))))
+        }
+        // Commit the new descriptor before retiring the old grant.
+        let old = self.storage.data
+        let policy = self.storage.policy
+        let bytes = self.storage.capacity * size_of[T]()
+        self.head = 0
+        self.storage.data = fresh.data
+        self.storage.capacity = n
+        self.storage.policy = fresh.policy
+        fresh.policy = null
+        if policy != null { let _ = finish(old, policy, bytes) }
+        Result.Ok(())
+    }
+
+    pub fn with_source(source: ReservationSource) -> Self {
+        let storage = Storage[T] { data = null, capacity = 0, policy = null }
+        Self { source, storage, used = 0 }
+    }
+
+    pub fn push_back(self: &mut Self, item: T) -> void {
+        let next = checked_index(self.used, self.capacity())
+        let slot = ring_slot(self.head, next, self.capacity())
+        initialise[T](self.storage.address(slot), item)
+        self.used += 1
+    }
+    pub fn push_front(self: &mut Self, item: T) -> void {
+        let _ = checked_index(self.used, self.capacity())
+        let slot = if self.head == 0 { self.capacity() - 1 } else { self.head - 1 }
+        initialise[T](self.storage.address(slot), item)
+        self.head = slot
+        self.used += 1
+    }
+    pub fn pop_front(self: &mut Self) -> Option[T] {
+        if self.used == 0 { return Option.None }
+        let slot = self.head
+        self.used -= 1
+        self.head = if self.used == 0 or slot + 1 == self.capacity() { 0 } else { slot + 1 }
+        Option.Some(take[T](self.storage.address(slot)))
+    }
+    pub fn pop_back(self: &mut Self) -> Option[T] {
+        if self.used == 0 { return Option.None }
+        self.used -= 1
+        let slot = ring_slot(self.head, self.used, self.capacity())
+        if self.used == 0 { self.head = 0 }
+        Option.Some(take[T](self.storage.address(slot)))
+    }
+    pub fn get_ref(self: &Self, i: usize) -> Option[&T] {
+        if i >= self.used { return Option.None }
+        let slot = ring_slot(self.head, i, self.capacity())
+        let p = self.storage.address(slot)
+        unsafe { Option.Some(& *p) }
+    }
+    pub fn get_mut(self: &mut Self, i: usize) -> Option[&mut T] {
+        if i >= self.used { return Option.None }
+        let slot = ring_slot(self.head, i, self.capacity())
+        let p = self.storage.address(slot)
+        unsafe { Option.Some(&mut *p) }
+    }
+    pub fn clear(self: &mut Self) -> void {
+        while self.used > 0 { drop(self.pop_back()) }
+    }
+}
+
+impl[T] Drop for RingBuffer[T] {
+    fn drop(self: &mut Self) -> void { self.clear() }
+}
+
+// Read-only run of live positions. The loan anchors the pointer in the
+// enclosing buffer. No safe caller can manufacture a longer run.
+pub struct Slice[T: Storable] {
+    data: *T,
+    count: usize,
+    anchor: &usize,
+}
+
+impl[T] Slice[T] {
+    pub fn len(self: &Self) -> usize { self.count }
+    pub fn is_empty(self: &Self) -> bool { self.count == 0 }
+    pub fn get_ref(self: &Self, index: usize) -> Option[&T] {
+        if index >= self.count { return Option.None }
+        let p = unsafe { self.data.offset(index as isize) }
+        unsafe { Option.Some(& *p) }
+    }
+}
+
+impl[T] Index[usize, T] for Slice[T] {
+    fn index(self: &Self, key: &usize) -> Option[&T] { self.get_ref(key) }
+}
+
+impl[T, const N: usize] InlineRing[T, N] {
+    fn run(self: &Self, start: usize, n: usize) -> Slice[T] {
+        let data: *T = if n == 0 { null } else { unsafe { self.storage.read_address(start) as *T } }
+        Slice[T] { data, count = n, anchor = &self.used }
+    }
+    pub fn as_slices(self: &Self) -> (Slice[T], Slice[T]) {
+        let tail = self.capacity() - self.head
+        let first = if self.used < tail { self.used } else { tail }
+        (self.run(self.head, first), self.run(0, self.used - first))
+    }
+}
+
+impl[T, const N: usize] InlineBuffer[T, N] {
+    fn run(self: &Self, start: usize, n: usize) -> Slice[T] {
+        let data: *T = if n == 0 { null } else { unsafe { self.storage.read_address(start) as *T } }
+        Slice[T] { data, count = n, anchor = &self.used }
+    }
+    pub fn as_slice(self: &Self) -> Slice[T] {
+        self.run(0, self.used)
+    }
+}
+
+impl[T] RingBuffer[T] {
+    fn run(self: &Self, start: usize, n: usize) -> Slice[T] {
+        let data: *T = if n == 0 { null } else { unsafe { self.storage.address(start) as *T } }
+        Slice[T] { data, count = n, anchor = &self.used }
+    }
+    pub fn as_slices(self: &Self) -> (Slice[T], Slice[T]) {
+        let tail = self.capacity() - self.head
+        let first = if self.used < tail { self.used } else { tail }
+        (self.run(self.head, first), self.run(0, self.used - first))
+    }
+}
+
+impl[T] Buffer[T] {
+    fn run(self: &Self, start: usize, n: usize) -> Slice[T] {
+        let data: *T = if n == 0 { null } else { unsafe { self.storage.address(start) as *T } }
+        Slice[T] { data, count = n, anchor = &self.used }
+    }
+    pub fn as_slice(self: &Self) -> Slice[T] {
+        self.run(0, self.used)
+    }
+}

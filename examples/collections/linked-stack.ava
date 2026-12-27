@@ -1,0 +1,24 @@
+import "std/collections" { InsertError, LinkedStack }
+import "std/collections/fixed" as fixed
+import "std/memory" { Arena, AllocError, Box }
+import "std/testing" { assert_eq }
+
+fn main() -> i32 {
+    var space: [256]u8 = 0
+    var provider = Arena.new(space)
+    let edits = LinkedStack[i32].from_array([2, 4]) with (allocator = provider) catch _ { return -1 }
+    edits.into_iter().fold(0, fn(a, b) { a * 10 + b })
+}
+
+test "walk edits newest first and release an abandoned undo log" -> Result[void, InsertError] {
+    var space: [256]u8 = 0
+    var provider = Arena.new(space)
+    var edits = LinkedStack[i32].from_array([1, 2, 3]) with (allocator = provider)?
+    var out = [0, 0, 0]
+    assert_eq(edits.copy_into(out), Option.Some(3usize))
+    assert_eq(out, [3, 2, 1])
+    edits.clear()
+    edits.push(42)?
+    assert_eq(edits.pop(), Option.Some(42))
+    Result.Ok(())
+}

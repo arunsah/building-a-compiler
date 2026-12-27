@@ -1,0 +1,40 @@
+import "std/memory" { Arena, Slice }
+import "std/collections" { List, Deque, InsertError }
+import "std/collections/fixed" as fixed
+import "std/testing" { assert_eq }
+
+fn sum(input: &Slice[i32]) -> i32 {
+    var result = 0
+    for i in 0usize..input.len() { result += input[i] }
+    result
+}
+
+fn main() -> i32 {
+    var line = fixed.Queue[i32, 2].from_array([10, 19]) catch _ { return -1 }
+    let _ = line.dequeue()
+    line.enqueue(23) catch _ { return -2 }
+    let (first, second) = line.as_slices()
+    sum(first) + sum(second)
+}
+
+test "live positions only, in traversal order" -> Result[void, InsertError] {
+    var bytes: [128]u8 = 0
+    var provider = Arena.new(bytes)
+    var items = List[i32].from_array([19, 23, 9]) with (allocator = provider)?
+    let _ = items.pop()
+    let view = items.as_slice()
+    assert_eq(sum(view), 42)
+    assert_eq(view.get_ref(2).is_none(), true)
+    items.clear()
+    let empty = items.as_slice()
+    assert_eq(empty.len(), 0usize)
+    var line = Deque[i32].from_array([10, 19]) with (allocator = provider)?
+    let _ = line.pop_front()
+    line.push_back(23)?
+    let (a, b) = line.as_slices()
+    assert_eq(a.len(), 1usize)
+    assert_eq(b.len(), 1usize)
+    assert_eq(a[0], 19)
+    assert_eq(b[0], 23)
+    Result.Ok(())
+}
