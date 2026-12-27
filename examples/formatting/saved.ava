@@ -1,0 +1,21 @@
+import "std/io"
+
+fn label(n: i32) -> Format[i32] { "count = {n}" }
+
+fn main() -> i32 {
+    var n = 10
+    let msg: Format[i32] = "count = {n}"
+    n = 12
+    io.println(msg)
+    io.println(msg)
+    io.println(label(n))
+    io.println("""{{"count": {n}}}""")
+    let body = "one\n  two"
+    let paragraph = """
+        title
+          {body}
+        {label(n)}
+        """
+    io.println(paragraph.dedent())
+    0
+}

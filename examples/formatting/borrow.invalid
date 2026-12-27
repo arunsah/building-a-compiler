@@ -1,0 +1,10 @@
+import "std/memory" { Box, Arena, Traced }
+fn main() -> i32 {
+    var store: [4]u8 = 0
+    var t = Traced[Arena].new(Arena.new(store))
+    let owner = Box[i32].new(42) with (allocator = t) catch _ { return -1 }
+    let msg = "{owner}"
+    drop(owner)
+    drop(msg)
+    42
+}

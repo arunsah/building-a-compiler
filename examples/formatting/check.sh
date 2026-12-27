@@ -62,3 +62,14 @@ sed 's/const for/for/' "$dir/packs.ava" >"$probe"
 reject "use const for" "$ava" check "$probe"
 sh "$dir/check-streams.sh"
 run_example arity
+run_example interrupted
+cp "$dir/borrow.invalid" "$probe"
+reject "cannot move 'owner' while it is borrowed" "$ava" check "$probe"
+# A deliberate manual implementation for the same owner must conflict.
+cp "$dir/debug.ava" "$probe"
+cat >> "$probe" <<'AVA'
+impl Debug for Span {
+    fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] { out.write("span") }
+}
+AVA
+reject 'implementation' "$ava" check "$probe"

@@ -174,3 +174,153 @@ pub fn write[S: TextSink[E], E, T: Display](device: &mut S, value: &T)
         },
     }
 }
+
+// Selection of the margin only affects the literal fragments. A nested
+// message in a field is an ordinary Display call.
+pub trait Pieces {
+    fn pieces(self: &Self, out: &mut Formatter, trim: bool) -> Result[void, FormatError]
+}
+
+impl Pieces for TextPiece {
+    fn pieces(self: &Self, out: &mut Formatter, trim: bool) -> Result[void, FormatError] {
+        if trim { out.write(self.trimmed.as_str()) } else { out.write(self.original.as_str()) }
+    }
+}
+
+impl[T: Display] Display for SharedField[T] {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        let value = self.value
+        value.display(out)
+    }
+}
+
+impl[T: Display, Tail: Pieces] Pieces for Format[T, Tail] {
+    fn pieces(self: &Self, out: &mut Formatter, trim: bool) -> Result[void, FormatError] {
+        self.before.pieces(out, trim)?
+        self.value.display(out)?
+        self.rest.pieces(out, trim)
+    }
+}
+
+impl[T: Display, Tail: Pieces] Display for Format[T, Tail] {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        self.pieces(out, false)
+    }
+}
+
+impl[T: Pieces] Display for Dedented[T] {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        let message = self.message
+        message.pieces(out, true)
+    }
+}
+
+pub trait Debug {
+    fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError]
+}
+
+pub struct Diagnostic[T] { value: &T }
+
+pub fn debug[T: Debug](value: &T) -> Diagnostic[T] {
+    Diagnostic[T] { value = &value }
+}
+
+impl[T: Debug] Display for Diagnostic[T] {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        let item = self.value
+        item.inspect(out)
+    }
+}
+
+fn escape(c: char, quote: char, out: &mut Formatter) -> Result[void, FormatError] {
+    if c == quote or c == '\\' {
+        out.put('\\')?
+        return out.put(c)
+    }
+    if c == '\n' { return out.write("\\n") }
+    if c == '\r' { return out.write("\\r") }
+    if c == '\t' { return out.write("\\t") }
+    let n = c as u32
+    if n < 32 or (n >= 127 and n <= 159) {
+        let hex = "0123456789abcdef"
+        out.write("\\u{{")?
+        out.put(hex.char_at((n / 16) as usize) ?? '?')?
+        out.put(hex.char_at((n % 16) as usize) ?? '?')?
+        return out.write("}}")
+    }
+    out.put(c)
+}
+impl Debug for str {
+    fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        out.put('"')?
+        for c in self.chars() { escape(c, '"', out)? }
+        out.put('"')
+    }
+}
+impl Debug for StaticStr {
+    fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        self.as_str().inspect(out)
+    }
+}
+impl Debug for char {
+    fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        out.put('\'')?
+        escape(self, '\'', out)?
+        out.put('\'')
+    }
+}
+impl Debug for i8 {
+    fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        self.display(out)
+    }
+}
+impl Debug for i16 {
+    fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        self.display(out)
+    }
+}
+impl Debug for i32 {
+    fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        self.display(out)
+    }
+}
+impl Debug for i64 {
+    fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        self.display(out)
+    }
+}
+impl Debug for isize {
+    fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        self.display(out)
+    }
+}
+impl Debug for u8 {
+    fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        self.display(out)
+    }
+}
+impl Debug for u16 {
+    fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        self.display(out)
+    }
+}
+impl Debug for u32 {
+    fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        self.display(out)
+    }
+}
+impl Debug for u64 {
+    fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        self.display(out)
+    }
+}
+impl Debug for usize {
+    fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        self.display(out)
+    }
+}
+impl Debug for bool {
+    fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        self.display(out)
+    }
+}

@@ -176,3 +176,14 @@ impl char {
         (bytes, length)
     }
 }
+
+// A message is a chain of typed fields. The final fragment has no field.
+// A piece retains both forms of its literal text. Neither needs an allocator.
+pub struct TextPiece { pub original: StaticStr, pub trimmed: StaticStr }
+pub struct Format[T, Tail = TextPiece] { pub before: TextPiece, pub value: T, pub rest: Tail }
+pub struct SharedField[T] { pub value: &T }
+pub struct Dedented[T] { pub message: &T }
+
+impl[T, Tail] Format[T, Tail] {
+    pub fn dedent(self: &Self) -> Dedented[Self] { Dedented[Self] { message = &self } }
+}

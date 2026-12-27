@@ -461,7 +461,7 @@ static void free_sources(Sources *sources) {
     *sources = (Sources){0};
 }
 
-static bool load_source(Sources *sources, const char *path, size_t *source_id) {
+static bool reserve_source(Sources *sources) {
     if (sources->count == sources->capacity) {
         if (sources->capacity > SIZE_MAX / sizeof(Source) / 2) {
             fputs("too many source files\n", stderr);
@@ -478,6 +478,11 @@ static bool load_source(Sources *sources, const char *path, size_t *source_id) {
         sources->capacity = capacity;
     }
 
+    return true;
+}
+
+static bool load_source(Sources *sources, const char *path, size_t *source_id) {
+    if (!reserve_source(sources)) return false;
     Source file = {.path = path};
     if (read_source(&file) != 0) return false;
 
@@ -1751,6 +1756,10 @@ typedef struct {
     MatchArm *arms;
     size_t arm_count;
     bool inferred_variant; // Dot without an owner, resolved from context.
+    // Synthetic record syntax retains source coordinates on the original template.
+    enum { NO_PIECE, TEXT_PIECE, FORMAT_PIECE, SHARED_FIELD } piece;
+    size_t capture; // Alternative shared representation of a named field.
+    bool continuation;
     unsigned range_form; // Range syntax retains omitted endpoints until checking.
     bool slice, dynamic_index;
     TypeId shape_type; // Shape used for indices or dynamic iteration.
@@ -2096,6 +2105,7 @@ typedef struct Structure {
     size_t field_count;
     size_t field_capacity;
     Enumeration *enumeration;
+    Token debug_request;
     size_t derive_impl; // One-based index of an attached request, or zero.
     Function defaults; // Own the expression trees, as for parameter defaults.
     // Associated names never participate in field layout.
@@ -2129,6 +2139,7 @@ typedef struct {
     size_t count;
     TypeScope scope; // Rigid arguments of a uniform head.
     TypeId closed; // Exact owner, or zero for a uniform implementation.
+    Token debug_request;
     Token derive; // Location of @ on a generated implementation.
     size_t *methods; // Concrete function indices in trait declaration order.
     const Trait *trait; // Resolved after all imports have been bound.
@@ -2610,6 +2621,7 @@ typedef struct {
     size_t error_owner, layout_error_owner, traversal_owner, array_owner, alloc_error_owner;
     TypeId shape_error, precondition_error;
     TypeId text, static_text;
+    size_t piece_owner, format_owner, shared_field_owner;
     TextConstant *strings;
     size_t string_count, string_capacity;
     size_t range_owner; // One-based declaration in the selected core.
@@ -4315,6 +4327,97 @@ static bool starts_loop(Parser *p, bool *labelled, bool before_body) {
     return word(p, t, "loop") && next.kind == TOKEN_LEFT_BRACE;
 }
 
+// Compute a byte prefix of literal spaces and tabs. A field counts as
+// content, irrespective of how many lines its formatter will eventually emit.
+static size_t literal_margin(const Literal *lit) {
+    size_t first = SIZE_MAX, common = 0, line = 0, mark = 0;
+    bool indent = true;
+    for (size_t i = 0; i <= lit->length; i++) {
+        bool field = false;
+        while (mark < lit->count && lit->marks[mark].offset == i)
+            field |= lit->marks[mark++].field;
+        unsigned c = i < lit->length ? lit->bytes[i] : '\n';
+        if (indent && (field || (c != ' ' && c != '\t' && c != '\n' && c != '\r'))) {
+            if (first == SIZE_MAX) { first = line; common = i - line; }
+            size_t n = 0;
+            while (n < common && line + n < i && lit->bytes[first+n] == lit->bytes[line+n]) n++;
+            common = n;
+            indent = false;
+        }
+        if (c == '\n' || c == '\r') { line = i + 1; indent = true; }
+    }
+    return common;
+}
+
+static bool record_piece(Parser *p, Expression x, const size_t *children, size_t n, size_t *out) {
+    x.base_index = SIZE_MAX;
+    x.arguments = calloc(n, sizeof *x.arguments);
+    if (!x.arguments) return false;
+    x.argument_count = n;
+    for (size_t i = 0; i < n; i++)
+        x.arguments[i] = (Argument){.parameter_index = i, .value_index = children[i]};
+    if (append_expression(p->expressions, x, out)) return true;
+    free(x.arguments);
+    return false;
+}
+
+static bool literal_piece(Parser *p, Token at, size_t begin, size_t end,
+                          size_t margin, bool initial, size_t *out) {
+    const Literal *text = at.literal;
+    size_t child[2];
+    for (size_t k = 0; k < 2; k++) {
+        Literal *part = calloc(1, sizeof *part);
+        if (!part) return false;
+        Literal **head = p->lexer.source->text->literals;
+        part->next = *head;
+        *head = part;
+        part->bytes = malloc(end - begin + 1);
+        if (!part->bytes) return false;
+        size_t left = initial && k ? margin : 0;
+        for (size_t i = begin; i < end; i++) {
+            unsigned char c = text->bytes[i];
+            if (left && (c == ' ' || c == '\t')) { left--; continue; }
+            part->bytes[part->length++] = c;
+            left = k && (c == '\n' || c == '\r') ? margin : 0;
+        }
+        part->bytes[part->length] = 0;
+        Expression leaf = {.kind = EXPR_LEAF, .token = at};
+        leaf.token.literal = part;
+        if (!append_expression(p->expressions, leaf, &child[k])) return false;
+    }
+    Expression x = {.kind = EXPR_STRUCT, .token = at, .piece = TEXT_PIECE};
+    return record_piece(p, x, child, 2, out);
+}
+
+static bool assemble_message(Parser *p, Token at, const size_t *fields, size_t *index) {
+    const Literal *text = at.literal;
+    if (text->fields > 64)
+        return declaration_error(p->lexer.source, at, "too many fields in a single template");
+    size_t margin = literal_margin(text);
+    size_t offsets[66] = {0}, n = 0;
+    for (size_t i = 0; i < text->count; i++)
+        if (text->marks[i].field) offsets[++n] = text->marks[i].offset;
+    size_t tail;
+    if (!literal_piece(p, at, offsets[n], text->length, margin, false, &tail)) return false;
+    while (n) {
+        n--;
+        size_t values[3] = {0, fields[n], tail};
+        if (!literal_piece(p, at, offsets[n], offsets[n+1], margin, n == 0, &values[0])) return false;
+        Expression link = {.kind = EXPR_STRUCT, .token = at, .piece = FORMAT_PIECE,
+                           .continuation = n != 0};
+        Token site = p->expressions->nodes[fields[n]].token;
+        Expression ref = {.kind = EXPR_UNARY, .token = site, .operand = fields[n]};
+        ref.token.kind = TOKEN_BIT_AND;
+        Expression wrap = {.kind = EXPR_STRUCT, .token = site, .piece = SHARED_FIELD};
+        size_t loan;
+        if (!append_expression(p->expressions, ref, &loan) ||
+            !record_piece(p, wrap, &loan, 1, &link.capture) ||
+            !record_piece(p, link, values, 3, &tail)) return false;
+    }
+    *index = tail;
+    return true;
+}
+
 // A template uses the tuple syntax list for its ordered field expressions.
 // Their origin is the outer token’s source, including nested quoted literals.
 static bool parse_literal(Parser *parser, size_t *index) {
@@ -4340,6 +4443,11 @@ static bool parse_literal(Parser *parser, size_t *index) {
             goto fail;
         }
         if (!append_tuple_element(&node.tuple, &capacity, expr)) goto fail;
+    }
+    if (lit->fields) {
+        bool ok = advance_token(parser) && assemble_message(parser, token, node.tuple.elements, index);
+        free(node.tuple.elements);
+        return ok;
     }
     if (advance_token(parser) && append_expression(parser->expressions, node, index)) return true;
 fail:
@@ -5897,8 +6005,8 @@ static bool parse_record_annotation(Parser *parser, ImplBlock *request, bool *re
                 return declaration_error(source, abi, "unsupported representation");
             *repr = true;
         } else {
-            if (*repr || request->derive.length)
-                return declaration_error(source, name, "only one @derive request is supported");
+            if (*repr)
+                return declaration_error(source, name, "conflicting record annotation");
             if (!parse_derive(parser, request)) return false;
             continue;
         }
@@ -5941,6 +6049,7 @@ static bool try_type_declaration(Parser *parser, bool is_public, Token module,
     Program *program = parser->program;
     Structure *decl = &program->structures[program->structure_count - 1];
     decl->move_only = move;
+    decl->debug_request = request.debug_request;
     if (repr) decl->record_kind = C_RECORD;
     return attach_derive(program, request);
 }
@@ -7156,16 +7265,30 @@ static bool attach_derive(Program *program, ImplBlock request) {
 
 static bool parse_derive(Parser *parser, ImplBlock *request) {
     const Source *source = parser->lexer.source;
-    request->derive = parser->current;
+    Token site = parser->current;
     request->module_id = parser->module_id;
-    if (!advance_token(parser)) return false;
-    if (parser->current.kind != TOKEN_IDENTIFIER ||
-        !spelling_equals(source, &parser->current, "derive"))
+    if (!advance_token(parser) || !word(parser, parser->current, "derive"))
         return declaration_error(source, parser->current, "expected 'derive' after '@'");
     if (!advance_token(parser) ||
-        !expect_token(parser, TOKEN_LEFT_PAREN, "expected '(' after 'derive'") ||
-        !parse_type(parser, TYPE_INDEPENDENT, "expected a trait in @derive", &request->trait_path) ||
-        !expect_token(parser, TOKEN_RIGHT_PAREN, "expected ')' after the trait")) return false;
+        !expect_token(parser, TOKEN_LEFT_PAREN, "expected '(' after 'derive'")) return false;
+    for (;;) {
+        TypeSyntaxIndex type;
+        if (!parse_type(parser, TYPE_INDEPENDENT, "expected a trait in @derive", &type)) return false;
+        const TypeSyntax *path = type_node(&parser->program->types, type);
+        if (path->kind == TYPE_SYNTAX_NAME && word(parser, path->first, "Debug")) {
+            if (request->debug_request.length)
+                return declaration_error(source, site, "duplicate Debug request");
+            request->debug_request = site;
+        } else {
+            if (request->derive.length)
+                return declaration_error(source, site, "only one @derive request is supported");
+            request->derive = site;
+            request->trait_path = type;
+        }
+        if (parser->current.kind != TOKEN_COMMA) break;
+        if (!advance_token(parser)) return false;
+    }
+    if (!expect_token(parser, TOKEN_RIGHT_PAREN, "expected ')' after the trait")) return false;
     return true;
 }
 
@@ -7340,7 +7463,7 @@ static bool parse_declarations(Compilation *compilation, size_t module_id) {
         // A builtin prefix may still introduce an enum after the role.
         bool builtin = first.kind == TOKEN_IDENTIFIER &&
                        spelling_equals(parser.lexer.source, &first, "builtin");
-        if (request.derive.length && !builtin)
+        if ((request.derive.length || request.debug_request.length) && !builtin)
             return declaration_error(parser.lexer.source, first, "expected a structure after @derive");
         if (first.kind == TOKEN_IDENTIFIER &&
             spelling_equals(parser.lexer.source, &first, "trait")) {
@@ -11162,10 +11285,51 @@ static bool check_constructor(const Source *source, Function *fn, ActiveBindings
     return true;
 }
 
+static bool can_copy(const Compilation *, TypeId);
+
+// Select storage after ordinary type checking. A fresh owner moves into
+// the record. A named owner instead supplies a retained shared field.
+static bool check_piece(const Source *src, Function *fn, ActiveBindings *a, Expression *x) {
+    Compilation *c = a->compilation;
+    TypeTable *types = &c->types;
+    size_t owner = x->piece == TEXT_PIECE ? types->piece_owner : types->format_owner;
+    if (!owner || !types->shared_field_owner)
+        return declaration_error(src, x->token, "expected core template declarations");
+    TypeId args[2] = {0};
+    for (size_t i = 0; i < x->argument_count; i++) {
+        size_t child = x->arguments[i].value_index;
+        TypeId hint = x->piece == TEXT_PIECE ? types->static_text : TYPE_UNKNOWN;
+        if (!visit_expected_expression(src, fn, a, child, hint, "a template field")) return false;
+        if (expression_flow(fn, child) == FLOW_EXITS) return true;
+        Expression *value = &fn->expressions.nodes[child];
+        if (x->piece != FORMAT_PIECE || !i) continue;
+        args[i-1] = value->type;
+        if (i != 1) continue;
+        bool explicit = value->kind == EXPR_UNARY && value->token.kind == TOKEN_BIT_AND;
+        if (!explicit && (can_copy(c, value->type) || !named_place(src, fn, a, value))) continue;
+        Expression *wrap = &fn->expressions.nodes[x->capture];
+        size_t loan = wrap->arguments[0].value_index;
+        if (explicit) wrap->arguments[0].value_index = loan = child;
+        else if (!visit_expected_expression(src, fn, a, loan, TYPE_UNKNOWN,
+                                            "a borrowed template field")) return false;
+        const TypeEntry *ref = reference_for(c, fn->expressions.nodes[loan].type);
+        if (!ref || ref->writable)
+            return declaration_error(src, value->token, "a saved field needs a shared borrow");
+        TypeId type = ref->referent;
+        if (!intern_structure(types, types->shared_field_owner - 1, &type, 1, &wrap->type) ||
+            !prepare_shape(c, wrap->type, 0)) return false;
+        x->arguments[i].value_index = x->capture;
+        args[0] = wrap->type;
+    }
+    return intern_structure(types, owner - 1, args, x->piece == TEXT_PIECE ? 0 : 2, &x->type) &&
+           prepare_shape(c, x->type, 0);
+}
+
 static bool check_structure_literal(const Source *source, Function *scope,
                                     ActiveBindings *active, Expression *node, TypeId expected,
                                     const FieldContext *inference) {
     const Compilation *c = active->compilation;
+    if (node->piece) return check_piece(source, scope, active, node);
     const Sources *sources = &c->sources;
     const Expression *path = NULL;
     size_t declaration;
@@ -12798,8 +12962,6 @@ static bool visit_node(const Source *source, Function *function, ActiveBindings 
         return check_indices(source, function, active, node, saved == node);
     }
     case EXPR_TUPLE:
-        if (node->token.kind == TOKEN_STRING)
-            return declaration_error(source, node->token, "template expressions need formatting support");
         return check_tuple(source, function, active, node, expected);
     case EXPR_PROJECT:
         return check_projection(source, function, active, node, NULL);
@@ -17524,7 +17686,7 @@ static InputStage input_stage(const CallInference *m, Function *caller, const In
     if (node->kind == EXPR_MEMBER && !node->inferred_variant &&
         signature_for(&m->c->types, in->formal) && !type_ready(m, in->formal))
         return READY_BODY;
-    if (node->kind == EXPR_STRUCT && !node->range_form && !type_ready(m, in->formal)) {
+    if (node->kind == EXPR_STRUCT && !node->range_form && !node->piece && !type_ready(m, in->formal)) {
         if (node->base_index == SIZE_MAX && !structure_for(m->c, in->formal))
             return WAIT_INPUT;
         return NESTED_CALL;
@@ -19097,6 +19259,12 @@ static bool collect_outcome_roles(Compilation *c) {
         const Enumeration *e = decl->enumeration;
         if (core_type(c, decl)) {
             const Source *src = &c->sources.items[decl->name.source_id];
+            if (!e && decl->field_count == 2 && !decl->type_parameter_count &&
+                spelling_equals(src, &decl->name, "TextPiece")) c->types.piece_owner = i + 1;
+            if (!e && decl->field_count == 3 && decl->type_parameter_count == 2 &&
+                spelling_equals(src, &decl->name, "Format")) c->types.format_owner = i + 1;
+            if (!e && decl->field_count == 1 && decl->type_parameter_count == 1 &&
+                spelling_equals(src, &decl->name, "SharedField")) c->types.shared_field_owner = i + 1;
             if (!e && !decl->type_parameter_count && decl->field_count == 2 &&
                 decl->fields[0].type_kind == TYPE_USIZE) {
                 const TypeEntry *p = pointer_for(&c->types, decl->fields[1].type_kind);
@@ -22123,7 +22291,8 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
         label = "member";
         break;
     case EXPR_STRUCT:
-        label = node->range_form ? "range" : "structure literal";
+        label = node->piece == FORMAT_PIECE && !node->continuation ? "template" :
+                node->piece ? "piece" : node->range_form ? "range" : "structure literal";
         spelling = NULL;
         break;
     case EXPR_CALL:
@@ -42737,6 +42906,96 @@ static bool expand_packs(Compilation *c) {
     return true;
 }
 
+// Derivation builds ordinary Ava syntax. A generated method is subject to
+// the same name resolution, bounds, borrowing and overlap rules as a manual
+// implementation. Only identifier tokens are copied from the declaration.
+static void debug_name(FILE *out, const Source *src, Token name) {
+    fwrite(src->bytes + name.start, 1, name.length, out);
+}
+
+static void debug_fields(FILE *out, const Source *src, const Structure *decl, const Variant *v) {
+    size_t n = v ? v->count : decl->field_count;
+    bool named = !v || v->form == NAMED_CASE;
+    fputs("out.write(\"", out);
+    debug_name(out, src, decl->name);
+    if (v) { fputc('.', out); debug_name(out, src, v->name); }
+    if (n || !v) fputs(named ? " {{ " : "(", out);
+    fputs("\")?\n", out);
+    for (size_t i = 0; i < n; i++) {
+        Token field = decl->fields[(v ? v->first : 0) + i].name;
+        if (i || named) {
+            fputs("out.write(\"", out);
+            if (i) fputs(", ", out);
+            if (named) { debug_name(out, src, field); fputs(": ", out); }
+            fputs("\")?\n", out);
+        }
+        if (v) fprintf(out, "field%zu", i);
+        else { fputs("self.", out); debug_name(out, src, field); }
+        fputs(".inspect(out)?\n", out);
+    }
+    if (n || !v) fprintf(out, "out.write(\"%s\")?\n", named ? " }}" : ")");
+    fputs("Result.Ok(())\n", out);
+}
+
+static bool derive_debug(Compilation *c, const Structure *d) {
+    const Source *src = &c->sources.items[d->name.source_id];
+    char *bytes = NULL;
+    size_t length = 0;
+    FILE *out = open_memstream(&bytes, &length);
+    if (!out) return false;
+    fputs("impl", out);
+    for (size_t i = 0; i < d->type_parameter_count; i++) {
+        const TypeParameter *t = &d->type_parameters[i];
+        fputs(i ? ", " : "[", out);
+        if (t->value_type) fputs("const ", out);
+        debug_name(out, src, t->name);
+        if (t->value_type) fprintf(out, ": %s", type_names[t->value_type]);
+        else fputs(d->enumeration ? ": Debug + Copy" : ": Debug", out);
+    }
+    if (d->type_parameter_count) fputs("]", out);
+    fputs(" Debug for ", out);
+    debug_name(out, src, d->name);
+    for (size_t i = 0; i < d->type_parameter_count; i++) {
+        fputs(i ? ", " : "[", out);
+        debug_name(out, src, d->type_parameters[i].name);
+    }
+    if (d->type_parameter_count) fputs("]", out);
+    fputs(" {\nfn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {\n", out);
+    if (!d->enumeration) debug_fields(out, src, d, NULL);
+    else {
+        const Enumeration *e = d->enumeration;
+        fputs("match self {\n", out);
+        for (size_t i = 0; i < e->length; i++) {
+            const Variant *v = &e->variants[i];
+            fputc('.', out);
+            debug_name(out, src, v->name);
+            for (size_t j = 0; j < v->count; j++) {
+                fputs(j ? ", " : v->form == NAMED_CASE ? " { " : "(", out);
+                if (v->form == NAMED_CASE) {
+                    debug_name(out, src, d->fields[v->first+j].name);
+                    fputs(" = ", out);
+                }
+                fprintf(out, "field%zu", j);
+            }
+            if (v->count) fputs(v->form == NAMED_CASE ? " }" : ")", out);
+            fputs(" -> {\n", out);
+            debug_fields(out, src, d, v);
+            fputs("},\n", out);
+        }
+        fputs("}\n", out);
+    }
+    fputs("}\n}\n", out);
+    bool ok = !ferror(out);
+    if (fclose(out) || !ok || !reserve_source(&c->sources)) { free(bytes); return false; }
+    size_t id = c->sources.count++;
+    Source *generated = &c->sources.items[id];
+    *generated = (Source){.path = "<@derive(Debug)>", .length = length, .bytes = (unsigned char *)bytes};
+    Parser p = {.module_id = d->module_id, .program = &c->program,
+                .lexer = {.source = generated, .source_id = id, .line = 1, .column = 1}};
+    return prepare_text(generated) && advance_token(&p) &&
+           parse_impl(&p, NULL) && p.current.kind == TOKEN_EOF;
+}
+
 static bool parse_modules(Compilation *compilation) {
     const Modules *modules = &compilation->modules;
     // Keep function indices in discovery order. Export binding will use
@@ -42744,6 +43003,10 @@ static bool parse_modules(Compilation *compilation) {
     for (size_t i = 0; i < modules->count; i++) {
         if (modules->items[i].kind == MODULE_FOLDER) continue;
         if (!parse_declarations(compilation, i)) return false;
+    }
+    for (size_t i = 0; i < compilation->program.structure_count; i++) {
+        const Structure *decl = &compilation->program.structures[i];
+        if (decl->debug_request.length && !derive_debug(compilation, decl)) return false;
     }
     return true;
 }

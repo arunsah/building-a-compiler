@@ -1,0 +1,21 @@
+import "std/memory" { Arena, Traced, Box }
+import "std/fmt" { Display, Formatter, FormatError }
+import "std/io"
+
+struct Amount { data: Box[i32] }
+impl Display for Amount {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        self.data.value().display(out)
+    }
+}
+fn main() -> i32 {
+    var bytes: [8]u8 = 0
+    var t = Traced[Arena].new(Arena.new(bytes))
+    let n = Amount { data = Box[i32].new(21) with (allocator = t) catch _ { return -1 } }
+    let msg = "{n} + {Amount { data = Box[i32].new(21) with (allocator = t) catch _ { return -2 } } } = {n.data.value() * 2}"
+    io.println(msg)
+    io.println(msg)
+    drop(msg)
+    if t.live() != 4 or t.retired() != 1 { return -3 }
+    n.data.value() * 2
+}

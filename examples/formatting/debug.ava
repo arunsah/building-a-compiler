@@ -1,0 +1,30 @@
+import "std/fmt" { Formatter, FormatError, Display, Debug, debug }
+import "std/io"
+struct Private { secret: i32 }
+impl Debug for Private {
+    fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        out.write("<hidden>")
+    }
+}
+@derive(Debug)
+struct Span { start: i32, end: i32 }
+impl Display for Span {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        out.write("[")?
+        self.start.display(out)?
+        out.write(", ")?
+        self.end.display(out)?
+        out.write(")")
+    }
+}
+@derive(Debug)
+struct Row[T] { data: T, password: Private }
+@derive(Debug)
+enum Event { Idle, Seen(Span), Count { n: i32 } }
+fn main() -> i32 {
+    let span = Span { start = 22, end = 40 }
+    io.println(span, debug(span))
+    io.println(debug(Event.Seen(span)), debug(Event.Idle), debug(Event.Count { n = 42 }))
+    io.println(debug(Row { data = "A\n\"😀", password = Private { secret = 23 } }))
+    0
+}

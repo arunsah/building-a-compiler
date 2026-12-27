@@ -1,0 +1,19 @@
+import "std/memory" { Box, Traced, Arena, AllocError }
+fn next(calls: &mut i32) -> i32 {
+    calls += 1
+    calls
+}
+fn attempt(t: &mut Traced[Arena], calls: &mut i32) -> Result[void, AllocError] {
+    let saved = "{Box[i32].new(next(calls)) with (allocator = t)?}{Box[i32].new(next(calls)) with (allocator = t)?}{next(calls)}"
+    drop(saved)
+    Result.Ok(())
+}
+fn main() -> i32 {
+    var bytes: [4]u8 = 0
+    var t = Traced[Arena].new(Arena.new(bytes))
+    var calls = 0
+    let result = attempt(t, calls)
+    if result != Result.Err(AllocError.Full) { return -1 }
+    if t.live() != 0 or t.retired() != 1 or calls != 2 { return -2 }
+    42
+}
