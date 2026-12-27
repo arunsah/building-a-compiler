@@ -1,0 +1,36 @@
+import "std/collections" { ArrayList, Iterator }
+import "std/memory" { Arena }
+import "std/testing" { assert_eq }
+
+fn main() -> i32 {
+    let s = "Aé😀"
+    var storage: [128]u8 = 0
+    var arena = Arena.new(storage)
+    let list = ArrayList[char].from_iter(s.chars()) with (allocator = arena) catch _ { return 1 }
+    if list[1] != 'é' or s.char_at(2) != Option.Some('😀') { return 2 }
+    var sum = 0
+    for (i, c) in s.char_indices() { sum += i as i32 }
+    sum + 38
+}
+
+test "one byte, one scalar, one position" {
+    let s = "Aé😀"
+    assert_eq(s.byte_len(), 7usize)
+    assert_eq(s.as_bytes()[2], 169u8)
+    assert_eq(s.as_bytes().get(2), Option.Some(169u8))
+    assert_eq(s.char_at(1), Option.Some('é'))
+    assert_eq(s.char_at(3), Option[char].None)
+    assert_eq(s.slice_chars(1..=1), Result[str, TextSliceError].Ok("é"))
+    assert_eq(s.slice_bytes(1..3), Result[str, TextSliceError].Ok("é"))
+    assert_eq(s.slice_bytes(1..1), Result[str, TextSliceError].Ok(""))
+    assert_eq(s.slice_bytes(1..2), Result[str, TextSliceError].Err(TextSliceError.SplitScalar))
+    assert_eq(s.slice_bytes(2..2), Result[str, TextSliceError].Err(TextSliceError.SplitScalar))
+    assert_eq(s.slice_bytes(7..), Result[str, TextSliceError].Ok(""))
+    assert_eq(s.slice_bytes(..=7), Result[str, TextSliceError].Err(TextSliceError.OutOfBounds))
+    assert_eq(s.slice_bytes(3..1), Result[str, TextSliceError].Err(TextSliceError.OutOfBounds))
+    assert_eq(s.slice_chars(..=18446744073709551615usize), Result[str, TextSliceError].Err(TextSliceError.OutOfBounds))
+    let tail = s.slice_bytes(1..) catch _ { "" }
+    assert_eq(tail.slice_chars(1..), Result[str, TextSliceError].Ok("😀"))
+    assert_eq(tail.slice_bytes(..2), Result[str, TextSliceError].Ok("é"))
+    assert_eq(tail.hash_bytes(), "é😀".hash_bytes())
+}

@@ -197,3 +197,11 @@ impl[S: Iterator[T], T: Storable] Iter[S, T] {
         Result.Ok(dst)
     }
 }
+
+impl Iterator[char] for Chars {
+    fn next(self: &mut Self) -> Option[char] { self.next() }
+}
+
+impl Iterator[(usize, char)] for CharIndices {
+    fn next(self: &mut Self) -> Option[(usize, char)] { self.next() }
+}

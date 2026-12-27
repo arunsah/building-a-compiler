@@ -1,0 +1,35 @@
+import "std/testing" { assert_eq }
+
+const letter: char = 'é'
+fn code(c: char) -> i32 {
+    match c {
+        'é' -> 40,
+        'λ' -> 2,
+        _ -> 0,
+    }
+}
+fn main() -> i32 {
+    let values: [2]char = [letter, 955 as char]
+    if values[0] == '\u{e9}' { code(values[0]) + code(values[1]) } else { 0 }
+}
+
+// There is no Unicode scalar in the gap between these intervals.
+fn region(c: char) -> i32 {
+    match c {
+        '\u{0}'..='\u{d7ff}' -> 1,
+        '\u{e000}'..='\u{10ffff}' -> 2,
+    }
+}
+
+test "exactly one Unicode scalar" {
+    assert_eq(region('\0'), 1)
+    assert_eq(region(55295 as char), 1)
+    assert_eq(region(57344 as char), 2)
+    assert_eq(region(1114111 as char), 2)
+    assert_eq('😀' as u32, 128512u32)
+    assert_eq('é', '\u{e9}')
+    assert_eq('\'' as u8, 39u8)
+    assert_eq('\\' as u8, 92u8)
+    assert_eq('\t' as u8, 9u8)
+    assert_eq('\n' as u8, 10u8)
+}

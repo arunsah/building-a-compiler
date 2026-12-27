@@ -1,0 +1,32 @@
+import "std/testing" { assert_eq }
+
+enum Label { Other, Name(str) }
+
+const name: StaticStr = "Aé😀"
+
+fn message() -> str { "Aé😀" }
+fn keep[T](value: T) -> T { value }
+fn last(bytes: &[?]u8) -> u8 { bytes[bytes.len() - 1] }
+fn matches(value: str = "Aé😀") -> bool { value == name.as_str() }
+
+fn main() -> i32 {
+    let word = keep(message())
+    let tag = Label.Name(word)
+    match tag {
+        Label.Name(text) if matches(text) and matches() -> last(text.as_bytes()) as i32 - 86,
+        _ -> 0,
+    }
+}
+
+test "constants keep their addresses across evaluations" {
+    const text = message()
+    const last_byte = last(text.as_bytes())
+    assert_eq(last_byte, 128u8)
+    const table: [2]str = ["A\0B", "B"]
+    assert_eq(table[0].byte_len(), 3usize)
+    assert_eq(table[0].as_bytes()[1], 0u8)
+    assert_eq(table[0].as_bytes()[2], 66u8)
+    assert_eq("".is_empty(), true)
+    assert_eq("".as_bytes().get(0), Option[u8].None)
+    assert_eq("é" == "e\u{301}", false)
+}

@@ -1,0 +1,123 @@
+import "std/collections" { InsertError }
+import "std/collections" { ArrayList, HashMap, HashSet, Iterator }
+import "std/memory" { Arena, AllocError, Resettable }
+import "std/testing" { assert_eq }
+
+enum Token { Invalid, Digit(i32), Plus }
+struct Entry { token: Token, offset: usize }
+
+@derive(Equal)
+enum Problem { Storage(InsertError), WrongCount, Unexpected(usize) }
+
+@derive(Equal)
+struct Report {
+    answer: i32,
+    distinct: usize,
+    first_repeat: Option[(usize, usize)],
+}
+
+fn classify(byte: u8) -> Token {
+    match byte {
+        48..=57 -> Token.Digit((byte as i32) - 48),
+        43 -> Token.Plus,
+        _ -> Token.Invalid,
+    }
+}
+
+fn feed(entries: &mut ArrayList[Entry], part: &[?]u8, base: usize)
+    -> Result[void, InsertError]
+{
+    for i in 0..part.len() {
+        if part[i] == 32 { continue }
+        entries.append(Entry { token = classify(part[i]), offset = base + i })?
+    }
+    Result.Ok(())
+}
+
+fn digit(e: &Entry) -> Option[i32] {
+    match e.token {
+        Token.Digit(n) -> Option.Some(n),
+        _ -> Option.None,
+    }
+}
+
+fn prepare(entries: &ArrayList[Entry]) -> Result[HashMap[i32, ArrayList[usize]], InsertError]
+    with (tables: &mut Arena, offsets: &mut Arena)
+{
+    let keys = entries.iter().filter_map(digit)
+    let digits: HashSet[i32] = keys.collect() with (allocator = tables)?
+    var positions = HashMap[i32, ArrayList[usize]].init() with (allocator = tables)
+    for n in digits.into_iter() {
+        let row = ArrayList[usize].init() with (allocator = offsets)
+        let _ = positions.put(n, row)?
+    }
+    Result.Ok(positions)
+}
+
+// The caller has checked the count and prepared a row for each distinct digit.
+fn evaluate[I: Iterator[Entry]](var input: I, positions: &mut HashMap[i32, ArrayList[usize]])
+    -> Result[Report, Problem]
+{
+    var index = 0usize
+    var answer = 0
+    var repeat: Option[(usize, usize)] = Option.None
+    for e in input {
+        match e.token {
+            Token.Digit(n) if index != 2 -> {
+                let row = &mut positions[n]
+                row.append(e.offset).map_err(Problem.Storage)?
+                if repeat.is_none() and row.len() == 2 {
+                    repeat = Option.Some((row[0usize], e.offset))
+                }
+                answer += if index == 0 or index == 3 { 10 * n } else { n }
+            },
+            Token.Plus if index == 2 -> {},
+            _ -> { return Result.Err(Problem.Unexpected(e.offset)) },
+        }
+        index += 1
+    }
+    Result.Ok(Report { answer, distinct = positions.len(), first_repeat = repeat })
+}
+
+fn analyse(first: &[?]u8, second: &[?]u8) -> Result[Report, Problem] {
+    var storage: [4096]u8 = 0
+    var scratch: [256]u8 = 0
+    var tables = Arena.new(storage)
+    var offsets = Arena.new(scratch)
+
+    var entries = ArrayList[Entry].init() with (allocator = tables)
+    feed(entries, first, 0).map_err(Problem.Storage)?
+    feed(entries, second, first.len()).map_err(Problem.Storage)?
+    if entries.len() != 5 { return Result.Err(Problem.WrongCount) }
+
+    let prepared = prepare(entries) with (tables = tables, offsets = offsets)
+    var positions = prepared.map_err(Problem.Storage)?
+    let report = evaluate(entries.into_iter(), positions)?
+    positions.clear()
+    offsets.reset()
+    drop(positions)
+    Result.Ok(report)
+}
+
+fn main() -> i32 {
+    let text = "21 + 21"
+    let first = text.slice_bytes(..6) catch _ { return -1 }
+    let second = text.slice_bytes(6..) catch _ { return -2 }
+    let report = analyse(first.as_bytes(), second.as_bytes()) catch _ { return -3 }
+    report.answer
+}
+
+test "every split keeps the first repeat in the same two places" {
+    let text = "21 + 21".as_bytes()
+    let expected = Report { answer = 42, distinct = 2, first_repeat = Option.Some((0usize, 5usize)) }
+    for split in 0usize..=text.len() {
+        assert_eq(analyse(text[..split], text[split..]), Result[Report, Problem].Ok(expected))
+    }
+}
+
+test "the same answer without a repeat" {
+    let first = "19 + 2"
+    let second = "3"
+    let expected = Report { answer = 42, distinct = 4, first_repeat = Option.None }
+    assert_eq(analyse(first.as_bytes(), second.as_bytes()), Result[Report, Problem].Ok(expected))
+}

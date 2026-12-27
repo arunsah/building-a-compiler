@@ -504,7 +504,7 @@ enum {
     TYPE_BOOL,
     TYPE_I8, TYPE_I16, TYPE_I32, TYPE_I64,
     TYPE_U8, TYPE_U16, TYPE_U32, TYPE_U64,
-    TYPE_USIZE, TYPE_ISIZE,
+    TYPE_USIZE, TYPE_ISIZE, TYPE_CHAR,
     FIRST_DYNAMIC // The first ID after the built-in types.
 };
 
@@ -515,7 +515,7 @@ static const char *const type_names[] = {
     [TYPE_I32] = "i32", [TYPE_I64] = "i64",
     [TYPE_U8] = "u8",   [TYPE_U16] = "u16",
     [TYPE_U32] = "u32", [TYPE_U64] = "u64",
-    [TYPE_USIZE] = "usize", [TYPE_ISIZE] = "isize"
+    [TYPE_USIZE] = "usize", [TYPE_ISIZE] = "isize", [TYPE_CHAR] = "char"
 };
 
 typedef struct {
@@ -542,6 +542,12 @@ static bool is_integer(TypeId type) {
     default:
         return false;
     }
+}
+
+// Character order is scalar order. Sharing the comparison and pattern
+// machinery does not confer arithmetic or implicit integer conversions.
+static bool ordered_scalar(TypeId type) {
+    return is_integer(type) || type == TYPE_CHAR;
 }
 
 static bool is_signed_integer(TypeId type) {
@@ -573,7 +579,7 @@ static unsigned value_width(TypeId type) {
     case TYPE_BOOL: return 1;
     case TYPE_I8:  case TYPE_U8:  return 8;
     case TYPE_I16: case TYPE_U16: return 16;
-    case TYPE_I32: case TYPE_U32: return 32;
+    case TYPE_I32: case TYPE_U32: case TYPE_CHAR: return 32;
     case TYPE_USIZE: case TYPE_ISIZE: return x86_64_linux.pointer_width;
     case TYPE_I64: case TYPE_U64: return 64;
     default: abort();
@@ -625,6 +631,8 @@ static void write_value(FILE *out, Value value) {
         fputs("()", out);
     } else if (value.type == TYPE_BOOL) {
         fputs(value.bits ? "true" : "false", out);
+    } else if (value.type == TYPE_CHAR) {
+        fprintf(out, "'\\u{%" PRIx64 "}'", value.bits);
     } else if (is_signed_integer(value.type)) {
         fprintf(out, "%" PRId64, signed_value(value));
     } else {
@@ -1782,6 +1790,7 @@ typedef struct {
     bool write_index, key_place;
     bool pointer_index;  // p[i] starts a new place, independent of the binding holding p.
     bool pointer_offset;
+    bool text_bytes; // The caller supplies the borrowed byte descriptor.
     TypeId pointer_source; // Before a conversion that removes outer write permission.
     bool is_binding;       // Resolved local leaf, even through a place projection.
     TypeId receiver_borrow;
@@ -2550,6 +2559,24 @@ typedef struct {
     size_t success, failure;
 } OutcomeRole;
 
+// A region names the original checked place. Neither a host pointer nor a
+// frame-table address survives a call. ID zero is reserved for null.
+typedef struct {
+    Value path;
+    uint32_t origin, extent, previous;
+    bool live;
+    bool grant; // Each issued reservation has a distinct retirement.
+} PointerRegion;
+
+// Literal addresses have the high bit set. The remaining fields name
+// a program-lifetime byte sequence and an offset within that sequence.
+#define TEXT_BIT (UINT64_C(1) << 63)
+typedef struct {
+    const Literal *text;
+    PointerRegion region;
+    char label[40];
+} TextConstant;
+
 typedef struct {
     OutcomeRole option, result;
     const Trait *equal_trait; // Borrowed after all sources have been parsed.
@@ -2576,6 +2603,9 @@ typedef struct {
     bool resolving_fields; // Signatures can mention a type without demanding its layout.
     size_t error_owner, layout_error_owner, traversal_owner, array_owner, alloc_error_owner;
     TypeId shape_error, precondition_error;
+    TypeId text, static_text;
+    TextConstant *strings;
+    size_t string_count, string_capacity;
     size_t range_owner; // One-based declaration in the selected core.
     unsigned range_forms[6]; // Indexed by variant, independent of declaration order.
     size_t structure_count;
@@ -2646,6 +2676,7 @@ static void free_type_table(TypeTable *table) {
         free(table->entries[i].arguments);
         free(table->entries[i].layout.offsets);
     }
+    free(table->strings);
     free(table->entries);
 }
 
@@ -8198,6 +8229,44 @@ static const TypeEntry *pointer_for(const TypeTable *types, TypeId id) {
     return entry && entry->kind == KIND_POINTER ? entry : NULL;
 }
 
+static bool text_type(const TypeTable *types, TypeId type) {
+    return type && (type == types->text || type == types->static_text);
+}
+
+static const TextConstant *text_constant(const TypeTable *types, uint64_t word) {
+    size_t index = (word ^ TEXT_BIT) >> 32;
+    if (!(word & TEXT_BIT) || index >= types->string_count) return NULL;
+    const TextConstant *entry = &types->strings[index];
+    return (uint32_t)word <= entry->region.extent ? entry : NULL;
+}
+
+static bool pool_text(TypeTable *types, const Literal *lit, uint64_t *out) {
+    if (!lit || lit->fields || lit->length > UINT32_MAX) return false;
+    for (size_t i = 0; i < types->string_count; i++) {
+        const Literal *other = types->strings[i].text;
+        if (lit->length == other->length &&
+            (!lit->length || !memcmp(lit->bytes, other->bytes, lit->length))) {
+            *out = TEXT_BIT | ((uint64_t)i << 32);
+            return true;
+        }
+    }
+    size_t i = types->string_count;
+    if (i >= INT32_MAX) return false;
+    if (i == types->string_capacity) {
+        size_t n = i ? i * 2 : 16;
+        TextConstant *p = realloc(types->strings, n * sizeof *p);
+        if (!p) return false;
+        types->strings = p;
+        types->string_capacity = n;
+    }
+    TextConstant *item = &types->strings[types->string_count++];
+    *item = (TextConstant){.text = lit, .region = {.live = true,
+        .path = {.owner = UINT32_MAX, .ref.slot = i}, .extent = (uint32_t)lit->length}};
+    snprintf(item->label, sizeof item->label, ".Lstr_%zu", i);
+    *out = TEXT_BIT | ((uint64_t)i << 32);
+    return true;
+}
+
 static bool pointer_cast(const TypeTable *types, TypeId from, TypeId to) {
     const TypeEntry *a = pointer_for(types, from), *b = pointer_for(types, to);
     if (a && b) return a->writable || !b->writable;
@@ -9394,6 +9463,17 @@ static bool check_input(const Source *source, Function *fn, ActiveBindings *acti
     TypeId referent = ref ? ref->referent : TYPE_UNKNOWN;
     bool marked = value->kind == EXPR_UNARY && value->token.kind == TOKEN_BIT_AND;
     Expression *place = marked ? &fn->expressions.nodes[value->operand] : value;
+    // A byte descriptor is built in the caller. It already is a loan.
+    if (!exclusive && !marked && value->kind == EXPR_CALL &&
+        view_element(&c->types, referent) == TYPE_U8) {
+        const Expression *callee = &fn->expressions.nodes[value->callee_index];
+        if (callee->kind == EXPR_MEMBER && spelling_equals(source, &callee->token, "as_bytes")) {
+            if (!visit_expected_expression(source, fn, active, arg->value_index, expected,
+                                           "the byte view")) return false;
+            if (infer) arg->borrow_type = value->type;
+            return true;
+        }
+    }
     // Only the storage implementation can turn its saved address back
     // into a temporary argument. Other modules still need a checked place.
     if (marked && place->kind == EXPR_UNARY && place->token.kind == TOKEN_STAR &&
@@ -10227,6 +10307,12 @@ static bool check_indices(const Source *source, Function *fn, ActiveBindings *ac
     TypeTable *types = &active->compilation->types;
     Expression *base = &fn->expressions.nodes[node->base_index];
     TypeId type = base->type;
+    if (base->text_bytes) {
+        base->exposure = type;
+        base->type = type = reference_for(active->compilation, type)->referent;
+    }
+    if (text_type(types, type))
+        return declaration_error(source, node->token, "select a byte with as_bytes()[i] or a scalar with char_at(i)");
     if (owned_view(types, type)) {
         if (!borrow_dense(source, fn, active, base, true)) return false;
         type = owned_view(types, type);
@@ -10352,7 +10438,7 @@ static bool check_call(const Source *source, Function *caller,
         return select_trait_function(source, caller, active, callee, call, expected);
     if (selects_from_value(caller, active, callee)) {
         if (!check_projection(source, caller, active, callee, call)) return false;
-        if (call->array_role || call->pointer_offset) return true;
+        if (call->array_role || call->text_bytes || call->pointer_offset) return true;
         if (call->has_receiver) {
             Compilation *c = active->compilation;
             // During generic checking only the trait requirement may be known.
@@ -11090,6 +11176,7 @@ static bool can_copy(const Compilation *c, TypeId type) {
 // stored fields, including hidden fields and inactive alternatives. A callback
 // stores just a code address. A destructor does not prevent storage.
 static bool can_store(const Compilation *c, TypeId type) {
+    if (type && type == c->types.text) return false;
     const TypeTable *types = &c->types;
     const TypeEntry *e = type_entry(types, type);
     if (!e) return true;
@@ -11160,7 +11247,7 @@ static bool prove(Compilation *c, TypeId type, const Trait *trait, bool deriving
     }
     const AggregateType *fields = NULL;
     if (trait == c->types.equal_trait) {
-        if (is_integer(type) || type == TYPE_BOOL || type == TYPE_UNIT) return true;
+        if (ordered_scalar(type) || type == TYPE_BOOL || type == TYPE_UNIT) return true;
         const ArrayType *a = array_for(&c->types, type);
         if (a) return prove(c, a->element, trait, deriving, depth + 1, missing);
         fields = tuple_for(&c->types, type);
@@ -11212,7 +11299,7 @@ static void explain_bound(Compilation *c, Token at, TypeId type, const Trait *tr
 static size_t incomparable(Compilation *c, const AggregateType *tuple, bool deriving) {
     for (size_t i = 0; i < tuple->count; i++) {
         TypeId item = tuple->elements[i];
-        if (is_integer(item) || item == TYPE_BOOL || item == TYPE_UNIT) continue;
+        if (ordered_scalar(item) || item == TYPE_BOOL || item == TYPE_UNIT) continue;
         if (!c->types.equal_trait && tuple_for(&c->types, item)) {
             const AggregateType *nested = tuple_for(&c->types, item);
             if (incomparable(c, nested, deriving) == nested->count) continue;
@@ -11575,6 +11662,16 @@ static bool check_projection(const Source *source, Function *function,
 
     TypeId type = function->expressions.nodes[base].type;
     const TypeEntry *pointer = pointer_for(&c->types, type);
+    if (text_type(&c->types, type) && call && spelling_equals(source, &node->token, "as_bytes")) {
+        if (node->type_argument_count || call->argument_count)
+            return declaration_error(source, node->token, "as_bytes takes no arguments");
+        call->text_bytes = true;
+        call->base_index = base;
+        call->has_receiver = true;
+        TypeId axis;
+        return intern_axis(&active->compilation->types, TYPE_U8, false, 0, &axis) &&
+               intern_reference(&active->compilation->types, axis, false, &call->type);
+    }
     if (pointer && call && spelling_equals(source, &node->token, "offset")) {
         if (node->type_argument_count || call->argument_count != 1 ||
             call->ordinary_argument_count != 1 ||
@@ -11587,6 +11684,12 @@ static bool check_projection(const Source *source, Function *function,
         return check_stride(source, function, active, node->token, pointer->referent) &&
                visit_expected_expression(source, function, active, call->arguments[0].value_index,
                                          TYPE_ISIZE, "a pointer displacement");
+    }
+    Expression *selected = &function->expressions.nodes[base];
+    if (selected->text_bytes && (role == ARRAY_GET || role == ARRAY_LEN || role == VIEW_EMPTY)) {
+        selected->exposure = type;
+        selected->type = reference_for(c, type)->referent;
+        return check_view_call(source, function, active, call, base, role);
     }
     if (role && !check_selection(function, active, &function->expressions.nodes[base], false))
         return false;
@@ -11883,7 +11986,7 @@ static bool check_comparison(const Source *source, Function *function,
     }
     if (signature_for(types, type))
         return declaration_error(source, op, "function values cannot be compared");
-    if (!equality && !check_integer_operands(source, op,
+    if (!equality && type != TYPE_CHAR && !check_integer_operands(source, op,
             operand_value_type(function, node->left),
             operand_value_type(function, node->right))) return false;
     const AggregateType *tuple = tuple_for(types, type);
@@ -11997,7 +12100,8 @@ static bool check_calculation(const Source *source, Function *fn, ActiveBindings
 static bool check_endpoint(const Source *source, Function *fn, ActiveBindings *active,
                            size_t index, TypeId type) {
     Expression *p = &fn->expressions.nodes[index];
-    bool literal = p->kind == EXPR_LEAF && p->token.kind == TOKEN_INTEGER;
+    bool literal = p->kind == EXPR_LEAF &&
+                   (p->token.kind == TOKEN_INTEGER || p->token.kind == TOKEN_CHARACTER);
     bool negative = p->kind == EXPR_UNARY && p->token.kind == TOKEN_MINUS &&
                     fn->expressions.nodes[p->operand].token.kind == TOKEN_INTEGER;
     if (!literal && !negative && p->kind != EXPR_CONST && !is_name_expression(p))
@@ -12025,7 +12129,7 @@ static bool check_pattern(const Source *source, Function *fn, ActiveBindings *ac
         if (!guarded) coverage->remaining = 0;
         return true;
     }
-    if (is_integer(coverage->type)) {
+    if (ordered_scalar(coverage->type)) {
         if (range_operator(p->token.kind)) {
             if (!check_endpoint(source, fn, active, p->left, coverage->type) ||
                 !check_endpoint(source, fn, active, p->right, coverage->type)) return false;
@@ -12098,8 +12202,8 @@ static bool check_match(const Source *source, Function *fn, ActiveBindings *acti
         coverage.type = nodes[node->operand].type;
         const Structure *owner = structure_for(active->compilation, coverage.type);
         coverage.cases = owner ? owner->enumeration : NULL;
-        if (!coverage.cases && coverage.type != TYPE_BOOL && !is_integer(coverage.type))
-            return declaration_error(source, node->token, "expected an enum, integer or Boolean subject");
+        if (!coverage.cases && coverage.type != TYPE_BOOL && !ordered_scalar(coverage.type))
+            return declaration_error(source, node->token, "expected an enum, character, integer or Boolean subject");
         coverage.count = coverage.remaining = coverage.cases ? coverage.cases->length : 2;
         coverage.covered = calloc(coverage.count, sizeof *coverage.covered);
         if (!coverage.covered) return false;
@@ -12135,7 +12239,7 @@ static bool check_match(const Source *source, Function *fn, ActiveBindings *acti
         if (expression_flow(fn, arm.body) != FLOW_EXITS) reaches = true;
     }
     // Integer coverage waits for the fixed values of both endpoints.
-    if (coverage.remaining && !is_integer(coverage.type)) {
+    if (coverage.remaining && !ordered_scalar(coverage.type)) {
         size_t i = 0;
         while (coverage.covered[i]) i++;
         if (coverage.cases)
@@ -12324,7 +12428,7 @@ static LengthFact argument_length(const Compilation *c, const Function *fn,
 static bool check_dimensions(const Source *src, Function *fn, Compilation *c, Expression *call) {
     if (call->is_indirect && call->checked_invocation)
         return declaration_error(src, call->token, "checked invocation requires a direct declaration");
-    if (call->array_role || call->layout_type || call->pointer_offset)
+    if (call->array_role || call->layout_type || call->text_bytes || call->pointer_offset)
         return !call->checked_invocation ||
                declaration_error(src, call->token, "expected a direct function for checked invocation");
     const Expression *name = &fn->expressions.nodes[call->callee_index];
@@ -12454,8 +12558,23 @@ static bool visit_node(const Source *source, Function *function, ActiveBindings 
             return check_projection(source, function, active, node, NULL);
         return check_named_expression(source, function, active, node, USE_VALUE, expected);
     case EXPR_LEAF:
-        if (node->token.kind == TOKEN_STRING || node->token.kind == TOKEN_CHARACTER)
-            return declaration_error(source, node->token, "literal requires a text type");
+        if (node->token.kind == TOKEN_CHARACTER) {
+            const Literal *lit = node->token.literal;
+            size_t at = 0;
+            uint32_t c;
+            if (!read_utf8(lit->bytes, lit->length, &at, &c) || at != lit->length)
+                return declaration_error(source, node->token, "invalid character literal");
+            node->type = TYPE_CHAR;
+            node->magnitude = c;
+            node->has_magnitude = true;
+            return true;
+        }
+        if (node->token.kind == TOKEN_STRING) {
+            TypeTable *types = &active->compilation->types;
+            node->type = expected && expected == types->static_text ? expected : types->text;
+            return (text_type(types, node->type) && pool_text(types, node->token.literal, &node->magnitude)) ||
+                declaration_error(source, node->token, "expected the core text declarations");
+        }
         if (node->token.kind == TOKEN_IDENTIFIER) {
             size_t binding;
             if (find_binding(source, &function->bindings, active, node->token, &binding))
@@ -12577,7 +12696,7 @@ static bool visit_node(const Source *source, Function *function, ActiveBindings 
             fputs("' after 'as'\n", stderr);
             return false;
         }
-        if (!is_integer(target_kind) && syntax->kind != TYPE_SYNTAX_POINTER) {
+        if (!ordered_scalar(target_kind) && syntax->kind != TYPE_SYNTAX_POINTER) {
             fprintf(stderr, "%s:%zu:%zu: error: 'as' requires an integer target type\n",
                     source->path, target.line, target.column);
             return false;
@@ -12609,7 +12728,7 @@ static bool visit_node(const Source *source, Function *function, ActiveBindings 
                 node->property_owner = owner->enumeration;
                 return true;
             }
-            if (!is_integer(operand->type)) {
+            if (!ordered_scalar(operand->type)) {
                 Token at = operand->token;
                 fprintf(stderr, "%s:%zu:%zu: error: 'as' requires an integer operand\n",
                         source->path, at.line, at.column);
@@ -15626,7 +15745,7 @@ static bool layout_of(Compilation *c, TypeId id, ObjectLayout *out) {
     const TypeEntry *t = type_entry(&c->types, id);
     bool word = id == TYPE_USIZE || id == TYPE_ISIZE ||
                 (t && (t->kind == KIND_FUNCTION || t->kind == KIND_POINTER || t->kind == KIND_REFERENCE));
-    if (word || id == TYPE_BOOL || is_integer(id)) {
+    if (word || id == TYPE_BOOL || ordered_scalar(id)) {
         uint64_t bytes;
         if (id == TYPE_BOOL) bytes = 1;
         else if (word) bytes = c->target->pointer_width / 8;
@@ -18692,6 +18811,15 @@ static bool collect_outcome_roles(Compilation *c) {
         const Enumeration *e = decl->enumeration;
         if (core_type(c, decl)) {
             const Source *src = &c->sources.items[decl->name.source_id];
+            if (!e && !decl->type_parameter_count && decl->field_count == 2 &&
+                decl->fields[0].type_kind == TYPE_USIZE) {
+                const TypeEntry *p = pointer_for(&c->types, decl->fields[1].type_kind);
+                if (p && !p->writable && p->referent == TYPE_U8 &&
+                    !decl->fields[0].is_public && !decl->fields[1].is_public) {
+                    if (spelling_equals(src, &decl->name, "str")) c->types.text = decl->id;
+                    if (spelling_equals(src, &decl->name, "StaticStr")) c->types.static_text = decl->id;
+                }
+            }
             if (!e && spelling_equals(src, &decl->name, "ShapeError") &&
                 !decl->type_parameter_count && decl->field_count == 4) {
                 const char *labels[] = {"parameter", "axis", "expected", "actual"};
@@ -18919,7 +19047,7 @@ static bool bind_trait_impl(Compilation *c, size_t index) {
         type = decl->id;
     }
     if (block->trait == c->types.equal_trait && !decl &&
-        (is_integer(type) || type == TYPE_BOOL || type == TYPE_UNIT))
+        (ordered_scalar(type) || type == TYPE_BOOL || type == TYPE_UNIT))
         return declaration_error(source, target->last, "cannot replace builtin equality");
     bool owns_type = decl && decl->module_id == block->module_id &&
         (!decl->external_module.length ||
@@ -19284,7 +19412,8 @@ static bool interface_data(const Compilation *c, const Function *scope, size_t i
         return true;
     case EXPR_LEAF:
         if (node->token.kind == TOKEN_INTEGER || node->token.kind == TOKEN_TRUE ||
-            node->token.kind == TOKEN_FALSE || node->token.kind == TOKEN_NULL) return true;
+            node->token.kind == TOKEN_FALSE || node->token.kind == TOKEN_NULL ||
+            node->token.kind == TOKEN_CHARACTER || node->token.kind == TOKEN_STRING) return true;
         // fall through
     case EXPR_MEMBER:
         if (node->is_module_constant || node->is_function_ref) return true;
@@ -19452,6 +19581,7 @@ static size_t access_place(BorrowFlow *g, const Expression *x, Access event) {
 // Count separate retained components. Alternatives share a position. At
 // most two are needed to distinguish a single origin from a group.
 static unsigned borrowed_parts(const Compilation *c, TypeId type) {
+    if (type && type == c->types.text) return 1;
     if (reference_for(c, type)) return 1;
     const ArrayType *a = array_for(&c->types, type);
     if (a) return borrowed_parts(c, a->element);
@@ -19519,6 +19649,12 @@ static void keep_place(BorrowFlow *g, const Expression *place, size_t dest, size
 
 static void keep_result(BorrowFlow *g, size_t index, size_t dest, size_t until) {
     const Expression *x = &g->nodes[index];
+    if (!g->failed && x->text_bytes && dest) {
+        // A descriptor made by this call lives in the present frame,
+        // even when all of the underlying bytes are static.
+        retention(g, g->fn->bindings.count + 1, dest, x->token, false);
+        if (!g->failed) g->links[g->link_count - 1].descriptor = true;
+    }
     if (g->failed || !borrowed_parts(g->c, x->type)) return;
     switch (x->kind) {
     case EXPR_UNARY:
@@ -19613,6 +19749,11 @@ static bool check_retention(BorrowFlow *g) {
     size_t first = 0;
     for (size_t i = 0; ok && i < g->link_count; i++) {
         Retention r = g->links[i];
+        if (reaches[r.dest] && r.source == result && r.descriptor) {
+            ok = declaration_error(&g->c->sources.items[r.at.source_id], r.at,
+                                   "cannot return a local view descriptor");
+            break;
+        }
         if (!reaches[r.dest] || r.source == result) continue;
         const Binding *b = &g->fn->bindings.items[r.source - 1];
         const Source *src = &g->c->sources.items[r.at.source_id];
@@ -19718,6 +19859,7 @@ static size_t access_call(BorrowFlow *g, const Expression *x, size_t next) {
         return coordinates(g, base, next);
     }
     if (base && x->array_role) {
+        if (base->text_bytes) return access_expr(g, x->base_index, next);
         if ((x->array_role == ARRAY_GET || x->array_role == VIEW_COPY) &&
             !require_copy(g->c, x->type, x->token, "copying from an array or view")) g->failed = true;
         return coordinates(g, base, access_place(g, base, (Access){.next = next}));
@@ -21044,7 +21186,7 @@ static void print_scope_calls(const Compilation *compilation, const Function *ca
     const Expressions *expressions = &caller->expressions;
     for (size_t j = 0; j < expressions->count; j++) {
         const Expression *call = &expressions->nodes[j];
-        if (call->layout_type || call->array_role || call->pointer_offset || call->alternative) continue; // No executable call.
+        if (call->layout_type || call->array_role || call->text_bytes || call->pointer_offset || call->alternative) continue; // No executable call.
         if (call->kind != EXPR_CALL && !call->calls_equality) continue;
         Token at = call->token;
         const Source *file = &compilation->sources.items[at.source_id];
@@ -21745,7 +21887,9 @@ static void print_expression(const TreePrinter *printer, size_t index, int depth
     }
     if (printer->checked) {
         if (node->checked_invocation) fputs(".checked", stdout);
-        if (node->pointer_offset) {
+        if (node->text_bytes) {
+            fputs(" [text bytes]", stdout);
+        } else if (node->pointer_offset) {
             fputs(" [pointer offset]", stdout);
         } else if (data_builtin(node->array_role)) {
             fputs(node->array_role == INTRINSIC_PTR_DATA ? " [ptr.data]" : " [ptr.data_mut]", stdout);
@@ -23051,7 +23195,10 @@ static void print_ir(const Compilation *c, size_t index, const IrFunction *progr
             if (pointer_for(&c->types, instruction.type)) {
                 printf("    %%%zu = const.", instruction.result);
                 write_checked_type(stdout, c, instruction.type);
-                puts(" null");
+                if (instruction.literal)
+                    printf(" @text.%zu+%u\n", (size_t)((instruction.literal ^ TEXT_BIT) >> 32),
+                           (uint32_t)instruction.literal);
+                else puts(" null");
                 break;
             }
             printf("    %%%zu = const.%s ", instruction.result, type);
@@ -23848,6 +23995,12 @@ static bool verify_view(const IrFunction *fn, const ControlFlow *flow, size_t pc
     size_t parent = op->opcode == IR_CHECK_INDEX ? op->right : op->operand;
     if (!value_available(flow, pc, parent)) return false;
     TypeId input = flow->definitions[parent].type;
+    if (op->opcode == IR_VIEW_SHARED && text_type(types, input)) {
+        const TypeEntry *target = ir_ref(fn->owner, op->type);
+        return target && !target->exclusive && !op->position &&
+               view_element(types, target->referent) == TYPE_U8 &&
+               !type_entry(types, target->referent)->index;
+    }
     const TypeEntry *source = ir_ref(fn->owner, input);
     if (!source) return false;
     TypeId t = source->referent;
@@ -23942,6 +24095,8 @@ static bool verify_view(const IrFunction *fn, const ControlFlow *flow, size_t pc
     default: return false;
     }
 }
+
+static bool portable_value(const TypeTable *, TypeId, const Value *, const unsigned char *);
 
 static bool verify_instructions(const IrFunction *program, const ControlFlow *flow,
                                 bool initialised[], IrStage stage) {
@@ -24069,7 +24224,7 @@ static bool verify_instructions(const IrFunction *program, const ControlFlow *fl
             continue;
         }
         if (op == IR_MATCH_FAIL) {
-            if (stage != IR_UNRESOLVED || !is_integer(type) ||
+            if (stage != IR_UNRESOLVED || !ordered_scalar(type) ||
                 !verify_operand(flow, pc, instruction.operand, type)) {
                 fputs("IR error: unexpected match failure edge\n", stderr);
                 return false;
@@ -24109,6 +24264,11 @@ static bool verify_instructions(const IrFunction *program, const ControlFlow *fl
             if (whole_store) initialised[slot] = true;
             continue;
         }
+        if (type == TYPE_CHAR && op != IR_CONST && op != IR_CAST && op != IR_RETURN &&
+            op != IR_UNAVAILABLE && !is_comparison(op)) {
+            fprintf(stderr, "IR error at instruction %zu: invalid character operation\n", pc);
+            return false;
+        }
         if (type == TYPE_BOOL && op != IR_CONST && op != IR_RETURN && op != IR_UNAVAILABLE &&
             op != IR_NOT && op != IR_EQ && op != IR_NE) {
             fprintf(stderr, "IR error at instruction %zu: expected an integer type\n", pc);
@@ -24125,15 +24285,25 @@ static bool verify_instructions(const IrFunction *program, const ControlFlow *fl
         case IR_CONST:
             if (program->owner && stores_array(program->owner->types, type)) {
                 if (instruction.literal != byte_size(program->owner->types, type) ||
-                    (instruction.literal && !instruction.bytes)) {
+                    (instruction.literal && (!instruction.bytes ||
+                     !portable_value(program->owner->types, type, NULL, instruction.bytes)))) {
                     fputs("IR error: invalid compact constant\n", stderr);
                     return false;
                 }
                 break;
             }
             if (program->owner && pointer_for(program->owner->types, type)) {
-                if (instruction.literal) return false;
+                const TypeEntry *p = pointer_for(program->owner->types, type);
+                if (instruction.literal && (p->writable || p->referent != TYPE_U8 ||
+                    !text_constant(program->owner->types, instruction.literal))) {
+                    fputs("IR error: invalid literal address\n", stderr);
+                    return false;
+                }
                 break;
+            }
+            if (type == TYPE_CHAR && !unicode_scalar(instruction.literal)) {
+                fprintf(stderr, "IR error at instruction %zu: invalid Unicode scalar\n", pc);
+                return false;
             }
             if (instruction.literal > value_mask(type)) {
                 fprintf(stderr, "IR error at instruction %zu: literal exceeds its width\n", pc);
@@ -24168,7 +24338,7 @@ static bool verify_instructions(const IrFunction *program, const ControlFlow *fl
         }
         case IR_CAST:
             if (!value_available(flow, pc, instruction.operand)) return false;
-            if (!is_integer(flow->definitions[instruction.operand].type)) {
+            if (!ordered_scalar(flow->definitions[instruction.operand].type) || !ordered_scalar(type)) {
                 fprintf(stderr, "IR error at instruction %zu: expected an integer operand\n", pc);
                 return false;
             }
@@ -24403,15 +24573,6 @@ typedef struct {
 typedef enum {
     TEST_BROKEN, TEST_PASS, TEST_ERROR, TEST_ASSERTION, TEST_FAULT, TEST_LIMIT, TEST_UNSUPPORTED
 } TestOutcome;
-
-// A region names the original checked place. Neither a host pointer nor a
-// frame-table address survives a call. ID zero is reserved for null.
-typedef struct {
-    Value path;
-    uint32_t origin, extent, previous;
-    bool live;
-    bool grant; // Each issued reservation has a distinct retirement.
-} PointerRegion;
 
 typedef struct {
     const Compilation *test_compilation; // Borrowed while running this test.
@@ -24660,18 +24821,30 @@ static IrCalculation *requested_calculation(const IrProgram *owner,
 // A source is either a run of component cells or a target-layout byte span.
 static bool portable_value(const TypeTable *types, TypeId id, const Value *cells,
                            const unsigned char *bytes) {
+    if (id == TYPE_CHAR) return unicode_scalar(bytes ? read_bits(bytes, 4) : cells->bits);
+    if (text_type(types, id)) {
+        uint64_t length = bytes ? read_bits(bytes, 8) : cells[0].bits;
+        uint64_t word = bytes ? read_bits(bytes + 8, 8) : cells[1].bits;
+        const TextConstant *entry = text_constant(types, word);
+        size_t i = (uint32_t)word;
+        if (!entry || length > entry->text->length - i) return false;
+        size_t end = i + length;
+        const unsigned char *p = entry->text->bytes;
+        return (i == entry->text->length || (p[i] & 0xc0) != 0x80) &&
+               (end == entry->text->length || (p[end] & 0xc0) != 0x80);
+    }
     if (id == TYPE_UNIT) return true;
     const TypeEntry *type = type_entry(types, id);
     if (!type || type->kind == KIND_FUNCTION) return true;
     if (type->kind == KIND_REFERENCE) return false;
     if (type->kind == KIND_POINTER) {
         uint64_t word = bytes ? read_bits(bytes, byte_size(types, id)) : cells->bits;
-        return word == 0;
+        return word == 0 || (!type->writable && type->referent == TYPE_U8 && text_constant(types, word));
     }
     const ArrayType *array = array_for(types, id);
     if (array) {
         size_t stride = byte_size(types, array->element);
-        if (!stride || array->element < FIRST_DYNAMIC) return true;
+        if (!stride || (array->element < FIRST_DYNAMIC && array->element != TYPE_CHAR)) return true;
         if (!bytes && array->length) return false;
         for (size_t i = 0; i < array->length; ++i)
             if (!portable_value(types, array->element, NULL, bytes + i * stride)) return false;
@@ -25162,6 +25335,22 @@ static bool derive_view(Interpreter *vm, const IrInstruction *op, const Source *
     const TypeTable *types = program->types;
     Value *values = frame->values;
     Value parent = values[op->operand];
+    if (op->opcode == IR_VIEW_SHARED && text_type(types, parent.type)) {
+        const Value *parts = component_data(frame, &parent);
+        uint64_t size = parts[0].bits, word = parts[1].bits;
+        Value base = {0};
+        if (word || size) {
+            const PointerRegion *r = live_region(vm, word);
+            if (!r || size > r->extent - (uint32_t)word) return false;
+            base = r->path;
+            base.ref.offset += (uint32_t)word;
+        }
+        Value *v = &values[op->result];
+        v->type = op->type;
+        v->owner = (uint32_t)(vm->count - 1);
+        frame->views[v->ref.slot] = (View){.base = base, .length = size, .stride = 1};
+        return true;
+    }
     Value *handle = &values[op->result];
     TypeId t = ir_ref(program, parent.type)->referent;
     size_t rank = view_rank(types, t);
@@ -25240,6 +25429,14 @@ static bool derive_view(Interpreter *vm, const IrInstruction *op, const Source *
 
 // A copy traverses the source in logical order. The destination always
 // has the ordinary packed layout of the requested fixed array.
+static bool literal_byte(const TypeTable *types, Value address, uint8_t *out) {
+    if (address.ref.slot >= types->string_count) return false;
+    const Literal *text = types->strings[address.ref.slot].text;
+    if (address.ref.offset >= text->length) return false;
+    *out = text->bytes[address.ref.offset];
+    return true;
+}
+
 static bool transfer_view(Interpreter *vm, const View *axes, Value address, TypeId type,
                           unsigned char *dest, bool load) {
     const TypeTable *types = current_frame(vm)->function->owner->types;
@@ -25255,6 +25452,8 @@ static bool transfer_view(Interpreter *vm, const View *axes, Value address, Type
         }
         return true;
     }
+    if (address.owner == UINT32_MAX)
+        return load && type == TYPE_U8 && literal_byte(types, address, dest);
     if (address.owner >= vm->count) return false;
     Frame *owner = &vm->frames[address.owner];
     if (address.ref.slot >= owner->function->local_count) return false;
@@ -25372,6 +25571,12 @@ static bool query_view(Interpreter *vm, const IrInstruction *op) {
         memset(cells, 0, option->component_count * sizeof *cells);
         cells[0] = make_value(option->elements[0], tag);
         if (found && byte_size(types, payload)) {
+            if (address.owner == UINT32_MAX) {
+                uint8_t byte;
+                if (payload != TYPE_U8 || !literal_byte(types, address, &byte)) return false;
+                cells[option->ranges[field].first] = make_value(TYPE_U8, byte);
+                return true;
+            }
             Frame *owner = &vm->frames[address.owner];
             Value root = owner->locals[address.ref.slot];
             size_t size = byte_size(types, root.type);
@@ -25420,6 +25625,12 @@ static bool resolve_location(Interpreter *vm, IrLocation loc, TypeId selected,
         if (loc.slot >= frame->function->local_count) return false;
         parent = frame->function->local_types[loc.slot];
     }
+    if (path.owner == UINT32_MAX) {
+        if (write || selected != TYPE_U8 || loc.depth || path.ref.slot >= types->string_count ||
+            path.ref.offset >= types->strings[path.ref.slot].text->length) return false;
+        *address = path;
+        return true;
+    }
     if (path.owner >= vm->count) return false;
     Frame *home = &vm->frames[path.owner];
     size_t slot = path.ref.slot;
@@ -25449,6 +25660,11 @@ static bool resolve_location(Interpreter *vm, IrLocation loc, TypeId selected,
 
 static void transfer_location(Interpreter *vm, Value path, Value *value, TypeId type, bool load) {
     Frame *frame = current_frame(vm);
+    if (path.owner == UINT32_MAX) {
+        const TextConstant *item = &frame->function->owner->types->strings[path.ref.slot];
+        *value = make_value(TYPE_U8, item->text->bytes[path.ref.offset]);
+        return;
+    }
     Frame *owner = &vm->frames[path.owner];
     Value *root = &owner->locals[path.ref.slot];
     const TypeTable *types = owner->function->owner->types;
@@ -25522,6 +25738,14 @@ static size_t component_origin(const TypeTable *types, TypeId type, size_t cell)
 }
 
 static bool issue_region(Interpreter *vm, Value path, size_t extent, bool grant, uint64_t *word) {
+    if (path.owner == UINT32_MAX) {
+        const TypeTable *t = current_frame(vm)->function->owner->types;
+        if (grant || path.ref.slot >= t->string_count || path.ref.offset > UINT32_MAX) return false;
+        const Literal *lit = t->strings[path.ref.slot].text;
+        if (path.ref.offset > lit->length || extent > lit->length - path.ref.offset) return false;
+        *word = TEXT_BIT | ((uint64_t)path.ref.slot << 32) | path.ref.offset;
+        return true;
+    }
     if (extent > UINT32_MAX || path.owner >= vm->count) return false;
     Frame *owner = &vm->frames[path.owner];
     // Repeated exposures of the same place in a loop can share a grant.
@@ -25534,7 +25758,7 @@ static bool issue_region(Interpreter *vm, Value path, size_t extent, bool grant,
             return true;
         }
     }
-    if (vm->issued == UINT32_MAX) return false;
+    if (vm->issued == INT32_MAX) return false;
     if (vm->issued == vm->region_capacity) {
         size_t extra = vm->issued ? vm->issued : 8;
         if (extra > (VM_BYTE_LIMIT - vm->live_bytes) / sizeof(PointerRegion)) return false;
@@ -25562,6 +25786,11 @@ static bool expose_region(Interpreter *vm, Value path, size_t extent, uint64_t *
 }
 
 static const PointerRegion *live_region(const Interpreter *vm, uint64_t word) {
+    if (word & TEXT_BIT) {
+        const TypeTable *types = vm->frames[vm->count - 1].function->owner->types;
+        const TextConstant *item = text_constant(types, word);
+        return item ? &item->region : NULL;
+    }
     uint32_t id = (uint32_t)(word >> 32);
     if (!id || id > vm->issued) return NULL;
     const PointerRegion *region = &vm->regions[id - 1];
@@ -25609,6 +25838,13 @@ static bool access_pointer(Interpreter *vm, const Source *source, const IrInstru
     if (!base.bits) return pointer_fault(vm, source, op->token, "null pointer access");
     const PointerRegion *region = live_region(vm, base.bits);
     if (!region) return pointer_fault(vm, source, op->token, "expired pointer");
+    if (base.bits & TEXT_BIT) {
+        size_t at = (uint32_t)base.bits;
+        if (op->opcode != IR_LOAD || op->type != TYPE_U8 || at >= region->extent || loc.depth)
+            return pointer_fault(vm, source, op->token, "invalid literal access");
+        frame->values[op->result] = make_value(TYPE_U8, types->strings[region->path.ref.slot].text->bytes[at]);
+        return true;
+    }
     Value path = region->path;
     const TypeEntry *loan = ir_ref(frame->function->owner, path.type);
     bool load = op->opcode == IR_LOAD;
@@ -25840,7 +26076,7 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
                 continue;
             }
             if (pointer_for(types, type)) {
-                values[instruction.result] = (Value){.type = type};
+                values[instruction.result] = (Value){.type = type, .bits = instruction.literal};
                 continue;
             }
             bits = instruction.literal;
@@ -25855,6 +26091,8 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
                 break;
             }
             if (!region) return pointer_fault(vm, source, instruction.token, "expired reservation");
+            if (word & TEXT_BIT)
+                return pointer_fault(vm, source, instruction.token, "literal storage is read-only");
             if (instruction.opcode == IR_PTR_BASE) {
                 // The virtual origin of the backing array is aligned. Only
                 // the residue enters the library's placement arithmetic.
@@ -25912,9 +26150,14 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
             values[instruction.result] = (Value){.type = type, .bits = bits};
             continue;
         }
-        case IR_CAST:
-            values[instruction.result] = cast_integer(values[instruction.operand], type);
+        case IR_CAST: {
+            Value input = values[instruction.operand];
+            if (type == TYPE_CHAR && (!unicode_scalar(input.bits) ||
+                (is_signed_integer(input.type) && signed_value(input) < 0)))
+                return pointer_fault(vm, source, instruction.token, "invalid Unicode scalar");
+            values[instruction.result] = cast_integer(input, type);
             continue;
+        }
         case IR_NOT:
             bits = !values[instruction.operand].bits;
             break;
@@ -26827,7 +27070,7 @@ static bool lower_tests(Lowering *l, size_t index, TypeId owner, size_t key, Typ
     if (!owner) {
         if (!lower_expression(l, index, &condition)) return false;
         if (l->terminated) return true;
-    } else if (is_integer(owner)) {
+    } else if (ordered_scalar(owner)) {
         const Expression *nodes = l->function->expressions.nodes;
         bool range = range_operator(p->token.kind);
         const Expression *first = range ? &nodes[p->left] : p;
@@ -27014,7 +27257,7 @@ static bool lower_match(Lowering *l, const Expression *node, size_t *result) {
         if (l->terminated) return true;
         owner = nodes[node->operand].type;
         key = original = subject;
-        if (owner != TYPE_BOOL && !is_integer(owner)) {
+        if (owner != TYPE_BOOL && !ordered_scalar(owner)) {
             const AggregateType *shape = aggregate_for(ir->owner->types, owner);
             if (!shape->alternatives) {
                 tag = shape->elements[0];
@@ -27033,7 +27276,7 @@ static bool lower_match(Lowering *l, const Expression *node, size_t *result) {
         size_t failure = SIZE_MAX, guard = SIZE_MAX;
         // Required calculations may call this function before coverage
         // is settled. Only resolved lowering may elide its final test.
-        bool pending = is_integer(owner) && !l->resolved;
+        bool pending = ordered_scalar(owner) && !l->resolved;
         const Expression *p = &nodes[arm.test];
         bool binds = owner && p->alternative && binds_payload(l, p);
         if ((pending || binds || i + 1 < node->arm_count) && !is_discard(l->source, p)) {
@@ -27184,7 +27427,7 @@ static bool emit_saved(IrFunction *body, Token at, Value value, const Value *com
     } else if (ir_signature(body->owner, value.type)) {
         op.opcode = IR_FUNCTION_REF;
         op.function_index = (size_t)value.bits;
-    } else if (value.type == TYPE_BOOL || is_integer(value.type) ||
+    } else if (value.type == TYPE_BOOL || ordered_scalar(value.type) ||
                pointer_for(body->owner->types, value.type)) {
         op.opcode = IR_CONST;
         op.literal = value.bits;
@@ -28433,6 +28676,12 @@ static bool lower_array_call(Lowering *l, const Expression *node, size_t *result
     }
     IrLocation loc = {0};
     loc.slot = stored_root(l, receiver, &base, &loc);
+    if (receiver->text_bytes) {
+        if (!lower_expression(l, node->base_index, &loc.slot)) return false;
+        if (l->terminated) return true;
+        loc.through_reference = true;
+        loc.root_type = receiver->type;
+    }
     if (node->array_role == ARRAY_INDICES) {
         Expression query = *node;
         query.type = node->shape_type;
@@ -28550,6 +28799,11 @@ static bool lower_array_call(Lowering *l, const Expression *node, size_t *result
 static bool lower_place(Lowering *l, const Expression *node, const Expression **root, IrLocation *loc) {
     loc->slot = stored_root(l, node, root, loc);
     const Expression *x = *root;
+    if (x->text_bytes) {
+        loc->through_reference = true;
+        loc->root_type = x->type;
+        return lower_expression(l, (size_t)(x - l->function->expressions.nodes), &loc->slot);
+    }
     if (!x->pointer_index && !(x->kind == EXPR_UNARY && x->token.kind == TOKEN_STAR))
         return true;
     loc->through_pointer = true;
@@ -28679,9 +28933,23 @@ static bool lower_value(Lowering *lowering, size_t index, size_t *result) {
     }
     if (node->kind == EXPR_UNARY && node->token.kind == TOKEN_STAR)
         return lower_selection(lowering, index, result);
+    if (node->kind == EXPR_LEAF && node->token.kind == TOKEN_STRING) {
+        IrFunction *body = lowering->program;
+        const AggregateType *shape = ir_aggregate(body->owner, node->type);
+        if (!shape || shape->count != 2) return false;
+        Value parts[] = {{.type = TYPE_USIZE, .bits = node->token.literal->length},
+                         {.type = shape->elements[1], .bits = node->magnitude}};
+        return emit_saved(body, node->token, (Value){.type = node->type}, parts, result);
+    }
     if (node->kind == EXPR_LEAF && node->token.kind == TOKEN_NULL) {
         instruction.opcode = IR_CONST;
         return emit_result(lowering->program, instruction, result);
+    }
+    if (node->text_bytes) {
+        if (node->exposure) instruction.type = node->exposure;
+        instruction.opcode = IR_VIEW_SHARED;
+        if (!lower_expression(lowering, node->base_index, &instruction.operand)) return false;
+        return lowering->terminated || emit_result(lowering->program, instruction, result);
     }
     if (node->pointer_offset) {
         instruction.opcode = IR_PTR_OFFSET;
@@ -28769,7 +29037,8 @@ static bool lower_value(Lowering *lowering, size_t index, size_t *result) {
                binding_step(lowering, node->binding_index, TAKE_OWNER);
     }
 
-    if (node->kind == EXPR_LEAF && node->token.kind == TOKEN_INTEGER) {
+    if (node->kind == EXPR_LEAF &&
+        (node->token.kind == TOKEN_INTEGER || node->token.kind == TOKEN_CHARACTER)) {
         instruction.opcode = IR_CONST;
         instruction.literal = node->magnitude;
     } else if (node->kind == EXPR_LEAF && node->type == TYPE_BOOL &&
@@ -30390,10 +30659,11 @@ typedef enum {
     NULL_CALLBACK_ARGUMENT,
     NULL_CALLBACK_RESULT,
     INDEX_OUT_OF_BOUNDS, INVALID_RANGE, INVALID_STEP, MISSING_ENDPOINT,
-    RAW_NULL, RAW_ALIGNMENT, RAW_ADDRESS_OVERFLOW, MISSING_ELEMENT, FAULT_COUNT
+    RAW_NULL, RAW_ALIGNMENT, RAW_ADDRESS_OVERFLOW, MISSING_ELEMENT, INVALID_SCALAR, FAULT_COUNT
 } RuntimeFault;
 
 static const char *const fault_text[FAULT_COUNT] = {
+    [INVALID_SCALAR] = "invalid Unicode scalar",
     [MISSING_ELEMENT] = "required lookup found no element",
     [MISSING_ENDPOINT] = "range iteration requires an upper endpoint",
     [INVALID_RANGE] = "invalid range",
@@ -30457,9 +30727,11 @@ typedef struct {
     const Module *root; // Borrow the public bindings until emission finishes.
     const Program *declarations; // Member exports belong to their named types.
     Diagnostic *diagnostics;
+    bool *used_text;
 } MachineProgram;
 
 static void free_machine(MachineProgram *machine) {
+    free(machine->used_text);
     while (machine->diagnostics) {
         Diagnostic *message = machine->diagnostics;
         machine->diagnostics = message->next;
@@ -30913,7 +31185,7 @@ static bool normalise_result(MachineProgram *machine, TypeId type) {
     case TYPE_I32: return emit2(machine, X64_MOVSXD, rax, eax);
     case TYPE_U8:  return emit2(machine, X64_MOVZX, eax, al);
     case TYPE_U16: return emit2(machine, X64_MOVZX, eax, ax);
-    case TYPE_U32: return emit2(machine, X64_MOV, eax, eax);
+    case TYPE_CHAR: case TYPE_U32: return emit2(machine, X64_MOV, eax, eax);
 
     case TYPE_BOOL: // Ava Boolean producers already supply a full slot of 0 or 1.
     case TYPE_I64:
@@ -31644,6 +31916,32 @@ static bool emit_compact_constructor(MachineProgram *m, const IrInstruction *op)
 // Keep callback identities symbolic until the object writer assigns relocations.
 static bool carries_callback(const TypeTable *, TypeId);
 
+static bool emit_text_address(MachineProgram *machine, uint64_t word) {
+    MachineOperand rax = reg(X64_RAX, WIDTH_64), rcx = reg(X64_RCX, WIDTH_64);
+    const TextConstant *entry = text_constant(machine->types, word);
+    if (!entry) return false;
+    if (!machine->used_text) {
+        machine->used_text = calloc(machine->types->string_count, sizeof(bool));
+        if (!machine->used_text) return false;
+    }
+    machine->used_text[entry - machine->types->strings] = true;
+    if (!emit2(machine, X64_LEA, rax, label(entry->label))) return false;
+    uint32_t delta = (uint32_t)word;
+    if (delta && (!emit2(machine, X64_MOV, rcx, imm(delta)) ||
+                  !emit2(machine, X64_ADD, rax, rcx))) return false;
+    return true;
+}
+
+static bool contains_text(const TypeTable *t, TypeId id) {
+    if (text_type(t, id)) return true;
+    const ArrayType *array = array_for(t, id);
+    if (array) return array->length && contains_text(t, array->element);
+    const AggregateType *shape = aggregate_for(t, id);
+    if (shape) for (size_t i = 0; i < shape->count; i++)
+        if (contains_text(t, shape->elements[i])) return true;
+    return false;
+}
+
 static bool materialise_bytes(MachineProgram *m, TypeId type, const unsigned char *p,
                               size_t dst, Token at) {
     size_t n = byte_size(m->types, type);
@@ -31659,7 +31957,10 @@ static bool materialise_bytes(MachineProgram *m, TypeId type, const unsigned cha
             .function_index = index, .embedded = true
         }) && element_word(m, 0, n, false);
     }
-    if (carries_callback(m->types, type)) {
+    if (pointer_for(m->types, type) && read_bits(p, n))
+        return region_address(m, X64_RDI, dst) && emit_text_address(m, read_bits(p, n)) &&
+               element_word(m, 0, n, false);
+    if (carries_callback(m->types, type) || contains_text(m->types, type)) {
         const ArrayType *array = array_for(m->types, type);
         if (array) {
             size_t stride = byte_size(m->types, array->element);
@@ -32009,6 +32310,15 @@ static bool emit_view_descriptor(MachineProgram *m, const IrInstruction *op) {
     }
     size_t home = fn->regions[op->result];
     if (op->opcode == IR_VIEW_FLAT) return emit_view_layout(m, op, from);
+    if (op->opcode == IR_VIEW_SHARED && text_type(t, fn->value_types[op->operand])) {
+        VMOV(acc64, stack_slot(fn->values[op->operand].first + 1));
+        VMOV(view_word(home, 0), acc64);
+        VMOV(acc64, input);
+        VMOV(view_word(home, extent_offset(0)), acc64);
+        VMOV(acc64, imm(1));
+        VMOV(view_word(home, stride_offset(0)), acc64);
+        return region_address(m, X64_RAX, home) && emit2(m, X64_MOV, output, acc64);
+    }
     if (op->opcode == IR_VIEW_SHARED && owned_view(t, from)) {
         // Read only the data word and extents. The release policy belongs
         // to the owner. Dense strides are derived from the innermost axis.
@@ -32805,6 +33115,10 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
                     return false;
                 continue;
             }
+            if (pointer_for(types, instruction.type) && instruction.literal) {
+                if (!emit_text_address(machine, instruction.literal)) return false;
+                break;
+            }
             if (!emit2(machine, X64_MOV, rax, imm(instruction.literal))) {
                 return false;
             }
@@ -32822,8 +33136,21 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
         case IR_PTR_FROM:
         case IR_PTR_CAST:
         case IR_CAST:
-            if (!emit2(machine, X64_MOV, rax, value_slot(function, instruction.operand))) {
+            if (!emit2(machine, X64_MOV, rax, value_slot(function, instruction.operand)))
                 return false;
+            if (instruction.type == TYPE_CHAR) {
+                // Check the full word before narrowing. An unsigned comparison
+                // also rejects every sign-extended negative input.
+                MachineOperand rdx = reg(X64_RDX, WIDTH_64);
+                if (!emit2(machine, X64_MOV, rcx, imm(0x110000)) ||
+                    !emit2(machine, X64_CMP, rax, rcx) ||
+                    !emit_fault_branch(machine, X64_JAE, INVALID_SCALAR, instruction.token) ||
+                    !emit2(machine, X64_MOV, rcx, rax) ||
+                    !emit2(machine, X64_MOV, rdx, imm(0xd800)) ||
+                    !emit2(machine, X64_SUB, rcx, rdx) ||
+                    !emit2(machine, X64_MOV, rdx, imm(0x800)) ||
+                    !emit2(machine, X64_CMP, rcx, rdx) ||
+                    !emit_fault_branch(machine, X64_JB, INVALID_SCALAR, instruction.token)) return false;
             }
             break;
 
@@ -33951,7 +34278,7 @@ static bool valid_result_extension(MachineInstruction move, TypeId type) {
     case TYPE_BOOL:
     case TYPE_U8:   return result_move(move, X64_MOVZX, WIDTH_32, WIDTH_8);
     case TYPE_U16:  return result_move(move, X64_MOVZX, WIDTH_32, WIDTH_16);
-    case TYPE_U32:  return result_move(move, X64_MOV, WIDTH_32, WIDTH_32);
+    case TYPE_CHAR: case TYPE_U32: return result_move(move, X64_MOV, WIDTH_32, WIDTH_32);
     default:        return false;
     }
 }
@@ -35690,6 +36017,7 @@ typedef struct {
     size_t next;
     size_t data_offset;
     const Diagnostic *message;
+    const TextConstant *text;
 } DataReference;
 
 typedef struct {
@@ -35733,6 +36061,32 @@ static bool collect_messages(const MachineProgram *program, EncodedProgram *resu
             continue;
         }
 
+        if (program->used_text && !strncmp(item.second.label, ".Lstr_", 6)) {
+            const TextConstant *entry = NULL;
+            for (size_t j = 0; j < program->types->string_count; j++) {
+                if (program->used_text[j] && string_equals(item.second.label, program->types->strings[j].label))
+                    entry = &program->types->strings[j];
+            }
+            if (!entry) return false;
+            DataReference ref = {.next = result->offsets[i + 1],
+                                 .data_offset = result->data.count, .text = entry};
+            bool seen = false;
+            for (size_t j = 0; j < result->reference_count; j++) {
+                if (result->references[j].text == entry) {
+                    ref.data_offset = result->references[j].data_offset;
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) {
+                const Literal *lit = entry->text;
+                if (!lit->length && !emit_byte(&result->data, 0)) return false;
+                for (size_t j = 0; j < lit->length; j++)
+                    if (!emit_byte(&result->data, lit->bytes[j])) return false;
+            }
+            result->references[result->reference_count++] = ref;
+            continue;
+        }
         const Diagnostic *message = program->diagnostics;
         while (message && !string_equals(message->data, item.second.label)) {
             message = message->next;
@@ -36147,8 +36501,17 @@ static bool print_machine(const MachineProgram *program, MachineView view) {
             printf(".Lresume%zu:\n", i);
     }
     if (view == MACHINE_ASSEMBLY) print_ava_labels(program, program->count);
-    if (program->diagnostics) {
+    if (program->diagnostics || program->used_text) {
         puts(view == MACHINE_ASSEMBLY ? "\n.section .rodata" : "\ndata");
+        if (program->used_text) for (size_t i = 0; i < program->types->string_count; i++) {
+            if (!program->used_text[i]) continue;
+            const TextConstant *item = &program->types->strings[i];
+            printf("%s:\n    .byte ", item->label);
+            if (!item->text->length) putchar('0');
+            for (size_t j = 0; j < item->text->length; j++)
+                printf("%s%u", j ? ", " : "", item->text->bytes[j]);
+            putchar('\n');
+        }
         for (const Diagnostic *m = program->diagnostics; m; m = m->next) {
             printf("%s:\n    .ascii ", m->data);
             print_quoted_bytes(m->text);
@@ -36202,6 +36565,8 @@ static void print_listing(const MachineProgram *program,
     printf("\ndata (%zu bytes)\n", result->data.count);
     for (size_t i = 0; i < result->reference_count; i++) {
         DataReference ref = result->references[i];
+        if (ref.text) printf("%04zx  %s: %zu text bytes\n", result->code.count + ref.data_offset,
+                             ref.text->label, ref.text->text->length);
         if (!ref.message) continue; // The call table has its own listing.
         size_t start = result->code.count + ref.data_offset;
         printf("%04zx  %s: ", start, ref.message->data);
@@ -37350,7 +37715,7 @@ static bool read_link_value(const char **p, bool print) {
     if (!field.length || field.start[0] != 'n' ||
         !decimal_field((LinkField){field.start + 1, field.length - 1}, &bits)) return false;
     for (TypeId t = TYPE_UNIT; t < FIRST_DYNAMIC; t++) {
-        if ((!is_integer(t) && t != TYPE_BOOL) || !field_equals(name, type_names[t])) continue;
+        if ((!ordered_scalar(t) && t != TYPE_BOOL) || !field_equals(name, type_names[t])) continue;
         if (bits > value_mask(t)) return false;
         if (print) {
             write_value(stderr, make_value(t, bits));
@@ -38964,6 +39329,26 @@ static bool write_default_value(FILE *out, const Compilation *c, const Function 
         if (out) fputc(']', out);
         return true;
     }
+    if (text_type(types, value.type)) {
+        uint64_t size = compact ? read_bits((const unsigned char *)components + value.first, 8)
+                                : components[value.first].bits;
+        uint64_t word = compact ? read_bits((const unsigned char *)components + value.first + 8, 8)
+                                : components[value.first + 1].bits;
+        const TextConstant *item = text_constant(types, word);
+        size_t pos = (uint32_t)word;
+        if (!item || size > item->text->length - pos) return false;
+        size_t end = pos + size;
+        if (out) putc('"', out);
+        while (pos < end) {
+            uint32_t ch;
+            if (!read_utf8(item->text->bytes, end, &pos, &ch)) return false;
+            if (!out) continue;
+            if (ch >= 32 && ch < 127 && !strchr("\"\\{}", (int)ch)) putc((int)ch, out);
+            else fprintf(out, "\\u{%" PRIx32 "}", ch);
+        }
+        if (out) putc('"', out);
+        return true;
+    }
     const Structure *record = structure_for(c, value.type);
     const AggregateType *shape = aggregate_for(&c->types, value.type);
     if (record && expr->is_module_constant && expr->type == value.type) {
@@ -40180,8 +40565,9 @@ static size_t case_count(const Expression *nodes, size_t index) {
 static bool integer_coverage(const Expression *nodes, const Expression *match, const IrProgram *ir) {
     TypeId type = nodes[match->operand].type;
     const Source *source = &ir->sources->items[match->token.source_id];
+    // The surrogate interval is absent from the character domain.
     // Subtracting one interval can split at most one gap in two.
-    size_t capacity = 1;
+    size_t capacity = type == TYPE_CHAR ? 2 : 1;
     for (size_t i = 0; i < match->arm_count; i++)
         capacity += case_count(nodes, match->arms[i].test);
     Gaps g = {.count = 1, .top = value_mask(type),
@@ -40191,6 +40577,12 @@ static bool integer_coverage(const Expression *nodes, const Expression *match, c
     bool ok = false;
     if (!g.items || !g.scratch) goto done;
     g.items[0] = (Gap){0, g.top};
+    if (type == TYPE_CHAR) {
+        g.count = 2;
+        g.top = 0x10ffff;
+        g.items[0] = (Gap){0, 0xd7ff};
+        g.items[1] = (Gap){0xe000, g.top};
+    }
     for (size_t j = 0; j < match->arm_count; j++) {
         MatchArm arm = match->arms[j];
         bool useful = false;
@@ -40220,7 +40612,7 @@ static bool check_labels(const Function *fn, IrProgram *ir, size_t *unused) {
     for (size_t i = 0; i < fn->expressions.count; i++) {
         const Expression *match = &nodes[i];
         if (match->kind == EXPR_MATCH && match->operand != SIZE_MAX &&
-            is_integer(nodes[match->operand].type) && !integer_coverage(nodes, match, ir))
+            ordered_scalar(nodes[match->operand].type) && !integer_coverage(nodes, match, ir))
             return false;
     }
     return true;

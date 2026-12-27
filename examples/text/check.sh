@@ -85,3 +85,58 @@ done
 printf 'fn main() -> i32 { let x = "{1, 2}"\n 42 }\n' > "$probe"
 reject "expected '}' after template expression" "$ava" show syntax "$probe"
 echo 'ok — source bytes, names, interfaces, fields and fences'
+
+native=false
+if [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ]; then native=true; fi
+run_target() {
+    if "$native"; then
+        chmod +x "$1"
+        status=0
+        "$1" > "$work/out" 2> "$work/err" || status=$?
+        if [ "$status" -ne "$2" ]; then
+            echo "$1 exited with $status, expected $2" >&2
+            cat "$work/err" >&2
+            exit 1
+        fi
+    fi
+}
+for name in characters literals scalars report; do
+    path="$dir/$name.ava"
+    "$ava" test "$path"
+    expect 42 "$ava" run "$path"
+    "$ava" build "$path" "$work/$name"
+    run_target "$work/$name" 42
+done
+case_number=0
+for bad in '55296' '57343' '1114112' '(-1i8)' '(4294967296u64 + 65u64)'; do
+    case_number=$((case_number + 1))
+    printf 'fn main() -> i32 { const c = %s as char\n c as i32 }\n' "$bad" > "$probe"
+    reject 'compile-time error: invalid Unicode scalar' "$ava" check "$probe"
+    printf 'fn main() -> i32 { let c = %s as char\n c as i32 }\n' "$bad" > "$probe"
+    reject 'runtime error: invalid Unicode scalar' "$ava" run "$probe"
+    "$ava" build "$probe" "$work/invalid-$case_number"
+    if "$native"; then
+        chmod +x "$work/invalid-$case_number"
+        if "$work/invalid-$case_number" 2> "$work/err"; then exit 1; fi
+        grep -Fq 'runtime error: invalid Unicode scalar' "$work/err"
+    fi
+done
+printf "%s\n" "fn main() -> i32 { ('a' + 'b') as i32 }" > "$probe"
+reject 'requires integer operands' "$ava" check "$probe"
+printf '%s\n' 'fn main() -> i32 { "abc"[0] as i32 }' > "$probe"
+reject 'select a byte' "$ava" check "$probe"
+printf '%s\n' 'fn leak(s: str) -> StaticStr { s }' 'fn main() -> i32 { 1 }' > "$probe"
+reject "expected 'StaticStr'" "$ava" check "$probe"
+printf '%s\n' 'fn leak(s: str) -> &[?]u8 { s.as_bytes() }' 'fn main() -> i32 { 1 }' > "$probe"
+reject 'cannot return a local view descriptor' "$ava" check "$probe"
+printf '%s\n' 'import "std/collections" { ArrayList }' 'fn bad(x: ArrayList[str]) -> void {}' 'fn main() -> i32 { 1 }' > "$probe"
+reject 'Storable' "$ava" check "$probe"
+
+# The caller builds the default while the provider supplies a second copy.
+printf '%s\n' 'pub fn name(value: str = "A\0B") -> bool { value == "A\0B" }' > "$work/text.ava"
+"$ava" emit obj --as-library --module demo.text "$work/text.ava" "$work/message.o"
+grep -Fq '"A\u{0}B"' "$work/message.ava"
+printf '%s\n' 'import "./message.ava" { name }' 'fn main() -> i32 { if name() { 42 } else { 1 } }' > "$probe"
+"$ava" build "$probe" "$work/message.o" "$work/client"
+run_target "$work/client" 42
+echo 'ok — scalar checks, static addresses, Unicode slices and all eight splits'

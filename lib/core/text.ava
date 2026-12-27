@@ -1,0 +1,147 @@
+// The length counts bytes. Only a validated, contiguous UTF-8 sequence
+// may enter either type. A StaticStr additionally has program lifetime.
+pub struct str {
+    count: usize,
+    data: *u8,
+}
+
+pub struct StaticStr {
+    count: usize,
+    data: *u8,
+}
+
+impl StaticStr {
+    pub fn as_str(self) -> str {
+        str { count = self.count, data = self.data }
+    }
+}
+
+impl str {
+    pub fn byte_len(self) -> usize { self.count }
+    pub fn is_empty(self) -> bool { self.count == 0 }
+    fn byte(self, i: usize) -> u8 {
+        unsafe { self.data[i] }
+    }
+}
+
+impl Equal for str {
+    fn equal(self, other: Self) -> bool {
+        if self.count != other.count { return false }
+        for i in 0..self.count {
+            if self.byte(i) != other.byte(i) { return false }
+        }
+        true
+    }
+}
+
+impl Equal for StaticStr {
+    fn equal(self, other: Self) -> bool { self.as_str() == other.as_str() }
+}
+
+// The same endpoints are used for byte and scalar slices. Check the
+// inclusive endpoint before adding one, including at usize.MAX.
+@derive(Equal)
+pub enum TextSliceError { OutOfBounds, SplitScalar }
+
+fn span(r: Range[usize], n: usize) -> Result[(usize, usize), TextSliceError] {
+    let (lo, last, inclusive) = match r {
+        Range.All -> (0usize, n, false),
+        Range.From(i) -> (i, n, false),
+        Range.To(i) -> (0usize, i, false),
+        Range.ToInclusive(i) -> (0usize, i, true),
+        Range.Until(i, j) -> (i, j, false),
+        Range.Through(i, j) -> (i, j, true),
+    }
+    if last > n or (inclusive and last == n) { return Result.Err(TextSliceError.OutOfBounds) }
+    let hi = if inclusive { last + 1 } else { last }
+    if lo > hi { return Result.Err(TextSliceError.OutOfBounds) }
+    Result.Ok((lo, hi))
+}
+
+// Each cursor keeps a copy of the two words. Only its byte offset changes.
+pub struct CharIndices { text: str, offset: usize }
+pub struct Chars { indices: CharIndices }
+
+impl CharIndices {
+    pub fn next(self: &mut Self) -> Option[(usize, char)] {
+        let start = self.offset
+        if start == self.text.count { return Option.None }
+        let first = self.text.byte(start) as u32
+        self.offset += 1
+        if first < 128 { return Option.Some((start, first as char)) }
+        var value = if first < 224 { first & 31 } else {
+            if first < 240 { first & 15 } else { first & 7 }
+        }
+        let n = if first < 224 { 1usize } else { if first < 240 { 2usize } else { 3usize } }
+        for _ in 0..n {
+            let next = self.text.byte(self.offset) as u32
+            value = value * 64 + (next & 63)
+            self.offset += 1
+        }
+        Option.Some((start, value as char))
+    }
+}
+
+impl Chars {
+    pub fn next(self: &mut Self) -> Option[char] {
+        let pair = self.indices.next()?
+        Option.Some(pair.1)
+    }
+}
+
+impl str {
+    pub fn char_indices(self) -> CharIndices { CharIndices { text = self, offset = 0 } }
+    pub fn chars(self) -> Chars { Chars { indices = self.char_indices() } }
+
+    pub fn char_at(self, ordinal: usize) -> Option[char] {
+        var i = 0usize
+        for c in self.chars() {
+            if i == ordinal { return Option.Some(c) }
+            i += 1
+        }
+        Option.None
+    }
+
+    pub fn is_char_boundary(self, i: usize) -> bool {
+        if i >= self.count { return i == self.count }
+        let b = self.byte(i)
+        b < 128 or b >= 192
+    }
+
+    fn between(self, lo: usize, hi: usize) -> str {
+        if lo == hi { return "" }
+        let data = unsafe { self.data.offset(lo as isize) }
+        str { count = hi - lo, data }
+    }
+
+    pub fn slice_bytes(self, r: Range[usize]) -> Result[str, TextSliceError] {
+        let (lo, hi) = span(r, self.count)?
+        if not self.is_char_boundary(lo) or not self.is_char_boundary(hi) {
+            return Result.Err(TextSliceError.SplitScalar)
+        }
+        Result.Ok(self.between(lo, hi))
+    }
+
+    pub fn slice_chars(self, r: Range[usize]) -> Result[str, TextSliceError] {
+        // Resolve omitted endpoints against the scalar count, never the byte count.
+        var count = 0usize
+        for _ in self.chars() { count += 1 }
+        let (lo, hi) = span(r, count)?
+        if lo == hi { return Result.Ok("") }
+        var start = 0usize
+        var i = 0usize
+        for (at, _) in self.char_indices() {
+            if i == lo { start = at }
+            if i == hi { return Result.Ok(self.between(start, at)) }
+            i += 1
+        }
+        Result.Ok(self.between(start, self.count))
+    }
+
+    // Equal byte sequences from different owners must hash alike.
+    pub fn hash_bytes(self) -> usize {
+        var h = 0usize
+        for i in 0..self.count { h = h * 31 + (self.byte(i) as usize) }
+        h
+    }
+}

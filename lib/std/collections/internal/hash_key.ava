@@ -54,3 +54,18 @@ impl HashKey for isize {
     fn hash(self: &Self) -> usize { self as usize }
     fn same_key(self: &Self, other: &Self) -> bool { self == other }
 }
+
+impl HashKey for char {
+    fn hash(self: &Self) -> usize { self as usize }
+    fn same_key(self: &Self, other: &Self) -> bool { self == other }
+}
+
+impl HashKey for str {
+    fn hash(self: &Self) -> usize { self.hash_bytes() }
+    fn same_key(self: &Self, other: &Self) -> bool { self == other }
+}
+
+impl HashKey for StaticStr {
+    fn hash(self: &Self) -> usize { self.as_str().hash_bytes() }
+    fn same_key(self: &Self, other: &Self) -> bool { self == other }
+}
