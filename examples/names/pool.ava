@@ -1,0 +1,37 @@
+import "std/intern" { StringInterner }
+import "std/memory" { Arena }
+import "std/strings" { from_utf8 }
+
+fn main() -> i32 {
+    var bytes: [4096]u8 = 0
+    var arena = Arena.new(bytes)
+    var pool = StringInterner.init() with (allocator = arena)
+    var scratch: [5]u8 = [99, 97, 102, 195, 169]
+    let name = from_utf8(scratch) catch _ { return -1 }
+    let original = pool.intern(name) catch _ { return -2 }
+    scratch[4] = 170
+    for word in ["cafe\u{301}", "A\0B", ""] {
+        let id = pool.intern(word) catch _ { return -3 }
+        if pool.resolve(id) != Option.Some(word) { return -4 }
+    }
+    if pool.len() != 4 or pool.byte_len() != 14 { return -5 }
+    // A collision under the production polynomial hash.
+    if "Aa".hash_bytes() != "BB".hash_bytes() { return -6 }
+    let a = pool.intern("Aa") catch _ { return -7 }
+    let b = pool.intern("BB") catch _ { return -8 }
+    if a == b or pool.resolve(a) != Option.Some("Aa") { return -9 }
+    for word in ["thirteenbytes", "twelve bytes", "0123456789😀", "0123456789😁"] {
+        let _ = pool.intern(word) catch _ { return -10 }
+    }
+    let huge: [4096]u8 = 65
+    let long = from_utf8(huge) catch _ { return -11 }
+    if pool.intern(long).is_ok() or pool.contains(long) { return -12 }
+    let again = pool.intern("café") catch _ { return -13 }
+    if original != again or pool.len() != 10 or pool.contains("cafê") { return -14 }
+    let saved = pool.resolve(original) ?? { return -15 }
+    if saved != "café" { return -16 }
+    var independent = StringInterner.init() with (allocator = arena)
+    let first = independent.intern("different") catch _ { return -17 }
+    if first != original { return -18 }
+    42
+}

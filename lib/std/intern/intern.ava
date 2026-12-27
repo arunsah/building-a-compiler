@@ -1,0 +1,93 @@
+import "std/memory" { Buffer, Allocator, AllocError }
+import "std/collections" { HashMap, HashKey, InsertError }
+
+// IDs belong to the issuing pool. They are never addresses or link names.
+@derive(Equal)
+pub struct StringId { index: usize }
+impl HashKey for StringId {
+    fn hash(self: &Self) -> usize { self.index }
+    fn same_key(self: &Self, other: &Self) -> bool { self.index == other.index }
+}
+
+struct Entry { start: usize, count: usize, prior: usize }
+pub struct StringInterner {
+    bytes: Buffer[u8],
+    entries: Buffer[Entry],
+    heads: HashMap[usize, usize],
+}
+
+fn target(old: usize, need: usize) -> usize {
+    if need <= old { return old }
+    if old == 0 and need < 4 { return 4 }
+    if old > (0usize - 1) / 2 or need > old * 2 { return need }
+    old * 2
+}
+
+impl StringInterner {
+    pub fn init[A: Allocator]() -> Self with (allocator: &mut A) {
+        Self {
+            bytes = Buffer[u8].init(allocator),
+            entries = Buffer[Entry].init(allocator),
+            heads = HashMap[usize, usize].init(),
+        }
+    }
+    pub fn len(self: &Self) -> usize { self.entries.len() }
+    pub fn byte_len(self: &Self) -> usize { self.bytes.len() }
+    pub fn contains(self: &Self, key: str) -> bool { self.lookup(key).is_some() }
+
+    pub fn resolve(self: &Self, id: StringId) -> Option[str] {
+        let entry = self.entries.get(id.index)?
+        if entry.count == 0 { return Option.Some("") }
+        // Private entries describe whole validated keys. Recompute the
+        // address after a move and borrow the pool for the returned span.
+        let p = unsafe { self.bytes.read_data().offset(entry.start as isize) }
+        Option.Some(unsafe { str.from_raw_parts(p, entry.count) })
+    }
+
+    fn search(self: &Self, key: str, hash: usize) -> Option[StringId] {
+        var link = self.heads.get(hash) ?? 0usize
+        while link != 0 {
+            let id = StringId { index = link - 1 }
+            let candidate = self.resolve(id)?
+            if candidate == key { return Option.Some(id) }
+            link = self.entries.get(id.index)?.prior
+        }
+        Option.None
+    }
+    pub fn lookup(self: &Self, key: str) -> Option[StringId] {
+        self.search(key, key.hash_bytes())
+    }
+
+    // Both arguments are total capacities. A failed request can leave
+    // extra capacity, but no partial spelling and no new lookup result.
+    pub fn reserve(self: &mut Self, names: usize, bytes: usize) -> Result[void, AllocError] {
+        if bytes > (0usize - 1) / 2 { return Result.Err(AllocError.Overflow) }
+        let payload = target(self.bytes.capacity(), bytes)
+        let entries = target(self.entries.capacity(), names)
+        self.bytes.reserve(payload)?
+        self.entries.reserve(entries)?
+        self.heads.reserve(names)
+    }
+
+    pub fn intern(self: &mut Self, key: str) -> Result[StringId, InsertError] {
+        let hash = key.hash_bytes()
+        match self.search(key, hash) {
+            Option.Some(id) -> { return Result.Ok(id) },
+            Option.None -> {},
+        }
+        let prior = self.heads.get(hash) ?? 0usize
+        let index = self.len()
+        let start = self.byte_len()
+        let count = key.byte_len()
+        if index == 0usize - 1 or count > (0usize - 1) - start {
+            return Result.Err(InsertError.Allocation(AllocError.Overflow))
+        }
+        self.reserve(index + 1, start + count).map_err(InsertError.Allocation)?
+        let _ = self.heads.put(hash, index + 1)?
+        // No callback, allocation or other fallible operation remains.
+        self.entries.push(Entry { start, count, prior })
+        let data = key.as_bytes()
+        for b in data { self.bytes.push(b) }
+        Result.Ok(StringId { index })
+    }
+}

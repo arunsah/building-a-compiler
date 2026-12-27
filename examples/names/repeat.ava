@@ -1,0 +1,85 @@
+// Lesson 40. Read both files from the working directory.
+import "std/fs"
+import "std/io"
+import "std/memory" { Arena }
+import "std/collections" { HashMap }
+import "std/intern" { StringId, StringInterner }
+import "std/unicode"
+
+````example
+Each line contains one identifier spelling.
+```text
+Δinput
+café
+```
+````
+
+struct Site {
+    file: StaticStr,
+    line: usize,
+    bytes: usize,
+}
+
+
+fn report() -> i32 with (allocator: &mut Arena) {
+    let files: [2]StaticStr = ["left.names", "right.names"]
+    var names = StringInterner.init()
+    var first = HashMap[StringId, Site].init()
+    var total = 0usize
+    var reported = false
+
+    for file in files {
+        let path: str = file.as_str()
+        let source = fs.read_text(path, limit = 4096) catch _ {
+            io.eprintln("Cannot read UTF-8 text from {path}")
+            return 1
+        }
+        let text = source.as_str()
+        var line = 0usize
+        for word in text.lines() {
+            line += 1
+            if not unicode.is_identifier(word) {
+                io.eprintln("{path}:{line}: expected one identifier")
+                return 1
+            }
+
+            let key = unicode.nfc(word) catch _ {
+                io.eprintln("{path}:{line}: cannot normalise name")
+                return 1
+            }
+            let id = names.intern(key) catch _ {
+                io.eprintln("{path}:{line}: cannot intern name")
+                return 1
+            }
+            let here = Site { file, line, bytes = word.byte_len() }
+            match first.get(id) {
+                Option.None -> {
+                    let _ = first.put(id, here) catch _ {
+                        io.eprintln("{path}:{line}: cannot record location")
+                        return 1
+                    }
+                },
+                Option.Some(old) -> {
+                    if not reported {
+                        let earlier: str = old.file.as_str()
+                        let message = """First repeat: {key}
+  first  {earlier}:{old.line} ({old.bytes} bytes)
+  again  {path}:{line} ({here.bytes} bytes)"""
+                        io.println(message)
+                        reported = true
+                    }
+                },
+            }
+            total += 1
+        }
+    }
+    if not reported { io.println("No repeated names") }
+    io.println("Read", total, "names and found", names.len(), "distinct identifiers")
+    0
+}
+
+fn main() -> i32 {
+    var bytes: [32768]u8 = 0
+    var arena = Arena.new(bytes)
+    report() with (allocator = arena)
+}

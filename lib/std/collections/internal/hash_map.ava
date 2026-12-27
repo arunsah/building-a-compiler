@@ -107,6 +107,13 @@ impl[K, V] HashMap[K, V] {
         Result.Ok(())
     }
 
+    // Reserve for a total number of entries. Rehashes preserve the
+    // published mappings even if a later reservation fails.
+    pub fn reserve(self: &mut Self, total: usize) -> Result[void, AllocError] {
+        while self.capacity() < total { self.grow()? }
+        Result.Ok(())
+    }
+
     pub fn put_or_return(self: &mut Self, key: K, value: V)
         -> Result[Option[V], (InsertError, K, V)]
     {
