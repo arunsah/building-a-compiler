@@ -128,7 +128,8 @@ reject 'select a byte' "$ava" check "$probe"
 printf '%s\n' 'fn leak(s: str) -> StaticStr { s }' 'fn main() -> i32 { 1 }' > "$probe"
 reject "expected 'StaticStr'" "$ava" check "$probe"
 printf '%s\n' 'fn leak(s: str) -> &[?]u8 { s.as_bytes() }' 'fn main() -> i32 { 1 }' > "$probe"
-reject 'cannot return a local view descriptor' "$ava" check "$probe"
+# Lesson 47 copies a shared result descriptor into the caller.
+"$ava" check "$probe"
 printf '%s\n' 'import "std/collections" { ArrayList }' 'fn bad(x: ArrayList[str]) -> void {}' 'fn main() -> i32 { 1 }' > "$probe"
 reject 'Storable' "$ava" check "$probe"
 

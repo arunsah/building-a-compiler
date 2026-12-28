@@ -1,0 +1,10 @@
+import "std/memory" { Arena, Buffer }
+fn escape() -> &[?]u8 {
+    var store: [16]u8 = 0
+    var arena = Arena.new(store)
+    var buf = Buffer[u8].init(arena)
+    buf.reserve(8) catch _ { return "".as_bytes() }
+    buf.push(42)
+    buf.as_view()
+}
+fn main() -> i32 { let v = escape(); v[0] as i32 }

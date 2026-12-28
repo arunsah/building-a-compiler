@@ -1,0 +1,2 @@
+fn read(s: str) -> &[?]u8 { s.as_bytes() }
+fn main() -> i32 { let b = read("*"); b[0] as i32 }

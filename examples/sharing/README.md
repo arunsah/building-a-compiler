@@ -43,7 +43,7 @@ Each link below opens a program that must fail. Run an individual case with `./a
 
 | Change | Why it fails | Working alternative |
 | --- | --- | --- |
-| Return a [local reference](errors/returned-local.ava), [input reference](errors/returned-reference.ava) or [input view](errors/returned-view.ava) | The local would expire. Even a borrow of live input has no supported return type in this lesson. | [Run a visitor](visitor.ava) or [return a position](views.ava). |
+| Return a [local reference](errors/returned-local.ava) or [input reference](errors/returned-reference.ava) | The local would expire. Scalar reference results remain restricted. Lesson 47 supports a [shared row](returned-view.ava) from one live input. | [Run a visitor](visitor.ava) or [return a position](views.ava). |
 | Give [both writers the same cell](errors/overlap.ava) | Both arguments need exclusive access during the call. | [Borrow distinct cells](views.ava). |
 | Use [both names after a move](errors/two-owners.ava) | Only the destination owns the box. | [Return the owner for retry](transfer.ava). |
 | [Replace](errors/replace-borrowed.ava) or [move](../allocated/errors/borrowed.ava) a borrowed owner | The earlier loan is still needed. | [Finish copying before dropping the old owner](growth.ava). |

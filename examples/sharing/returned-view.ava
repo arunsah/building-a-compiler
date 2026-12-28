@@ -1,4 +1,4 @@
-// A borrow of the caller's input would need a checked return relationship.
+// The caller owns the descriptor and keeps the input alive through the last use.
 fn first_row(matrix: &[?, ?]i32) -> &[?]i32 {
     &matrix[0, ..]
 }

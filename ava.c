@@ -3007,6 +3007,14 @@ static size_t view_rank(const TypeTable *types, TypeId type) {
     return n;
 }
 
+// Only a direct shared one-axis result receives fresh descriptor storage.
+// Arguments, including references to views, still travel as one word.
+static bool returns_view(const TypeTable *types, TypeId id) {
+    if (!view_reference(types, id)) return false;
+    const TypeEntry *ref = type_entry(types, id);
+    return !ref->exclusive && view_rank(types, ref->referent) == 1;
+}
+
 static bool fixed_extent(const TypeTable *types, TypeId id, uint64_t *n) {
     const ArrayType *a = array_for(types, id);
     if (a && !a->symbolic) { *n = a->length; return true; }
@@ -3048,7 +3056,8 @@ typedef enum {
     INTERFACE_DATA,
     INTERFACE_FORMULAS,
     INTERFACE_ARRAYS,
-    INTERFACE_REFERENCES, INTERFACE_VIEWS, INTERFACE_POINTERS, INTERFACE_OWNERS, INTERFACE_OPERATIONS
+    INTERFACE_REFERENCES, INTERFACE_VIEWS, INTERFACE_POINTERS, INTERFACE_OWNERS, INTERFACE_OPERATIONS,
+    INTERFACE_VIEW_RESULTS
 } InterfaceFormat;
 
 typedef struct {
@@ -3081,6 +3090,7 @@ typedef struct {
     Program program;
     TypeTable types;
     InterfaceFormat interface_format;
+    bool exports_view_result;
     bool needs_layout_alias;
     bool needs_core, needs_memory;
     char core_alias[48];
@@ -7108,11 +7118,12 @@ static const char *const interface_prefixes[] = {
     [INTERFACE_VIEWS] = INTERFACE_PREFIX("9"),
     [INTERFACE_POINTERS] = INTERFACE_PREFIX("10"),
     [INTERFACE_OWNERS] = INTERFACE_PREFIX("11"),
-    [INTERFACE_OPERATIONS] = INTERFACE_PREFIX("12")
+    [INTERFACE_OPERATIONS] = INTERFACE_PREFIX("12"),
+    [INTERFACE_VIEW_RESULTS] = INTERFACE_PREFIX("13")
 };
 
 static bool ownership_interface(const Source *source) {
-    for (size_t i = INTERFACE_OWNERS; i <= INTERFACE_OPERATIONS; i++) {
+    for (size_t i = INTERFACE_OWNERS; i <= INTERFACE_VIEW_RESULTS; i++) {
         const char *prefix = interface_prefixes[i];
         if (source->length >= strlen(prefix) && !memcmp(source->bytes, prefix, strlen(prefix))) return true;
     }
@@ -22888,7 +22899,8 @@ static void keep_place(BorrowFlow *g, const Expression *place, size_t dest, size
 
 static void keep_result(BorrowFlow *g, size_t index, size_t dest, size_t until) {
     const Expression *x = &g->nodes[index];
-    if (!g->failed && (x->text_bytes || x->live_prefix) && dest) {
+    if (!g->failed && dest && (x->text_bytes || x->live_prefix ||
+        (x->kind == EXPR_CALL && returns_view(&g->c->types, x->type)))) {
         // A descriptor made by this call lives in the present frame,
         // even when all of the underlying bytes are static.
         retention(g, g->fn->bindings.count + 1, dest, x->token, false);
@@ -22997,10 +23009,11 @@ static bool check_retention(BorrowFlow *g) {
             }
         }
     } while (changed);
+    bool copied = returns_view(&g->c->types, g->fn->result_kind);
     size_t first = 0;
     for (size_t i = 0; ok && i < g->link_count; i++) {
         Retention r = g->links[i];
-        if (reaches[r.dest] && r.source == result && r.descriptor) {
+        if (reaches[r.dest] && r.source == result && r.descriptor && !copied) {
             ok = declaration_error(&g->c->sources.items[r.at.source_id], r.at,
                                    "cannot return a local view descriptor");
             break;
@@ -23010,7 +23023,7 @@ static bool check_retention(BorrowFlow *g) {
         const Source *src = &g->c->sources.items[r.at.source_id];
         if (b->yielded)
             ok = declaration_error(src, r.at, "a loop loan cannot escape its advance");
-        else if (r.descriptor)
+        else if (r.descriptor && !copied)
             ok = declaration_error(src, r.at, "cannot return a local view descriptor");
         else if (r.address && !reference_for(g->c, b->type)) {
             ok = declaration_error(src, r.at, "cannot return a loan of local storage");
@@ -28311,6 +28324,10 @@ static bool place_value(Frame *frame, Value *slot, TypeId type, size_t *used) {
     return true;
 }
 
+static bool view_call(const TypeTable *types, const IrInstruction *op) {
+    return (op->opcode == IR_CALL || op->opcode == IR_CALL_INDIRECT) && returns_view(types, op->type);
+}
+
 // Each definition has a fixed destination, even if a loop visits it repeatedly.
 static bool prepare_components(Frame *frame) {
     const IrFunction *fn = frame->function;
@@ -28321,7 +28338,7 @@ static bool prepare_components(Frame *frame) {
         const IrInstruction *op = &fn->instructions[pc];
         TypeId type = ir_result_type(op);
         if (type && !place_value(frame, &frame->values[op->result], type, &used)) return false;
-        if (op->opcode >= IR_VIEW_SHARED && op->opcode <= IR_VIEW_AS) {
+        if ((op->opcode >= IR_VIEW_SHARED && op->opcode <= IR_VIEW_AS) || view_call(types, op)) {
             size_t rank = view_rank(types, ir_ref(fn->owner, op->type)->referent);
             if (!rank || rank > SIZE_MAX - frame->view_count) return false;
             frame->values[op->result].ref.slot = frame->view_count;
@@ -30044,7 +30061,16 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
             } else if (destination != IR_NO_VALUE) {
                 // Copy while the callee still owns the returned components.
                 Frame *caller = &vm->frames[vm->count - 2];
-                copy_value(caller, &caller->values[destination], frame, &returned);
+                Value *out = &caller->values[destination];
+                if (returns_view(types, type)) {
+                    const View *axis = read_view(vm, returned);
+                    if (!axis || out->ref.slot >= caller->view_count) return false;
+                    // Only the descriptor changes frames. The underlying address
+                    // retains its original frame, region and byte displacement.
+                    caller->views[out->ref.slot] = *axis;
+                    out->type = type;
+                    out->owner = (uint32_t)(vm->count - 2);
+                } else copy_value(caller, out, frame, &returned);
             }
 
             pop_frame(vm);
@@ -34917,6 +34943,11 @@ static CallLayout call_layout(const TypeTable *types, TypeId type) {
     return (CallLayout){bytes, words, compact, words > INLINE_ARGUMENT_WORDS};
 }
 
+static CallLayout result_layout(const TypeTable *types, TypeId type) {
+    if (returns_view(types, type)) return (CallLayout){3 * SLOT_BYTES, 3, true, true};
+    return call_layout(types, type);
+}
+
 // A wide array parameter borrows its caller's immutable snapshot. Its only
 // scalar slot saves that address. A var parameter has a separate IR_STORE.
 static size_t definition_slots(const IrFunction *ir, const IrInstruction *op, TypeId type) {
@@ -35149,7 +35180,7 @@ static bool compact_regions(const IrFunction *ir, const MachineFunction *fn, Sta
     for (size_t pc = 0; ok && pc < ir->count; pc++) {
         const IrInstruction *op = &ir->instructions[pc];
         TypeId type = ir_result_type(op);
-        if (creates_descriptor(op->opcode)) {
+        if (creates_descriptor(op->opcode) || view_call(types, op)) {
             size_t rank = view_rank(types, ir_ref(ir->owner, type)->referent);
             if (*used > NATIVE_FRAME_LIMIT || rank > NATIVE_FRAME_LIMIT / 16) { ok = false; break; }
             *used = (*used + 7) / 8 * 8 + (1 + 2 * rank) * SLOT_BYTES;
@@ -35249,12 +35280,14 @@ static bool plan_frame(const IrFunction *ir, MachineFunction *fn) {
         if (!place_slots(fn, &fn->locals[i], count)) return false;
     }
     // Append the address after the values and locals, leaving their offsets intact.
-    bool wide = call_layout(ir->owner->types, ir->result_kind).indirect;
+    bool wide = result_layout(ir->owner->types, ir->result_kind).indirect;
     if (!place_slots(fn, &fn->result_address, wide ? 1 : 0)) return false;
     if (!place_slots(fn, &fn->view_scratch, view_temporaries(ir))) return false;
     size_t used = fn->slot_count * SLOT_BYTES;
     const TypeTable *types = ir->owner->types;
     bool compact = fn->view_scratch.count != 0;
+    for (size_t pc = 0; !compact && pc < ir->count; pc++)
+        compact = view_call(types, &ir->instructions[pc]);
     for (size_t i = 0; i < ir->value_count; i++) compact |= stores_array(types, fn->value_types[i]);
     for (size_t i = 0; i < ir->local_count; i++) compact |= fn->byte_locals[i];
     size_t outgoing = outgoing_slots(ir);
@@ -35771,7 +35804,7 @@ static bool compact_argument(MachineProgram *m, size_t id, size_t *physical, boo
 
 static bool compact_result(MachineProgram *m, size_t id, bool send) {
     const MachineFunction *fn = &m->functions[m->current_function];
-    CallLayout layout = call_layout(m->types, fn->value_types[id]);
+    CallLayout layout = result_layout(m->types, fn->value_types[id]);
     if (layout.indirect) {
         if (!send) return true; // The callee has already filled our result home.
         return emit2(m, X64_MOV, reg(X64_RDI, WIDTH_64), stack_slot(fn->result_address.first))
@@ -35815,9 +35848,12 @@ static bool emit_call(MachineProgram *machine, const IrInstruction *call) {
     // Let the callee write straight into the result's private slots.
     if (call->type != TYPE_UNIT) {
         ComponentRange result = fn->values[call->result];
-        CallLayout layout = call_layout(machine->types, call->type);
-        if (layout.compact && layout.indirect &&
-            !value_address(machine, X64_R10, call->result)) return false;
+        CallLayout layout = result_layout(machine->types, call->type);
+        if (returns_view(machine->types, call->type)) {
+            MachineOperand home = {.kind = OPERAND_REGION, .offset = fn->regions[call->result]};
+            if (!emit2(machine, X64_STACK_ADDRESS, reg(X64_R10, WIDTH_64), home)) return false;
+        } else if (layout.compact && layout.indirect &&
+                   !value_address(machine, X64_R10, call->result)) return false;
         if (result.count > REGISTER_RESULTS &&
             !emit2(machine, X64_STACK_ADDRESS, reg(X64_R10, WIDTH_64),
                    stack_slot(result.first))) return false;
@@ -37233,6 +37269,11 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
             if (!emit_call(machine, &instruction)) return false;
             if (instruction.type == TYPE_UNIT) continue;
 
+            if (returns_view(types, instruction.type)) {
+                if (!region_address(machine, X64_RAX, function->regions[instruction.result]) ||
+                    !emit2(machine, X64_MOV, value_slot(function, instruction.result), rax)) return false;
+                continue;
+            }
             if (stores_array(types, instruction.type)) {
                 if (!compact_result(machine, instruction.result, false)) return false;
                 continue;
@@ -37424,7 +37465,7 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
             continue;
 
         case IR_RETURN:
-            if (stores_array(types, instruction.type)) {
+            if (stores_array(types, instruction.type) || returns_view(types, instruction.type)) {
                 if (!compact_result(machine, instruction.operand, true)) return false;
             } else if (instruction.type != TYPE_UNIT) {
                 ComponentRange result = function->values[instruction.operand];
@@ -38108,7 +38149,7 @@ static bool verify_frame(const MachineFunction *fn, const IrFunction *body, size
             return false;
         next += range.count;
     }
-    size_t saved = call_layout(body->owner->types, body->result_kind).indirect ? 1 : 0;
+    size_t saved = result_layout(body->owner->types, body->result_kind).indirect ? 1 : 0;
     if (fn->result_address.first != next || fn->result_address.count != saved) return false;
     next += saved;
     size_t scratch = view_temporaries(body);
@@ -38119,7 +38160,10 @@ static bool verify_frame(const MachineFunction *fn, const IrFunction *body, size
     if (next != fn->slot_count || outgoing > MAX_FRAME_SLOTS - next ||
         fn->frame_size % STACK_ALIGNMENT != 0) return false;
     size_t minimum = next * SLOT_BYTES;
-    if (fn->regions && !compact_regions(body, fn, NULL, &minimum, true)) return false;
+    if (!fn->regions) {
+        for (size_t pc = 0; pc < body->count; pc++)
+            if (view_call(body->owner->types, &body->instructions[pc])) return false;
+    } else if (!compact_regions(body, fn, NULL, &minimum, true)) return false;
     if (minimum > NATIVE_FRAME_LIMIT || fn->frame_size > NATIVE_FRAME_LIMIT) return false;
     minimum += outgoing * SLOT_BYTES;
     return fn->frame_size >= minimum && fn->frame_size - minimum < STACK_ALIGNMENT;
@@ -38251,6 +38295,12 @@ static bool verify_call_ranges(const IrFunction *body, const MachineFunction *fn
     return true;
 }
 
+static bool addresses_home(MachineInstruction op, const MachineFunction *fn,
+                           MachineRegister dst, size_t id) {
+    return op.opcode == X64_STACK_ADDRESS && is_register64(op.first, dst) &&
+           op.second.kind == OPERAND_REGION && op.second.offset == fn->regions[id];
+}
+
 static bool addresses_value(MachineInstruction op, const MachineFunction *fn,
                             MachineRegister dst, size_t id) {
     if (fn->values[id].count) return moves_slot(fn, op, dst, id, true);
@@ -38308,7 +38358,7 @@ static bool verify_packed_word(const MachineInstruction *code, size_t *cursor, s
 static bool verify_compact_result(const MachineProgram *p, const MachineFunction *fn,
                                   size_t cursor, size_t limit, size_t id, bool send) {
     const MachineInstruction *code = p->instructions;
-    CallLayout layout = call_layout(p->types, fn->value_types[id]);
+    CallLayout layout = result_layout(p->types, fn->value_types[id]);
     if (layout.indirect && send) {
         if (cursor - limit != 4) return false;
         MachineInstruction count = code[limit + 2];
@@ -38338,9 +38388,12 @@ static bool verify_call_arguments(const MachineProgram *program, const MachineFu
 
     // The last argument may itself be an address. Only a wide result
     // requires an extra address in r10 immediately before the call.
-    CallLayout result = call_layout(program->types, call->type);
+    CallLayout result = result_layout(program->types, call->type);
     if (cursor < start) return false;
-    if (result.compact && result.indirect) {
+    if (returns_view(program->types, call->type)) {
+        if (cursor == start || !addresses_home(code[--cursor], fn, X64_R10, call->result))
+            return false;
+    } else if (result.compact && result.indirect) {
         if (cursor == start || !addresses_value(code[--cursor], fn, X64_R10, call->result))
             return false;
     } else if (call->type != TYPE_UNIT && fn->values[call->result].count > 2) {
@@ -38496,7 +38549,7 @@ static bool verify_return(const MachineProgram *program, const MachineFunction *
         !is_register64(reset.second, X64_RBP) ||
         pop.opcode != X64_POP || !is_register64(pop.first, X64_RBP)) return false;
 
-    if (stores_array(program->types, op->type))
+    if (stores_array(program->types, op->type) || returns_view(program->types, op->type))
         return verify_compact_result(program, fn, i - 2, start, op->operand, true);
     ComponentRange range = {0};
     if (op->type != TYPE_UNIT) range = fn->values[op->operand];
@@ -38524,6 +38577,10 @@ static bool verify_call_result(const MachineProgram *program, const MachineFunct
     const MachineInstruction *code = program->instructions;
     size_t cursor = i + 1;
     TypeId type = call->type;
+    if (returns_view(program->types, type))
+        return abi == ABI_AVA && cursor <= end && end - cursor == 2 &&
+               addresses_home(code[cursor], fn, X64_RAX, call->result) &&
+               moves_slot(fn, code[cursor + 1], X64_RAX, call->result, false);
     if (stores_array(program->types, type))
         return abi == ABI_AVA && cursor <= end &&
                verify_compact_result(program, fn, cursor, end, call->result, false);
@@ -42098,6 +42155,11 @@ static bool read_link_value(const char **p, bool print) {
 static bool read_link_type(const char **p, size_t depth, bool print, LinkScan *scan) {
     LinkField tag = next_link_field(p);
 
+    if (field_equals(tag, "viewout1")) {
+        if (depth >= MAX_LINK_NESTING) return false;
+        if (print) fputs("&[?]", stderr);
+        return read_link_type(p, depth + 1, print, scan);
+    }
     if (field_equals(tag, "view1")) {
         size_t rank;
         if (depth >= MAX_LINK_NESTING || !link_count(p, 'r', &rank) || !rank) return false;
@@ -43627,6 +43689,15 @@ static bool symbol_signature(SymbolWriter *writer,
         if (!emit_byte(out, '.') || !symbol_token(out, &c->sources, sig->roles[i - split]) ||
             !symbol_input(writer, sig, i, depth)) return false;
     }
+    if (returns_view(&c->types, sig->result)) {
+        TypeId axis = reference_for(c, sig->result)->referent;
+        return symbol_text(out, ".r.viewout1") &&
+               symbol_type(writer, view_element(&c->types, axis), depth + 1);
+    }
+    if (view_reference(&c->types, sig->result)) {
+        fputs("ava: a published view result must be shared and rank one\n", stderr);
+        return false;
+    }
     return symbol_text(out, ".r") && symbol_type(writer, sig->result, depth);
 }
 
@@ -44165,6 +44236,7 @@ static bool include_interface_function(Compilation *c, size_t index) {
             return false;
     }
     if (decl->ownership_text.length) c->interface_format = INTERFACE_OWNERS;
+    if (returns_view(&c->types, decl->result_kind)) c->exports_view_result = true;
     if (!include_interface_type(c, decl->result_kind)) return false;
     for (size_t j = 0; j < decl->parameter_count; j++)
         if (!include_interface_type(c, decl->parameters[j].type_kind)) return false;
@@ -44245,6 +44317,7 @@ static bool include_interface_type(Compilation *c, TypeId type) {
     if (c->interface_format < INTERFACE_CALLBACKS) c->interface_format = INTERFACE_CALLBACKS;
     for (size_t i = 0; i < sig->count; i++)
         if (!include_interface_type(c, sig->parameters[i])) return false;
+    if (returns_view(&c->types, sig->result)) c->exports_view_result = true;
     return include_interface_type(c, sig->result);
 }
 
@@ -44749,6 +44822,7 @@ static bool write_interface(FILE *out, const Compilation *c,
         if (fn->exported_environment || (fn->operation && (fn->is_ava_export || is_external_ava(fn))))
             format = INTERFACE_OPERATIONS;
     }
+    if (c->exports_view_result) format = INTERFACE_VIEW_RESULTS;
     fprintf(out, "%s%s\n", interface_prefixes[format], c->target->name);
     for (size_t i = 0; i < c->modules.count; i++) {
         const Module *m = &c->modules.items[i];

@@ -1,0 +1,2 @@
+fn bad(a: &[?]u8, b: &[?]u8, cond: bool) -> &[?]u8 { if cond { &a[..] } else { &b[..] } }
+fn main() -> i32 { 0 }

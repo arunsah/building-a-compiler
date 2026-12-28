@@ -55,7 +55,6 @@ for src in "$dir"/errors/*.ava examples/memory/errors/escape*.ava \
     case "$src" in
         */returned-local.ava) reason='cannot return a loan of local storage' ;;
         */returned-reference.ava) reason='as the function result' ;;
-        */returned-view.ava) reason='cannot return a local view descriptor' ;;
         */overlap.ava) reason='cannot take exclusive access while this binding is borrowed' ;;
         */replace-borrowed.ava) reason='owner access conflicts with a live borrow' ;;
         */two-owners.ava) reason="value 'image' is used after being moved" ;;

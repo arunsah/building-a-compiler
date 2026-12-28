@@ -1,0 +1,5 @@
+pub fn keep(input: &[?]u8) -> &[?]u8 { &input }
+
+pub fn apply(f: fn(&[?]u8) -> &[?]u8, input: &[?]u8) -> &[?]u8 {
+    f(input)
+}

@@ -1,0 +1,2 @@
+fn prefix(input: &mut [?]u8) -> &mut [?]u8 { &mut input[..1] }
+fn main() -> i32 { 0 }

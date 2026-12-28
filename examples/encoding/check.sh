@@ -29,6 +29,8 @@ if "$ava" check "$work/reader.ava" >"$work/log" 2>&1; then exit 1; fi
 grep -F 'live borrow' "$work/log" >/dev/null
 cat "$src/prefix.ava" >"$work/escape.ava"
 echo 'fn escape(buf: &Buffer[u8]) -> &[?]u8 { buf.as_view() }' >>"$work/escape.ava"
-if "$ava" check "$work/escape.ava" >"$work/log" 2>&1; then exit 1; fi
-grep -F 'local view descriptor' "$work/log" >/dev/null
+"$ava" check "$work/escape.ava"
+sed "s/let empty = buf.as_view()/let empty = escape(buf)/; s/if empty.len()/buf.clear(); if empty.len()/" "$work/escape.ava" >"$work/held.ava"
+if "$ava" check "$work/held.ava" >"$work/log" 2>&1; then exit 1; fi
+grep -F "live borrow" "$work/log" >/dev/null
 echo "ok — byte streams, packed lists and codecs (native $native)"
