@@ -1,0 +1,14 @@
+pub struct Shift { pub amount: i32 }
+pub struct Scale { pub factor: i32 }
+
+impl Shift {
+    pub fn make(self) -> Call(i32) -> i32 {
+        fn(x) { x + self.amount }
+    }
+}
+
+impl Scale {
+    pub fn make(self) -> Call(i32) -> i32 {
+        fn(x) { x * self.factor }
+    }
+}

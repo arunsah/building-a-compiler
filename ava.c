@@ -42207,14 +42207,23 @@ static bool generated_word(Sources *src, const char *prefix, Token suffix, Token
     return true;
 }
 
-static bool publish_environment(Compilation *c, Structure *env, Token name) {
+static bool publish_environment(Compilation *c, Structure *env, Token owner, Token name) {
     if (env->interface_name.length) return true;
     Program *p = &c->program;
     size_t index = env->closure_entry - 1;
     Function *body = index < p->count ? &p->functions[index] : p->instances[index - p->count].body;
     char prefix[64];
-    snprintf(prefix, sizeof prefix, "AvaClosure_v1_%u_result_", env->permission);
-    if (!generated_word(&c->sources, prefix, name, &env->name) ||
+    const char *base = prefix;
+    if (owner.length) {
+        // Different types may export a method of the same name. Length-prefix
+        // the normalised owner so even A.bc and Ab.c have distinct results.
+        Token head;
+        snprintf(prefix, sizeof prefix, "AvaClosure_v1_%u_method_%zu_", env->permission,
+                 key_length(owner));
+        if (!generated_word(&c->sources, prefix, owner, &head)) return false;
+        base = (const char *)c->sources.items[head.source_id].bytes;
+    } else snprintf(prefix, sizeof prefix, "AvaClosure_v1_%u_result_", env->permission);
+    if (!generated_word(&c->sources, base, name, &env->name) ||
         !generated_word(&c->sources, "invoke", (Token){0}, &body->invocation_name)) return false;
     env->interface_name = env->name;
     body->exported_environment = env->id;
@@ -42242,7 +42251,8 @@ static bool include_interface_function(Compilation *c, size_t index) {
                 }
             }
         }
-        if (!publish_environment(c, &c->program.structures[returned->representative], anchor))
+        Token owner = decl->impl_id ? c->program.impls[decl->impl_id - 1].owner->name : (Token){0};
+        if (!publish_environment(c, &c->program.structures[returned->representative], owner, anchor))
             return false;
     }
     if (decl->ownership_text.length) c->interface_format = INTERFACE_OWNERS;

@@ -49,4 +49,6 @@ sh examples/closures/library/check.sh ./ava "$out"
 
 The C check needs an x86-64 Linux C compiler or Clang with that target. Both scripts produce x86-64 Linux programs. On that target each exits 42 except `replaced`, which deliberately returns 0 after the engine changes its second input. [Library tests](library/check.sh) include an old client, a renamed capture, an incompatible field, the re-exported alias, a borrowed counter, a captured ticket and a source wrapper over the same compiled engine. Keep the C route synchronous and non-retaining.
 
+[Two factories](library/methods.ava) both export `make`. Their environments each contain a single i32. The [client](library/compose.ava) distinguishes them by composing their results in both orders. Expect 41 when scaling first and 42 when shifting first.
+
 Run [sensor controls](sensors/check.sh) for the separate totals, quota, reset, equality and skipped-tail cases. The main check already includes them.

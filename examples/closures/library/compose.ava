@@ -1,0 +1,9 @@
+import "./methods.ava" { Shift, Scale }
+
+fn main() -> i32 {
+    let shift = Shift { amount = 1 }
+    let scale = Scale { factor = 2 }
+    let add = shift.make()
+    let double = scale.make()
+    if add(double(20)) == 41 { double(add(20)) } else { 0 }
+}

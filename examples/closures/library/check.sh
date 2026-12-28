@@ -66,3 +66,9 @@ provider "$tmp/other.ava" replaced engine
 cmp "$tmp/engine.ava" "$tmp/replaced.ava"
 "$ava" link "$tmp/client.o" "$tmp/replaced.o" "$out/replaced"
 chmod +x "$out/replaced"
+
+# Same method name, same input and result types, different implementations.
+provider "$d/methods.ava" methods methods
+test "$(grep -c 'struct AvaClosure_' "$tmp/methods.ava")" = 2
+test "$("$ava" run "$d/compose.ava")" = 42
+client "$d/compose.ava" compose methods
