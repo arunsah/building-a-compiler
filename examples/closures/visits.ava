@@ -1,0 +1,11 @@
+fn apply(n: i32) -> i32 {
+    const offset = n
+    let add = fn(x: i32) { x + offset }
+    add(18)
+}
+
+fn main() -> i32 {
+    const a = apply(2)
+    const b = apply(4)
+    if a == 20 and b == 22 { a + b } else { 0 }
+}

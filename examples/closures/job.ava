@@ -1,0 +1,8 @@
+@move_only
+struct Job { limit: i32, id: i32 }
+
+fn main() -> i32 {
+    let job = Job { limit = 18, id = 42 }
+    let keep = fn(n: i32) { n > job.limit }
+    if keep(19) { job.id } else { 0 }
+}

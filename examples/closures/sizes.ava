@@ -1,0 +1,11 @@
+fn bytes[T](x: &T) -> usize { size_of[T]() }
+
+fn main() -> i32 {
+    let m = [[1, 2, 3], [10, 20, 30]]
+    let cell = fn() { m[1, 2] }
+    let row = fn(j: usize) { m[1, j] }
+    let matrix = fn(i: usize) { m[i, 2] }
+    if bytes(cell) == 4usize and bytes(row) == 12usize and bytes(matrix) == 24usize {
+        42
+    } else { 0 }
+}

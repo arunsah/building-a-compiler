@@ -31,7 +31,7 @@ In [two.ava](two.ava) the parser finishes both literals before it finishes `main
 ./ava run "$dir/default-scope.ava" --no-prelude
 ```
 
-In [later.ava](later.ava) the body refers to the module constant `scale`, so the result is 42. Try moving `let scale = 3` above the literal. The nearer declaration now hides the constant and the checker reports a capture. [explicit.ava](explicit.ava) passes 3 as an argument instead. The result is 63.
+In [later.ava](later.ava) the body refers to the module constant `scale`, so the result is 42. Try moving `let scale = 3` above the literal. The nearer declaration now hides the constant and the Lesson 24 checker reports a capture. From [Lesson 43](../closures/README.md) the literal saves 3 and the program returns 63. [explicit.ava](explicit.ava) passes 3 as an argument instead. The result is 63.
 
 In [default-scope.ava](default-scope.ava), `apply(3)` still returns 42. The parameters of `apply` enter scope in its body. When the checker resolves `scale` in the default argument, it finds the module constant 2. Try changing only the argument 3, then only the constant.
 
@@ -94,7 +94,7 @@ In [order.ava](order.ava), each function returns a byte on one path and `250 + 1
 
 ## Which constants can a function use?
 
-In [places.ava](places.ava) one function reads a module constant and the other declares its own local constant. They return 42 and 63, giving 105. Try moving `const factor = 3` just outside the anonymous body, into `make_triple`. The checker now reports a capture and points to the enclosing declaration.
+In [places.ava](places.ava) one function reads a module constant and the other declares its own local constant. They return 42 and 63, giving 105. Try moving `const factor = 3` just outside the anonymous body, into `make_triple`. The Lesson 24 checker reports a capture and points to the enclosing declaration. The explicit function address result still matters in [Lesson 43](../closures/README.md).
 
 [visits.ava](visits.ava) shows why a local constant can have several values. One declaration produces 1, 4 and 9 during compilation. The sum is 14. Try the alternative update in the comment to see all three digits.
 

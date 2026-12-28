@@ -1,0 +1,7 @@
+fn main() -> i32 {
+    var cells = [[1, 2, 3], [10, 20, 30]]
+    let scale = (2, 10)
+    let compute = fn() { cells[1, 0] * scale.0 + cells[1, 1] + cells[0, 1] }
+    cells[1, 0] = 0
+    compute()
+}

@@ -1,0 +1,6 @@
+fn main() -> i32 {
+    var limit = 18
+    let passes = fn(n: i32) { n > limit }
+    limit = 19
+    if passes(19) and not passes(18) and limit == 19 { 42 } else { 0 }
+}

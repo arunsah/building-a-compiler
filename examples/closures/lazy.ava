@@ -1,0 +1,9 @@
+fn probe(col: usize, enabled: bool) -> i32 {
+    let m = [[1, 2, 3], [10, 20, 30]]
+    let check = fn(use_cell: bool) {
+        if use_cell { m[1, col] } else { 42 }
+    }
+    check(enabled)
+}
+
+fn main() -> i32 { probe(3, false) }

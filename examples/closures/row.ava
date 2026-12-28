@@ -1,0 +1,11 @@
+fn main() -> i32 {
+    var m = [[1, 2, 3], [10, 20, 30]]
+    var update = fn(col: usize) {
+        m[1, 1] += 1
+        m[1, col]
+    }
+    m[1, 1] = 90
+    let first = update(1)
+    let second = update(1)
+    if first == 21 and second == 22 and m[1, 1] == 90 { 42 } else { 0 }
+}
