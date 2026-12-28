@@ -1,0 +1,13 @@
+fn distance(a: u8, b: u8) -> u8
+    ensures result <= a or result <= b
+    ensures if a < b { result + a == b } else { result + b == a }
+{
+    if a < b { return b - a }
+    a - b
+}
+
+fn main() -> i32 {
+    let x = distance(2, 23)
+    let y = distance(24, 3)
+    (x + y) as i32
+}

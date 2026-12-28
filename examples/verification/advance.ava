@@ -1,0 +1,9 @@
+fn advance(i: usize, length: usize) -> usize
+    requires i < length
+    ensures result <= length
+    ensures length - result < length - i
+{
+    i + 1
+}
+
+fn main() -> i32 { advance(41, 42) as i32 }

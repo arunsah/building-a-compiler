@@ -1,0 +1,32 @@
+fn digit(code: u8) -> Option[u8]
+    ensures match result {
+        Option.Some(n) -> code >= 48 and code <= 57 and n == code - 48,
+        Option.None -> code < 48 or code > 57,
+    }
+{
+    if code >= 48 and code <= 57 { Option.Some(code - 48) } else { Option.None }
+}
+
+fn read(code: u8, place: u8) -> Result[u8, u8] {
+    match digit(code) {
+        Option.Some(n) -> Result.Ok(n),
+        Option.None -> Result.Err(place),
+    }
+}
+
+pub fn decode(a: u8, b: u8) -> Result[u8, u8]
+    ensures match result {
+        Result.Ok(n) -> a >= 48 and a <= 57 and b >= 48 and b <= 57
+                       and n == (a - 48) * 10 + (b - 48),
+        Result.Err(place) -> if a < 48 or a > 57 { place == 0 }
+                              else { (b < 48 or b > 57) and place == 1 },
+    }
+{
+    let tens = read(a, 0)?
+    let ones = read(b, 1)?
+    Result.Ok(tens * 10 + ones)
+}
+fn main() -> i32 {
+    let answer = decode(52, 50) catch _ { return -1 }
+    answer as i32
+}

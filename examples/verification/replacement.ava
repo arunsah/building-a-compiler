@@ -1,0 +1,56 @@
+// Put the policies in ordinary functions shared with the contracts.
+fn accepts(n: u8) -> bool { n < 100 }
+fn even(n: u8) -> bool { n % 2 == 0 }
+fn greater(n: u8, y: u8) -> bool { y > n }
+fn no_less(n: u8, y: u8) -> bool { y >= n }
+fn successor(n: u8, y: u8) -> bool { y == n + 1 }
+
+fn upgrade(n: u8) -> u8
+    requires n < 200
+    ensures successor(n, result)
+{
+    n + 1
+}
+
+fn old_client(n: u8) -> u8
+    requires accepts(n)
+    ensures greater(n, result)
+{
+    upgrade(n)
+}
+
+fn output_ok(n: u8, y: u8) -> bool
+    requires accepts(n)
+    requires successor(n, y)
+    ensures result
+{
+    greater(n, y)
+}
+
+fn output_lost(n: u8, y: u8) -> bool
+    requires accepts(n)
+    requires no_less(n, y)
+    ensures result
+{
+    greater(n, y)
+}
+
+fn restricted(n: u8) -> u8
+    requires even(n)
+    ensures greater(n, result)
+{
+    n + 1
+}
+
+fn input_lost(n: u8) -> u8
+    requires accepts(n)
+    ensures greater(n, result)
+{
+    restricted(n)
+}
+
+fn main() -> i32 {
+    if output_ok(41, 42) and output_lost(41, 42) and input_lost(40) == 41 {
+        old_client(41) as i32
+    } else { 0 }
+}

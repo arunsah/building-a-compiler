@@ -1,0 +1,12 @@
+unsafe extern "ava" module "acme.steps" {
+    fn successor(x: u8) -> u8
+        requires x < 100
+        ensures result == x + 1
+}
+fn client(x: u8) -> u8
+    requires x < 100
+    ensures result > x
+{
+    successor(x)
+}
+fn main() -> i32 { client(41) as i32 }

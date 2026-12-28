@@ -1,0 +1,11 @@
+fn skip(bytes: &[n?]u8) -> usize
+    ensures result <= n
+{
+    var i = 0usize
+    while i < n { i += 2 }
+    i
+}
+fn main() -> i32 {
+    let bytes: [42]u8 = 1
+    skip(bytes) as i32
+}

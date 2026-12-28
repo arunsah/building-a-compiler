@@ -1,0 +1,9 @@
+fn parts(x: i8, d: i8) -> (i8, i8)
+    requires d != 0
+    requires x != -128 or d != -1
+    ensures (result.0 as i16) * (d as i16) + (result.1 as i16) == (x as i16)
+{
+    (x / d, x % d)
+}
+
+fn main() -> i32 { parts(-85, -2).0 as i32 }

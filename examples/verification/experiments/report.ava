@@ -1,0 +1,3 @@
+import "../counterexamples/wrap.ava" { next }
+
+fn main() -> i32 { next(255) as i32 }

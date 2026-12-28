@@ -1,0 +1,6 @@
+fn count(n: u8) -> u8
+    ensures result == n
+{
+    if n == 0 { 0u8 } else { count(n - 1) + 1 }
+}
+fn main() -> i32 { count(42) as i32 }

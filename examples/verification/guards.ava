@@ -1,0 +1,8 @@
+fn divides(n: u8, d: u8) -> bool
+    ensures if d == 0 { not result } else { result == (n % d == 0) }
+{
+    d != 0 and n % d == 0
+}
+fn main() -> i32 {
+    if divides(84, 2) and not divides(84, 0) { 42 } else { 0 }
+}

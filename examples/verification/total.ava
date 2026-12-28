@@ -1,0 +1,21 @@
+trait Combine {
+    type Output
+    @operator("⊕")
+    fn combine(self: Self, rhs: Self) -> Self.Output
+}
+
+impl Combine for u8 {
+    type Output = u16
+    fn combine(self: Self, rhs: Self) -> Self.Output {
+        (self as u16) + (rhs as u16)
+    }
+}
+
+fn जोड़(Δinput: u8, café: u8) -> u16
+    ensures result == (Δinput as u16) + (café as u16)
+    ensures result <= 510
+{
+    Δinput ⊕ café
+}
+
+fn main() -> i32 { जोड़(20, 22) as i32 }

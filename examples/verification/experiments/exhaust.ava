@@ -1,0 +1,15 @@
+import "../division.ava" { divide }
+
+fn main() -> i32 {
+    var total = 0
+    for n in 0..256 {
+        for d in 1..256 {
+            let (q, r) = divide(n as u8, d as u8)
+            if (q as usize) * d + (r as usize) != n or (r as usize) >= d {
+                return -1
+            }
+            total += 1
+        }
+    }
+    total
+}

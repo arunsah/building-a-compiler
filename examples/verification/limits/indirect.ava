@@ -1,0 +1,6 @@
+fn apply(op: fn(u8) -> u8, x: u8) -> u8
+    ensures result > x
+{
+    op(x)
+}
+fn main() -> i32 { apply(fn(n) { n + 1 }, 41) as i32 }

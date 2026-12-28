@@ -1,0 +1,13 @@
+fn next(n: u8) -> u8 { n + 1 }
+fn skip(n: u8) -> u8 { n + 2 }
+fn visit(op: fn(u8) -> u8, n: u8) -> u8 { op(n) }
+
+fn process(n: u8, fast: bool) -> u8
+    requires n <= 253
+    ensures result > n
+{
+    let action = if fast { skip } else { next }
+    visit(action, n)
+}
+
+fn main() -> i32 { process(41, false) as i32 }

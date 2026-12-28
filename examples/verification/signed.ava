@@ -1,0 +1,9 @@
+fn quotient(x: i8, d: i8) -> i8
+    requires d != 0
+    requires x != -128
+    ensures (result as i16) * (d as i16) + ((x % d) as i16) == (x as i16)
+{
+    x / d
+}
+
+fn main() -> i32 { quotient(-85, -2) as i32 }

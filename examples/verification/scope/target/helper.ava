@@ -1,0 +1,4 @@
+pub fn increment(n:u8) -> u8
+    requires n <= 100
+    ensures result > n
+{ n + 1 }

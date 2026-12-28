@@ -1,0 +1,6 @@
+import "../counterexamples/remainder.ava" { repeat }
+
+fn main() -> i32 {
+    let parts = repeat(1, 1)
+    parts.0 as i32
+}

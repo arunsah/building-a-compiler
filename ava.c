@@ -44973,6 +44973,7 @@ typedef enum {
     SHOW_LAYOUT,
     CHECK_PROGRAM,
     SHOW_EVAL_IR,
+    SHOW_PROOF,
     SHOW_IR,
     SHOW_TARGET_IR,
     SHOW_MIR,
@@ -45617,10 +45618,165 @@ static bool prepare_runtime(const Compilation *compilation,
     return ok && verify_runtime_bodies(ir);
 }
 
+// Lesson 46. Export only verified runtime IR. Keep every PC and edge.
+// An unmodelled instruction has an explicit entry, never a silent skip.
+static const char *proof_type(const TypeTable *types, TypeId id) {
+    if (id == TYPE_UNKNOWN) return "-";
+    if (is_integer(id) || id == TYPE_BOOL || id == TYPE_UNIT) return type_names[id];
+    if (signature_for(types, id)) return "callback";
+    const TypeEntry *e = type_entry(types, id);
+    if (e && e->kind == KIND_TUPLE) return "tuple";
+    if (e && e->kind == KIND_STRUCTURE) return "record";
+    if (e && e->kind == KIND_REFERENCE && !e->writable &&
+        view_element(types, e->referent) == TYPE_U8) {
+        const TypeEntry *axis = type_entry(types, e->referent);
+        if (axis && !axis->index && !axis->array.symbolic) return "bytes";
+    }
+    return "unsupported";
+}
+
+static const char *proof_op(const IrInstruction *x) {
+    switch (x->opcode) {
+    case IR_PARAM: return "param";
+    case IR_CONST: return "const";
+    case IR_BLOCK: return "block";
+    case IR_RETURN: return "return";
+    case IR_JUMP: return "jump";
+    case IR_BRANCH: return x->cleanup_flag ? "unsupported" : "branch";
+    case IR_ADD: return "add";
+    case IR_SUB: return "sub";
+    case IR_MUL: return "mul";
+    case IR_DIV: return "div";
+    case IR_REM: return "rem";
+    case IR_BIT_AND: return "and";
+    case IR_BIT_OR: return "or";
+    case IR_BIT_XOR: return "xor";
+    case IR_SHL: return "shl";
+    case IR_SHR: return "shr";
+    case IR_NEG: return "neg";
+    case IR_NOT: return "not";
+    case IR_BIT_NOT: return "invert";
+    case IR_CAST: return "cast";
+    case IR_EQ: return "eq";
+    case IR_NE: return "ne";
+    case IR_LT: return "lt";
+    case IR_LE: return "le";
+    case IR_GT: return "gt";
+    case IR_GE: return "ge";
+    case IR_AGGREGATE: return "tuple";
+    case IR_VARIANT: return "variant";
+    case IR_IS_VARIANT: return "is_variant";
+    case IR_PAYLOAD: return "payload";
+    case IR_PROJECT: return "project";
+    case IR_CALL: return "call";
+    case IR_FUNCTION_REF: return "function";
+    case IR_CALL_INDIRECT: return "indirect";
+    case IR_VIEW_QUERY:
+        if (x->method == ARRAY_LEN && !x->position && !x->dynamic_axis) return "length";
+        break;
+    case IR_CHECK_INDEX:
+        if (x->dynamic_bound && !x->position && !x->dynamic_axis) return "bounds";
+        break;
+    case IR_ACCESS_FAIL:
+        if (x->literal == ACCESS_REQUIRES) return "requires";
+        if (x->literal == ACCESS_ENSURES) return "ensures";
+        break;
+    case IR_LOAD: case IR_STORE:
+        if (x->location.through_pointer) break;
+        if (x->location.through_reference) {
+            if (x->opcode == IR_LOAD && x->type == TYPE_U8 && x->location.depth == 1 &&
+                x->location.steps[0].kind == PATH_CHECKED) return "byte";
+        } else if (!x->location.depth) return x->opcode == IR_LOAD ? "load" : "store";
+        break;
+    default: break;
+    }
+    return "unsupported";
+}
+
+// Names are length-independent hex so spelling bytes can never affect JSON.
+static void proof_name(const Sources *sources, Token name) {
+    const Source *src = &sources->items[name.source_id];
+    putchar('"');
+    for (size_t j = 0; j < name.length; j++) printf("%02x", (unsigned)src->bytes[name.start+j]);
+    putchar('"');
+}
+
+static bool proof_ir(const Compilation *c, const IrProgram *ir) {
+    if (c->omit_contracts) {
+        fputs("ava: proof input requires enabled contracts\n", stderr);
+        return false;
+    }
+    printf("{\"format\":2,\"functions\":[");
+    bool first = true;
+    for (size_t i = 0; i < ir->function_count; i++) {
+        const IrFunction *fn = &ir->functions[i];
+        if (!fn->count || !fn->definition) continue;
+        if (!first) putchar(',');
+        first = false;
+        printf("{\"id\":%zu,\"name\":", i);
+        proof_name(ir->sources, fn->name);
+        // Retain imported bodies for calls. A bare proof request can only
+        // name a top-level declaration in the requested source module.
+        const Function *def = fn->definition;
+        bool local = def->module_id == 0 && def->name.source_id == c->modules.items[0].source_id &&
+                     !def->is_anonymous && !def->impl_id && !def->validator &&
+                     !def->default_helper && !def->is_case && !def->pack_owner;
+        printf(",\"local\":%s,\"line\":%zu,\"column\":%zu,\"lengths\":[",
+               local ? "true" : "false", def->name.line, def->name.column);
+        const Signature *sig = ir_signature(ir, fn->signature_id);
+        for (size_t j = 0; sig && j < sig->dimension_count; j++) {
+            DimensionUse use = sig->dimensions[j], first_use = sig->dimensions[use.first];
+            printf("%s[%zu,%zu,%zu,%zu]", j ? "," : "", use.parameter, use.axis,
+                   first_use.parameter, first_use.axis);
+        }
+        putchar(']');
+        printf(",\"entry\":%zu,\"exit\":%zu,\"parameters\":[", fn->definition->preconditions,
+               fn->definition->clause_count - fn->definition->preconditions);
+        for (size_t j = 0; j < fn->parameter_count; j++) {
+            if (j) putchar(',');
+            putchar('[');
+            proof_name(ir->sources, fn->parameters[j].name);
+            printf(",\"%s\"]", proof_type(ir->types, fn->parameters[j].type_kind));
+        }
+        printf("],\"locals\":[");
+        for (size_t j = 0; j < fn->local_count; j++)
+            printf("%s\"%s\"", j ? "," : "", proof_type(ir->types, fn->local_types[j]));
+        printf("],\"code\":[");
+        for (size_t pc = 0; pc < fn->count; pc++) {
+            const IrInstruction *x = &fn->instructions[pc];
+            const char *op = proof_op(x);
+            if (pc) putchar(',');
+            printf("{\"op\":\"%s\",\"t\":\"%s\",\"line\":%zu,\"column\":%zu",
+                   op, proof_type(ir->types, x->type), x->token.line, x->token.column);
+            if (x->result != IR_NO_VALUE) printf(",\"out\":%zu", x->result);
+            printf(",\"v\":%zu,\"a\":%zu,\"b\":%zu,\"k\":%" PRIu64,
+                   x->operand, x->left, x->right, x->literal);
+            printf(",\"slot\":%zu,\"index\":%zu,\"param\":%zu,\"yes\":%zu,\"no\":%zu",
+                   x->location.slot, x->position, x->parameter_index, x->target, x->otherwise);
+            if (string_equals(op, "byte")) printf(",\"offset\":%zu", x->location.steps[0].index);
+            if (x->opcode == IR_CALL || x->opcode == IR_FUNCTION_REF)
+                printf(",\"callee\":%zu", x->function_index);
+            if (x->opcode == IR_VARIANT || x->opcode == IR_IS_VARIANT || x->opcode == IR_PAYLOAD)
+                printf(",\"tag\":%zu", x->variant);
+            printf(",\"args\":[");
+            for (size_t j = 0; j < x->argument_count; j++) {
+                if (j) putchar(',');
+                if (x->arguments[j].kind == IR_ARGUMENT_VALUE) printf("%zu", x->arguments[j].index);
+                else fputs("null", stdout);
+            }
+            fputs("]}", stdout);
+        }
+        fputs("]}", stdout);
+    }
+    puts("]}");
+    return fflush(stdout) == 0 && !ferror(stdout);
+}
+
 static bool process_ir(const Compilation *compilation, const IrProgram *ir,
                        const IrProgram *evaluation,
                        ParsedAction action, const char *output_path) {
     const Sources *sources = &compilation->sources;
+    if (action == SHOW_PROOF) return proof_ir(compilation, ir);
     if (action == SHOW_IR || action == SHOW_EVAL_IR || action == SHOW_TARGET_IR) {
         bool first = true;
         for (size_t i = 0; i < ir->function_count; i++) {
@@ -47886,13 +48042,14 @@ static int usage(void) {
     fputs("Usage: ava check SOURCE_FILE\n"
           "       ava run SOURCE_FILE\n"
           "       ava test PATH [--fail-fast] [--steps N] [--filter TEXT | --exact LABEL]\n"
+          "       ava verify SOURCE_FILE FUNCTION [--induct | --unroll N] [--smt-dir DIR]\n"
           "       ava bench PATH [--fail-fast] [--timeout-ms N] [--filter TEXT | --exact LABEL]\n"
           "                      [--batch N] [--warmup N] [--samples N] [--raw]\n"
           "       ava {test|bench} PATH {--list|--check} [--filter TEXT | --exact LABEL]\n"
           "       ava emit {bin|obj} SOURCE_FILE OUTPUT_FILE\n"
           "       ava build SOURCE_FILE [OBJECT_FILE ...] OUTPUT_FILE\n"
           "       ava link OBJECT_FILE [OBJECT_FILE ...] OUTPUT_FILE\n"
-          "       ava show {source|tokens|modules|syntax|ast|signatures|names|calls|link-names|interface|typed|layout|eval-ir|ir|target-ir|mir|asm|bytes} SOURCE_FILE\n"
+          "       ava show {source|tokens|modules|syntax|ast|signatures|names|calls|link-names|interface|typed|layout|eval-ir|ir|proof|target-ir|mir|asm|bytes} SOURCE_FILE\n"
           "       ava show {target|config}\n"
           "Options: --target NAME, --arch ARCH, --os OS, --cpu-features LIST\n"
           "         --contracts=on|off, --no-prelude, --enable NAME, --lib-root DIR, --library NAME=PATH\n"
@@ -47954,6 +48111,7 @@ static int show_file(Compilation *compilation, const char *view, const char *pat
         {"typed",  SHOW_TYPED},
         {"layout", SHOW_LAYOUT},
         {"eval-ir", SHOW_EVAL_IR},
+        {"proof", SHOW_PROOF},
         {"ir",     SHOW_IR},
         {"target-ir", SHOW_TARGET_IR},
         {"mir",    SHOW_MIR},
@@ -48871,8 +49029,37 @@ static bool read_options(Compilation *compilation, int *argc, char **argv) {
     return true;
 }
 
+// Keep the solver optional. Resolve the driver beside this compiler and
+// pass source paths as arguments. No shell interprets a user spelling.
+static int run_verifier(int argc, char **argv) {
+    char *exe = executable_path();
+    if (!exe) return 2;
+    char *dir = strdup(exe);
+    if (!dir) { free(exe); return 2; }
+    *strrchr(dir, '/') = 0;
+    char *driver = join_path(dir, "tools/verify.py");
+    free(dir);
+    char **args = calloc((size_t)argc + 4, sizeof *args);
+    if (!args || !driver || access(driver, R_OK)) {
+        fputs("unknown: install tools/verify.py beside the compiler\n", stderr);
+    } else {
+        args[0] = "python3";
+        args[1] = "-B";
+        args[2] = driver;
+        args[3] = exe;
+        for (int i = 2; i < argc; i++) args[i+2] = argv[i];
+        execvp(args[0], args);
+        perror("unknown: verification needs python3");
+    }
+    free(args);
+    free(driver);
+    free(exe);
+    return 2;
+}
+
 int main(int argc, char *argv[]) {
     if (argc < 2) return usage();
+    if (string_equals(argv[1], "verify")) return run_verifier(argc, argv);
 
     Compilation compilation = {.bench_batch = -1, .bench_warmup = -1, .bench_samples = -1};
     int status = (string_equals(argv[1], "test") || string_equals(argv[1], "bench")) ? 2 : 1;

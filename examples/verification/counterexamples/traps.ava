@@ -1,0 +1,14 @@
+fn ratio(x: i8, d: i8) -> i8
+    requires d != 0
+    ensures result == result
+{
+    x % d
+}
+
+fn zero(x: u8, d: u8) -> u8 { x / d }
+
+fn shift(x: u8, count: usize) -> u8 { x << count }
+
+fn main() -> i32 {
+    (ratio(4, 2) as i32) + (zero(40, 1) as i32) + (shift(1, 1) as i32)
+}

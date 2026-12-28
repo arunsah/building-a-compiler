@@ -1,0 +1,11 @@
+pub fn divide(n: u8, d: u8) -> (u8, u8)
+    requires d != 0
+    ensures (result.0 as u16) * (d as u16) + (result.1 as u16) == (n as u16)
+    ensures result.1 < d
+{
+    (n / d, n % d)
+}
+fn main() -> i32 {
+    let answer = divide(85, 2)
+    answer.0 as i32
+}

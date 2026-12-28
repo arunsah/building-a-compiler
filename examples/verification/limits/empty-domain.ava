@@ -1,0 +1,11 @@
+fn impossible(n: u8) -> u8
+    requires n > 0
+    requires n == 0
+    ensures result > n
+{
+    n
+}
+fn main() -> i32 {
+    let answer = impossible.checked(41) catch _ { 42 }
+    answer as i32
+}

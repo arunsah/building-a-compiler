@@ -1,0 +1,8 @@
+fn skip_first(bytes: &[n?]u8) -> usize
+    ensures result == n
+{
+    var i = 1usize
+    while i < n { i += 1 }
+    n
+}
+fn main() -> i32 { let a: [0]u8 = []; skip_first(a) as i32 }

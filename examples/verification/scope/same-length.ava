@@ -1,0 +1,6 @@
+fn scale(bytes: &[n?]u8, other: &[n?]u8) -> usize
+    ensures result == n
+{
+    other.len()
+}
+fn main() -> i32 { let a: [1]u8 = [42]; scale(a,a) as i32 }

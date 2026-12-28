@@ -1,0 +1,14 @@
+fn count(bytes: &[n?]u8) -> usize
+    ensures result <= n
+{
+    var i = 0usize
+    while i <= n {
+        if bytes[i] == 0 { return i }
+        i += 1
+    }
+    i
+}
+fn main() -> i32 {
+    let data: [42]u8 = 0
+    count(data) as i32
+}

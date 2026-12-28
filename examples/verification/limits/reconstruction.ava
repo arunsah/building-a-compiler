@@ -1,0 +1,19 @@
+// A small, complete instance of the repeated-subtraction algorithm.
+fn repeat(n: u8, d: u8) -> (u8, u8)
+    requires n <= 15
+    requires d != 0
+    ensures (result.0 as u16) * (d as u16) + (result.1 as u16) == (n as u16)
+{
+    var q = 0u8
+    var r = n
+    while r > d {
+        r -= d
+        q += 1
+    }
+    (q, r)
+}
+
+fn main() -> i32 {
+    let parts = repeat(14, 3)
+    (parts.0 as i32) * 10 + (parts.1 as i32)
+}

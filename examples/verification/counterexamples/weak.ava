@@ -1,0 +1,17 @@
+// result * 2 == 84 holds even for 170 in u8.
+fn share(n: u8) -> u8
+    requires n == 84
+    ensures result * 2 == n
+{
+    170
+}
+fn exact(n: u8) -> u8
+    requires n == 84
+    ensures (result as u16) * 2 == (n as u16)
+{
+    share(n)
+}
+fn main() -> i32 {
+    let x = share(84)
+    if x == 42 { exact(84) as i32 } else { x as i32 }
+}

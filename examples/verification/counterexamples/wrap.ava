@@ -1,0 +1,6 @@
+pub fn next(n: u8) -> u8
+    ensures result > n
+{
+    n + 1
+}
+fn main() -> i32 { next(41) as i32 }

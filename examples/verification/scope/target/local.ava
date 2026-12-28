@@ -1,0 +1,6 @@
+import "./helper.ava" { increment as update }
+fn increment(n:u8) -> u8
+    requires n <= 100
+    ensures result > n
+{ n }
+fn main() -> i32 { increment(41) as i32 }
