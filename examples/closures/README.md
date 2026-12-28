@@ -32,3 +32,21 @@ In [row](row.ava) and [reverse](reverse.ava), one access names an individual cel
 - [scores](scores.ava) changes the limit before the first pull. Run the five tests with `./ava test examples/closures/scores.ava`. [Two sensors](sensors/main.ava) own independent detectors from [one factory](sensors/rules.ava). [probe](sensors/probe.ava) alternates them at compile time.
 - [sort](sort.ava) borrows a table and counts calls while preserving equal-key order. [addresses](addresses.ava), [handlers](handlers.ava), [records](records.ava), [stages](stages.ava) and [either](either.ava) compare storage choices.
 - [registry](registry.ava) tries two failing capacities with two ownership policies. Follow the returned handler through a retry, then check growth, two calls and retirement of three allocations on clear.
+
+## What crosses a boundary?
+
+[forward](forward.ava) checks a generic factory through another generic definition. [aggregate](aggregate.ava) moves operations through an array, tuple and enum. [constant](constant.ava) keeps one call at runtime. [matrix](matrix.ava), [order](order.ava) and [table](table.ava) separate frame placement, evaluation order and read-only data. [pressure](pressure.ava) adds a sixth user argument to a call that already carries a receiver. [zero](zero.ava) still runs the expression that supplies a unit field.
+
+Use a fresh output directory for the following checks.
+
+~~~sh
+out=$(mktemp -d)
+sh examples/closures/c/check.sh ./ava "$out"
+sh examples/closures/library/check.sh ./ava "$out"
+./ava show asm examples/closures/pressure.ava --no-prelude
+./ava show interface examples/closures/sensors/rules.ava --as-library --module acme.rules
+~~~
+
+The C check needs an x86-64 Linux C compiler or Clang with that target. Both scripts produce x86-64 Linux programs. On that target each exits 42 except `replaced`, which deliberately returns 0 after the engine changes its second input. [Library tests](library/check.sh) include an old client, a renamed capture, an incompatible field, the re-exported alias, a borrowed counter, a captured ticket and a source wrapper over the same compiled engine. Keep the C route synchronous and non-retaining.
+
+Run [sensor controls](sensors/check.sh) for the separate totals, quota, reset, equality and skipped-tail cases. The main check already includes them.

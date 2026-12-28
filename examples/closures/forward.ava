@@ -1,0 +1,13 @@
+// The caller has a rigid T while it checks this factory, then a concrete
+// substitution when main actually asks for a result.
+fn read[T: Copy](x: T) -> T {
+    let saved = keep(x)
+    saved()
+}
+fn keep[T: Copy](x: T) -> Call() -> T {
+    fn() { x }
+}
+
+fn main() -> i32 {
+    if read(true) { read(42) } else { 0 }
+}

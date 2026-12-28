@@ -1,0 +1,14 @@
+import "./loan.ava" { counter }
+struct Saved[F] { action: F }
+
+fn saved(n: &mut i32) {
+    Saved { action = counter(n) }
+}
+
+fn main() -> i32 {
+    var n = 40
+    var x = saved(n)
+    let a = x.action()
+    let b = x.action()
+    if a == 41 and b == 42 { n } else { 0 }
+}

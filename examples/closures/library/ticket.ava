@@ -1,0 +1,13 @@
+struct Ticket { trace: *mut i32, n: i32 }
+impl Drop for Ticket {
+    fn drop(self: &mut Self) -> void {
+        unsafe { *self.trace = *self.trace * 10 + self.n }
+    }
+}
+impl Ticket {
+    fn above(self: &Self, x: i32) -> bool { x > self.n }
+}
+pub fn greater_than(trace: *mut i32, limit: i32) -> Call(i32) -> bool {
+    let ticket = Ticket { trace, n = limit }
+    fn(x) { ticket.above(x) }
+}

@@ -212,7 +212,7 @@ sed '/@ownership/d' storage.ava >malformed.ava
 reject 'missing ownership contract' check bad-client.ava
 sed 's/format=11/format=10/' storage.ava >malformed.ava
 reject 'requires interface format 11' check bad-client.ava
-sed 's/format=11/format=12/' storage.ava >malformed.ava
+sed 's/format=11/format=999/' storage.ava >malformed.ava
 reject 'incompatible or malformed Ava interface header' check bad-client.ava
 
 # A resource-free move-only record still has a distinct copy contract.

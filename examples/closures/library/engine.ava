@@ -1,0 +1,7 @@
+import "std/memory" { Scoped }
+
+pub fn count_matches(check: &mut Scoped[i32]) -> i32 {
+    let first = if check.call(20) { 1 } else { 0 }
+    let second = if check.call(40) { 1 } else { 0 }
+    first + second
+}

@@ -1,0 +1,13 @@
+import "./scores.ava" { count_matches }
+
+fn greater_than(limit: i32) { fn(x: i32) { x > limit } }
+
+fn main() -> i32 {
+    let low = count_matches(greater_than(10))
+    let high = count_matches(greater_than(30))
+    let key = 40
+    let exact = count_matches(fn(x: i32) { x == key })
+    var visits = 0
+    let first = count_matches(fn(x: i32) { visits += 1; visits == 1 })
+    if low == 2 and high == 1 and exact == 1 and first == 1 { 42 } else { 0 }
+}

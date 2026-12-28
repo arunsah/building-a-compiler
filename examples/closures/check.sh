@@ -90,3 +90,12 @@ if grep -q 'Larray_' "$tmp/asm"; then exit 1; fi
 sed 's/let b = read/const b = read/' "$dir/table.ava" >"$tmp/probe.ava"
 "$ava" show ir "$tmp/probe.ava" >"$tmp/ir"
 if grep -q '65536 bytes' "$tmp/ir"; then exit 1; fi
+
+bad_result 'fn f() { let op: Call(i32) -> i32 = fn(x) { x }; op(42) }' 'use a callable requirement'
+bad_result 'fn f(flag: bool) { let n = 2; if flag { fn() { n } } else { fn() { n + 1 } } }' 'as the function result'
+"$ava" show asm "$dir/pressure.ava" --no-prelude >"$tmp/asm"
+grep -F '[rbp + 16]' "$tmp/asm"
+grep -F '[rsp]' "$tmp/asm"
+grep -F 'lea r10' "$tmp/asm"
+test "$("$ava" run "$dir/library/client.ava")" = 42
+sh "$dir/sensors/check.sh" "$ava"

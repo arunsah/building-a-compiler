@@ -1,0 +1,11 @@
+import "std/ptr"
+import "./ticket.ava" { greater_than }
+fn test(trace: *mut i32) -> bool {
+    let low = greater_than(trace, 2)
+    let high = greater_than(trace, 4)
+    low(3) and not high(3)
+}
+fn main() -> i32 {
+    var trace = 0
+    if test(ptr.from_mut(trace)) { trace } else { 0 }
+}

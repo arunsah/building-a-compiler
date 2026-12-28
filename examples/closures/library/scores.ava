@@ -1,0 +1,21 @@
+import "std/memory" { Receiver, Scoped, with_call }
+import "./engine.ava" as engine
+
+
+struct Frame[P] { check: P }
+
+impl[P: CallMut(i32) -> bool] Receiver[i32] for Frame[P] {
+    fn receive(self: &mut Self, input: i32) -> bool {
+        self.check(input)
+    }
+}
+
+fn invoke(unused: &(), route: &mut Scoped[i32]) -> i32 {
+    engine.count_matches(route)
+}
+
+pub fn count_matches[P: CallMut(i32) -> bool](check: P) -> i32 {
+    var state = Frame[P] { check }
+    let unit = ()
+    with_call[Frame[P], i32, (), i32](state, unit, invoke)
+}

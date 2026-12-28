@@ -1,0 +1,17 @@
+enum Slot[F] { Empty, Full(F) }
+
+fn relay[F: Call(i32) -> i32](slot: Slot[F], input: i32) -> i32 {
+    match slot {
+        .Empty -> 0,
+        .Full(op) -> op(input),
+    }
+}
+
+fn shift(n: i32) { fn(x: i32) { x + n } }
+
+fn main() -> i32 {
+    let stages = [shift(1), shift(2)]
+    let pair = (stages[0], stages[1])
+    let first = relay(Slot.Full(pair.0), 39)
+    relay(Slot.Full(pair.1), first)
+}

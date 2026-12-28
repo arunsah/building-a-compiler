@@ -1606,6 +1606,7 @@ typedef enum {
 typedef struct {
     TypeSyntaxKind kind;
     bool impl_head;
+    bool requirement_site;
     unsigned permission; // Call, CallMut and CallOnce in increasing order of access.
     size_t implicit_call; // One-based syntax index of an anonymous callable bound.
     size_t mut_start; // Zero unless a prefix & is followed by mut.
@@ -2086,7 +2087,10 @@ typedef struct Function {
     // Materialised after the enclosing walk releases its node pointers.
     bool operation, consumes_environment;
     bool deduce_result, checking_result, checked_result;
+    bool abstract_result; // A caller with rigid arguments needs a type, never machine code.
     TypeId promised_result;
+    TypeId exported_environment;
+    Token invocation_name;
     TypeId call_type;
     unsigned permission;
     Expressions capture_inputs;
@@ -2099,7 +2103,13 @@ static const Function *call_header(const Function *fn) {
 }
 
 static bool is_template(const Function *fn) {
-    return fn->type_scope.count && !fn->type_scope.arguments;
+    return fn->abstract_result || (fn->type_scope.count && !fn->type_scope.arguments);
+}
+
+// An abstract instance has already substituted its caller's rigid types.
+// A literal inherits its enclosing scope but never declares type arguments.
+static bool requires_substitution(const Function *fn) {
+    return is_template(fn) && !fn->abstract_result && !fn->is_anonymous;
 }
 
 // Keep the body at a stable address while the list of requests grows.
@@ -2926,7 +2936,7 @@ typedef enum {
     INTERFACE_DATA,
     INTERFACE_FORMULAS,
     INTERFACE_ARRAYS,
-    INTERFACE_REFERENCES, INTERFACE_VIEWS, INTERFACE_POINTERS, INTERFACE_OWNERS
+    INTERFACE_REFERENCES, INTERFACE_VIEWS, INTERFACE_POINTERS, INTERFACE_OWNERS, INTERFACE_OPERATIONS
 } InterfaceFormat;
 
 typedef struct {
@@ -3948,6 +3958,7 @@ static bool parse_bounds(Parser *parser, TypeParameter *parameter) {
         if (t->permission) {
             if (parameter->call_path)
                 return declaration_error(parser->lexer.source, t->first, "duplicate callable requirement");
+            parser->program->types.nodes[path].requirement_site = true;
             parameter->call_path = path + 1;
             parameter->permission = t->permission;
             if (parser->current.kind != TOKEN_PLUS) return true;
@@ -5733,6 +5744,7 @@ static bool parse_parameter(Parser *parser, Function *function, bool ordinary) {
             items[n] = (TypeParameter){.name = parameter.name, .default_type = NO_TYPE_SYNTAX,
                 .implicit_call = true, .call_path = parameter.type + 1, .permission = t->permission};
             function->type_parameter_count++;
+            types->nodes[parameter.type].requirement_site = true;
             TypeSyntax hidden = {.kind = TYPE_SYNTAX_NAME, .first = parameter.name,
                                  .last = parameter.name, .implicit_call = parameter.type + 1};
             if (!append_type(types, hidden, &parameter.type)) return false;
@@ -6124,6 +6136,8 @@ static bool parse_function(Parser *parser, Function *function) {
                !parse_type(parser, TYPE_AFTER_ARROW, "expected a return type", &function->return_type)) {
         return false;
     }
+    if (function->return_type != NO_TYPE_SYNTAX)
+        parser->program->types.nodes[function->return_type].requirement_site = true;
     if (!parse_context_parameters(parser, function) || !parse_where(parser, function)) return false;
 
     if (function->is_requirement) {
@@ -6633,12 +6647,16 @@ static const char *const interface_prefixes[] = {
     [INTERFACE_REFERENCES] = INTERFACE_PREFIX("8"),
     [INTERFACE_VIEWS] = INTERFACE_PREFIX("9"),
     [INTERFACE_POINTERS] = INTERFACE_PREFIX("10"),
-    [INTERFACE_OWNERS] = INTERFACE_PREFIX("11")
+    [INTERFACE_OWNERS] = INTERFACE_PREFIX("11"),
+    [INTERFACE_OPERATIONS] = INTERFACE_PREFIX("12")
 };
 
 static bool ownership_interface(const Source *source) {
-    const char *prefix = interface_prefixes[INTERFACE_OWNERS];
-    return source->length >= strlen(prefix) && !memcmp(source->bytes, prefix, strlen(prefix));
+    for (size_t i = INTERFACE_OWNERS; i <= INTERFACE_OPERATIONS; i++) {
+        const char *prefix = interface_prefixes[i];
+        if (source->length >= strlen(prefix) && !memcmp(source->bytes, prefix, strlen(prefix))) return true;
+    }
+    return false;
 }
 
 static bool check_interface_header(const Source *file, const Target *target) {
@@ -7556,7 +7574,9 @@ static bool parse_impl(Parser *parser, const Function *external) {
         if (parser->current.kind == TOKEN_EOF)
             return declaration_error(parser->lexer.source, parser->current,
                                      "expected '}' to close impl");
-        bool operation = !external && parser->current.kind == TOKEN_AT;
+        Parser look = *parser;
+        bool operation = parser->current.kind == TOKEN_AT && advance_token(&look) &&
+                         spelling_equals(parser->lexer.source, &look.current, "call");
         if (operation) {
             Token at = parser->current;
             if (!advance_token(parser)) return false;
@@ -7582,6 +7602,7 @@ static bool parse_impl(Parser *parser, const Function *external) {
             continue;
         }
         fn.impl_id = parser->impl_id;
+        fn.operation = operation;
         fn.is_public = is_public;
         fn.is_unsafe = parser->current.kind == TOKEN_UNSAFE;
         if (fn.is_unsafe && !advance_token(parser)) return false;
@@ -9562,7 +9583,7 @@ static void write_resolved_type(FILE *out, const Compilation *c, TypeId id, cons
         return;
     }
     const Structure *decl = structure_for(c, id);
-    if (decl && decl->closure_entry) {
+    if (decl && decl->closure_entry && !(alias && decl->interface_name.length)) {
         fprintf(out, "closure.%zu", decl->closure_entry - 1);
         return;
     }
@@ -10477,14 +10498,14 @@ static bool check_direct_call(const Source *source, Function *caller,
             callee = &c->program.functions[i];
             Expression *target = &caller->expressions.nodes[call->callee_index];
             target->function_index = i;
-            target->type = is_template(callee) ? TYPE_UNKNOWN : callee->signature_id;
+            target->type = requires_substitution(callee) ? TYPE_UNKNOWN : callee->signature_id;
         }
     }
     if (!match_ordinary_arguments(caller, c, call, call_header(callee))) return false;
     if (data_builtin(callee->intrinsic_kind))
         return check_data_call(source, caller, active, call, callee);
     Expression *name = &caller->expressions.nodes[call->callee_index];
-    bool infer = is_template(callee) && (call->operation_call || !name->type);
+    bool infer = requires_substitution(callee) && (call->operation_call || !name->type);
     if (infer) {
         if (!infer_call(source, caller, active, call, expected)) return false;
         callee = checked_callee(c, call);
@@ -10493,13 +10514,13 @@ static bool check_direct_call(const Source *source, Function *caller,
     // For an abstract call the declaration supplies labels and defaults,
     // while the reference supplies the signature after substitution.
     Signature applied = {0};
-    if (is_template(callee)) {
+    if (requires_substitution(callee)) {
         TypeId type = call->operation_call ? call->operation_signature : caller->expressions.nodes[call->callee_index].type;
         const Signature *sig = signature_for(&active->compilation->types, type);
         if (!sig) return declaration_error(source, call->token, "missing generic signature");
         applied = *sig; // A nested argument can grow the signature table.
     }
-    call->type = is_template(callee) ? applied.result : callee->result_kind;
+    call->type = requires_substitution(callee) ? applied.result : callee->result_kind;
     if (pointer_builtin(callee->intrinsic_kind)) {
         const TypeEntry *ptr = type_entry(&c->types, call->type);
         if (!ptr || ptr->kind != KIND_POINTER || view_element(&c->types, ptr->referent))
@@ -10508,7 +10529,7 @@ static bool check_direct_call(const Source *source, Function *caller,
     }
     // Inference has already checked both lists and selected the providers.
     if (call->receiver_borrow)
-        call->receiver_borrow = is_template(callee) ? applied.parameters[0]
+        call->receiver_borrow = requires_substitution(callee) ? applied.parameters[0]
                                                    : callee->parameters[0].type_kind;
     if (infer) return true;
     size_t end = callee->ordinary_parameter_count;
@@ -10519,7 +10540,7 @@ static bool check_direct_call(const Source *source, Function *caller,
             if (!check_syscall_word(source, caller, active, arg)) return false;
             continue;
         }
-        TypeId type = is_template(callee) ? applied.parameters[slot]
+        TypeId type = requires_substitution(callee) ? applied.parameters[slot]
                                           : callee->parameters[slot].type_kind;
         if (arg == checked && !reference_for(c, type)) continue; // Already matched to infer the trait's Self.
         if (!check_argument(source, caller, active, arg, type)) return false;
@@ -10534,7 +10555,7 @@ static bool check_direct_call(const Source *source, Function *caller,
         Token at = caller->expressions.nodes[arg->value_index].token;
         return call_error(sources, at, "too many contextual arguments for", call->token);
     }
-    if (is_template(callee))
+    if (requires_substitution(callee))
         return check_context_arguments(source, caller, active, call, applied);
     const Signature *sig = signature_for(&active->compilation->types, callee->signature_id);
     if (!sig) return declaration_error(source, call->token, "missing function signature");
@@ -16912,6 +16933,8 @@ static bool resolve_use(Compilation *c, size_t module_id, TypeScope scope,
         return true;
     }
 
+    if (node->permission && !node->requirement_site)
+        return declaration_error(source, node->first, "use a callable requirement on a parameter, bound or result");
     Signature s = {.abi = node->abi, .is_unsafe = node->is_unsafe};
     if (!allocate_inputs(&s, node->ordinary_count, node->input_count)) return false;
     for (size_t i = 0; i < s.count; i++) {
@@ -18245,10 +18268,17 @@ static bool specialise_at(Compilation *c, const Function *caller, Expression *si
         return false;
     }
     // An existing key always wins, even if its body is still being checked.
-    if (!is_template(caller)) {
+    // A written result needs substitution only. An inferred result also
+    // needs a checked body in the enclosing template's type vocabulary.
+    if (is_template(caller) && fn->deduce_result && !fn->checked_result &&
+        !check_function(c, &p->functions[declaration], NULL)) {
+        free(arguments);
+        return false;
+    }
+    if (!is_template(caller) || fn->deduce_result) {
         for (size_t i = 0; i < p->instance_count; i++) {
             const Instance *item = &p->instances[i];
-            if (item->declaration != declaration) continue;
+            if (item->declaration != declaration || item->body->abstract_result != is_template(caller)) continue;
             TypeScope prior = item->body->type_scope;
             if (prior.count == count &&
                 memcmp(prior.arguments, arguments, count * sizeof *arguments) == 0) {
@@ -18260,7 +18290,8 @@ static bool specialise_at(Compilation *c, const Function *caller, Expression *si
                 return true;
             }
         }
-    } else {
+    }
+    if (is_template(caller)) {
         site->dependencies = calloc(count, sizeof *site->dependencies);
         if (!site->dependencies) {
             perror("calloc");
@@ -18276,7 +18307,7 @@ static bool specialise_at(Compilation *c, const Function *caller, Expression *si
             return declaration_error(source, at, "compiler type argument complexity limit reached");
         }
     }
-    if (is_template(caller)) {
+    if (is_template(caller) && !fn->deduce_result) {
         bool ok = abstract_signature(c, fn, arguments, signature);
         free(arguments);
         return ok;
@@ -18305,6 +18336,7 @@ static bool specialise_at(Compilation *c, const Function *caller, Expression *si
     substitution.arguments = arguments;
     Function *body = queue_instance(c, declaration, at, substitution, index);
     if (!body) return false;
+    body->abstract_result = is_template(caller);
     p->instances[*index - p->count].dependencies = edge;
     size_t saved = p->checking_instance;
     p->checking_instance = *index - p->count + 1;
@@ -19982,6 +20014,7 @@ static bool register_operations(Compilation *c) {
                 return false;
             }
         }
+        if (fn->deduce_result && !check_function(c, fn, NULL)) return false;
         Function logical = *fn;
         logical.parameters++;
         logical.parameter_count--;
@@ -22612,10 +22645,9 @@ static bool external_field_default(const Compilation *c, const Structure *decl,
     const char *arrays = interface_prefixes[INTERFACE_ARRAYS];
     const char *refs = interface_prefixes[INTERFACE_REFERENCES];
     const char *views = interface_prefixes[INTERFACE_VIEWS];
-    const char *owners = interface_prefixes[INTERFACE_OWNERS];
     const char *ptrs = interface_prefixes[INTERFACE_POINTERS];
     if (decl->type_parameter_count && field->type_kind == TYPE_USIZE &&
-        ((source->length >= strlen(owners) && !memcmp(source->bytes, owners, strlen(owners))) ||
+        (ownership_interface(source) ||
          (source->length >= strlen(ptrs) && !memcmp(source->bytes, ptrs, strlen(ptrs))) ||
          (source->length >= strlen(formula) && !memcmp(source->bytes, formula, strlen(formula))) ||
          (source->length >= strlen(views) && !memcmp(source->bytes, views, strlen(views))) ||
@@ -23170,12 +23202,13 @@ static bool check_anonymous_function(Function *parent, const ActiveBindings *act
                                      Expression *node, const Signature *expected) {
     Compilation *c = active->compilation;
     Function *child = &c->program.functions[node->function_index];
-    if (is_template(parent)) {
+    if (is_template(parent) && !parent->abstract_result) {
         if (!begin_abstract_check(child, parent->type_scope)) return false;
     } else if (parent->type_scope.arguments) {
         child = queue_instance(c, node->function_index, node->token,
                                parent->type_scope, &node->function_index);
         if (!child) return false;
+        child->abstract_result = parent->abstract_result;
     }
     if (!check_signature(c, child, expected)) return false;
 
@@ -37749,9 +37782,9 @@ static bool verify_ava_exports(const MachineProgram *program, const IrProgram *i
     for (size_t i = 0; i < ir->function_count; i++) {
         const Function *decl = &program->declarations->functions[i];
         const IrFunction *body = &ir->functions[i];
-        bool member = (decl->impl_id || decl->destruction_entry) && body->is_ava_export;
+        bool member = (decl->impl_id || decl->exported_environment || decl->destruction_entry) && body->is_ava_export;
         if (member != (decl->member_symbol != NULL)) return false;
-        if (member && ((!decl->is_public && !decl->destruction_entry) || body->abi != ABI_AVA ||
+        if (member && ((!decl->is_public && !decl->exported_environment && !decl->destruction_entry) || body->abi != ABI_AVA ||
                        body_plan(body) != BODY_LOCAL || !body->count)) return false;
     }
     const Module *root = program->root;
@@ -41720,10 +41753,11 @@ static bool encode_ava_symbol(ByteBuffer *out, const Compilation *c,
     // An associated item has a separate name even when its signature
     // matches a free function in a module named after the structure.
     if (!symbol_text(out, AVA_ABI_NAME) ||
-        !symbol_module(out, fn->destruction_entry ? 'd' : fn->impl_id ? 'a' : 'm', module, length)) return false;
-    if (fn->impl_id) {
-        const ModuleName *owner = c->program.impls[fn->impl_id - 1].owner;
-        const Structure *decl = structure_for(c, owner_type(c, owner));
+        !symbol_module(out, fn->destruction_entry ? 'd' : (fn->impl_id || fn->exported_environment) ? 'a' : 'm', module, length)) return false;
+    if (fn->impl_id || fn->exported_environment) {
+        TypeId id = fn->exported_environment;
+        if (!id) id = owner_type(c, c->program.impls[fn->impl_id - 1].owner);
+        const Structure *decl = structure_for(c, id);
         if (!decl || !emit_byte(out, '.') ||
             !symbol_token(out, &c->sources, canonical_name(decl))) return false;
     }
@@ -41769,9 +41803,9 @@ static bool prepare_ava_symbols(Compilation *compilation) {
     const char *module = compilation->library_module;
     for (size_t i = 0; i < program->count; i++) {
         Function *fn = &program->functions[i];
-        if ((!fn->impl_id && !fn->destruction_entry) || !fn->is_ava_export) continue;
+        if ((!fn->impl_id && !fn->destruction_entry && !fn->exported_environment) || !fn->is_ava_export) continue;
         fn->member_symbol = ava_link_name(compilation, (const unsigned char *)module,
-                                           strlen(module), fn->name, fn);
+                                           strlen(module), fn->exported_environment ? fn->invocation_name : fn->name, fn);
         if (!fn->member_symbol) return false;
     }
     Module *root = &compilation->modules.items[0];
@@ -42157,9 +42191,60 @@ static bool interface_field(FILE *out, const Compilation *c, const IrProgram *ir
 // A tuple can be hidden inside the signature of a callback.
 // The exported function itself does not count as a callback.
 
+// Generated spellings have the same lifetime as source tokens. Do not
+// depend on the ordinal of a lambda or the names of its private captures.
+static bool generated_word(Sources *src, const char *prefix, Token suffix, Token *out) {
+    if (!reserve_source(src)) return false;
+    size_t n = strlen(prefix), len = n + key_length(suffix);
+    unsigned char *bytes = malloc(len + 1);
+    if (!bytes) return false;
+    memcpy(bytes, prefix, n);
+    if (suffix.length) memcpy(bytes + n, key_bytes(&src->items[suffix.source_id], suffix), len - n);
+    bytes[len] = 0;
+    *out = (Token){.kind = TOKEN_IDENTIFIER, .length = len, .line = 1, .column = 1,
+                   .source_id = src->count};
+    src->items[src->count++] = (Source){.path = "<Ava interface>", .bytes = bytes, .length = len};
+    return true;
+}
+
+static bool publish_environment(Compilation *c, Structure *env, Token name) {
+    if (env->interface_name.length) return true;
+    Program *p = &c->program;
+    size_t index = env->closure_entry - 1;
+    Function *body = index < p->count ? &p->functions[index] : p->instances[index - p->count].body;
+    char prefix[64];
+    snprintf(prefix, sizeof prefix, "AvaClosure_v1_%u_result_", env->permission);
+    if (!generated_word(&c->sources, prefix, name, &env->name) ||
+        !generated_word(&c->sources, "invoke", (Token){0}, &body->invocation_name)) return false;
+    env->interface_name = env->name;
+    body->exported_environment = env->id;
+    body->is_ava_export = true;
+    for (size_t i = 0; i < env->field_count; i++) {
+        snprintf(prefix, sizeof prefix, "slot%zu", i);
+        if (!generated_word(&c->sources, prefix, (Token){0}, &env->fields[i].name)) return false;
+    }
+    return include_interface_type(c, body->signature_id);
+}
+
 static bool include_interface_function(Compilation *c, size_t index) {
     Function *decl = &c->program.functions[index];
     if (decl->impl_id && !is_external_ava(decl)) decl->is_ava_export = true;
+    const Structure *returned = structure_for(c, decl->result_kind);
+    if (returned && returned->closure_entry) {
+        Token anchor = decl->name;
+        if (!decl->impl_id) {
+            const Module *root = &c->modules.items[0];
+            for (size_t i = 0; i < root->name_count; i++) {
+                const ModuleName *entry = &root->names[i];
+                if (entry->kind == NAME_FUNCTION && entry->is_public && entry->target == index) {
+                    anchor = entry->name;
+                    break;
+                }
+            }
+        }
+        if (!publish_environment(c, &c->program.structures[returned->representative], anchor))
+            return false;
+    }
     if (decl->ownership_text.length) c->interface_format = INTERFACE_OWNERS;
     if (!include_interface_type(c, decl->result_kind)) return false;
     for (size_t j = 0; j < decl->parameter_count; j++)
@@ -42204,6 +42289,9 @@ static bool include_interface_type(Compilation *c, TypeId type) {
     }
     if (entry->kind == KIND_STRUCTURE) {
         Structure *decl = &c->program.structures[entry->index];
+        if (decl->closure_entry && !decl->interface_name.length)
+            return declaration_error(&c->sources.items[decl->name.source_id], decl->name,
+                                     "export the closure through a concrete factory first");
         if (decl->record_kind != AVA_RECORD && c->interface_format < INTERFACE_POINTERS)
             c->interface_format = INTERFACE_POINTERS;
         if (decl->type_parameter_count || decl->enumeration || decl->derive_impl) {
@@ -42562,7 +42650,10 @@ static bool write_interface_parameters(FILE *out, const Compilation *c,
     for (size_t i = first; i < end; i++) {
         const Parameter *p = &fn->parameters[i];
         if (i != first) fputs(", ", out);
-        write_interface_name(out, &c->sources, p->name);
+        if (decl->exported_environment && i < decl->ordinary_parameter_count) {
+            if (!i) fputs("self", out);
+            else fprintf(out, "input%zu", i);
+        } else write_interface_name(out, &c->sources, p->name);
         fputs(": ", out);
         write_input_type(out, c, p->type_kind, c->core_alias, NULL, i, p->type);
         if (!p->has_default) continue;
@@ -42615,6 +42706,7 @@ static bool write_interface_member(FILE *out, const Compilation *c,
     const IrFunction *fn = &evaluation->functions[entry->target];
     const Sources *sources = &c->sources;
 
+    if (decl->operation) fputs("        @call\n", out);
     if (decl->ownership)
         fprintf(out, "%s    @ownership(\"%s\")\n", decl->impl_id ? "    " : "", decl->ownership);
     if (decl->impl_id) fputs("    ", out);
@@ -42673,6 +42765,19 @@ static bool write_interface_structure(FILE *out, const Compilation *c,
             if (!interface_field(out, c, ir, decl, i, open)) return false;
     }
     fputs("    }\n", out);
+    if (decl->closure_entry) {
+        size_t index = decl->closure_entry - 1;
+        const Function *body = &c->program.functions[index];
+        fputs("    impl ", out);
+        write_interface_name(out, src, local);
+        fputs(" {\n        @call\n", out);
+        if (body->ownership) fprintf(out, "        @ownership(\"%s\")\n", body->ownership);
+        fputs("        pub fn ", out);
+        write_interface_name(out, src, body->invocation_name);
+        if (!write_interface_signature(out, c, body, &ir->functions[index])) return false;
+        fputs("    }\n", out);
+        return true;
+    }
     if (!decl->is_public && !decl->external_module.length) return true;
     bool opened = false;
     for (size_t i = 0; i < decl->members.count; i++) {
@@ -42716,7 +42821,13 @@ static bool write_interface(FILE *out, const Compilation *c,
     size_t count = structures + root->name_count;
     bool first = true;
 
-    fprintf(out, "%s%s\n", interface_prefixes[c->interface_format], c->target->name);
+    size_t format = c->interface_format;
+    for (size_t i = 0; i < c->program.count; i++) {
+        const Function *fn = &c->program.functions[i];
+        if (fn->exported_environment || (fn->operation && (fn->is_ava_export || is_external_ava(fn))))
+            format = INTERFACE_OPERATIONS;
+    }
+    fprintf(out, "%s%s\n", interface_prefixes[format], c->target->name);
     for (size_t i = 0; i < c->modules.count; i++) {
         const Module *m = &c->modules.items[i];
         if (m->package_used) fprintf(out, "import \"std/%s\" as %s\n", m->package, m->package_alias);
