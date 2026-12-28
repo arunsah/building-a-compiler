@@ -9,3 +9,5 @@ Use `AVA=/path/to/ava` to select another compiler.
 * `forward.ava` forwards a compile-time argument through a second function. The helper assumes a representable next power of two.
 * `width.ava` can read a file descriptor at runtime. Change the argument of `choose` to zero to see which operation prevents compile-time evaluation.
 * `coordinate.ava` uses a runtime argument. A call between brackets can also be a subscript.
+* `labels.ava` compares a named argument with a positional one. Only the second N in `cap(N = N)` is a value to substitute.
+* `sizes_checked.ava` keeps ordinary wrapping inside a helper and checks the arithmetic combining its result with other lengths. The script also rejects overflowing direct and named dimensions.

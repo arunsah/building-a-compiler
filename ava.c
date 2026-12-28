@@ -15598,6 +15598,15 @@ static bool bind_early_call(ValueContext v, const TypeSyntax *n, TypeId expected
         if (!next_token(&scan, &token)) goto failed;
         if (token.kind == TOKEN_EOF) break;
         if (token.kind == TOKEN_IDENTIFIER && previous != TOKEN_DOT) {
+            // As in parse_argument_label, look past whitespace and comments.
+            // In cap(N = N) only the second N denotes a value in this scope.
+            Lexer lookahead = scan;
+            Token next;
+            if (!next_token(&lookahead, &next)) goto failed;
+            if (next.kind == TOKEN_ASSIGN) {
+                previous = token.kind;
+                continue;
+            }
             size_t index;
             if (v.scope.active && find_binding(source, v.scope.locals, v.scope.active, token, &index)) {
                 declaration_error(source, token, "expected a compile-time value, found a local binding");
@@ -25754,6 +25763,7 @@ typedef struct {
     size_t count;
     size_t capacity;
     ExecutionMode mode;
+    bool checking_sizes; // Only the private interpreter used for type requests.
     size_t remaining;
     size_t live_bytes; // Compact storage, views and the pointer table.
     PointerRegion *regions;
@@ -27063,6 +27073,23 @@ static bool access_pointer(Interpreter *vm, const Source *source, const IrInstru
     return true;
 }
 
+// Use the same bounds for a size formula and a size evaluated as Ava IR.
+// Call after shift_value has checked the shift count.
+static bool check_size_operation(const Source *source, Token site, IrOpcode op,
+                                 uint64_t left, uint64_t right) {
+    uint64_t max = value_mask(TYPE_USIZE);
+    bool overflow;
+    switch (op) {
+    case IR_ADD: overflow = left > max - right; break;
+    case IR_SUB: overflow = left < right; break;
+    case IR_NEG: overflow = left != 0; break;
+    case IR_MUL: overflow = right && left > max / right; break;
+    case IR_SHL: overflow = left > (max >> right); break;
+    default: return true;
+    }
+    return !overflow || declaration_error(source, site, "size calculation overflows usize");
+}
+
 // Each iteration fetches from the current frame. Calls can move the array.
 static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *result) {
     const char *phase = vm->mode == EXEC_RUNTIME ? "runtime" : "compile-time";
@@ -27532,6 +27559,20 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
         default:
             abort();
         }
+        // A call can bring the entire size initialiser into the interpreter.
+        // Check its executed arithmetic, including dependent module constants.
+        // A called function has its own frame and retains ordinary wrapping.
+        if (vm->checking_sizes && program->module_constant && type == TYPE_USIZE) {
+            IrOpcode op = instruction.opcode;
+            if (op == IR_NEG) {
+                if (!check_size_operation(source, instruction.token, op,
+                                          values[instruction.operand].bits, 0)) return false;
+            } else if (op == IR_ADD || op == IR_SUB || op == IR_MUL || op == IR_SHL) {
+                if (!check_size_operation(source, instruction.token, op,
+                                          values[instruction.left].bits,
+                                          values[instruction.right].bits)) return false;
+            }
+        }
         values[instruction.result] = make_value(type, bits);
     }
     abort();
@@ -27771,20 +27812,16 @@ static IrOpcode binary_opcode(TokenKind kind) {
 // Share the interpreter's signed division, remainder, comparison and shift
 // rules. Extent arithmetic additionally rejects an overflowing usize.
 static bool early_operation(const Source *source, Token op, Value a, Value b, uint64_t *out) {
-    uint64_t u = a.bits, v = b.bits, max = value_mask(a.type);
-    bool overflow = false;
+    uint64_t u = a.bits, v = b.bits;
     IrInstruction ins = {.type = a.type, .token = op, .opcode = binary_opcode(op.kind)};
     switch (op.kind) {
     case TOKEN_PLUS:
-        overflow = u > max - v;
         *out = u + v;
         break;
     case TOKEN_MINUS:
-        overflow = b.type ? u < v : u != 0;
         *out = b.type ? u - v : 0 - u;
         break;
     case TOKEN_STAR:
-        overflow = v && u > max / v;
         *out = u * v;
         break;
     case TOKEN_SLASH:
@@ -27797,7 +27834,6 @@ static bool early_operation(const Source *source, Token op, Value a, Value b, ui
     case TOKEN_SHIFT_LEFT:
     case TOKEN_SHIFT_RIGHT:
         if (!shift_value(source, ins, "compile-time", a, v, out)) return false;
-        overflow = op.kind == TOKEN_SHIFT_LEFT && u > (max >> v);
         break;
     case TOKEN_NOT:
         *out = !u;
@@ -27829,9 +27865,9 @@ static bool early_operation(const Source *source, Token op, Value a, Value b, ui
     default:
         return declaration_error(source, op, "unsupported compile-time operation");
     }
-    if (a.type == TYPE_USIZE && overflow)
-        return declaration_error(source, op, "size calculation overflows usize");
-    return true;
+    if (a.type != TYPE_USIZE) return true;
+    IrOpcode operation = op.kind == TOKEN_MINUS && !b.type ? IR_NEG : ins.opcode;
+    return check_size_operation(source, op, operation, u, v);
 }
 
 static bool emit_result(IrFunction *program, IrInstruction instruction, size_t *result) {
@@ -44102,7 +44138,8 @@ static bool run_early(Compilation *c, size_t module, Token site, const char *exp
     if (ok) ok = prepare_evaluation(&trial->sources, &trial->program, &ir);
     if (ok) {
         IrCalculation *root = &ir.module_constants[job.constant];
-        Interpreter vm = {.mode = EXEC_REQUIRED, .remaining = REQUIRED_INSTRUCTION_LIMIT};
+        Interpreter vm = {.mode = EXEC_REQUIRED, .checking_sizes = true,
+                          .remaining = REQUIRED_INSTRUCTION_LIMIT};
         ok = evaluate_root(&trial->sources, &vm, root);
         if (ok) {
             Value value = root->saved.value;
