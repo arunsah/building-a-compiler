@@ -1,0 +1,25 @@
+fn cap(N: usize) -> usize { N }
+
+fn check[const N: usize]() -> [cap(N = N)]u8 {
+    let buf: [cap(N = N)]u8 = 0
+    buf
+}
+
+fn position[const N: usize]() -> [cap(N)]u8 {
+    let buf: [cap(N)]u8 = 0
+    buf
+}
+
+fn renamed[const K: usize]() -> [cap(N = K)]u8 {
+    check[K]()
+}
+
+fn main() -> i32 {
+    let x: [42]u8 = check[42]()
+    let y: [42]u8 = renamed[42]()
+    let z: [7]u8 = renamed[7]()
+    let p: [42]u8 = position[42]()
+    if p.len() != x.len() { return 2 }
+    if y.len() != x.len() or z.len() != 7 { return 1 }
+    x.len() as i32
+}
