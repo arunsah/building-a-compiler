@@ -1,0 +1,20 @@
+import "std/fs"
+
+fn move() -> Result[i32, fs.FileError] {
+    fs.create_dir("first")?
+    fs.write_new("first/value", "42".as_bytes())?
+    let original = fs.open_dir("first")?
+    fs.rename_new("first", "second")?
+    fs.create_dir("first")?
+    fs.write_new("first/value", "7".as_bytes())?
+    var a = original.open_read("value")?
+    var b = fs.File.open_read("first/value")?
+    var x: [2]u8 = 0
+    var y: [2]u8 = 0
+    if (a.read(x) catch _ { return Result.Ok(1) }) != 2 { return Result.Ok(2) }
+    if (b.read(y) catch _ { return Result.Ok(3) }) != 1 { return Result.Ok(4) }
+    if x[0] != 52 or x[1] != 50 or y[0] != 55 { return Result.Ok(5) }
+    if original.open_read("/first/value").is_ok() { return Result.Ok(6) }
+    Result.Ok(42)
+}
+fn main() -> i32 { move() catch _ { return 10 } }

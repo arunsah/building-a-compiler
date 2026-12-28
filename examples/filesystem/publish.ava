@@ -1,0 +1,35 @@
+import "std/fs"
+
+fn publish() -> Result[i32, fs.FileError] {
+    let dir = fs.open_dir("reports")?
+    dir.create_dir_all("build/local")?
+    dir.write_new("build/value", "7".as_bytes())?
+    let old = dir.open_read("build/value")?
+    var out = dir.stage_replace("build/value", mode = fs.FileMode.Executable, durable = true)?
+    out.write_all("4".as_bytes())?
+    out.write_all("2".as_bytes())?
+    if old.metadata()?.size != 1 { return Result.Ok(1) }
+    out.commit()?
+    if old.metadata()?.size != 1 { return Result.Ok(2) }
+    let value = dir.metadata("build/value")?
+    if value.permissions != 448 or value.size != 2 { return Result.Ok(3) }
+
+    var pending = dir.stage_new("race")?
+    pending.write_all("42".as_bytes())?
+    dir.write_new("race", "7".as_bytes())?
+    let error = pending.commit().err() ?? { return Result.Ok(4) }
+    if error.kind() != fs.Kind.Exists or error.publication() != fs.Publication.Unpublished {
+        return Result.Ok(5)
+    }
+    let discard = dir.stage_new("aborted")?
+    discard.abort()?
+    let unused = dir.stage_new("unused")?
+    dir.copy_new("build/value", "copy")?
+    dir.copy_replace("race", "copy")?
+    if dir.rename_new("race", "copy").is_ok() { return Result.Ok(6) }
+    dir.rename_replace("copy", "renamed")?
+    dir.remove_dir("build/local")?
+    if dir.remove_dir("build").is_ok() { return Result.Ok(7) }
+    Result.Ok(42)
+}
+fn main() -> i32 { publish() catch _ { return 11 } }

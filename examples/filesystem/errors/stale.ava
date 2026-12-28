@@ -1,0 +1,8 @@
+import "std/fs"
+fn main() -> i32 {
+    var scan = fs.read_dir(".") catch _ { return 1 }
+    let first = scan.next() ?? { return 2 }
+    let entry = first catch _ { return 3 }
+    let _ = scan.next()
+    entry.name.byte_len() as i32
+}

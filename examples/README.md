@@ -960,3 +960,13 @@ Start with the [guide to all three parts](views/README.md) for commands, expecte
 ```
 
 [Return two borrowed views through a callback](process/views/indirect.ava) and check that the second call leaves the first result intact.
+
+## Files and directories · Lesson 48
+
+[Walk a path](filesystem/components.ava) without opening a file. Count the bytes in each name and give the root, current and parent components different weights. The result is 42.
+
+```sh
+./ava run examples/filesystem/components.ava
+```
+
+On Linux x86-64, [inspect a directory](filesystem/README.md) and [publish its sorted inventory](filesystem/inventory.ava). Try a failed update and compare the previous report.

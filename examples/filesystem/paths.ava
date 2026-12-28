@@ -1,0 +1,17 @@
+import "std/fs" { Path, PathError }
+import "std/memory" { Arena }
+fn main() -> i32 {
+    var bytes: [128]u8 = 0
+    var arena = Arena.new(bytes)
+    let raw: [6]u8 = [97, 255, 46, 97, 118, 97]
+    let path = Path.from_bytes(raw) catch _ { return 1 }
+    if path.text().is_ok() or not path.has_extension("ava") { return 2 }
+    if path.bytes()[1] != 255 { return 3 }
+    let relative = Path.from_str("../a/./b/../../d//") catch _ { return 4 }
+    let saved = relative.normalize_lexically() with (allocator = arena) catch _ { return 5 }
+    let result = saved.as_path()
+    let text = result.text() catch _ { return 6 }
+    if text != "../d/" { return 7 }
+    if Path.from_str("A\0B").err() != Option.Some(PathError.Zero(1)) { return 8 }
+    42
+}

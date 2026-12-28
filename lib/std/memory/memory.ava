@@ -1704,3 +1704,11 @@ pub unsafe fn borrow_slot[T: Storable](anchor: &usize, data: *T, count: usize, i
     let p = unsafe { data.offset(index as isize) }
     unsafe { Option.Some(& *p) }
 }
+
+unsafe builtin "memory.bytes" fn borrow_bytes(data: *u8, count: usize) -> &[?]u8
+
+/// The anchor must keep the entire contiguous, initialised range alive
+/// and immutable until the last use of the returned view.
+pub unsafe fn shared_bytes(anchor: &usize, data: *u8, count: usize) -> &[?]u8 {
+    unsafe { borrow_bytes(data, count) }
+}

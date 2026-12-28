@@ -1,0 +1,26 @@
+import "std/fs"
+import "std/memory" { Arena }
+import "std/process"
+
+fn main(args: &process.Arguments) -> i32 {
+    var bytes: [8192]u8 = 0
+    var arena = Arena.new(bytes)
+    let name = args[0].bytes()
+    let path = fs.Path.from_bytes(name) catch _ { return 1 }
+    let saved = path.to_owned() with (allocator = arena) catch _ { return 2 }
+    let data = fs.read_text(saved, limit = 8) with (allocator = arena) catch _ { return 3 }
+    if data.as_str() != "42" { return 4 }
+    let abs = fs.absolute(path) with (allocator = arena) catch _ { return 5 }
+    let resolved = fs.canonicalize(path) with (allocator = arena) catch _ { return 6 }
+    if not (fs.same_file(abs, resolved) catch _ { return 7 }) { return 8 }
+    let link = fs.symlink_metadata("dangling") catch _ { return 9 }
+    if link.kind != fs.FileType.Link { return 10 }
+    if fs.exists("dangling") catch _ { return 11 } { return 12 }
+    let failure = fs.metadata("loop").err() ?? { return 13 }
+    if failure.kind() != fs.Kind.Loop { return 14 }
+    let blocked = fs.metadata("regular/no").err() ?? { return 15 }
+    if blocked.kind() != fs.Kind.NotDirectory { return 16 }
+    if not (fs.is_symlink("dangling") catch _ { return 17 }) { return 18 }
+    if fs.is_symlink("absent") catch _ { return 19 } { return 20 }
+    42
+}

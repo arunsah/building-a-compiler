@@ -1,0 +1,12 @@
+import "std/fs"
+import "std/memory" { Arena }
+fn main() -> i32 {
+    var space: [64]u8 = 0
+    var arena = Arena.new(space)
+    let path = fs.Path.from_str("src") catch _ { return 1 }
+    var saved = path.to_owned() with (allocator = arena) catch _ { return 2 }
+    let old = saved.as_path()
+    let name = old.file_name() ?? { return 3 }
+    saved.push("lexer.ava") catch _ { return 4 }
+    name.byte_len() as i32
+}

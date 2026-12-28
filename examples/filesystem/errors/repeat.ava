@@ -1,0 +1,7 @@
+import "std/fs"
+fn main() -> i32 {
+    let report = fs.stage_new("out") catch _ { return 1 }
+    let _ = report.commit()
+    let _ = report.commit()
+    0
+}

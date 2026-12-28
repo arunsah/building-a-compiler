@@ -1,0 +1,64 @@
+import "std/fs"
+import "std/io"
+import "std/process"
+import "std/memory" { Arena }
+import "std/collections" { ArrayList }
+
+fn before(a: &fs.PathBuf, b: &fs.PathBuf) -> bool {
+    let left = a.as_path()
+    let right = b.as_path()
+    for i in 0usize..left.byte_len() {
+        let x = left.at(i) ?? { return false }
+        let y = right.at(i) ?? { return false }
+        if x != y { return x < y }
+    }
+    left.byte_len() < right.byte_len()
+}
+
+fn sort(names: &mut ArrayList[fs.OwnedEntry]) -> void {
+    for i in 1usize..names.len() {
+        var j = i
+        while j > 0 and before(names[j].name, names[j - 1].name) {
+            names.swap(j, j - 1)
+            j -= 1
+        }
+    }
+}
+
+fn main(args: &process.Arguments) -> i32 {
+    if args.len() != 2 { return 1 }
+    let first = args[0].bytes()
+    let last = args[1].bytes()
+    let src = fs.Path.from_bytes(first) catch _ { return 2 }
+    let reports = fs.Path.from_bytes(last) catch _ { return 3 }
+    let input = fs.open_dir(src) catch _ { return 4 }
+    let output = fs.open_dir(reports) catch _ { return 5 }
+    var bytes: [32768]u8 = 0
+    var arena = Arena.new(bytes)
+    let scan = input.entries() catch _ { return 6 }
+    var names = scan.collect() with (allocator = arena) catch _ { return 7 }
+    sort(names)
+    var report = output.stage_replace("inventory.txt") catch _ { return 8 }
+    var files = 0
+    var folders = 0
+    for i in 0usize..names.len() {
+        let path = names[i].name.as_path()
+        let meta = input.symlink_metadata(path) catch _ { return 9 }
+        if meta.kind == fs.FileType.Directory { folders += 1 }
+        if meta.kind != fs.FileType.File or not path.has_extension("ava") { continue }
+        if files == 0 {
+            var file = input.open_read(path) catch _ { return 10 }
+            let sample = fs.read_from(file, 1024) with (allocator = arena) catch _ { return 11 }
+            file.close() catch _ { return 12 }
+        }
+        // Reject names which cannot round-trip through this line format.
+        let text = path.text() catch _ { return 13 }
+        if text.contains("\n") or text.contains("\r") { return 14 }
+        report.write_all(path.bytes()) catch _ { return 15 }
+        report.write_all("\n".as_bytes()) catch _ { return 16 }
+        files += 1
+    }
+    report.commit() catch _ { return 17 }
+    io.println(files, folders)
+    0
+}

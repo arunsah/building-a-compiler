@@ -1,0 +1,49 @@
+import "std/fs"
+import "std/memory" { Arena }
+
+fn bit(name: &fs.Path) -> i32 {
+    let text = name.text() catch _ { return 0 }
+    if text == "a.ava" { return 1 }
+    if text == "b.ava" { return 2 }
+    if text == "link.ava" { return 4 }
+    if text == "note" { return 8 }
+    if text == "sub" { return 16 }
+    0
+}
+
+fn main() -> i32 {
+    let dir = fs.open_dir("src") catch _ { return 1 }
+    var a = dir.entries() catch _ { return 2 }
+    var scratch: [512]u8 = 0
+    let cursor = dir.scan() catch _ { return 3 }
+    var b = cursor.into_buffer(scratch)
+    var count = 0
+    var left = 0
+    var right = 0
+    for item in a {
+        let entry = item catch _ { return 4 }
+        let other = b.next() ?? { return 5 }
+        let second = other catch _ { return 6 }
+        left |= bit(entry.name)
+        right |= bit(second.name)
+        count += 1
+    }
+    if left != 31 or right != left { return 7 }
+    if count != 5 or b.next().is_some() { return 8 }
+    var tiny: [8]u8 = 0
+    let source: str = "src"
+    var bad = fs.read_dir_into(source, tiny) catch _ { return 9 }
+    let failed = bad.next() ?? { return 10 }
+    if failed.is_ok() or bad.next().is_some() { return 11 }
+    var bytes: [4096]u8 = 0
+    var arena = Arena.new(bytes)
+    let all = fs.read_dir("src") catch _ { return 12 }
+    let names = all.collect() with (allocator = arena) catch _ { return 13 }
+    if names.len() != 5 { return 14 }
+    if not (dir.is_symlink("link.ava") catch _ { return 15 }) { return 16 }
+    for i in 0usize..names.len() {
+        let value = names[i].name.as_path()
+        if bit(value) == 4 and (names[i].hint ?? fs.FileType.Link) != fs.FileType.Link { return 17 }
+    }
+    42
+}

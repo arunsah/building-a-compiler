@@ -1,0 +1,15 @@
+import "std/fs" { Path, Component }
+
+fn main() -> i32 {
+    let path = Path.from_str("/src//./../λ.ava") catch _ { return -1 }
+    var total = 0
+    for item in path.components() {
+        total += match item {
+            Component.Root -> 1,
+            Component.Current -> 10,
+            Component.Parent -> 22,
+            Component.Name(name) -> name.byte_len() as i32,
+        }
+    }
+    total
+}

@@ -1,19 +1,34 @@
+import "std/os/linux" { raw, numbers }
+pub import "std/fs/path.ava" { Path, PathBuf, PathError, JoinError, PathInput, Component, Components }
 import "std/testing" { assert }
 import "std/io" { Handle, Error, ErrorKind, ByteSink }
 import "std/os/linux" { io as linux }
 import "std/memory" { Allocator, AllocError, Buffer }
 import "std/strings" { String, TextError }
 import "std/ptr"
+import "std/os/linux" { files as os }
+import "std/collections" { ArrayList, InsertError }
+
+@derive(Equal)
+pub enum Publication { Unpublished, Published, Unknown }
+@derive(Equal)
+pub enum Operation { Lookup, List, Create, Remove, Rename, Write, Mode, Sync, Install, Discard, Resolve }
+@derive(Equal)
+pub enum Kind { Missing, Exists, Access, Loop, NotDirectory, NotEmpty, Unsupported, Other }
 
 @derive(Equal)
 pub enum Problem {
     InteriorZero(usize), PathTooLong, Open(i32), Read(Error), Limit(usize),
     Storage(AllocError), Text(TextError), Close(i32),
+    Path(PathError), AbsoluteChild, InvalidLeaf, BufferTooSmall, InvalidRecord,
+    System(Operation, i32), Write(Error), NotRegular,
 }
 
 @derive(Equal)
 pub struct FileError {
     pub cause: Problem,
+    state: Publication = Publication.Unpublished,
+    pub cleanup_error: Option[i32] = Option.None,
     pub close_error: Option[i32] = Option.None,
 }
 
@@ -27,19 +42,45 @@ pub trait Source {
 // lasts through any adapters that retain a reference to the file.
 pub struct File { fd: i32 }
 
-fn open(path: str, create: bool) -> Result[File, FileError] {
-    var terminated: [4096]u8 = 0
-    let n = path.byte_len()
-    if n >= terminated.len() { return Result.Err(issue(Problem.PathTooLong)) }
-    let bytes = path.as_bytes()
-    for i in 0usize..n {
-        if bytes[i] == 0 { return Result.Err(issue(Problem.InteriorZero(i))) }
-        terminated[i] = bytes[i]
+impl FileError {
+    pub fn publication(self: &Self) -> Publication { self.state }
+    pub fn kind(self: &Self) -> Kind {
+        let code = match self.cause {
+            Problem.Open(c) -> c,
+            Problem.System(op, c) -> {
+                if op == Operation.Resolve and c == 2 { return Kind.Unsupported }
+                c
+            },
+            _ -> 0,
+        }
+        match code {
+            2 -> Kind.Missing,
+            17 -> Kind.Exists,
+            1 -> Kind.Access, 13 -> Kind.Access,
+            40 -> Kind.Loop, 20 -> Kind.NotDirectory,
+            39 -> Kind.NotEmpty, 38 -> Kind.Unsupported, 95 -> Kind.Unsupported,
+            _ -> Kind.Other,
+        }
     }
-    // The zero at n belongs only to the path temporary.
-    let p = ptr.from(terminated[0])
+}
+fn path_error(e: PathError) -> FileError {
+    match e {
+        PathError.Zero(i) -> issue(Problem.InteriorZero(i)),
+        PathError.TooLong -> issue(Problem.PathTooLong),
+        _ -> issue(Problem.Path(e)),
+    }
+}
+fn failure(op: Operation, r: i64) -> FileError { issue(Problem.System(op, (-r) as i32)) }
+fn spelling(base: i32, path: &Path, scratch: &mut [4096]u8) -> Result[*u8, FileError] {
+    if base != os.CWD and path.is_absolute() { return Result.Err(issue(Problem.AbsoluteChild)) }
+    unsafe { path.terminated_data(scratch) }.map_err(path_error)
+}
+fn open_at[P: PathInput](base: i32, input: &P, flags: usize) -> Result[File, FileError] {
+    let path = input.try_path().map_err(path_error)?
+    var scratch: [4096]u8 = 0
+    let p = spelling(base, path, scratch)?
     loop {
-        let fd = unsafe { linux.open_at(p, create) }
+        let fd = unsafe { os.open(base, p, flags) }
         if fd == -4 { continue }
         if fd < 0 { return Result.Err(issue(Problem.Open((-fd) as i32))) }
         return Result.Ok(File { fd = fd as i32 })
@@ -47,8 +88,10 @@ fn open(path: str, create: bool) -> Result[File, FileError] {
 }
 
 impl File {
-    pub fn open_read(path: str) -> Result[Self, FileError] { open(path, false) }
-    pub fn create_new(path: str) -> Result[Self, FileError] { open(path, true) }
+    pub fn open_read[P: PathInput](path: &P) -> Result[Self, FileError] { open_at(os.CWD, path, 0) }
+    pub fn create_new[P: PathInput](path: &P) -> Result[Self, FileError] { open_at(os.CWD, path, os.CREATE_NEW) }
+    pub fn create_truncate[P: PathInput](path: &P) -> Result[Self, FileError] { open_at(os.CWD, path, os.TRUNCATE) }
+    pub fn open_append[P: PathInput](path: &P) -> Result[Self, FileError] { open_at(os.CWD, path, os.APPEND) }
 
     fn handle(self: &Self) -> Handle { unsafe { Handle.from_fd(self.fd) } }
     pub fn read(self: &mut Self, buffer: &mut [?]u8) -> Result[usize, Error] {
@@ -61,7 +104,8 @@ impl File {
         self.handle().write_all(data)
     }
     // Disarm before the attempt, even on an error. Never retry close.
-    pub fn close(var self) -> Result[void, i32] {
+    pub fn close(var self) -> Result[void, i32] { self.shut() }
+    fn shut(self: &mut Self) -> Result[void, i32] {
         let fd = self.fd
         self.fd = -1
         let n = unsafe { linux.close(fd) }
@@ -117,12 +161,13 @@ fn finish[T](operation: Result[T, FileError], closing: Result[void, i32]) -> Res
         Result.Ok(_) -> operation,
         Result.Err(code) -> match operation {
             Result.Ok(_) -> Result.Err(issue(Problem.Close(code))),
-            Result.Err(e) -> Result.Err(FileError { cause = e.cause, close_error = Option.Some(code) }),
+            Result.Err(e) -> Result.Err(FileError { cause = e.cause, close_error = Option.Some(code),
+                                           state = e.state, cleanup_error = e.cleanup_error }),
         },
     }
 }
 
-pub fn read_bytes[A: Allocator](path: str, limit: usize)
+pub fn read_bytes[A: Allocator, P: PathInput](path: &P, limit: usize)
     -> Result[Buffer[u8], FileError] with (allocator: &mut A)
 {
     var file = File.open_read(path)?
@@ -130,7 +175,7 @@ pub fn read_bytes[A: Allocator](path: str, limit: usize)
     finish(result, file.close())
 }
 
-pub fn read_text[A: Allocator](path: str, limit: usize)
+pub fn read_text[A: Allocator, P: PathInput](path: &P, limit: usize)
     -> Result[String, FileError] with (allocator: &mut A)
 {
     var file = File.open_read(path)?
@@ -151,4 +196,624 @@ test "a close failure cannot replace an earlier read failure" {
     assert(both == Result.Err(wanted))
     let close = finish(Result[i32, FileError].Ok(42), Result[void, i32].Err(9))
     assert(close == Result.Err(issue(Problem.Close(9))))
+}
+
+@derive(Equal)
+pub enum FileType { File, Directory, Link, Other }
+pub struct Metadata {
+    pub kind: FileType, pub size: u64, pub permissions: u32,
+    device: u64, inode: u64,
+}
+impl Metadata {
+    pub fn same_file(self: &Self, other: &Self) -> bool {
+        self.device == other.device and self.inode == other.inode
+    }
+}
+fn describe(info: os.Stat) -> Metadata {
+    let kind = match info.mode & 61440u32 {
+        32768 -> FileType.File, 16384 -> FileType.Directory,
+        40960 -> FileType.Link, _ -> FileType.Other,
+    }
+    Metadata { kind, size = info.size, permissions = info.mode & 4095u32,
+               device = info.device, inode = info.inode }
+}
+impl File {
+    pub fn metadata(self: &Self) -> Result[Metadata, FileError] {
+        let stat = unsafe { os.fstat(self.fd) } catch code {
+            return Result.Err(issue(Problem.System(Operation.Lookup, code)))
+        }
+        Result.Ok(describe(stat))
+    }
+}
+fn lookup[P: PathInput](base: i32, name: &P, follow: bool) -> Result[Metadata, FileError] {
+    let path = name.try_path().map_err(path_error)?
+    var buf: [4096]u8 = 0
+    let p = spelling(base, path, buf)?
+    let stat = unsafe { os.stat(base, p, follow) } catch code {
+        return Result.Err(issue(Problem.System(Operation.Lookup, code)))
+    }
+    Result.Ok(describe(stat))
+}
+fn query[P: PathInput](base: i32, name: &P) -> Result[Option[Metadata], FileError] {
+    optional_lookup(base, name, true)
+}
+fn optional_lookup[P: PathInput](base: i32, name: &P, follow: bool) -> Result[Option[Metadata], FileError] {
+    let found = lookup(base, name, follow) catch e {
+        if e.kind() == Kind.Missing { return Result.Ok(Option.None) }
+        return Result.Err(e)
+    }
+    Result.Ok(Option.Some(found))
+}
+
+pub struct Directory { file: File }
+pub fn open_dir[P: PathInput](name: &P) -> Result[Directory, FileError] {
+    let file = open_at(os.CWD, name, os.DIRECTORY)?
+    Result.Ok(Directory { file })
+}
+impl Directory {
+    pub fn close(var self) -> Result[void, i32] { self.file.shut() }
+    pub fn open_dir[P: PathInput](self: &Self, name: &P) -> Result[Directory, FileError] {
+        let file = open_at(self.file.fd, name, os.DIRECTORY)?
+        Result.Ok(Directory { file })
+    }
+}
+
+// A new open of "." gets an independent file position, even if another
+// cursor is currently partway through the same directory.
+pub struct Scan { file: File, pos: usize = 0, end: usize = 0, done: bool = false }
+pub struct Entries { scan: Scan, bytes: [512]u8 = 0 }
+pub struct EntriesInto { scan: Scan, bytes: &mut [?]u8 }
+pub struct Entry { pub name: Path, pub hint: Option[FileType] }
+
+fn hint(code: u8) -> Option[FileType] {
+    match code {
+        0 -> Option.None, 4 -> Option.Some(FileType.Directory),
+        8 -> Option.Some(FileType.File), 10 -> Option.Some(FileType.Link),
+        _ -> Option.Some(FileType.Other),
+    }
+}
+struct Slot { data: *u8, length: usize, hint: Option[FileType] }
+impl Scan {
+    fn take(self: &mut Self, buf: &mut [?]u8) -> Result[Option[Slot], FileError] {
+        let (p, n) = ptr.data_mut(buf) catch _ { return Result.Err(issue(Problem.InvalidRecord)) }
+        if n == 0 { return Result.Err(issue(Problem.BufferTooSmall)) }
+        loop {
+            if self.pos == self.end {
+                let count = if n > 2147483647 { 2147483647usize } else { n }
+                let got = unsafe { os.entries(self.file.fd, p, count) }
+                if got == -4 { continue }
+                if got == -22 { return Result.Err(issue(Problem.BufferTooSmall)) }
+                if got < 0 { return Result.Err(failure(Operation.List, got)) }
+                if got == 0 { return Result.Ok(Option.None) }
+                self.pos = 0
+                self.end = got as usize
+            }
+            let rec = os.record(buf[..self.end], self.pos) ?? {
+                return Result.Err(issue(Problem.InvalidRecord))
+            }
+            let start = self.pos + 19
+            self.pos = rec.next
+            let length = rec.end - start
+            if buf[start] == 46 and (length == 1 or (length == 2 and buf[start + 1] == 46)) { continue }
+            let data = unsafe { p.offset(start as isize) as *u8 }
+            return Result.Ok(Option.Some(Slot { data, length, hint = hint(rec.hint) }))
+        }
+    }
+}
+pub fn read_dir[P: PathInput](path: &P) -> Result[Entries, FileError] {
+    let file = open_at(os.CWD, path, os.DIRECTORY)?
+    Result.Ok(Entries { scan = Scan { file } })
+}
+impl Directory {
+    pub fn entries(self: &Self) -> Result[Entries, FileError] {
+        let file = open_at(self.file.fd, ".", os.DIRECTORY)?
+        Result.Ok(Entries { scan = Scan { file } })
+    }
+    pub fn scan(self: &Self) -> Result[Scan, FileError] {
+        let file = open_at(self.file.fd, ".", os.DIRECTORY)?
+        Result.Ok(Scan { file })
+    }
+}
+impl Scan {
+    pub fn into_buffer(self, bytes: &mut [?]u8) -> EntriesInto {
+        EntriesInto { scan = self, bytes = &mut bytes }
+    }
+}
+pub fn read_dir_into[P: PathInput](path: &P, bytes: &mut [?]u8) -> Result[EntriesInto, FileError] {
+    let file = open_at(os.CWD, path, os.DIRECTORY)?
+    Result.Ok(EntriesInto { scan = Scan { file }, bytes = &mut bytes })
+}
+
+impl Directory {
+    pub fn metadata[P: PathInput](self: &Self, name: &P) -> Result[Metadata, FileError] {
+        lookup(self.file.fd, name, true)
+    }
+    pub fn symlink_metadata[P: PathInput](self: &Self, name: &P) -> Result[Metadata, FileError] {
+        lookup(self.file.fd, name, false)
+    }
+    pub fn is_symlink[P: PathInput](self: &Self, name: &P) -> Result[bool, FileError] {
+        let m = optional_lookup(self.file.fd, name, false)? ?? { return Result.Ok(false) }
+        Result.Ok(m.kind == FileType.Link)
+    }
+    pub fn try_metadata[P: PathInput](self: &Self, name: &P) -> Result[Option[Metadata], FileError] {
+        query(self.file.fd, name)
+    }
+    pub fn exists[P: PathInput](self: &Self, name: &P) -> Result[bool, FileError] {
+        Result.Ok(query(self.file.fd, name)?.is_some())
+    }
+    pub fn is_file[P: PathInput](self: &Self, name: &P) -> Result[bool, FileError] {
+        let m = query(self.file.fd, name)? ?? { return Result.Ok(false) }
+        Result.Ok(m.kind == FileType.File)
+    }
+    pub fn is_dir[P: PathInput](self: &Self, name: &P) -> Result[bool, FileError] {
+        let m = query(self.file.fd, name)? ?? { return Result.Ok(false) }
+        Result.Ok(m.kind == FileType.Directory)
+    }
+    pub fn open_read[P: PathInput](self: &Self, name: &P) -> Result[File, FileError] {
+        open_at(self.file.fd, name, 0)
+    }
+    pub fn create_new[P: PathInput](self: &Self, name: &P) -> Result[File, FileError] {
+        open_at(self.file.fd, name, os.CREATE_NEW)
+    }
+    pub fn create_truncate[P: PathInput](self: &Self, name: &P) -> Result[File, FileError] {
+        open_at(self.file.fd, name, os.TRUNCATE)
+    }
+    pub fn open_append[P: PathInput](self: &Self, name: &P) -> Result[File, FileError] {
+        open_at(self.file.fd, name, os.APPEND)
+    }
+}
+pub fn metadata[P: PathInput](name: &P) -> Result[Metadata, FileError] {
+    lookup(os.CWD, name, true)
+}
+pub fn symlink_metadata[P: PathInput](name: &P) -> Result[Metadata, FileError] {
+    lookup(os.CWD, name, false)
+}
+pub fn is_symlink[P: PathInput](name: &P) -> Result[bool, FileError] {
+    let m = optional_lookup(os.CWD, name, false)? ?? { return Result.Ok(false) }
+    Result.Ok(m.kind == FileType.Link)
+}
+pub fn try_metadata[P: PathInput](name: &P) -> Result[Option[Metadata], FileError] {
+    query(os.CWD, name)
+}
+pub fn exists[P: PathInput](name: &P) -> Result[bool, FileError] {
+    Result.Ok(query(os.CWD, name)?.is_some())
+}
+pub fn is_file[P: PathInput](name: &P) -> Result[bool, FileError] {
+    let m = query(os.CWD, name)? ?? { return Result.Ok(false) }
+    Result.Ok(m.kind == FileType.File)
+}
+pub fn is_dir[P: PathInput](name: &P) -> Result[bool, FileError] {
+    let m = query(os.CWD, name)? ?? { return Result.Ok(false) }
+    Result.Ok(m.kind == FileType.Directory)
+}
+
+impl Entries {
+    pub fn next(self: &mut Self) -> Option[Result[Entry, FileError]] {
+        if self.scan.done { return Option.None }
+        let found = self.scan.take(self.bytes) catch e {
+            self.scan.done = true
+            return Option.Some(Result.Err(e))
+        }
+        let slot = found ?? { self.scan.done = true
+            return Option.None }
+        let name = unsafe { Path.entry(self.scan.pos, slot.data, slot.length) }
+        Option.Some(Result.Ok(Entry { name, hint = slot.hint }))
+    }
+}
+
+impl EntriesInto {
+    pub fn next(self: &mut Self) -> Option[Result[Entry, FileError]] {
+        if self.scan.done { return Option.None }
+        let bytes = self.bytes
+        let found = self.scan.take(bytes) catch e {
+            self.scan.done = true
+            return Option.Some(Result.Err(e))
+        }
+        let slot = found ?? { self.scan.done = true
+            return Option.None }
+        let name = unsafe { Path.entry(self.scan.pos, slot.data, slot.length) }
+        Option.Some(Result.Ok(Entry { name, hint = slot.hint }))
+    }
+}
+
+pub struct OwnedEntry { pub name: PathBuf, pub hint: Option[FileType] }
+
+pub struct OwnedEntries[A: Allocator] {
+    inner: Entries, provider: &mut A, failed: bool = false,
+}
+impl Entries {
+    pub fn owned[A: Allocator](self) -> OwnedEntries[A] with (allocator: &mut A) {
+        OwnedEntries[A] { inner = self, provider = &mut allocator }
+    }
+    pub fn collect[A: Allocator](self) -> Result[ArrayList[OwnedEntry], FileError]
+        with (allocator: &mut A)
+    {
+        var names = ArrayList[OwnedEntry].init() with (allocator = allocator)
+        var entries = self.owned[A]()
+        for item in entries {
+            let name = item?
+            names.append(name) catch e {
+                match e {
+                    InsertError.Allocation(err) -> { return Result.Err(issue(Problem.Storage(err))) },
+                    _ -> { return Result.Err(issue(Problem.Storage(AllocError.Overflow))) },
+                }
+            }
+        }
+        Result.Ok(names)
+    }
+}
+impl[A: Allocator] OwnedEntries[A] {
+    pub fn next(self: &mut Self) -> Option[Result[OwnedEntry, FileError]] {
+        if self.failed { return Option.None }
+        let result = self.inner.next()?
+        let item = result catch e { return Option.Some(Result.Err(e)) }
+        let provider = self.provider
+        let name = item.name.to_owned[A]() with (allocator = provider) catch error {
+            self.failed = true
+            return Option.Some(Result.Err(issue(Problem.Storage(error))))
+        }
+        Option.Some(Result.Ok(OwnedEntry { name, hint = item.hint }))
+    }
+}
+
+
+pub fn same_file[P: PathInput, Q: PathInput](a: &P, b: &Q) -> Result[bool, FileError] {
+    let first = metadata(a)?
+    let second = metadata(b)?
+    Result.Ok(first.same_file(second))
+}
+
+fn storage(e: AllocError) -> FileError { issue(Problem.Storage(e)) }
+pub fn absolute[P: PathInput, A: Allocator](name: &P) -> Result[PathBuf, FileError]
+    with (allocator: &mut A)
+{
+    let path = name.try_path().map_err(path_error)?
+    if path.is_absolute() { return path.to_owned[A]().map_err(storage) }
+    var buf: [4096]u8 = 0
+    let n = unsafe { os.cwd(ptr.from_mut(buf[0]), 4096) }
+    if n < 0 { return Result.Err(failure(Operation.Resolve, n)) }
+    if n <= 1 or buf[0] != 47 { return Result.Err(issue(Problem.InvalidRecord)) }
+    let base = Path.from_bytes(buf[..(n as usize - 1)]).map_err(path_error)?
+    let joined = base.join[Path, A](path) catch e {
+        match e {
+            JoinError.Storage(err) -> { return Result.Err(storage(err)) },
+            _ -> { return Result.Err(issue(Problem.InvalidRecord)) },
+        }
+    }
+    Result.Ok(joined)
+}
+
+impl File {
+    pub fn resolved_path[A: Allocator](self: &Self) -> Result[PathBuf, FileError]
+        with (allocator: &mut A)
+    {
+        var link: [32]u8 = 0
+        let prefix = "/proc/self/fd/".as_bytes()
+        for i in 0usize..prefix.len() { link[i] = prefix[i] }
+        var n = self.fd as usize
+        var scale = 1usize
+        while scale <= n / 10 { scale *= 10 }
+        var i = prefix.len()
+        while scale != 0 {
+            link[i] = 48u8 + ((n / scale) % 10) as u8
+            scale /= 10
+            i += 1
+        }
+        var buf: [4096]u8 = 0
+        let count = unsafe { os.readlink(ptr.from(link[0]), ptr.from_mut(buf[0]), 4096) }
+        if count < 0 { return Result.Err(failure(Operation.Resolve, count)) }
+        if count == 4096 { return Result.Err(issue(Problem.PathTooLong)) }
+        let path = Path.from_bytes(buf[..count as usize]).map_err(path_error)?
+        path.to_owned[A]().map_err(storage)
+    }
+}
+pub fn canonicalize[P: PathInput, A: Allocator](path: &P) -> Result[PathBuf, FileError]
+    with (allocator: &mut A)
+{
+    let f = open_at(os.CWD, path, os.PATH_ONLY)?
+    let name = f.resolved_path[A]()
+    finish(name, f.close())
+}
+
+
+fn modify[P: PathInput](base: i32, name: &P, create: bool, dir: bool) -> Result[void, FileError] {
+    let path = name.try_path().map_err(path_error)?
+    var buf: [4096]u8 = 0
+    let p = spelling(base, path, buf)?
+    let r = if create { unsafe { os.mkdir(base, p) } } else { unsafe { os.unlink(base, p, dir) } }
+    if r < 0 {
+        return Result.Err(failure(if create { Operation.Create } else { Operation.Remove }, r))
+    }
+    Result.Ok(())
+}
+
+fn parents[P: PathInput](base: i32, name: &P) -> Result[void, FileError] {
+    let path = name.try_path().map_err(path_error)?
+    if base != os.CWD and path.is_absolute() { return Result.Err(issue(Problem.AbsoluteChild)) }
+    let bytes = path.bytes()
+    var i = 0usize
+    while i < bytes.len() {
+        if bytes[i] == 47 { i += 1
+            continue }
+        while i < bytes.len() and bytes[i] != 47 { i += 1 }
+        let part = Path.from_bytes(bytes[..i]).map_err(path_error)?
+        modify(base, part, true, true) catch e {
+            if e.kind() != Kind.Exists { return Result.Err(e) }
+            if lookup(base, part, true)?.kind != FileType.Directory {
+                return Result.Err(issue(Problem.System(Operation.Create, 20)))
+            }
+        }
+    }
+    Result.Ok(())
+}
+fn relocate[P: PathInput, Q: PathInput](base: i32, src: &P, dest: &Q, replace: bool)
+    -> Result[void, FileError]
+{
+    let a = src.try_path().map_err(path_error)?
+    let b = dest.try_path().map_err(path_error)?
+    var first: [4096]u8 = 0
+    var second: [4096]u8 = 0
+    let old = spelling(base, a, first)?
+    let new = spelling(base, b, second)?
+    let r = unsafe { os.rename(base, old, base, new, replace) }
+    if r < 0 { return Result.Err(failure(Operation.Rename, r)) }
+    Result.Ok(())
+}
+
+@derive(Equal)
+pub enum FileMode { Private, Executable }
+
+// The parent is opened independently. A staged writer may outlive the
+// directory handle used to create it. Only this owner may install it.
+pub struct Staged {
+    parent: File,
+    file: File,
+    leaf: [256]u8,
+    temp: [32]u8,
+    replace: bool,
+    executable: bool,
+    durable: bool,
+    pending: bool = true,
+    failed: Option[Error] = Option.None,
+}
+
+fn candidate(id: usize) -> [32]u8 {
+    var name: [32]u8 = 0
+    let prefix = ".ava-output-".as_bytes()
+    for i in 0usize..prefix.len() { name[i] = prefix[i] }
+    var digits = id
+    for i in 0usize..16 {
+        name[prefix.len() + i] = 97u8 + (digits % 16) as u8
+        digits /= 16
+    }
+    name
+}
+
+fn stage[P: PathInput](base: i32, name: &P, replace: bool, mode: FileMode, durable: bool)
+    -> Result[Staged, FileError]
+{
+    let path = name.try_path().map_err(path_error)?
+    if base != os.CWD and path.is_absolute() { return Result.Err(issue(Problem.AbsoluteChild)) }
+    if path.at(path.byte_len() - 1) == Option.Some(47u8) { return Result.Err(issue(Problem.InvalidLeaf)) }
+    let last = path.file_name() ?? { return Result.Err(issue(Problem.InvalidLeaf)) }
+    if last.byte_len() >= 256 { return Result.Err(issue(Problem.PathTooLong)) }
+    var leaf: [256]u8 = 0
+    for i in 0usize..last.byte_len() { leaf[i] = last.at(i) ?? 0u8 }
+    let parent = match path.parent() {
+        Option.None -> open_at(base, ".", os.DIRECTORY)?,
+        Option.Some(dir) -> open_at(base, dir, os.DIRECTORY)?,
+    }
+    let pid = unsafe { raw.syscall(numbers.GETPID) }
+    for i in 0usize..256 {
+        let temp = candidate((pid as usize) * 256 + i)
+        var same = true
+        for k in 0usize..temp.len() {
+            if temp[k] != leaf[k] { same = false
+                break }
+        }
+        if same { continue }
+        let fd = unsafe { os.open(parent.fd, ptr.from(temp[0]), os.CREATE_NEW) }
+        if fd == -17 { continue }
+        if fd < 0 { return Result.Err(failure(Operation.Create, fd)) }
+        return Result.Ok(Staged { parent, file = File { fd = fd as i32 }, leaf, temp,
+            replace, executable = mode == FileMode.Executable, durable })
+    }
+    Result.Err(issue(Problem.System(Operation.Create, 17)))
+}
+
+impl Staged {
+    pub fn write_all(self: &mut Self, bytes: &[?]u8) -> Result[void, FileError] {
+        match self.failed {
+            Option.Some(e) -> { return Result.Err(issue(Problem.Write(e))) },
+            Option.None -> (),
+        }
+        self.file.write_all(bytes) catch e {
+            self.failed = Option.Some(e)
+            return Result.Err(issue(Problem.Write(e)))
+        }
+        Result.Ok(())
+    }
+    fn discard(self: &mut Self) -> i64 {
+        if not self.pending { return 0 }
+        self.pending = false
+        unsafe { os.unlink(self.parent.fd, ptr.from(self.temp[0]), false) }
+    }
+    fn cancel(self: &mut Self, var error: FileError) -> FileError {
+        if self.file.fd >= 0 {
+            self.file.shut() catch c { error.close_error = Option.Some(c) }
+        }
+        let r = self.discard()
+        if r < 0 { error.cleanup_error = Option.Some((-r) as i32) }
+        error
+    }
+    pub fn abort(var self) -> Result[void, FileError] {
+        let close = self.file.shut()
+        let r = self.discard()
+        if r < 0 { return finish(Result[void, FileError].Err(failure(Operation.Discard, r)), close) }
+        finish(Result[void, FileError].Ok(()), close)
+    }
+    pub fn commit(var self) -> Result[void, FileError] {
+        match self.failed {
+            Option.Some(e) -> { return Result.Err(self.cancel(issue(Problem.Write(e)))) },
+            Option.None -> (),
+        }
+        let perms = unsafe { os.mode(self.file.fd, self.executable) }
+        if perms < 0 { return Result.Err(self.cancel(failure(Operation.Mode, perms))) }
+        if self.durable {
+            let sync = unsafe { os.sync(self.file.fd) }
+            if sync < 0 { return Result.Err(self.cancel(failure(Operation.Sync, sync))) }
+        }
+        self.file.shut() catch code { return Result.Err(self.cancel(issue(Problem.Close(code)))) }
+        let base = self.parent.fd
+        let result = unsafe {
+            os.rename(base, ptr.from(self.temp[0]), base, ptr.from(self.leaf[0]), self.replace)
+        }
+        if result < 0 {
+            var error = failure(Operation.Install, result)
+            if result == -5 or result == -4 { error.state = Publication.Unknown }
+            return Result.Err(self.cancel(error))
+        }
+        self.pending = false
+        if self.durable {
+            let sync = unsafe { os.sync(base) }
+            if sync < 0 {
+                var error = failure(Operation.Sync, sync)
+                error.state = Publication.Published
+                return Result.Err(error)
+            }
+        }
+        Result.Ok(())
+    }
+}
+impl Drop for Staged {
+    fn drop(self: &mut Self) -> void { let _ = self.discard() }
+}
+
+
+fn put(var out: Staged, data: &[?]u8) -> Result[void, FileError] {
+    out.write_all(data) catch e { return Result.Err(out.cancel(e)) }
+    out.commit()
+}
+fn copy_at[P: PathInput, Q: PathInput](base: i32, src: &P, dest: &Q, replace: bool,
+    mode: FileMode, durable: bool) -> Result[void, FileError]
+{
+    var input = open_at(base, src, os.NONBLOCK)?
+    if input.metadata()?.kind != FileType.File { return Result.Err(issue(Problem.NotRegular)) }
+    var out = stage(base, dest, replace, mode, durable)?
+    var bytes: [4096]u8 = 0
+    loop {
+        let n = input.read(bytes) catch e { return Result.Err(out.cancel(issue(Problem.Read(e)))) }
+        if n == 0 { break }
+        out.write_all(bytes[..n]) catch e { return Result.Err(out.cancel(e)) }
+    }
+    input.close() catch code { return Result.Err(out.cancel(issue(Problem.Close(code)))) }
+    out.commit()
+}
+
+pub fn create_dir[P: PathInput](name: &P) -> Result[void, FileError] {
+    modify(os.CWD, name, true, true)
+}
+pub fn remove_file[P: PathInput](name: &P) -> Result[void, FileError] {
+    modify(os.CWD, name, false, false)
+}
+pub fn remove_dir[P: PathInput](name: &P) -> Result[void, FileError] {
+    modify(os.CWD, name, false, true)
+}
+pub fn create_dir_all[P: PathInput](name: &P) -> Result[void, FileError] {
+    parents(os.CWD, name)
+}
+pub fn rename_new[P: PathInput, Q: PathInput](src: &P, dest: &Q) -> Result[void, FileError] {
+    relocate(os.CWD, src, dest, false)
+}
+pub fn copy_new[P: PathInput, Q: PathInput](src: &P, dest: &Q,
+    mode: FileMode = FileMode.Private, durable: bool = false) -> Result[void, FileError] {
+    copy_at(os.CWD, src, dest, false, mode, durable)
+}
+pub fn stage_new[P: PathInput](name: &P,
+    mode: FileMode = FileMode.Private, durable: bool = false) -> Result[Staged, FileError] {
+    stage(os.CWD, name, false, mode, durable)
+}
+pub fn write_new[P: PathInput](name: &P, data: &[?]u8,
+    mode: FileMode = FileMode.Private, durable: bool = false) -> Result[void, FileError] {
+    put(stage(os.CWD, name, false, mode, durable)?, data)
+}
+pub fn rename_replace[P: PathInput, Q: PathInput](src: &P, dest: &Q) -> Result[void, FileError] {
+    relocate(os.CWD, src, dest, true)
+}
+pub fn copy_replace[P: PathInput, Q: PathInput](src: &P, dest: &Q,
+    mode: FileMode = FileMode.Private, durable: bool = false) -> Result[void, FileError] {
+    copy_at(os.CWD, src, dest, true, mode, durable)
+}
+pub fn stage_replace[P: PathInput](name: &P,
+    mode: FileMode = FileMode.Private, durable: bool = false) -> Result[Staged, FileError] {
+    stage(os.CWD, name, true, mode, durable)
+}
+pub fn replace_file[P: PathInput](name: &P, data: &[?]u8,
+    mode: FileMode = FileMode.Private, durable: bool = false) -> Result[void, FileError] {
+    put(stage(os.CWD, name, true, mode, durable)?, data)
+}
+
+impl Directory {
+    pub fn create_dir[P: PathInput](self: &Self, name: &P) -> Result[void, FileError] {
+        modify(self.file.fd, name, true, true)
+    }
+    pub fn remove_file[P: PathInput](self: &Self, name: &P) -> Result[void, FileError] {
+        modify(self.file.fd, name, false, false)
+    }
+    pub fn remove_dir[P: PathInput](self: &Self, name: &P) -> Result[void, FileError] {
+        modify(self.file.fd, name, false, true)
+    }
+    pub fn create_dir_all[P: PathInput](self: &Self, name: &P) -> Result[void, FileError] {
+        parents(self.file.fd, name)
+    }
+    pub fn rename_new[P: PathInput, Q: PathInput](self: &Self, src: &P, dest: &Q) -> Result[void, FileError] {
+        relocate(self.file.fd, src, dest, false)
+    }
+    pub fn copy_new[P: PathInput, Q: PathInput](self: &Self, src: &P, dest: &Q,
+        mode: FileMode = FileMode.Private, durable: bool = false) -> Result[void, FileError] {
+        copy_at(self.file.fd, src, dest, false, mode, durable)
+    }
+    pub fn stage_new[P: PathInput](self: &Self, name: &P,
+        mode: FileMode = FileMode.Private, durable: bool = false) -> Result[Staged, FileError] {
+        stage(self.file.fd, name, false, mode, durable)
+    }
+    pub fn write_new[P: PathInput](self: &Self, name: &P, data: &[?]u8,
+        mode: FileMode = FileMode.Private, durable: bool = false) -> Result[void, FileError] {
+        put(stage(self.file.fd, name, false, mode, durable)?, data)
+    }
+    pub fn rename_replace[P: PathInput, Q: PathInput](self: &Self, src: &P, dest: &Q) -> Result[void, FileError] {
+        relocate(self.file.fd, src, dest, true)
+    }
+    pub fn copy_replace[P: PathInput, Q: PathInput](self: &Self, src: &P, dest: &Q,
+        mode: FileMode = FileMode.Private, durable: bool = false) -> Result[void, FileError] {
+        copy_at(self.file.fd, src, dest, true, mode, durable)
+    }
+    pub fn stage_replace[P: PathInput](self: &Self, name: &P,
+        mode: FileMode = FileMode.Private, durable: bool = false) -> Result[Staged, FileError] {
+        stage(self.file.fd, name, true, mode, durable)
+    }
+    pub fn replace_file[P: PathInput](self: &Self, name: &P, data: &[?]u8,
+        mode: FileMode = FileMode.Private, durable: bool = false) -> Result[void, FileError] {
+        put(stage(self.file.fd, name, true, mode, durable)?, data)
+    }
+}
+
+test "a directory record must advance, terminate and stay inside its batch" {
+    var raw: [24]u8 = 0
+    assert(os.record(raw, 0).is_none())
+    raw[16] = 24
+    raw[19] = 255
+    let r = os.record(raw, 0)
+    assert(r.is_some())
+    assert(os.record(raw[..23], 0).is_none())
+    raw[19] = 47
+    assert(os.record(raw, 0).is_none())
+    for i in 19usize..24 { raw[i] = 97 }
+    assert(os.record(raw, 0).is_none())
+}
+
+test "a missing descriptor link is a resolution failure" {
+    let err = issue(Problem.System(Operation.Resolve, 2))
+    assert(err.kind() == Kind.Unsupported)
+    assert(err.cause == Problem.System(Operation.Resolve, 2))
 }

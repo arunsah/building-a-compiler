@@ -1,0 +1,77 @@
+import "std/ptr"
+import "./raw.ava" as raw
+import "./numbers.ava" as n
+
+// Each path pointer must cover a live NUL-terminated byte string.
+// Keep descriptors open until the call completes.
+pub const CWD: i32 = -100
+pub const NONBLOCK: usize = 2048
+pub const DIRECTORY: usize = 65536
+pub const CREATE_NEW: usize = 193
+pub const TRUNCATE: usize = 577
+pub const APPEND: usize = 1089
+pub const PATH_ONLY: usize = 2097152
+
+pub unsafe fn open(base: i32, path: *u8, flags: usize) -> i64 {
+    unsafe { raw.syscall(n.OPENAT, base, path, flags | 524288usize, 384usize) }
+}
+pub unsafe fn mkdir(base: i32, path: *u8) -> i64 {
+    unsafe { raw.syscall(n.MKDIRAT, base, path, 448usize) }
+}
+pub unsafe fn unlink(base: i32, path: *u8, dir: bool) -> i64 {
+    let flags = if dir { 512usize } else { 0usize }
+    unsafe { raw.syscall(n.UNLINKAT, base, path, flags) }
+}
+pub unsafe fn rename(base: i32, old: *u8, dest: i32, name: *u8, replace: bool) -> i64 {
+    if replace { return unsafe { raw.syscall(n.RENAMEAT, base, old, dest, name) } }
+    unsafe { raw.syscall(n.RENAMEAT2, base, old, dest, name, 1usize) }
+}
+pub unsafe fn sync(fd: i32) -> i64 { unsafe { raw.syscall(n.FSYNC, fd) } }
+pub unsafe fn mode(fd: i32, executable: bool) -> i64 {
+    let bits = if executable { 448usize } else { 384usize }
+    unsafe { raw.syscall(n.FCHMOD, fd, bits) }
+}
+
+// x86-64 stat has 144 bytes. Read full-width device, inode and size
+// and take just the low 32 bits of the word containing st_mode.
+pub struct Stat { pub device: u64, pub inode: u64, pub mode: u32, pub size: u64 }
+pub unsafe fn stat(base: i32, path: *u8, follow: bool) -> Result[Stat, i32] {
+    var data: [18]u64 = 0
+    let flags = if follow { 0usize } else { 256usize }
+    let r = unsafe { raw.syscall(n.NEWFSTATAT, base, path, ptr.from_mut(data[0]), flags) }
+    if r < 0 { return Result.Err((-r) as i32) }
+    Result.Ok(Stat { device = data[0], inode = data[1], mode = data[3] as u32, size = data[6] })
+}
+pub unsafe fn fstat(fd: i32) -> Result[Stat, i32] {
+    var data: [18]u64 = 0
+    let r = unsafe { raw.syscall(n.FSTAT, fd, ptr.from_mut(data[0])) }
+    if r < 0 { return Result.Err((-r) as i32) }
+    Result.Ok(Stat { device = data[0], inode = data[1], mode = data[3] as u32, size = data[6] })
+}
+
+// The caller supplies writable space for at least count bytes.
+pub unsafe fn entries(fd: i32, out: *mut u8, count: usize) -> i64 {
+    unsafe { raw.syscall(n.GETDENTS64, fd, out, count) }
+}
+pub unsafe fn readlink(path: *u8, out: *mut u8, count: usize) -> i64 {
+    unsafe { raw.syscall(n.READLINK, path, out, count) }
+}
+pub unsafe fn cwd(out: *mut u8, count: usize) -> i64 {
+    unsafe { raw.syscall(n.GETCWD, out, count) }
+}
+
+pub struct Record { pub next: usize, pub end: usize, pub hint: u8 }
+
+// d_reclen includes the fixed prefix, name, zero and any padding.
+pub fn record(bytes: &[?]u8, start: usize) -> Option[Record] {
+    if start > bytes.len() or bytes.len() - start < 21 { return Option.None }
+    let n = bytes[start + 16] as usize + 256usize * bytes[start + 17] as usize
+    if n < 21 or n > bytes.len() - start { return Option.None }
+    var end = start + 19
+    while end < start + n and bytes[end] != 0 {
+        if bytes[end] == 47 { return Option.None }
+        end += 1
+    }
+    if end == start + 19 or end == start + n { return Option.None }
+    Option.Some(Record { next = start + n, end, hint = bytes[start + 18] })
+}

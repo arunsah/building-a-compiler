@@ -1,0 +1,426 @@
+import "std/collections" { HashKey }
+import "std/ptr"
+import "std/testing" { assert_eq }
+import "std/strings" { String, TextError, from_utf8 }
+import "std/memory" { Allocator, AllocError, Arena, Buffer, shared_bytes }
+
+@derive(Equal)
+pub enum PathError { Empty, Zero(usize), NotContiguous, TooLong }
+// Only the checked constructors create these values.
+// The source keeps the storage live. Loan anchors a reborrow in its parent.
+pub struct PathBuf { data: Buffer[u8] }
+enum Origin { Text(str), Bytes(&[?]u8), Saved(&PathBuf), Loan(&usize) }
+pub struct Path { source: Origin, data: *u8, count: usize, terminated: bool }
+
+fn validate(data: &[?]u8) -> Result[void, PathError] {
+    if data.is_empty() { return Result.Err(PathError.Empty) }
+    if not data.is_contiguous() { return Result.Err(PathError.NotContiguous) }
+    for i in 0usize..data.len() {
+        if data[i] == 0 { return Result.Err(PathError.Zero(i)) }
+    }
+    Result.Ok(())
+}
+
+impl Path {
+    pub fn from_str(text: str) -> Result[Self, PathError] {
+        let raw = text.as_bytes()
+        validate(raw)?
+        let (data, n) = ptr.data(raw) catch _ { return Result.Err(PathError.NotContiguous) }
+        Result.Ok(Self { source = Origin.Text(text), data, count = n, terminated = false })
+    }
+    pub fn from_bytes(bytes: &[?]u8) -> Result[Self, PathError] {
+        validate(bytes)?
+        let (data, n) = ptr.data(bytes) catch _ { return Result.Err(PathError.NotContiguous) }
+        Result.Ok(Self { source = Origin.Bytes(&bytes), data, count = n, terminated = false })
+    }
+    pub fn at(self: &Self, i: usize) -> Option[u8] {
+        if i >= self.count { return Option.None }
+        // SAFETY: validation established one contiguous run and the loan is live.
+        Option.Some(unsafe { *self.data.offset(i as isize) })
+    }
+    pub fn to_owned[A: Allocator](self: &Self) -> Result[PathBuf, AllocError]
+        with (allocator: &mut A)
+    {
+        if self.count == 0usize - 1 { return Result.Err(AllocError.Overflow) }
+        var saved = Buffer[u8].init(allocator)
+        saved.reserve(self.count + 1)?
+        // SAFETY: the loan covers all count bytes. Do not read the terminator.
+        for i in 0usize..self.count { saved.push(unsafe { *self.data.offset(i as isize) }) }
+        saved.push(0)
+        Result.Ok(PathBuf { data = saved })
+    }
+    pub fn byte_len(self: &Self) -> usize {
+        self.count
+    }
+}
+impl PathBuf {
+    pub fn as_path(self: &Self) -> Path {
+        // SAFETY: the buffer always holds count bytes followed by a zero.
+        // The borrow of self prevents a resize until the last use.
+        Path {
+            source = Origin.Saved(&self),
+            data = unsafe { self.data.read_data() },
+            count = self.data.len() - 1,
+            terminated = true,
+        }
+    }
+}
+pub trait PathInput { fn try_path(self: &Self) -> Result[Path, PathError] }
+impl PathInput for str {
+    fn try_path(self: &Self) -> Result[Path, PathError] { Path.from_str(self) }
+}
+impl PathInput for StaticStr {
+    fn try_path(self: &Self) -> Result[Path, PathError] { Path.from_str(self.as_str()) }
+}
+impl PathInput for String {
+    fn try_path(self: &Self) -> Result[Path, PathError] { Path.from_str(self.as_str()) }
+}
+impl PathInput for Path {
+    fn try_path(self: &Self) -> Result[Path, PathError] {
+        Result.Ok(Path {
+            source = Origin.Loan(&self.count),
+            data = self.data,
+            count = self.count,
+            terminated = self.terminated,
+        })
+    }
+}
+impl PathInput for PathBuf {
+    fn try_path(self: &Self) -> Result[Path, PathError] { Result.Ok(self.as_path()) }
+}
+
+// The caller owns the original Path and its backing store.
+pub enum Component { Root, Current, Parent, Name(Path) }
+pub struct Components { path: &Path, pos: usize }
+
+impl Path {
+    pub fn is_absolute(self: &Self) -> bool { self.at(0) == Option.Some(47u8) }
+
+    fn part(self: &Self, start: usize, end: usize) -> Option[Path] {
+        if start >= end or end > self.count { return Option.None }
+        // SAFETY: this nonempty range lies inside the live contiguous spelling.
+        Option.Some(Path {
+            source = Origin.Loan(&self.count),
+            data = unsafe { self.data.offset(start as isize) },
+            count = end - start,
+            terminated = self.terminated and end == self.count,
+        })
+    }
+
+    fn last_bounds(self: &Self) -> (usize, usize) {
+        var end = self.count
+        while end > 0 and self.at(end - 1) == Option.Some(47u8) { end -= 1 }
+        var start = end
+        while start > 0 and self.at(start - 1) != Option.Some(47u8) { start -= 1 }
+        (start, end)
+    }
+
+    pub fn parent(self: &Self) -> Option[Path] {
+        let (start, end) = self.last_bounds()
+        var n = start
+        while n > 1 and self.at(n - 1) == Option.Some(47u8) { n -= 1 }
+        self.part(0, n)
+    }
+
+    pub fn file_name(self: &Self) -> Option[Path] {
+        let (start, end) = self.last_bounds()
+        if self.at(start) == Option.Some(46u8) {
+            if end - start == 1 { return Option.None }
+            if end - start == 2 and self.at(start + 1) == Option.Some(46u8) { return Option.None }
+        }
+        self.part(start, end)
+    }
+
+    // Only an interior dot separates a nonempty suffix.
+    pub fn extension(self: &Self) -> Option[Path] {
+        let (start, end) = self.last_bounds()
+        var i = end
+        while i > start + 1 {
+            i -= 1
+            if self.at(i) == Option.Some(46u8) { return self.part(i + 1, end) }
+        }
+        Option.None
+    }
+
+    pub fn components(self: &Self) -> Components { Components { path = &self, pos = 0 } }
+}
+
+impl Components {
+    pub fn next(self: &mut Self) -> Option[Component] {
+        let path = self.path
+        if self.pos == 0 and path.is_absolute() {
+            self.pos = 1
+            return Option.Some(Component.Root)
+        }
+        while path.at(self.pos) == Option.Some(47u8) { self.pos += 1 }
+        let start = self.pos
+        while self.pos < path.byte_len() and path.at(self.pos) != Option.Some(47u8) {
+            self.pos += 1
+        }
+        if self.pos == start { return Option.None }
+        if path.at(start) == Option.Some(46u8) {
+            if self.pos - start == 1 { return Option.Some(Component.Current) }
+            if self.pos - start == 2 and path.at(start + 1) == Option.Some(46u8) {
+                return Option.Some(Component.Parent)
+            }
+        }
+        let name = path.part(start, self.pos) ?? { return Option.None }
+        Option.Some(Component.Name(name))
+    }
+}
+
+pub enum JoinError { Input(PathError), RelativeBase, Absolute, Storage(AllocError) }
+
+impl Path {
+    pub fn stem(self: &Self) -> Option[Path] {
+        let (start, end) = self.last_bounds()
+        let ext = self.extension() ?? { return self.file_name() }
+        self.part(start, end - ext.byte_len() - 1)
+    }
+    pub fn join[P: PathInput, A: Allocator](self: &Self, tail: &P) -> Result[PathBuf, JoinError]
+        with (allocator: &mut A)
+    {
+        let right = tail.try_path().map_err(JoinError.Input)?
+        if right.is_absolute() { return Result.Err(JoinError.Absolute) }
+        var saved = Buffer[u8].init(allocator)
+        let separator = self.at(self.count - 1) != Option.Some(47u8)
+        let extra = if separator { 2usize } else { 1usize }
+        let limit = (0usize - 1) - extra
+        if self.count > limit or right.count > limit - self.count {
+            return Result.Err(JoinError.Storage(AllocError.Overflow))
+        }
+        saved.reserve(self.count + right.count + extra).map_err(JoinError.Storage)?
+        // Both inputs have been validated. Copy exactly their logical bytes.
+        self.copy_into(saved)
+        if separator { saved.push(47) }
+        right.copy_into(saved)
+        saved.push(0)
+        Result.Ok(PathBuf { data = saved })
+    }
+}
+
+fn same(path: &Path, expected: str) -> bool {
+    let bytes = expected.as_bytes()
+    if path.count != bytes.len() { return false }
+    for i in 0usize..path.count {
+        if path.at(i) != Option.Some(bytes[i]) { return false }
+    }
+    true
+}
+
+fn matches(value: Option[Path], expected: str) -> bool {
+    let part = value ?? { return false }
+    same(part, expected)
+}
+
+test "names, parents, dotfiles and the last extension" -> Result[void, PathError] {
+    let path = Path.from_str("src//lexer.test.ava")?
+    assert_eq(matches(path.parent(), "src"), true)
+    assert_eq(matches(path.file_name(), "lexer.test.ava"), true)
+    assert_eq(matches(path.stem(), "lexer.test"), true)
+    assert_eq(matches(path.extension(), "ava"), true)
+    let hidden = Path.from_str(".env")?
+    assert_eq(hidden.parent().is_none(), true)
+    assert_eq(hidden.extension().is_none(), true)
+    assert_eq(matches(hidden.stem(), ".env"), true)
+    let settings = Path.from_str(".config.ava")?
+    assert_eq(matches(settings.extension(), "ava"), true)
+    let dot = Path.from_str("report.")?
+    assert_eq(dot.extension().is_none(), true)
+    assert_eq(matches(dot.stem(), "report."), true)
+    Result.Ok(())
+}
+
+test "root, trailing separator, current and parent" -> Result[void, PathError] {
+    let root = Path.from_str("/")?
+    assert_eq(root.parent().is_none(), true)
+    assert_eq(root.file_name().is_none(), true)
+    let dir = Path.from_str("/src/")?
+    assert_eq(matches(dir.parent(), "/"), true)
+    assert_eq(matches(dir.file_name(), "src"), true)
+    let back = Path.from_str("a/..")?
+    assert_eq(back.file_name().is_none(), true)
+    assert_eq(matches(back.parent(), "a"), true)
+    let local = Path.from_str("./main.ava")?
+    assert_eq(matches(local.parent(), "."), true)
+    Result.Ok(())
+}
+
+test "an arbitrary byte in the stem and an ordinary extension" -> Result[void, PathError] {
+    let bytes: [6]u8 = [97, 255, 46, 97, 118, 97]
+    let path = Path.from_bytes(bytes)?
+    let stem = path.stem() ?? { return Result.Err(PathError.Empty) }
+    assert_eq(stem.at(1), Option.Some(255u8))
+    assert_eq(matches(path.extension(), "ava"), true)
+    Result.Ok(())
+}
+
+test "join preserves components and transfers termination only to a suffix" -> Result[void, JoinError] {
+    var heap: [128]u8 = 0
+    var pool = Arena.new(heap)
+    let base = Path.from_str("src/").map_err(JoinError.Input)?
+    let saved = base.join("link/../main.ava") with (allocator = pool)?
+    let view = saved.as_path()
+    assert_eq(same(view, "src/link/../main.ava"), true)
+    let parent = view.parent() ?? { return Result.Err(JoinError.Input(PathError.Empty)) }
+    let name = view.file_name() ?? { return Result.Err(JoinError.Input(PathError.Empty)) }
+    assert_eq(parent.terminated, false)
+    assert_eq(name.terminated, true)
+    assert_eq(same(parent, "src/link/.."), true)
+    assert_eq(same(name, "main.ava"), true)
+    let leaf = Path.from_str("build").map_err(JoinError.Input)?
+    let output = leaf.join(name) with (allocator = pool)?
+    let target = output.as_path()
+    assert_eq(same(target, "build/main.ava"), true)
+    let bad = leaf.join("/other") with (allocator = pool)
+    assert_eq(bad.is_err(), true)
+    Result.Ok(())
+}
+
+impl Path {
+    pub fn has_extension(self: &Self, expected: str) -> bool {
+        matches(self.extension(), expected)
+    }
+    // The caller reserves the full size before changing the destination.
+    fn copy_into(self: &Self, output: &mut Buffer[u8]) -> void {
+        // SAFETY: the path holds a loan of the entire contiguous range.
+        for i in 0usize..self.count { output.push(unsafe { *self.data.offset(i as isize) }) }
+    }
+}
+
+impl PathBuf {
+    pub fn push[P: PathInput](self: &mut Self, tail: &P) -> Result[void, JoinError] {
+        let right = tail.try_path().map_err(JoinError.Input)?
+        if right.is_absolute() { return Result.Err(JoinError.Absolute) }
+        let used = self.data.len()
+        let separator = self.data.get(used - 2) != Option.Some(47u8)
+        let extra = if separator { 1usize } else { 0usize }
+        let limit = (0usize - 1) - extra
+        if used > limit or right.count > limit - used {
+            return Result.Err(JoinError.Storage(AllocError.Overflow))
+        }
+        self.data.reserve(used + right.count + extra).map_err(JoinError.Storage)?
+        let _ = self.data.pop()
+        if separator { self.data.push(47) }
+        right.copy_into(self.data)
+        self.data.push(0)
+        Result.Ok(())
+    }
+}
+
+test "a rejected push and a failed reserve both preserve the base" -> Result[void, JoinError] {
+    var heap: [24]u8 = 0
+    var pool = Arena.new(heap)
+    let base = Path.from_str("src").map_err(JoinError.Input)?
+    var saved = base.to_owned() with (allocator = pool).map_err(JoinError.Storage)?
+    assert_eq(saved.push("/abs").is_err(), true)
+    assert_eq(saved.push("a\0b").is_err(), true)
+    assert_eq(saved.push("more_than_twenty_four_bytes").is_err(), true)
+    let original = saved.as_path()
+    assert_eq(same(original, "src"), true)
+    assert_eq(saved.data.get(3), Option.Some(0u8))
+    saved.push("lexer.ava")?
+    let grown = saved.as_path()
+    assert_eq(same(grown, "src/lexer.ava"), true)
+    assert_eq(grown.has_extension("ava"), true)
+    assert_eq(saved.data.get(13), Option.Some(0u8))
+    Result.Ok(())
+}
+
+impl Path {
+    pub fn bytes(self: &Self) -> &[?]u8 {
+        unsafe { shared_bytes(self.count, self.data, self.count) }
+    }
+    pub fn text(self: &Self) -> Result[str, TextError] {
+        let bytes = self.bytes()
+        from_utf8(bytes)
+    }
+    // A retained spelling already has a final zero. Otherwise supply one
+    // in the caller's scratch space for just this system call.
+    pub unsafe fn terminated_data(self: &Self, scratch: &mut [4096]u8) -> Result[*u8, PathError] {
+        if self.terminated { return Result.Ok(self.data) }
+        if self.count >= 4096 { return Result.Err(PathError.TooLong) }
+        for i in 0usize..self.count { scratch[i] = unsafe { self.data[i] } }
+        scratch[self.count] = 0
+        Result.Ok(ptr.from(scratch[0]))
+    }
+}
+
+impl Path {
+    /// The anchor must keep a checked, nonempty, zero-terminated
+    /// directory entry name live through the last use.
+    pub unsafe fn entry(anchor: &usize, data: *u8, count: usize) -> Self {
+        Self { source = Origin.Loan(&anchor), data, count, terminated = true }
+    }
+}
+
+impl Path {
+    pub fn same_spelling(self: &Self, other: &Self) -> bool {
+        if self.count != other.count { return false }
+        for i in 0usize..self.count {
+            if self.at(i) != other.at(i) { return false }
+        }
+        true
+    }
+
+    // Rewrite bytes only when the caller explicitly asks. Use the output
+    // itself as the stack. Each ordinary component is removed at most once.
+    pub fn normalize_lexically[A: Allocator](self: &Self) -> Result[PathBuf, AllocError]
+        with (allocator: &mut A)
+    {
+        var out = Buffer[u8].init(allocator)
+        if self.count > (0usize - 1) - 2 { return Result.Err(AllocError.Overflow) }
+        out.reserve(self.count + 2)?
+        var floor = 0usize
+        for item in self.components() {
+            match item {
+                Component.Root -> { out.push(47)
+                    floor = 1 },
+                Component.Current -> (),
+                Component.Parent -> {
+                    if out.len() > floor {
+                        while out.len() > floor and out.get(out.len() - 1) != Option.Some(47u8) {
+                            let _ = out.pop()
+                        }
+                        if out.len() > floor { let _ = out.pop() }
+                    } else if not self.is_absolute() {
+                        if out.len() > 0 { out.push(47) }
+                        out.push(46)
+                        out.push(46)
+                        floor = out.len()
+                    }
+                },
+                Component.Name(name) -> {
+                    if out.len() > 0 and out.get(out.len() - 1) != Option.Some(47u8) { out.push(47) }
+                    name.copy_into(out)
+                },
+            }
+        }
+        if out.len() == 0 { out.push(46) }
+        if self.at(self.count - 1) == Option.Some(47u8) and out.get(out.len() - 1) != Option.Some(47u8) {
+            out.push(47)
+        }
+        out.push(0)
+        Result.Ok(PathBuf { data = out })
+    }
+    pub fn absolute_from[A: Allocator](self: &Self, base: &Path) -> Result[PathBuf, JoinError]
+        with (allocator: &mut A)
+    {
+        if self.is_absolute() { return self.to_owned[A]().map_err(JoinError.Storage) }
+        if not base.is_absolute() { return Result.Err(JoinError.RelativeBase) }
+        base.join[Path, A](self)
+    }
+}
+
+impl HashKey for PathBuf {
+    fn hash(self: &Self) -> usize {
+        var h = 0usize
+        for i in 0usize..(self.data.len() - 1) { h = h * 31 + (self.data.get(i) ?? 0u8) as usize }
+        h
+    }
+    fn same_key(self: &Self, other: &Self) -> bool {
+        let a = self.as_path()
+        let b = other.as_path()
+        a.same_spelling(b)
+    }
+}
