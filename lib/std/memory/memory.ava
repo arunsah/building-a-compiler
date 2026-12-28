@@ -1660,3 +1660,37 @@ impl AllocatedAction {
         Result.Ok(Self { block, invoke = run_action[F], destroy = release_action[F] })
     }
 }
+
+// A borrowed operation crossing a synchronous C boundary. C sees a single
+// fixed entry. Only the Ava forwarding operation specialises on F.
+struct StepRoute {
+    state: *mut u8,
+    invoke: fn(*mut u8, i32) -> i32,
+}
+
+unsafe abi "c" fn step_entry(p: *mut u8, x: i32) -> i32 {
+    if p == null { return 0 }
+    let route = unsafe { p as *mut StepRoute }
+    let invoke = unsafe { (*route).invoke }
+    let state = unsafe { (*route).state }
+    invoke(state, x)
+}
+
+// SAFETY: the driver must use the supplied pair together, synchronously,
+// without overlap or re-entry, and retain neither address after returning.
+pub unsafe fn via_driver[F: CallMut(i32) -> i32](
+    f: &mut F,
+    driver: unsafe abi "c" fn(*mut u8, unsafe abi "c" fn(*mut u8, i32) -> i32) -> i32,
+) -> i32 {
+    var route = StepRoute {
+        state = unsafe { ptr.from_mut(f) as *mut u8 },
+        invoke = route_step[F],
+    }
+    let p = unsafe { ptr.from_mut(route) as *mut u8 }
+    unsafe { driver(p, step_entry) }
+}
+
+fn route_step[F: CallMut(i32) -> i32](p: *mut u8, x: i32) -> i32 {
+    let f = unsafe { p as *mut F }
+    unsafe { perform_action[F](&mut *f, x) }
+}

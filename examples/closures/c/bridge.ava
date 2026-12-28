@@ -1,0 +1,14 @@
+import "std/memory" { via_driver }
+
+unsafe extern "c" fn twice(
+    context: *mut u8,
+    step: unsafe abi "c" fn(*mut u8, i32) -> i32,
+) -> i32
+
+fn main() -> i32 {
+    var total = 40
+    let loan = &mut total
+    var add = fn(x: i32) { loan += x; loan }
+    let answer = unsafe { via_driver(add, twice) }
+    if answer == 42 and total == 42 { 42 } else { 0 }
+}

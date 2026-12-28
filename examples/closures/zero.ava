@@ -1,0 +1,8 @@
+fn make(mark: void) {
+    fn(x: i32) { let _ = mark; x + 1 }
+}
+fn main() -> i32 {
+    var calls = 0
+    let next = make({ calls += 1; () })
+    if calls == 1 { next(41) } else { 0 }
+}
