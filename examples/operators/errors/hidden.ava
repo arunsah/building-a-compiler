@@ -1,0 +1,6 @@
+import "../geometry/point.ava" as geometry
+fn main() -> i32 {
+    let a = geometry.Point { x = 20 }
+    let b = geometry.Point { x = 22 }
+    a ⊕ b
+}

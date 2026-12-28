@@ -728,7 +728,8 @@ typedef enum {
     TOKEN_SHIFT_LEFT_ASSIGN,
     TOKEN_LESS,
     TOKEN_LESS_EQUAL,
-    TOKEN_NOT_EQUAL
+    TOKEN_NOT_EQUAL,
+    TOKEN_OPERATOR
 } TokenKind;
 
 // Spelling is a byte range in the source. Offsets start at zero, lines and
@@ -1183,26 +1184,42 @@ static const FixedSpelling symbols[] = {
     {"<<", TOKEN_SHIFT_LEFT},  {"<<=", TOKEN_SHIFT_LEFT_ASSIGN},
     {"<",  TOKEN_LESS},        {"<=",  TOKEN_LESS_EQUAL},
     {"!=", TOKEN_NOT_EQUAL},
+    {"≤", TOKEN_LESS_EQUAL}, {"≥", TOKEN_GREATER_EQUAL}, {"≠", TOKEN_NOT_EQUAL},
 };
 
-// Treat adjacent operator characters as one spelling. For example, +=- is
-// unsupported even though += and - are valid separately. A comment ends the run.
+// Read one maximal spelling, independently of the imported declarations.
+// An XID continuation such as ℘ belongs to names even though it is Sm.
+static size_t operator_end(const Source *source, size_t at) {
+    while (at < source->length && !starts_comment(source, at)) {
+        unsigned char byte = source->bytes[at];
+        if (byte < 128) {
+            if (!is_operator_byte(byte)) break;
+            at++;
+        } else {
+            size_t end = at;
+            uint32_t scalar;
+            if (!read_utf8(source->bytes, source->length, &end, &scalar) ||
+                !in_unicode_ranges(math_symbols, UNICODE_COUNT(math_symbols), scalar) ||
+                in_unicode_ranges(xid_continue, UNICODE_COUNT(xid_continue), scalar)) break;
+            at = end;
+        }
+    }
+    return at;
+}
+
+static bool only_stars(const Source *src, Token token) {
+    for (size_t i = 0; i < token.length; i++)
+        if (src->bytes[token.start + i] != '*') return false;
+    return token.length != 0;
+}
+
 static bool scan_symbol(Lexer *lexer, Token *token) {
     const Source *source = lexer->source;
     size_t start = lexer->position;
     unsigned char first = source->bytes[start];
-    bool is_operator = is_operator_byte(first);
+    size_t end = operator_end(source, start);
     size_t length = 1;
-
-    // Adjacent pointer prefixes in **T and **p each consume one token.
-    bool stars = first == '*' && start + 1 < source->length && source->bytes[start + 1] == '*';
-    if (is_operator && !stars) {
-        size_t end = start;
-        while (end < source->length &&
-               is_operator_byte(source->bytes[end]) &&
-               !starts_comment(source, end)) {
-            end++;
-        }
+    if (end > start) {
         length = end - start;
     } else if (first == '?' && source->length - start >= 2 && source->bytes[start + 1] == '?') {
         length = 2;
@@ -1228,14 +1245,13 @@ static bool scan_symbol(Lexer *lexer, Token *token) {
         }
     }
 
-    fprintf(stderr, "%s:%zu:%zu: ", source->path, token->line, token->column);
-    if (is_operator && length > 0) {
-        fputs("unsupported operator '", stderr);
-        fwrite(&source->bytes[start], 1, length, stderr);
-        fputs("'\n", stderr);
-    } else {
-        fprintf(stderr, "cannot scan byte 0x%02X yet\n", (unsigned int)first);
+    if (end > start) {
+        token->kind = only_stars(source, *token) ? TOKEN_STAR : TOKEN_OPERATOR;
+        while (lexer->position < end) advance_lexer(lexer);
+        return true;
     }
+    fprintf(stderr, "%s:%zu:%zu: cannot scan byte 0x%02X yet\n",
+            source->path, token->line, token->column, (unsigned int)first);
     return false;
 }
 
@@ -1523,6 +1539,8 @@ static bool scan_token(Lexer *lexer, Token *token) {
         }
 
         if (word_ahead(lexer, true)) return scan_word(lexer, token);
+        if (byte >= 128 && operator_end(source, lexer->position) > lexer->position)
+            return scan_symbol(lexer, token);
         if (byte >= 128) {
             size_t at = lexer->position;
             uint32_t scalar;
@@ -1634,6 +1652,7 @@ typedef struct {
     size_t capacity;
 } TypeNodes;
 
+typedef struct Projection Projection;
 typedef struct Trait Trait;
 
 typedef struct {
@@ -1646,6 +1665,7 @@ typedef struct {
     Token name;
     TypeId value_type;
     TypeSyntaxIndex default_type; // NO_TYPE_SYNTAX when omitted.
+    Projection *constraints; // Extra bounds written on projections in a where clause.
     bool is_self; // The implicit parameter of one trait.
     Bound *bounds;
     size_t bound_count, bound_capacity;
@@ -1656,6 +1676,15 @@ typedef struct {
     bool implicit_call;
     TypeId fallback; // Checked once, in terms of earlier parameters.
 } TypeParameter;
+
+// Abstract results are rigid like function parameters. The program owns
+// their records, so growing the type table never invalidates a projection.
+struct Projection {
+    Projection *next, *constraint;
+    TypeId self, id;
+    const Trait *trait;
+    TypeParameter member;
+};
 
 // Borrow a node only while the array is stable. Keep indices across parsing.
 static const TypeSyntax *type_node(const TypeNodes *types, TypeSyntaxIndex index) {
@@ -1885,7 +1914,9 @@ typedef struct {
     bool compares_with_calls; // A tuple comparison may also invoke methods.
     const unsigned char *number;
     TypeId cast_before, cast_after; // Scalar steps at either end of a library conversion.
-    size_t numeric_call; // One plus the selected core method index.
+    size_t numeric_call; // One plus a concrete operator or conversion method.
+    bool grouped; // Parentheses separate two otherwise adjacent grouping rules.
+    size_t operator_id; // Source declaration chosen before specialisation.
     bool calls_equality; // A structure comparison has a concrete call target.
     const Trait *bound_trait; // Choice made in the abstract body, before substitution.
     bool forms_address;    // Address formation is independent of the import name.
@@ -2025,6 +2056,7 @@ enum {
 };
 
 typedef struct {
+    const Trait *requirement; // The trait that introduced Self in a signature.
     const Bindings *locals;
     const struct ActiveBindings *active;
     TypeId first; // Consecutive abstract IDs belonging to one declaration.
@@ -2042,6 +2074,8 @@ typedef struct Function {
     struct Function *requirement; // Owned, with Self substituted in the trait's scope.
     size_t constructor; // One-based positional variant, result_kind owns the type.
     const struct Structure *derived; // Borrowed by a generated equality method.
+    size_t default_body; // One-based index of a source function shared by implementations.
+    bool default_helper; // Generic body visible through its trait only.
     bool is_requirement; // A header owned by a trait, with no executable body.
     size_t owner_count; // Leading type parameters supplied by the impl.
     TypeId receiver_type; // Self in this checked member.
@@ -2241,6 +2275,9 @@ struct Trait {
     TypeParameter self;
     TypeParameter *parameters;
     size_t arity;
+    TypeParameter *outputs;
+    size_t output_count, output_capacity;
+    // Arguments contain the inputs, then optional equalities on outputs.
     Trait *declaration, *next_application;
     TypeId *arguments;
     Function *requirements;
@@ -2255,6 +2292,8 @@ typedef struct {
     TypeSyntaxIndex trait_path; // NO_TYPE_SYNTAX for an inherent impl.
     TypeParameter *parameters;
     size_t count;
+    TypeArgument *definitions;
+    size_t definition_count, definition_capacity;
     TypeScope scope; // Rigid arguments of a uniform head.
     TypeId closed; // Exact owner, or zero for a uniform implementation.
     Token debug_request;
@@ -2263,6 +2302,16 @@ typedef struct {
     const Trait *trait; // Resolved after all imports have been bound.
     const struct ModuleName *owner; // Borrowed once module name tables are complete.
 } ImplBlock;
+
+typedef enum { GROUP_LEFT, GROUP_RIGHT, GROUP_NEITHER } Grouping;
+typedef struct {
+    Token symbol;
+    const unsigned char *bytes;
+    int precedence;
+    Grouping grouping;
+    bool prefix;
+    size_t owner, method; // One-based trait index and zero-based requirement.
+} Operator;
 
 typedef enum { CASE_TEST, CASE_BENCH } CaseKind;
 
@@ -2277,6 +2326,10 @@ typedef struct {
     Function *functions;
     size_t count;
     size_t capacity;
+    Operator *operators;
+    size_t operator_count, operator_capacity;
+    Projection *projections;
+    size_t projection_depth;
     size_t main_index;
 
     SuiteCase *cases;
@@ -2686,6 +2739,7 @@ typedef struct {
     TypeId value_type;
     uint64_t bits;
     uint32_t index; // Position in the description array for this kind.
+    const Projection *projected; // Receiver and trait for a rigid associated type.
     const TypeParameter *parameter; // Borrowed from the declaration for KIND_PARAMETER.
     size_t drop_slot; // One-based hook. A wrapper may need only its children.
     bool drop_checked, needs_drop, external_drop;
@@ -3220,6 +3274,8 @@ static void free_program(Program *program) {
         for (size_t j = 0; j < trait->count; j++) free_function(&trait->requirements[j]);
         free(trait->requirements);
         for (size_t j = 0; j < trait->arity; j++) free(trait->parameters[j].bounds);
+        for (size_t j = 0; j < trait->output_count; j++) free(trait->outputs[j].bounds);
+        free(trait->outputs);
         free(trait->parameters);
         while (trait->next_application) {
             Trait *app = trait->next_application;
@@ -3228,11 +3284,19 @@ static void free_program(Program *program) {
             free(app);
         }
     }
+    while (program->projections) {
+        Projection *item = program->projections;
+        program->projections = item->next;
+        free(item->member.bounds);
+        free(item);
+    }
+    free(program->operators);
     free(program->traits);
     for (size_t i = 0; i < program->impl_count; i++) {
         ImplBlock *block = &program->impls[i];
         for (size_t j = 0; j < block->count; j++) free(block->parameters[j].bounds);
         free(block->parameters);
+        free(block->definitions);
         free(block->methods);
     }
     free(program->impls);
@@ -3319,6 +3383,15 @@ typedef struct {
 // Skipping whitespace and comments may cross a line. Preserve that fact
 // so the parser can decide whether a complete expression ends here.
 static bool advance_token(Parser *parser) {
+    // The scanner records one run. Only the grammar splits repeated stars
+    // into a multiplication and dereferences, or into pointer prefixes.
+    if (parser->current.kind == TOKEN_STAR && parser->current.length > 1) {
+        parser->current.start++;
+        parser->current.column++;
+        parser->current.length--;
+        parser->line_break_before = false;
+        return true;
+    }
     size_t previous_end_line = parser->lexer.line;
 
     if (!next_token(&parser->lexer, &parser->current)) {
@@ -3485,6 +3558,148 @@ enum {
     PREC_SUM,
     PREC_PRODUCT,
 };
+
+static int binary_precedence(TokenKind kind);
+static void name_location(const Sources *, Token, const char *);
+static void *grow_type_array(void *, size_t *, size_t);
+
+// An annotation contains source text, never the result of evaluating a
+// template. The same reader serves header discovery and the normal parser.
+static bool operator_header(Parser *p, Operator *op) {
+    const Source *src = p->lexer.source;
+    if (!advance_token(p) || !spelling_equals(src, &p->current, "operator"))
+        return declaration_error(src, p->current, "expected @operator on a trait requirement");
+    if (!advance_token(p) || p->current.kind != TOKEN_LEFT_PAREN || !advance_static(p))
+        return declaration_error(src, p->current, "expected a parenthesised operator spelling");
+    if (p->current.kind == TOKEN_IDENTIFIER && spelling_equals(src, &p->current, "symbol")) {
+        if (!advance_token(p) || p->current.kind != TOKEN_ASSIGN || !advance_static(p))
+            return declaration_error(src, p->current, "expected '=' after symbol");
+    }
+    Token t;
+    if (!take_token(p, TOKEN_STRING, "expected a quoted operator spelling", &t)) return false;
+    t.start++;
+    t.column++;
+    t.length -= 2;
+    if (!t.length || operator_end(src, t.start) != t.start + t.length)
+        return declaration_error(src, t, "write one nonempty operator directly, without escapes or interpolation");
+    for (size_t i = 1; i < t.length; i++)
+        if (src->bytes[t.start + i - 1] == '*' && src->bytes[t.start + i] == '/')
+            return declaration_error(src, t, "a comment delimiter cannot be an operator");
+    t.kind = TOKEN_OPERATOR;
+    for (size_t i = 0; i < sizeof symbols / sizeof symbols[0]; i++)
+        if (spelling_equals(src, &t, symbols[i].spelling)) t.kind = symbols[i].kind;
+    *op = (Operator){.symbol = t, .bytes = src->bytes + t.start, .grouping = GROUP_LEFT};
+    bool fixity = false, order = false;
+    while (p->current.kind == TOKEN_COMMA) {
+        Token key, value;
+        if (!advance_token(p)) return false;
+        if (p->current.kind == TOKEN_RIGHT_PAREN) break;
+        if (!take_token(p, TOKEN_IDENTIFIER, "expected an operator option", &key) ||
+            !expect_token(p, TOKEN_ASSIGN, "expected '=' after option") ||
+            !expect_token(p, TOKEN_DOT, "expected a grouping name beginning with '.'") ||
+            !take_token(p, TOKEN_IDENTIFIER, "expected an option value", &value)) return false;
+        if (!fixity && spelling_equals(src, &key, "fixity")) {
+            fixity = true;
+            if (spelling_equals(src, &value, "prefix")) op->prefix = true;
+            else if (!spelling_equals(src, &value, "infix"))
+                return declaration_error(src, value, "expected .prefix or .infix");
+        } else if (!order && spelling_equals(src, &key, "associativity")) {
+            order = true;
+            if (spelling_equals(src, &value, "right")) op->grouping = GROUP_RIGHT;
+            else if (spelling_equals(src, &value, "none")) op->grouping = GROUP_NEITHER;
+            else if (!spelling_equals(src, &value, "left"))
+                return declaration_error(src, value, "expected .left, .right or .none");
+        } else if (!op->precedence && spelling_equals(src, &key, "precedence")) {
+            if (spelling_equals(src, &value, "additive")) op->precedence = PREC_SUM;
+            else if (spelling_equals(src, &value, "multiplicative")) op->precedence = PREC_PRODUCT;
+            else if (spelling_equals(src, &value, "comparison")) op->precedence = PREC_COMPARE;
+            else if (spelling_equals(src, &value, "shift")) op->precedence = PREC_SHIFT;
+            else return declaration_error(src, value, "unknown operator precedence");
+        } else return declaration_error(src, key, "unknown or repeated operator option");
+    }
+    if (!expect_token(p, TOKEN_RIGHT_PAREN, "expected ')' after operator options")) return false;
+    if (spelling_equals(src, &t, "&&") || spelling_equals(src, &t, "||") ||
+        (t.length > 1 && only_stars(src, t)))
+        return declaration_error(src, t, "reserved operator spelling");
+    if (t.kind == TOKEN_EQUAL || t.kind == TOKEN_NOT_EQUAL)
+        return declaration_error(src, t, "use Equal for equality");
+    int level = binary_precedence(t.kind);
+    if (op->prefix) {
+        if (order || op->precedence)
+            return declaration_error(src, t, "prefix grouping is fixed");
+        if (t.kind != TOKEN_OPERATOR && t.kind != TOKEN_PLUS &&
+            t.kind != TOKEN_MINUS && t.kind != TOKEN_BIT_NOT)
+            return declaration_error(src, t, "reserved prefix spelling");
+    } else {
+        if (!level && t.kind != TOKEN_OPERATOR)
+            return declaration_error(src, t, "reserved infix spelling");
+        if (!op->precedence) op->precedence = level ? level : PREC_SUM;
+        if (!order && op->precedence == PREC_COMPARE) op->grouping = GROUP_NEITHER;
+        if (level && (op->precedence != level ||
+            op->grouping != (level == PREC_COMPARE ? GROUP_NEITHER : GROUP_LEFT)))
+            return declaration_error(src, t, "an existing operator keeps its grouping");
+    }
+    return true;
+}
+
+static bool same_operator(const Operator *op, const Source *src, Token use) {
+    if (op->symbol.kind != TOKEN_OPERATOR) return use.kind == op->symbol.kind;
+    return use.length == op->symbol.length && !memcmp(src->bytes + use.start, op->bytes, use.length);
+}
+
+static const Operator *infix(const Parser *parser, Token use) {
+    const Program *program = parser->program;
+    if (!program || use.kind != TOKEN_OPERATOR) return NULL;
+    for (size_t i = 0; i < program->operator_count; i++) {
+        const Operator *op = &program->operators[i];
+        if (!op->prefix && same_operator(op, parser->lexer.source, use)) return op;
+    }
+    return NULL;
+}
+
+// A function can precede a trait, including a trait in another file.
+// Gather grouping only. Binding a spelling to an operation waits for imports.
+static bool discover_operators(Compilation *c) {
+    Program *program = &c->program;
+    for (size_t m = 0; m < c->modules.count; m++) {
+        const Module *module = &c->modules.items[m];
+        if (module->kind == MODULE_FOLDER) continue;
+        const Source *src = &c->sources.items[module->source_id];
+        if (!src->length || !memchr(src->bytes, '@', src->length)) continue;
+        const ResumePoint *r = &module->resume;
+        Parser scan = {.lexer = {.source = src, .source_id = module->source_id,
+                        .position = r->position, .line = r->line, .column = r->column},
+                       .current = r->current, .module_id = m, .program = program};
+        while (scan.current.kind != TOKEN_EOF) {
+            if (scan.current.kind == TOKEN_AT) {
+                Parser look = scan;
+                if (!advance_token(&look)) return false;
+                if (spelling_equals(src, &look.current, "operator")) {
+                    Operator op;
+                    if (!operator_header(&scan, &op)) return false;
+                    for (size_t i = 0; i < program->operator_count; i++) {
+                        const Operator *prior = &program->operators[i];
+                        if (prior->prefix == op.prefix && same_operator(prior, src, op.symbol) &&
+                            (prior->precedence != op.precedence || prior->grouping != op.grouping)) {
+                            declaration_error(src, op.symbol, "conflicting operator grouping");
+                            name_location(&c->sources, prior->symbol, "note: first grouping declared here\n");
+                            return false;
+                        }
+                    }
+                    if (program->operator_count == program->operator_capacity) {
+                        Operator *items = grow_type_array(program->operators, &program->operator_capacity, sizeof *items);
+                        if (!items) return false;
+                        program->operators = items;
+                    }
+                    program->operators[program->operator_count++] = op;
+                    continue;
+                }
+            }
+            if (!advance_token(&scan)) return false;
+        }
+    }
+    return true;
+}
 
 static bool parse_value_argument(Parser *, int, TypeSyntaxIndex *);
 
@@ -3665,6 +3880,16 @@ static bool parse_type(Parser *parser, TypePosition position,
             node = (TypeSyntax){.kind = TYPE_SYNTAX_APPLY, .first = first,
                                 .last = node.last, .child = owner};
             ok = parse_type_argument_list(parser, &node.arguments, &node.argument_count);
+            if (ok && parser->current.kind == TOKEN_DOT && !at_expression_boundary(parser)) {
+                TypeSyntaxIndex trait;
+                if (!append_type(&parser->program->types, node, &trait)) {
+                    free(node.arguments);
+                    return false;
+                }
+                node = (TypeSyntax){.kind = TYPE_SYNTAX_QUALIFIED, .first = first, .child = trait};
+                ok = advance_token(parser) &&
+                     take_token(parser, TOKEN_IDENTIFIER, "expected an associated type", &node.last);
+            }
         }
     }
 
@@ -3980,10 +4205,18 @@ static bool parse_bounds(Parser *parser, TypeParameter *parameter) {
 static bool same_spelling(const Sources *sources, Token a, Token b);
 static bool same_name(const Source *source, Token a, Token b);
 
+static bool inherit_owner(const ImplBlock *block, Function *fn);
+
 static bool parse_where(Parser *parser, Function *fn) {
     const Source *source = parser->lexer.source;
     if (parser->current.kind != TOKEN_IDENTIFIER ||
         !spelling_equals(source, &parser->current, "where")) return true;
+    // A method can put an additional requirement on its receiver's parameters.
+    // Give this method a private copy before adding the where clause.
+    if (fn->impl_id) {
+        const ImplBlock *block = &parser->program->impls[fn->impl_id - 1];
+        if (block->trait_path == NO_TYPE_SYNTAX && !inherit_owner(block, fn)) return false;
+    }
     do {
         Token name;
         if (!advance_token(parser) ||
@@ -3994,7 +4227,20 @@ static bool parse_where(Parser *parser, Function *fn) {
                !same_name(source, fn->type_parameters[i].name, name)) i++;
         if (i == fn->type_parameter_count)
             return declaration_error(source, name, "unknown type parameter in where clause");
-        if (!parse_bounds(parser, &fn->type_parameters[i])) return false;
+        TypeParameter *target = &fn->type_parameters[i];
+        if (parser->current.kind == TOKEN_DOT) {
+            Projection *part = calloc(1, sizeof *part);
+            if (!part) return false;
+            part->next = parser->program->projections;
+            parser->program->projections = part;
+            part->constraint = target->constraints;
+            target->constraints = part;
+            target = &part->member;
+            if (!advance_token(parser) ||
+                !take_token(parser, TOKEN_IDENTIFIER, "expected an associated type", &target->name))
+                return false;
+        }
+        if (!parse_bounds(parser, target)) return false;
     } while (parser->current.kind == TOKEN_COMMA);
     return true;
 }
@@ -4389,6 +4635,7 @@ static bool parse_parenthesised_expression(Parser *parser, size_t *index, bool p
         return false;
     if (parser->current.kind != TOKEN_COMMA) {
         *index = first;
+        parser->expressions->nodes[first].grouped = true;
         return expect_token(parser, TOKEN_RIGHT_PAREN, "expected ')' after expression");
     }
 
@@ -4934,6 +5181,7 @@ static bool parse_postfix(Parser *parser, size_t *index, const char *expected) {
 static bool parse_prefix(Parser *parser, size_t *index, const char *expected) {
     Token token = parser->current;
     switch (token.kind) {
+    case TOKEN_OPERATOR:
     case TOKEN_PLUS:
     case TOKEN_MINUS:
     case TOKEN_BIT_NOT:
@@ -5038,7 +5286,9 @@ static bool parse_expression(Parser *parser, int minimum, size_t *index,
 
     while (!at_expression_boundary(parser)) {
         Token op = parser->current;
-        int precedence = binary_precedence(op.kind);
+        const Operator *custom = infix(parser, op);
+        int precedence = custom ? custom->precedence :
+                         op.kind == TOKEN_OPERATOR ? PREC_SUM : binary_precedence(op.kind);
 
         if (precedence < minimum) {
             break;
@@ -5050,16 +5300,29 @@ static bool parse_expression(Parser *parser, int minimum, size_t *index,
 
         size_t right;
         // The second fallback belongs to the right operand of the first.
-        int right_minimum = op.kind == TOKEN_FALLBACK ? precedence : precedence + 1;
+        int right_minimum = op.kind == TOKEN_FALLBACK || (custom && custom->grouping == GROUP_RIGHT)
+                          ? precedence : precedence + 1;
         if (!parse_expression(parser, right_minimum, &right,
                               "expected an expression after binary operator")) {
             return false;
         }
 
+        const Expression *rhs = &parser->expressions->nodes[right];
+        if (custom && custom->grouping == GROUP_RIGHT && rhs->kind == EXPR_BINARY && !rhs->grouped) {
+            const Operator *inner = infix(parser, rhs->token);
+            int level = inner ? inner->precedence : binary_precedence(rhs->token.kind);
+            if (level == precedence && (!inner || inner->grouping != GROUP_RIGHT))
+                return declaration_error(parser->lexer.source, rhs->token, "mixed grouping requires parentheses");
+        }
         Token next = parser->current;
-        if (precedence == PREC_COMPARE &&
-            !at_expression_boundary(parser) &&
-            binary_precedence(next.kind) == PREC_COMPARE) {
+        const Operator *following = infix(parser, next);
+        int next_level = following ? following->precedence : binary_precedence(next.kind);
+        if (following && following->grouping == GROUP_RIGHT && next_level == precedence &&
+            !at_expression_boundary(parser))
+            return declaration_error(parser->lexer.source, next, "mixed grouping requires parentheses");
+        if ((precedence == PREC_COMPARE || (custom && custom->grouping == GROUP_NEITHER) ||
+             (following && following->grouping == GROUP_NEITHER)) &&
+            !at_expression_boundary(parser) && next_level == precedence) {
             fprintf(stderr, "%s:%zu:%zu: chained comparisons require explicit grouping\n",
                     parser->lexer.source->path, next.line, next.column);
             return false;
@@ -6143,8 +6406,7 @@ static bool parse_function(Parser *parser, Function *function) {
     if (function->is_requirement) {
         if (function->type_parameter_count || function->ellipsis.kind == TOKEN_ELLIPSIS)
             return declaration_error(source, function->name, "expected a fixed trait requirement");
-        if (parser->current.kind == TOKEN_LEFT_BRACE)
-            return declaration_error(source, parser->current, "put the method body in an impl");
+        if (parser->current.kind == TOKEN_LEFT_BRACE) return true;
         if (parser->current.kind != TOKEN_RIGHT_BRACE && !parser->line_break_before)
             return declaration_error(source, parser->current, "expected a newline after requirement");
         return true;
@@ -7454,6 +7716,63 @@ static bool parse_definition(Parser *parser, bool is_public, const ImplBlock *de
 
 // An impl may precede its structure. Keep the written name until imports
 // and declarations have been collected, even for an empty block.
+// Treat a provided body as a private generic function with one extra
+// parameter, Self: Trait[...]. It may assume exactly what its trait promises.
+// Only a call that lacks an override will request a concrete instance.
+static bool default_body(Parser *parser, Trait *trait, Function *header, Parser start) {
+    Program *program = parser->program;
+    Function fn = {.module_id = parser->module_id, .is_requirement = true,
+                   .is_unsafe = header->is_unsafe, .default_helper = true};
+    // A parameter default has expression indices in its own function.
+    // Parse the short signature again to keep those two owners independent.
+    if (!parse_function(&start, &fn)) goto fail;
+    fn.is_requirement = false;
+    TypeSyntax path = {.kind = TYPE_SYNTAX_NAME, .first = trait->name, .last = trait->name};
+    TypeSyntaxIndex bound;
+    if (!append_type(&program->types, path, &bound)) goto fail;
+    if (trait->arity) {
+        path.kind = TYPE_SYNTAX_APPLY;
+        path.child = bound;
+        path.arguments = calloc(trait->arity, sizeof(TypeArgument));
+        if (!path.arguments) goto fail;
+        path.argument_count = trait->arity;
+        for (size_t i = 0; i < trait->arity; i++) {
+            Token name = trait->parameters[i].name;
+            TypeSyntax t = {.kind = TYPE_SYNTAX_NAME, .first = name, .last = name};
+            if (!append_type(&program->types, t, &path.arguments[i].type)) {
+                free(path.arguments);
+                goto fail;
+            }
+        }
+        if (!append_type(&program->types, path, &bound)) {
+            free(path.arguments);
+            goto fail;
+        }
+    }
+    fn.type_parameters = calloc(trait->arity + 1, sizeof(TypeParameter));
+    if (!fn.type_parameters) goto fail;
+    fn.type_parameter_count = trait->arity + 1;
+    TypeParameter *self = fn.type_parameters;
+    *self = (TypeParameter){.is_self = true, .name = trait->name, .default_type = NO_TYPE_SYNTAX};
+    self->bounds = calloc(1, sizeof(Bound));
+    if (!self->bounds) goto fail;
+    self->bound_count = self->bound_capacity = 1;
+    self->bounds[0].path = bound;
+    for (size_t i = 0; i < trait->arity; i++) {
+        TypeParameter *arg = &fn.type_parameters[i + 1];
+        *arg = trait->parameters[i];
+        arg->bounds = checked_records(arg->bounds, arg->bound_count, sizeof(Bound));
+        if (arg->bound_count && !arg->bounds) goto fail;
+    }
+    parser->expressions = &fn.expressions;
+    if (!parse_block(parser, &fn.body) || !append_function(program, &fn)) goto fail;
+    header->default_body = program->count;
+    return true;
+fail:
+    free_function(&fn);
+    return false;
+}
+
 static bool parse_trait(Parser *parser, bool is_public, Token role) {
     Program *program = parser->program;
     const Source *source = parser->lexer.source;
@@ -7473,6 +7792,46 @@ static bool parse_trait(Parser *parser, bool is_public, Token role) {
     while (parser->current.kind != TOKEN_RIGHT_BRACE) {
         if (parser->current.kind == TOKEN_EOF)
             return declaration_error(source, parser->current, "expected '}' to close trait");
+        if (parser->current.kind == TOKEN_IDENTIFIER && spelling_equals(source, &parser->current, "type")) {
+            if (trait->output_count == trait->output_capacity) {
+                TypeParameter *items = grow_type_array(trait->outputs, &trait->output_capacity, sizeof *items);
+                if (!items) return false;
+                trait->outputs = items;
+            }
+            TypeParameter *out = &trait->outputs[trait->output_count++];
+            *out = (TypeParameter){.default_type = NO_TYPE_SYNTAX};
+            if (!advance_token(parser) ||
+                !take_token(parser, TOKEN_IDENTIFIER, "expected an associated type name", &out->name))
+                return false;
+            if (spelling_equals(source, &out->name, "Self") || lookup_type(source, out->name))
+                return declaration_error(source, out->name, "invalid associated type name");
+            for (size_t i = 0; i < trait->arity + trait->output_count - 1; i++) {
+                Token name = i < trait->arity ? trait->parameters[i].name : trait->outputs[i - trait->arity].name;
+                if (same_name(source, out->name, name))
+                    return declaration_error(source, out->name, "duplicate trait type name");
+            }
+            if (parser->current.kind == TOKEN_COLON && !parse_bounds(parser, out)) return false;
+            if (parser->current.kind == TOKEN_ASSIGN)
+                return declaration_error(source, parser->current, "define the associated type in the implementation");
+            continue;
+        }
+        Operator *previous = NULL;
+        while (parser->current.kind == TOKEN_AT) {
+            Operator read;
+            if (!operator_header(parser, &read)) return false;
+            for (size_t i = 0; i < program->operator_count; i++) {
+                Operator *op = &program->operators[i];
+                if (op->symbol.source_id != read.symbol.source_id || op->symbol.start != read.symbol.start)
+                    continue;
+                if (previous && (op->prefix != previous->prefix || op->precedence != previous->precedence ||
+                                 op->grouping != previous->grouping))
+                    return declaration_error(source, op->symbol, "aliases must share one grouping");
+                op->owner = program->trait_count;
+                op->method = trait->count;
+                previous = op;
+                break;
+            }
+        }
         if (trait->count == trait->capacity) {
             Function *items = grow_type_array(trait->requirements, &trait->capacity, sizeof *items);
             if (!items) return false;
@@ -7482,7 +7841,10 @@ static bool parse_trait(Parser *parser, bool is_public, Token role) {
         *fn = (Function){.module_id = parser->module_id, .is_requirement = true,
                          .is_unsafe = parser->current.kind == TOKEN_UNSAFE};
         if (fn->is_unsafe && !advance_token(parser)) return false;
+        Parser start = *parser;
         if (!parse_function(parser, fn)) return false;
+        if (parser->current.kind == TOKEN_LEFT_BRACE && !default_body(parser, trait, fn, start))
+            return false;
     }
     trait->lambda_count = program->count - trait->first_lambda;
     return advance_token(parser);
@@ -7574,6 +7936,23 @@ static bool parse_impl(Parser *parser, const Function *external) {
         if (parser->current.kind == TOKEN_EOF)
             return declaration_error(parser->lexer.source, parser->current,
                                      "expected '}' to close impl");
+        if (parser->current.kind == TOKEN_IDENTIFIER &&
+            spelling_equals(parser->lexer.source, &parser->current, "type")) {
+            if (block.trait_path == NO_TYPE_SYNTAX)
+                return declaration_error(parser->lexer.source, parser->current, "expected a trait implementation");
+            if (slot->definition_count == slot->definition_capacity) {
+                TypeArgument *items = grow_type_array(slot->definitions, &slot->definition_capacity, sizeof *items);
+                if (!items) return false;
+                slot->definitions = items;
+            }
+            TypeArgument *def = &slot->definitions[slot->definition_count++];
+            if (!advance_token(parser) ||
+                !take_token(parser, TOKEN_IDENTIFIER, "expected an associated type name", &def->label) ||
+                !expect_token(parser, TOKEN_ASSIGN, "expected '=' before associated type definition") ||
+                !parse_type(parser, TYPE_INDEPENDENT, "expected a type definition", &def->type))
+                return false;
+            continue;
+        }
         Parser look = *parser;
         bool annotated = parser->current.kind == TOKEN_AT && advance_token(&look);
         // An interface can expose invocation without adding a named source method.
@@ -12105,9 +12484,14 @@ static const Trait *trait_base(const Trait *trait) {
 }
 
 static const Trait *intern_trait(Trait *base, TypeId *args) {
-    if (!base->arity) { free(args); return base; }
+    size_t slots = base->arity + base->output_count;
+    if (!base->arity) {
+        size_t i = 0;
+        while (i < slots && !args[i]) i++;
+        if (i == slots) { free(args); return base; }
+    }
     for (Trait *it = base->next_application; it; it = it->next_application) {
-        if (!memcmp(it->arguments, args, base->arity * sizeof *args)) {
+        if (!memcmp(it->arguments, args, slots * sizeof *args)) {
             free(args);
             return it;
         }
@@ -12124,22 +12508,26 @@ static const Trait *intern_trait(Trait *base, TypeId *args) {
 static const Trait *trait_arguments(Compilation *c, size_t module, TypeScope scope,
                                     Trait *base, const TypeArgument *args, size_t count, Token at) {
     const Source *src = &c->sources.items[at.source_id];
-    if (count != base->arity) {
+    size_t slots = base->arity + base->output_count;
+    if (count < base->arity || count > slots) {
         declaration_error(src, at, "wrong number of trait arguments");
         return NULL;
     }
     if (!count) return base;
-    TypeId *types = calloc(count, sizeof *types);
+    TypeId *types = calloc(slots, sizeof *types);
     if (!types) return NULL;
     bool named = false;
     for (size_t i = 0; i < count; i++) {
         size_t slot = i;
         if (args[i].label.length) {
             named = true;
-            for (slot = 0; slot < count; slot++)
-                if (same_spelling(&c->sources, args[i].label, base->parameters[slot].name)) break;
-        } else if (named) slot = count;
-        if (slot == count || types[slot]) {
+            for (slot = 0; slot < slots; slot++) {
+                Token name = slot < base->arity ? base->parameters[slot].name :
+                             base->outputs[slot - base->arity].name;
+                if (same_spelling(&c->sources, args[i].label, name)) break;
+            }
+        } else if (named || slot >= base->arity) slot = slots;
+        if (slot == slots || types[slot]) {
             declaration_error(src, at, "invalid or duplicate trait argument");
             free(types);
             return NULL;
@@ -12148,6 +12536,12 @@ static const Trait *trait_arguments(Compilation *c, size_t module, TypeScope sco
             free(types);
             return NULL;
         }
+    }
+    for (size_t i = 0; i < base->arity; i++) {
+        if (types[i]) continue;
+        free(types);
+        call_error(&c->sources, at, "missing trait input", base->parameters[i].name);
+        return NULL;
     }
     return intern_trait(base, types);
 }
@@ -12208,13 +12602,61 @@ static bool matches_owner(const Compilation *c, const ImplBlock *block, TypeId t
            owner_type(c, block->owner) == c->program.structures[entry->index].id;
 }
 
+// Two requirements can demand different results from the same operation.
+// Only the declared inputs distinguish implementations.
+static bool same_inputs(const Trait *a, const Trait *b) {
+    if (a == b) return true;
+    return a && b && trait_base(a) == trait_base(b) &&
+           (!a->arity || (a->arguments && b->arguments &&
+                          !memcmp(a->arguments, b->arguments, a->arity * sizeof(TypeId))));
+}
+
+static TypeId required_output(const Trait *t, size_t index) {
+    return t->arguments ? t->arguments[t->arity + index] : TYPE_UNKNOWN;
+}
+
+// Matching inputs select a bound. Every explicit output must also follow
+// from that bound, including outputs other than the projected member.
+static bool supplies_outputs(const Trait *bound, const Trait *request) {
+    for (size_t i = 0; i < request->output_count; i++) {
+        TypeId expected = required_output(request, i);
+        if (expected && expected != required_output(bound, i)) return false;
+    }
+    return true;
+}
+
+static size_t output_slot(const Compilation *c, const Trait *trait, Token name) {
+    if (trait) {
+        for (size_t i = 0; i < trait->output_count; i++)
+            if (same_spelling(&c->sources, name, trait->outputs[i].name)) return i;
+    }
+    return SIZE_MAX;
+}
+
+// Resolve a definition in the provider's scope. A reference back to the
+// same output can pass through another type, so bound the whole walk.
+static bool defined_output(Compilation *c, const ImplBlock *block, TypeScope scope,
+                           Token name, TypeId *result) {
+    for (size_t i = 0; i < block->definition_count; i++) {
+        TypeArgument def = block->definitions[i];
+        if (!same_spelling(&c->sources, def.label, name)) continue;
+        if (c->program.projection_depth >= MAX_INLINE_DEPTH)
+            return call_error(&c->sources, def.label, "cyclic or too deeply nested associated type", name);
+        c->program.projection_depth++;
+        bool ok = resolve_type(c, block->module_id, scope, def.type, result);
+        c->program.projection_depth--;
+        return ok;
+    }
+    return call_error(&c->sources, name, "missing associated type", name);
+}
+
 static const ImplBlock *implementation_for(const Compilation *c, TypeId type, const Trait *trait) {
     const TypeEntry *entry = type_entry(&c->types, type);
     for (size_t i = 0; i < c->program.impl_count; i++) {
         const ImplBlock *block = &c->program.impls[i];
         if (trait_base(block->trait) != trait_base(trait) || !matches_owner(c, block, type)) continue;
         if (!block->count || !trait->arity) {
-            if (block->trait == trait) return block;
+            if (same_inputs(block->trait, trait)) return block;
             continue;
         }
         TypeScope scope = block->scope;
@@ -12343,7 +12785,8 @@ static bool prove(Compilation *c, TypeId type, const Trait *trait, bool deriving
         if (deriving) return true;
         const TypeParameter *p = entry->parameter;
         for (size_t i = 0; i < p->bound_count; i++)
-            if (p->bounds[i].trait == trait) return true;
+            if (same_inputs(p->bounds[i].trait, trait))
+                return supplies_outputs(p->bounds[i].trait, trait);
         return false;
     }
     const AggregateType *fields = NULL;
@@ -12359,6 +12802,11 @@ static bool prove(Compilation *c, TypeId type, const Trait *trait, bool deriving
         if (!block->derive.length || !entry || !entry->argument_count) {
             TypeScope scope = block->scope;
             if (block->count) scope.arguments = entry->arguments;
+            for (size_t i = 0; i < trait->output_count; i++) {
+                TypeId actual, expected = required_output(trait, i);
+                if (expected && (!defined_output(c, block, scope, trait->outputs[i].name, &actual) ||
+                                 actual != expected)) return false;
+            }
             for (size_t i = 0; i < block->count; i++) {
                 const TypeParameter *p = &block->parameters[i];
                 if (p->call_path) {
@@ -12370,7 +12818,7 @@ static bool prove(Compilation *c, TypeId type, const Trait *trait, bool deriving
                 }
                 for (size_t j = 0; j < p->bound_count; j++) {
                     const Trait *required = p->bounds[j].trait;
-                    if (required && required->arity)
+                    if (required && (required->arity || required->output_count))
                         required = resolve_trait(c, block->module_id, scope, p->bounds[j].path);
                     if (!required || !prove(c, scope.arguments[i], required, deriving,
                                             depth + 1, missing)) return false;
@@ -12489,9 +12937,11 @@ static bool visible_method(Compilation *c, size_t module, TypeId type, Token nam
         }
         if (*chosen) {
             call_error(&c->sources, name, "ambiguous trait method", name);
-            name_location(&c->sources, trait_requirement(&c->sources, *chosen, name)->name,
-                          "note: candidate here\n");
-            name_location(&c->sources, decl->name, "note: candidate here\n");
+            const ImplBlock *other = implementation_for(c, type, *chosen);
+            name_location(&c->sources, type_node(&c->program.types, other->trait_path)->first,
+                          "note: candidate implementation here\n");
+            name_location(&c->sources, type_node(&c->program.types, block->trait_path)->first,
+                          "note: candidate implementation here\n");
             fputs("help: qualify the call with the trait name\n", stderr);
             return false;
         }
@@ -12542,7 +12992,7 @@ static const Trait *selected_bound(Compilation *c, const Function *fn,
                                                  : &p->functions[fn->template_index];
     size_t i = (size_t)(node - fn->expressions.nodes);
     const Trait *trait = pattern->expressions.nodes[i].bound_trait;
-    if (trait && trait->arity) {
+    if (trait && (trait->arity || trait->output_count)) {
         for (size_t j = 0; j < pattern->type_parameter_count; j++) {
             const TypeParameter *param = &pattern->type_parameters[j];
             for (size_t k = 0; k < param->bound_count; k++)
@@ -13347,6 +13797,162 @@ static bool number_cast(Compilation *c, Function *fn, Expression *x, TypeId from
                          target->arguments[0], from, 0, to);
 }
 
+// Operators call safe, by-value methods. A trait with a single input
+// takes it from the right operand. The expected result never participates.
+static bool check_operator_headers(Compilation *c) {
+    Program *p = &c->program;
+    for (size_t i = 0; i < p->operator_count; i++) {
+        const Operator *op = &p->operators[i];
+        const Source *src = &c->sources.items[op->symbol.source_id];
+        if (!op->owner) return declaration_error(src, op->symbol, "expected an operator on a trait method");
+        const Trait *t = &p->traits[op->owner - 1];
+        const Function *f = &t->requirements[op->method];
+        size_t count = op->prefix ? 1 : 2;
+        if (!f->is_method || f->is_unsafe || f->parameter_count != count ||
+            f->ordinary_parameter_count != count || t->arity >= count ||
+            f->parameters[0].type_kind != f->type_scope.first ||
+            (t->arity && f->parameters[1].type_kind != f->type_scope.first + 1))
+            return declaration_error(src, op->symbol,
+                "expected a safe operator with a value receiver and one input per operand");
+        for (size_t j = 0; j < count; j++)
+            if (f->parameters[j].has_default || reference_for(c, f->parameters[j].type_kind))
+                return declaration_error(src, f->parameters[j].name, "expected a required value operand");
+        if (!op->prefix && !t->arity && f->parameters[1].type_kind != f->type_scope.first)
+            return declaration_error(src, op->symbol, "use a trait input for a different right operand");
+        if (op->precedence == PREC_COMPARE && f->result_kind != TYPE_BOOL)
+            return declaration_error(src, op->symbol, "comparison operator must return bool");
+        // The same operation must be selected in a generic definition and
+        // after substitution. Built-in number operations are never replaced.
+        if (op->symbol.kind != TOKEN_OPERATOR) {
+            for (size_t k = 0; k < p->impl_count; k++) {
+                const ImplBlock *b = &p->impls[k];
+                if (!b->trait || trait_base(b->trait) != t) continue;
+                TypeId receiver = owner_type(c, b->owner);
+                if (!is_integer(receiver) && !numeric_record(&c->types, receiver) &&
+                    !(receiver == TYPE_CHAR && op->precedence == PREC_COMPARE)) continue;
+                Token at = type_node(&p->types, b->trait_path)->last;
+                declaration_error(&c->sources.items[at.source_id], at,
+                                  "cannot replace a built-in numeric or character operator");
+                name_location(&c->sources, op->symbol, "note: choose a distinct spelling here\n");
+                return false;
+            }
+        }
+        for (size_t j = 0; j < i; j++) {
+            const Operator *prior = &p->operators[j];
+            if (prior->owner == op->owner && prior->prefix == op->prefix &&
+                same_operator(prior, src, op->symbol)) {
+                declaration_error(src, op->symbol, "duplicate operator on this trait");
+                name_location(&c->sources, prior->symbol, "note: first declared here\n");
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// A selected import of a public type brings its defining module's public
+// operations. A namespace on its own grants no unqualified spelling.
+static bool visible_operator(const Compilation *c, size_t module, TypeId left, const Trait *trait) {
+    if (active_trait(c, module, trait)) return true;
+    const Structure *owner = structure_for(c, left);
+    if (!owner || !trait->is_public || owner->module_id != trait->module_id) return false;
+    const Module *scope = &c->modules.items[module];
+    for (size_t i = 0; i < scope->name_count; i++) {
+        const ModuleName *entry = &scope->names[i];
+        if (entry->kind == NAME_STRUCTURE && &c->program.structures[entry->target] == owner) return true;
+    }
+    return false;
+}
+
+static bool user_operator(Compilation *c, Function *fn, Expression *node, Token use,
+                          TypeId left, TypeId right) {
+    Program *p = &c->program;
+    const Source *src = &c->sources.items[use.source_id];
+    const Operator *chosen = NULL, *seen = NULL, *hidden = NULL;
+    const Trait *trait = NULL;
+    // A generic body has already selected a declaration. A later concrete
+    // implementation cannot introduce a second candidate at this site.
+    size_t promised = 0;
+    if (fn->type_scope.arguments && !fn->is_requirement) {
+        const Function *pattern = fn->field_template ? fn->field_template : &p->functions[fn->template_index];
+        size_t index = (size_t)(node - fn->expressions.nodes);
+        if (index < pattern->expressions.count) promised = pattern->expressions.nodes[index].operator_id;
+    }
+    for (size_t i = 0; i < p->operator_count; i++) {
+        const Operator *op = &p->operators[i];
+        if (!op->owner || (promised && i + 1 != promised) ||
+            op->prefix != (right == TYPE_UNKNOWN) || !same_operator(op, src, use)) continue;
+        Trait *base = &p->traits[op->owner - 1];
+        if (!visible_operator(c, fn->module_id, left, base)) {
+            hidden = op;
+            continue;
+        }
+        seen = op;
+        const Trait *candidate = base;
+        if (base->arity) {
+            TypeId *args = calloc(1 + base->output_count, sizeof *args);
+            if (!args) return false;
+            args[0] = right;
+            candidate = intern_trait(base, args);
+            if (!candidate) return false;
+        }
+        if (right && !base->arity && right != left) continue;
+        if (!satisfies(c, left, candidate)) continue;
+        if (chosen) {
+            call_error(&c->sources, use, "ambiguous operator", use);
+            name_location(&c->sources, chosen->symbol, "note: one candidate here\n");
+            name_location(&c->sources, op->symbol, "note: another candidate here\n");
+            return false;
+        }
+        trait = candidate;
+        chosen = op;
+    }
+    if (!chosen) {
+        call_error(&c->sources, use, seen ? "no matching implementation of operator" :
+                   hidden ? "operator is not in scope" : "unknown operator", use);
+        if (seen || hidden)
+            name_location(&c->sources, (seen ? seen : hidden)->symbol, "note: operator declared here\n");
+        if (spelling_equals(src, &use, "&&")) fputs("help: use 'and' for short-circuiting\n", stderr);
+        if (spelling_equals(src, &use, "||")) fputs("help: use 'or' for short-circuiting\n", stderr);
+        if (spelling_equals(src, &use, "=-"))
+            fputs("help: insert a space between '=' and '-' for assignment and negation\n", stderr);
+        if (spelling_equals(src, &use, "->-"))
+            fputs("help: separate '->' and '-' with a space\n", stderr);
+        return false;
+    }
+    const Function *method = &trait->requirements[chosen->method];
+    Expression resolved = {.token = method->name};
+    if (!select_bound(c, fn, &resolved, NULL, trait, left)) return false;
+    const Signature *sig = signature_for(&c->types, resolved.type);
+    if (!sig || sig->count != (right ? 2u : 1u) ||
+        !check_expected_type(c, use, sig->parameters[0], left, "left operand") ||
+        (right && !check_expected_type(c, use, sig->parameters[1], right, "right operand"))) return false;
+    if (right == TYPE_UNIT || left == TYPE_UNIT || reference_for(c, right) || reference_for(c, left))
+        return declaration_error(src, use, "operator requires non-unit value operands");
+    node->operator_id = (size_t)(chosen - p->operators) + 1;
+    node->bound_trait = trait;
+    if (!is_template(fn)) node->numeric_call = resolved.function_index + 1;
+    node->type = sig->result;
+    return true;
+}
+
+// A built-in compound assignment reuses the selected ordinary spelling.
+// The existing place plan still saves the location and old value only once.
+static bool update_operator(Compilation *c, Function *fn, Expression *target, Token op, TypeId right) {
+    TypeId stored = target->type;
+    if (!require_copy(c, stored, op, "an overloaded compound update")) return false;
+    Token binary = op;
+    binary.length--;
+    const Source *src = &c->sources.items[op.source_id];
+    for (size_t i = 0; i < sizeof symbols / sizeof symbols[0]; i++) {
+        if (!spelling_equals(src, &binary, symbols[i].spelling)) continue;
+        binary.kind = symbols[i].kind;
+        if (!user_operator(c, fn, target, binary, stored, right)) return false;
+        return check_expected_type(c, op, stored, target->type, "the compound result");
+    }
+    return declaration_error(src, op, "unknown compound operator");
+}
+
 static bool check_comparison(const Source *source, Function *function,
                              ActiveBindings *active, Expression *node) {
     Token op = node->token;
@@ -13366,6 +13972,9 @@ static bool check_comparison(const Source *source, Function *function,
 
     Compilation *c = active->compilation;
     const TypeEntry *entry = type_entry(types, type);
+    if (!equality && !numeric_record(types, type) && !is_integer(type) && type != TYPE_CHAR &&
+        c->program.operator_count)
+        return user_operator(c, function, node, op, type, operand_value_type(function, node->right));
     if (entry && entry->kind == KIND_PARAMETER) {
         if (equality && c->types.equal_trait && satisfies(c, type, c->types.equal_trait)) {
             node->bound_trait = c->types.equal_trait;
@@ -14114,6 +14723,10 @@ static bool visit_node(const Source *source, Function *function, ActiveBindings 
         if (expression_flow(function, node->operand) == FLOW_EXITS) {
             return true;
         }
+        if (op.kind == TOKEN_OPERATOR ||
+            (!is_integer(operand->type) && !numeric_record(&active->compilation->types, operand->type) &&
+             active->compilation->program.operator_count))
+            return user_operator(active->compilation, function, node, op, operand->type, TYPE_UNKNOWN);
         if (numeric_record(&active->compilation->types, operand->type)) {
             node->type = operand->type;
             if (op.kind == TOKEN_PLUS) return true;
@@ -14223,6 +14836,12 @@ static bool visit_node(const Source *source, Function *function, ActiveBindings 
             }
 
             TypeId value_type = operand_value_type(function, node->left);
+            if (!is_integer(value_type) && !numeric_record(&active->compilation->types, value_type) &&
+                active->compilation->program.operator_count)
+                return visit_expected_expression(source, function, active, node->right,
+                                                 TYPE_UNKNOWN, "the shift count") &&
+                       user_operator(active->compilation, function, node, node->token, value_type,
+                                     operand_value_type(function, node->right));
             if (!check_shift(source, function, active, node->token, value_type, node->right)) {
                 return false;
             }
@@ -14255,6 +14874,10 @@ static bool visit_node(const Source *source, Function *function, ActiveBindings 
 
         TypeId left = operand_value_type(function, node->left);
         TypeId right = operand_value_type(function, node->right);
+        if (node->token.kind == TOKEN_OPERATOR ||
+            (!is_integer(left) && !numeric_record(&active->compilation->types, left) &&
+             active->compilation->program.operator_count))
+            return user_operator(active->compilation, function, node, node->token, left, right);
         if (numeric_record(&active->compilation->types, left))
             return check_expected_type(active->compilation, node->token, left, right, "right operand") &&
                    number_operator(active->compilation, function, node, node->token, left, false);
@@ -15577,6 +16200,14 @@ static bool visit_block(const Source *source, Function *function,
 
             Token op = statement->assignment_operator;
             Expression *target = &function->expressions.nodes[statement->target_index];
+            if (op.kind != TOKEN_ASSIGN && active->compilation->program.operator_count &&
+                !is_integer(target->type) && !numeric_record(&active->compilation->types, target->type)) {
+                ok = visit_expected_expression(source, function, active, statement->value_index,
+                                                TYPE_UNKNOWN, "the update operand") &&
+                     update_operator(active->compilation, function, target, op,
+                                     operand_value_type(function, statement->value_index));
+                break;
+            }
             if (op.kind == TOKEN_ASSIGN || takes_matching_integers(op.kind)) {
                 ok = visit_expected_expression(source, function, active, statement->value_index,
                                                target->type, "the assigned value");
@@ -16848,6 +17479,146 @@ static bool resolve_input(Compilation *c, size_t module_id, TypeScope scope,
     return intern_reference(&c->types, referent, node->mut_start != 0, id);
 }
 
+// A projection with no equality is a fresh rigid type for this receiver
+// and this particular trait input list. Two uses must get the same ID.
+static bool rigid_output(Compilation *c, TypeId self, const TypeParameter *owner,
+                         const Trait *trait, size_t index, TypeId *result) {
+    const TypeParameter *out = &trait->outputs[index];
+    for (Projection *p = c->program.projections; p; p = p->next) {
+        if (p->self == self && same_inputs(p->trait, trait) &&
+            same_spelling(&c->sources, p->member.name, out->name)) {
+            *result = p->id;
+            return true;
+        }
+    }
+    if (!reserve_type(&c->types, KIND_PARAMETER)) return false;
+    Projection *p = calloc(1, sizeof *p);
+    if (!p) return false;
+    p->next = c->program.projections;
+    c->program.projections = p;
+    p->self = self;
+    p->trait = trait;
+    p->member.name = out->name;
+    p->member.default_type = NO_TYPE_SYNTAX;
+    p->member.bounds = checked_records(out->bounds, out->bound_count, sizeof(Bound));
+    if (out->bound_count && !p->member.bounds) return false;
+    p->member.bound_count = out->bound_count;
+    for (Projection *q = owner->constraints; q; q = q->constraint) {
+        if (!same_spelling(&c->sources, q->member.name, out->name)) continue;
+        size_t count = p->member.bound_count + q->member.bound_count;
+        Bound *items = realloc(p->member.bounds, count * sizeof *items);
+        if (!items) return false;
+        memcpy(items + p->member.bound_count, q->member.bounds, q->member.bound_count * sizeof *items);
+        p->member.bounds = items;
+        p->member.bound_count = count;
+    }
+    p->id = *result = FIRST_DYNAMIC + (TypeId)c->types.count;
+    c->types.entries[c->types.count++] = (TypeEntry){.kind = KIND_PARAMETER, .parameter = &p->member, .projected = p};
+    return true;
+}
+
+// Select a bound before substituting a concrete receiver. An unrelated
+// implementation present only on that receiver cannot change the meaning.
+static const Trait *projected_bound(Compilation *c, const TypeParameter *p, Token name,
+                                    const Trait *qualifier) {
+    const Trait *chosen = NULL;
+    for (size_t i = 0; i < p->bound_count; i++) {
+        const Trait *t = p->bounds[i].trait;
+        if (output_slot(c, t, name) == SIZE_MAX || (qualifier && !same_inputs(qualifier, t))) continue;
+        if (chosen) {
+            call_error(&c->sources, name, "ambiguous associated type", name);
+            name_location(&c->sources, chosen->name, "note: one candidate here\n");
+            name_location(&c->sources, t->name, "note: another candidate here\n");
+            fputs("help: qualify the type with Trait[Self = T]\n", stderr);
+            return NULL;
+        }
+        chosen = t;
+    }
+    if (chosen && qualifier && !supplies_outputs(chosen, qualifier)) {
+        call_error(&c->sources, name, "bound does not establish the requested associated types for", chosen->name);
+        name_location(&c->sources, p->name, "note: type parameter declared here\n");
+        return NULL;
+    }
+    if (!chosen) call_error(&c->sources, name, "no bound provides associated type", name);
+    return chosen;
+}
+
+static bool project_output(Compilation *c, TypeId self, const Trait *trait, Token name, TypeId *id) {
+    size_t index = output_slot(c, trait, name);
+    if (index == SIZE_MAX) return call_error(&c->sources, name, "unknown associated type", name);
+    const TypeEntry *e = type_entry(&c->types, self);
+    if (e && e->kind == KIND_PARAMETER) {
+        const TypeParameter *p = e->parameter;
+        if (!p->is_self || p->bound_count) {
+            trait = projected_bound(c, p, name, trait);
+            if (!trait) return false;
+            TypeId equal = required_output(trait, index);
+            if (equal) { *id = equal; return true; }
+        }
+        return rigid_output(c, self, p, trait, index, id);
+    }
+    const ImplBlock *block = implementation_for(c, self, trait);
+    if (!block || !satisfies(c, self, trait))
+        return call_error(&c->sources, name, "no implementation of", trait->name);
+    TypeScope scope = block->scope;
+    if (block->count) scope.arguments = type_entry(&c->types, self)->arguments;
+    return defined_output(c, block, scope, name, id);
+}
+
+static bool resolve_projection(Compilation *c, size_t module, TypeScope scope,
+                               const TypeSyntax *node, TypeId *id, bool *handled) {
+    const TypeSyntax *base = type_node(&c->program.types, node->child);
+    const Source *source = &c->sources.items[node->first.source_id];
+    Token member = node->last;
+    *handled = true;
+    if (base->kind == TYPE_SYNTAX_APPLY) {
+        const TypeSyntax *path = type_node(&c->program.types, base->child);
+        const ModuleName *entry = type_path(c, module, path);
+        if (!entry) return false;
+        size_t count = base->argument_count;
+        if (entry->kind != NAME_TRAIT || !count ||
+            !spelling_equals(source, &base->arguments[count - 1].label, "Self"))
+            return declaration_error(source, member, "expected Trait[Self = Type] before associated type");
+        Trait *decl = &c->program.traits[entry->target];
+        const Trait *t = trait_arguments(c, module, scope, decl, base->arguments, count - 1, path->last);
+        TypeId self;
+        return t && resolve_type(c, module, scope, base->arguments[count - 1].type, &self) &&
+               project_output(c, self, t, member, id);
+    }
+    if (base->kind == TYPE_SYNTAX_NAME && base->self_impl) {
+        const ImplBlock *impl = &c->program.impls[base->self_impl - 1];
+        return defined_output(c, impl, scope, member, id);
+    }
+    if (base->kind == TYPE_SYNTAX_NAME) {
+        for (size_t i = 0; i < scope.count; i++) {
+            TypeId rigid = scope.first + (TypeId)i;
+            const TypeParameter *p = type_entry(&c->types, rigid)->parameter;
+            if (p->is_self ? !spelling_equals(source, &base->first, "Self") :
+                !same_spelling(&c->sources, p->name, base->first)) continue;
+            const Trait *t = scope.requirement;
+            if (!p->is_self || p->bound_count) {
+                t = projected_bound(c, p, member, NULL);
+                if (!t) return false;
+                if (scope.arguments && (t->arity || t->output_count)) {
+                    for (size_t j = 0; j < p->bound_count; j++)
+                        if (t == p->bounds[j].trait) {
+                            t = resolve_trait(c, module, scope, p->bounds[j].path);
+                            break;
+                        }
+                }
+            } else if (t && t->arity && scope.arguments) {
+                TypeId *args = calloc(t->arity + t->output_count, sizeof *args);
+                if (!args) return false;
+                memcpy(args, scope.arguments + 1, t->arity * sizeof *args);
+                t = intern_trait((Trait *)trait_base(t), args);
+            }
+            return t && project_output(c, scope.arguments ? scope.arguments[i] : rigid, t, member, id);
+        }
+    }
+    *handled = false;
+    return true;
+}
+
 static bool resolve_use(Compilation *, size_t, TypeScope, TypeSyntaxIndex, TypeId *, bool);
 static bool resolve_type(Compilation *c, size_t module_id, TypeScope scope,
                          TypeSyntaxIndex index, TypeId *id) {
@@ -16861,6 +17632,11 @@ static bool resolve_use(Compilation *c, size_t module_id, TypeScope scope,
     const TypeNodes *types = &c->program.types;
     const TypeSyntax *node = ungroup_type(types, index);
     const Source *source = &c->sources.items[node->first.source_id];
+    if (node->kind == TYPE_SYNTAX_QUALIFIED) {
+        bool handled;
+        if (!resolve_projection(c, module_id, scope, node, id, &handled)) return false;
+        if (handled) return true;
+    }
     if (node->kind == TYPE_SYNTAX_POINTER) {
         TypeId referent;
         return resolve_use(c, module_id, scope, node->child, &referent, true) &&
@@ -17659,7 +18435,7 @@ static bool check_signature(Compilation *c, Function *function, const Signature 
         }
 
         if (i == 0 && function->is_method && parameter->type == NO_TYPE_SYNTAX) {
-            if (function->is_requirement) {
+            if (function->is_requirement || function->default_helper) {
                 parameter->type_kind = function->type_scope.arguments
                                      ? function->type_scope.arguments[0] : function->type_scope.first;
             } else {
@@ -17800,12 +18576,16 @@ static bool resolve_bounds(Compilation *c, Function *fn, TypeParameter *paramete
         bound->trait = resolve_trait(c, fn->module_id, fn->type_scope, bound->path);
         if (!bound->trait) return false;
         for (size_t j = 0; j < i; j++) {
-            if (parameter->bounds[j].trait != bound->trait) continue;
+            if (!same_inputs(parameter->bounds[j].trait, bound->trait)) continue;
             call_error(&c->sources, path->last, "duplicate bound", path->last);
             Token first = type_node(&c->program.types, parameter->bounds[j].path)->last;
             name_location(&c->sources, first, "note: first bound here\n");
             return false;
         }
+    }
+    for (Projection *q = parameter->constraints; q; q = q->constraint) {
+        if (!projected_bound(c, parameter, q->member.name, NULL) ||
+            !resolve_bounds(c, fn, &q->member)) return false;
     }
     return true;
 }
@@ -18227,9 +19007,16 @@ static bool check_scoped_bounds(Compilation *c, const TypeParameter *p, TypeId t
     }
     for (size_t i = 0; i < p->bound_count; i++) {
         Bound bound = p->bounds[i];
-        if (bound.trait && bound.trait->arity && scope.arguments) {
+        if (bound.trait && (bound.trait->arity || bound.trait->output_count) && scope.arguments) {
             bound.trait = resolve_trait(c, module, scope, bound.path);
             if (!bound.trait) return false;
+        }
+        for (Projection *q = p->constraints; q; q = q->constraint) {
+            Token name = q->member.name;
+            if (output_slot(c, bound.trait, name) == SIZE_MAX) continue;
+            TypeId actual;
+            if (!project_output(c, type, bound.trait, name, &actual) ||
+                !check_scoped_bounds(c, &q->member, actual, at, module, scope)) return false;
         }
         if (satisfies(c, type, bound.trait)) continue;
         name_location(&c->sources, at, "error: type '");
@@ -18712,6 +19499,10 @@ static bool match_type(CallInference *m, TypeId formal, TypeId actual, Token at)
 
     const TypeEntry *formal_entry = type_entry(&c->types, formal);
     const TypeEntry *actual_entry = type_entry(&c->types, actual);
+    // Many receiver types can have the same output. Let the inputs
+    // determine the receiver and check the substituted signature later.
+    if (formal_entry && formal_entry->projected &&
+        inference_slot(m->scope, formal_entry->projected->self)) return true;
     if (wide_integer(&c->types, formal) && is_integer(actual) &&
         actual != TYPE_ISIZE && actual != TYPE_USIZE &&
         is_signed_integer(actual) == (formal_entry->index + 1 == c->types.wide_owner[1])) {
@@ -18798,6 +19589,12 @@ static bool type_ready(const CallInference *m, TypeId type) {
     if (inference_slot(m->scope, type))
         return m->scope.arguments && m->scope.arguments[type - m->scope.first] != 0;
     const TypeEntry *entry = type_entry(&m->c->types, type);
+    if (entry && entry->projected) {
+        const Projection *part = entry->projected;
+        if (!type_ready(m, part->self)) return false;
+        for (size_t i = 0; i < part->trait->arity && part->trait->arguments; i++)
+            if (!type_ready(m, part->trait->arguments[i])) return false;
+    }
     if (entry && (entry->kind == KIND_POINTER || entry->kind == KIND_REFERENCE ||
                   entry->kind == KIND_VIEW))
         return (!entry->array.symbolic || type_ready(m, entry->array.symbolic)) &&
@@ -19313,6 +20110,47 @@ static bool infer_value_input(CallInference *m, const Source *source, Function *
     return match_type(m, next->formal, node->type, node->token);
 }
 
+// Once a receiver is known, its output can supply a missing argument,
+// including the T in Item = &T. Never search for a receiver by its result.
+static bool infer_outputs(CallInference *m) {
+    for (size_t i = 0; i < m->scope.count; i++) {
+        TypeId self = m->scope.arguments[i];
+        if (!self) continue;
+        const TypeParameter *p = &m->fn->type_parameters[i];
+        for (size_t j = 0; j < p->bound_count; j++) {
+            const Trait *trait = p->bounds[j].trait;
+            if (!trait || !trait->output_count) continue;
+            size_t k = 0;
+            while (k < trait->arity && type_ready(m, trait->arguments[k])) k++;
+            if (k != trait->arity) continue;
+            const Trait *key = trait_base(trait);
+            if (trait->arity) {
+                const TypeSyntax *path = type_node(&m->c->program.types, p->bounds[j].path);
+                TypeArgument *args = calloc(trait->arity, sizeof *args);
+                if (!args) return false;
+                size_t inputs = 0;
+                for (size_t a = 0; a < path->argument_count; a++) {
+                    TypeArgument arg = path->arguments[a];
+                    if (!arg.label.length || output_slot(m->c, trait, arg.label) == SIZE_MAX)
+                        args[inputs++] = arg;
+                }
+                key = trait_arguments(m->c, m->fn->module_id, m->scope, (Trait *)key,
+                                      args, inputs, path->last);
+                free(args);
+                if (!key) return false;
+            }
+            for (size_t n = 0; n < trait->output_count; n++) {
+                TypeId pattern = required_output(trait, n), actual;
+                if (!pattern || type_ready(m, pattern)) continue;
+                Token name = trait->outputs[n].name;
+                if (!project_output(m->c, self, key, name, &actual) ||
+                    !match_type(m, pattern, actual, m->request)) return false;
+            }
+        }
+    }
+    return true;
+}
+
 // Revisit blocked inputs after each new fact. A checked expression is
 // never visited again. The order in the source argument array stays intact.
 static bool solve_inputs(CallInference *m, const Source *source, Function *caller,
@@ -19322,6 +20160,7 @@ static bool solve_inputs(CallInference *m, const Source *source, Function *calle
     InferenceInput *pending = m->inputs;
     bool linked = false;
     for (;;) {
+        if (!infer_outputs(m)) return false;
         InferenceInput *next = NULL;
         InputStage best = WAIT_INPUT;
         for (size_t i = 0; i < m->count; i++) {
@@ -19594,7 +20433,7 @@ static bool collect_requirements(Compilation *c) {
         trait->self = (TypeParameter){.name = trait->name, .is_self = true,
                                      .default_type = NO_TYPE_SYNTAX};
         if (!reserve_type(&c->types, KIND_PARAMETER)) return false;
-        TypeScope scope = {.first = FIRST_DYNAMIC + (TypeId)c->types.count, .count = 1};
+        TypeScope scope = {.first = FIRST_DYNAMIC + (TypeId)c->types.count, .count = 1, .requirement = trait};
         c->types.entries[c->types.count++] =
             (TypeEntry){.kind = KIND_PARAMETER, .parameter = &trait->self};
         for (size_t j = 0; j < trait->arity; j++) {
@@ -19613,10 +20452,13 @@ static bool collect_requirements(Compilation *c) {
         Function header = {.module_id = trait->module_id, .type_scope = scope};
         for (size_t j = 0; j < trait->arity; j++)
             if (!resolve_bounds(c, &header, &trait->parameters[j])) return false;
+        for (size_t j = 0; j < trait->output_count; j++)
+            if (!resolve_bounds(c, &header, &trait->outputs[j])) return false;
         // A default may never receive a concrete Self. Keep its anonymous
         // bodies out of executable IR until an implementation needs them.
         for (size_t j = 0; j < trait->lambda_count; j++) {
             Function *fn = &c->program.functions[trait->first_lambda + j];
+            if (fn->default_helper) continue;
             if (!begin_abstract_check(fn, scope)) return false;
         }
         for (size_t j = 0; j < trait->count; j++) {
@@ -19678,7 +20520,7 @@ static bool select_trait_function(const Source *source, Function *caller, Active
         origin = base->token;
     }
     const Argument *checked = NULL;
-    if (!self && expected) {
+    if (!self && expected && !trait->output_count) {
         TypeId formal = call ? decl->result_kind : decl->signature_id;
         if (!match_type(&m, formal, expected, node->token)) return false;
     }
@@ -19783,6 +20625,15 @@ static bool concrete_method(Compilation *c, TypeId type, const Trait *trait, Tok
     } else {
         Function *decl = trait_requirement(&c->sources, trait, name);
         size_t target = block->methods[decl - trait->requirements];
+        if (target == SIZE_MAX && decl->default_body) {
+            TypeId *args = calloc(trait->arity + 1, sizeof *args);
+            if (!args) return false;
+            args[0] = type;
+            if (trait->arity) memcpy(args + 1, trait->arguments, trait->arity * sizeof *args);
+            Expression request = {.token = name};
+            Function caller = {0};
+            return specialise(c, &caller, &request, decl->default_body - 1, index, args);
+        }
         if (block->count) {
             TypeId *args = checked_records(entry->arguments, block->count, sizeof *args);
             if (!args) return false;
@@ -19882,7 +20733,14 @@ static bool check_implementations(Compilation *c) {
     const Sources *sources = &c->sources;
     for (size_t i = 0; i < p->impl_count; i++) {
         ImplBlock *block = &p->impls[i];
-        if (!block->trait || !block->trait->count) continue;
+        if (!block->trait) continue;
+        for (size_t j = 0; j < block->trait->output_count; j++) {
+            TypeId actual;
+            const TypeParameter *out = &block->trait->outputs[j];
+            if (!defined_output(c, block, block->scope, out->name, &actual) ||
+                !check_bounds(c, out, actual, block->definitions[0].label)) return false;
+        }
+        if (!block->trait->count) continue;
         block->methods = calloc(block->trait->count, sizeof *block->methods);
         if (!block->methods) {
             perror("calloc");
@@ -19920,7 +20778,7 @@ static bool check_implementations(Compilation *c) {
         for (size_t j = 0; j < block->trait->count; j++) {
             if (block->derive.length && p->structures[block->owner->target].type_parameter_count)
                 continue; // Generated for a concrete owner on demand.
-            if (block->methods[j] != SIZE_MAX) continue;
+            if (block->methods[j] != SIZE_MAX || block->trait->requirements[j].default_body) continue;
             Token at = type_node(&p->types, block->trait_path)->last;
             Token name = block->trait->requirements[j].name;
             call_error(sources, at, "missing implementation of", name);
@@ -19995,7 +20853,7 @@ static bool collect_signatures(Compilation *compilation) {
             (!declare_type_parameters(compilation, function) ||
              !check_type_defaults(compilation, function))) return false;
         if (!check_signature(compilation, function, NULL)) return false;
-        if (function->is_method && !check_method(compilation, function)) return false;
+        if (function->is_method && !function->default_helper && !check_method(compilation, function)) return false;
         if (function->abi == ABI_C &&
             !check_c_signature(compilation, function))
             return false;
@@ -20114,7 +20972,7 @@ static bool select_entry(Compilation *compilation) {
     const Source *entry_source = &compilation->sources.items[root->source_id];
     for (size_t i = 0; i < program->count; i++) {
         const Function *fn = &program->functions[i];
-        if (fn->is_anonymous || fn->impl_id) continue;
+        if (fn->default_helper || fn->is_anonymous || fn->impl_id) continue;
         if (fn->module_id == 0 && spelling_equals(entry_source, &fn->name, "main")) {
             program->main_index = i;
             break;
@@ -20488,12 +21346,14 @@ static bool bind_module_names(Compilation *compilation) {
     // on imported types, so assemble the namespaces before resolving them.
     for (size_t i = 0; i < program->count; i++) {
         const Function *function = &program->functions[i];
-        if (function->pack_owner || function->is_case || function->is_anonymous || function->impl_id) continue;
+        if (function->default_helper || function->pack_owner || function->is_case ||
+            function->is_anonymous || function->impl_id) continue;
         Token name = function->name;
         const Source *source = &sources->items[name.source_id];
         for (size_t j = 0; j < i; j++) {
             const Function *earlier = &program->functions[j];
-            if (earlier->pack_owner || earlier->is_case || earlier->is_anonymous || earlier->impl_id ||
+            if (earlier->default_helper || earlier->pack_owner || earlier->is_case ||
+                earlier->is_anonymous || earlier->impl_id ||
                 earlier->module_id != function->module_id) continue;
 
             Token previous = earlier->name;
@@ -20890,7 +21750,7 @@ static bool bind_trait_impl(Compilation *c, size_t index) {
     const TypeSyntax *applied = target->kind == TYPE_SYNTAX_APPLY ? target : NULL;
     if (applied) target = type_node(&program->types, applied->child);
     const Source *source = &c->sources.items[path->first.source_id];
-    bool needs_scope = path->kind == TYPE_SYNTAX_APPLY;
+    bool needs_scope = path->kind == TYPE_SYNTAX_APPLY || block->definition_count;
     for (size_t j = 0; j < block->count; j++) {
         const TypeParameter *p = &block->parameters[j];
         for (size_t k = 0; k < p->bound_count; k++)
@@ -20908,6 +21768,22 @@ static bool bind_trait_impl(Compilation *c, size_t index) {
     }
     block->trait = resolve_trait(c, block->module_id, block->scope, block->trait_path);
     if (!block->trait) return false;
+    const Trait *trait = block->trait;
+    for (size_t i = 0; i < trait->output_count; i++) {
+        Token name = trait->outputs[i].name;
+        if (required_output(trait, i))
+            return declaration_error(source, path->last, "define associated types inside the impl body");
+        bool found = false;
+        for (size_t j = 0; j < block->definition_count; j++) {
+            Token label = block->definitions[j].label;
+            if (!same_spelling(&c->sources, label, name)) continue;
+            if (found) return call_error(&c->sources, label, "duplicate associated type", label);
+            found = true;
+        }
+        if (!found) return call_error(&c->sources, path->last, "missing associated type", name);
+    }
+    if (block->definition_count != trait->output_count)
+        return declaration_error(source, path->last, "unknown associated type in implementation");
     if (block->trait == c->types.storable_trait)
         return declaration_error(source, path->last, "Storable is inferred and cannot be implemented explicitly");
     if (block->trait == c->types.copy_trait)
@@ -21128,7 +22004,7 @@ static bool bind_members(Compilation *c) {
         if (block->trait && fn->type_parameter_count)
             return declaration_error(&c->sources.items[fn->name.source_id], fn->name,
                                      "a trait method cannot add type parameters");
-        if (!inherit_owner(block, &program->functions[i])) return false;
+        if (!fn->owner_count && !inherit_owner(block, &program->functions[i])) return false;
         if (block->trait) continue;
         ModuleName member = {.name = fn->name, .site = fn->name, .kind = NAME_FUNCTION,
                              .target = i, .is_public = fn->is_public};
@@ -40025,7 +40901,7 @@ static bool check_section_tables(const LinkObject *object) {
 }
 
 static bool decode_object(const Source *file, LinkObject *object) {
-    ElfHeader header;
+    ElfHeader header = {0};
     if (!read_object_header(file, &header)) return false;
 
     object->file = file;
@@ -41206,7 +42082,7 @@ static bool patch_relocation(const LinkObject *objects, const GlobalSymbols *glo
             return relocation_error(object, target, ref, "unsupported relocation");
     }
 
-    uint64_t place, symbol;
+    uint64_t place = 0, symbol = 0;
     SymbolRef definition;
     if (!relocation_field(object, layout, target, ref, width, &place) ||
         !resolve_symbol(objects, globals, origin, target, ref, &definition)) {
@@ -45302,6 +46178,7 @@ static bool parse_type_request(Compilation *trial, EarlyJob *job) {
 }
 
 static bool parse_modules(Compilation *compilation) {
+    if (!discover_operators(compilation)) return false;
     const Modules *modules = &compilation->modules;
     // Keep function indices in discovery order. Export binding will use
     // the separate dependency-first completion order.
@@ -45376,7 +46253,8 @@ static int process_program(Compilation *compilation, ParsedAction action,
         if (!collect_outcome_roles(compilation)) return 1;
         if (!bind_members(compilation) || !check_overlap(compilation) ||
             !check_field_bounds(compilation)) return 1;
-        if (!collect_requirements(compilation) || !check_index_requirements(compilation)) return 1;
+        if (!collect_requirements(compilation) || !check_index_requirements(compilation) ||
+            !check_operator_headers(compilation)) return 1;
         if (!check_drop_requirement(compilation) || !check_equal_requirement(compilation)) return 1;
         if (!collect_signatures(compilation) || !check_external_members(compilation)) return 1;
         if (!generate_equal_methods(compilation)) return 1;

@@ -1,0 +1,5 @@
+trait Add {
+    @operator("\u{2295}")
+    fn sum(self, x: Self) -> Self
+}
+fn main() -> i32 { 0 }

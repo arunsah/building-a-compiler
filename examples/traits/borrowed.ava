@@ -1,0 +1,23 @@
+import "std/collections" { Iterator }
+
+struct Head { value: &i32 }
+
+impl Iterator for Head {
+    type Item = &i32
+
+    fn next(self: &mut Self) -> Option[Self.Item] {
+        Option.Some(self.value)
+    }
+}
+
+fn copy[T: Copy, S: Iterator[Item = &T]](var source: S) -> Option[T] {
+    let value = source.next()?
+    let result: T = value
+    Option.Some(result)
+}
+
+fn main() -> i32 {
+    let n = 42
+    let answer = copy(Head { value = &n })
+    answer ?? 0
+}

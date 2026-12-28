@@ -37,7 +37,8 @@ impl[T] ArrayStack[T] {
 
 pub struct ReadArrayStack[T: Storable] { items: &ArrayStack[T], pos: usize = 0 }
 
-impl[T: Storable] Iterator[&T] for ReadArrayStack[T] {
+impl[T: Storable] Iterator for ReadArrayStack[T] {
+    type Item = &T
     fn next(self: &mut Self) -> Option[&T] {
         let items = self.items
         if self.pos == items.len() { return Option.None }
@@ -48,14 +49,15 @@ impl[T: Storable] Iterator[&T] for ReadArrayStack[T] {
 }
 
 impl[T] ArrayStack[T] {
-    pub fn iter(self: &Self) -> Iter[ReadArrayStack[T], &T] {
-        Iter[ReadArrayStack[T], &T].new(ReadArrayStack[T] { items = &self })
+    pub fn iter(self: &Self) -> Iter[ReadArrayStack[T]] {
+        Iter[ReadArrayStack[T]].new(ReadArrayStack[T] { items = &self })
     }
 }
 
 pub struct EditArrayStack[T: Storable] { items: &mut ArrayStack[T], pos: usize = 0 }
 
-impl[T: Storable] Iterator[&mut T] for EditArrayStack[T] {
+impl[T: Storable] Iterator for EditArrayStack[T] {
+    type Item = &mut T
     fn next(self: &mut Self) -> Option[&mut T] {
         let items = self.items
         if self.pos == items.len() { return Option.None }
@@ -66,39 +68,40 @@ impl[T: Storable] Iterator[&mut T] for EditArrayStack[T] {
 }
 
 impl[T] ArrayStack[T] {
-    pub fn iter_mut(self: &mut Self) -> Iter[EditArrayStack[T], &mut T] {
-        Iter[EditArrayStack[T], &mut T].new(EditArrayStack[T] { items = &mut self })
+    pub fn iter_mut(self: &mut Self) -> Iter[EditArrayStack[T]] {
+        Iter[EditArrayStack[T]].new(EditArrayStack[T] { items = &mut self })
     }
 }
 
 pub struct DrainArrayStack[T: Storable] { items: ArrayStack[T] }
 
-impl[T: Storable] Iterator[T] for DrainArrayStack[T] {
+impl[T: Storable] Iterator for DrainArrayStack[T] {
+    type Item = T
     fn next(self: &mut Self) -> Option[T] {
         self.items.pop()
     }
 }
 
 impl[T] ArrayStack[T] {
-    pub fn into_iter(self) -> Iter[DrainArrayStack[T], T] {
-        Iter[DrainArrayStack[T], T].new(DrainArrayStack[T] { items = self })
+    pub fn into_iter(self) -> Iter[DrainArrayStack[T]] {
+        Iter[DrainArrayStack[T]].new(DrainArrayStack[T] { items = self })
     }
 }
 
 impl[T] ArrayStack[T] {
-    pub fn from_iter[I: Iterator[T], A: Allocator](var input: I) -> Result[Self, InsertError] with (allocator: &mut A) {
+    pub fn from_iter[I: Iterator[Item = T], A: Allocator](var input: I) -> Result[Self, InsertError] with (allocator: &mut A) {
         var result = Self.init()
         result.extend(input)?
         Result.Ok(result)
     }
-    pub fn extend[I: Iterator[T]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
+    pub fn extend[I: Iterator[Item = T]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
         loop {
             let item = input.next() ?? { break }
             self.push(item)?
         }
         Result.Ok(())
     }
-    pub fn extend_or_return[I: Iterator[T]](self: &mut Self, input: &mut I)
+    pub fn extend_or_return[I: Iterator[Item = T]](self: &mut Self, input: &mut I)
         -> Result[void, (InsertError, T)]
     {
         loop {

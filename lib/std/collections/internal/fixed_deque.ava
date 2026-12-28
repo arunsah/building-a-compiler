@@ -55,7 +55,8 @@ impl[T, const N: usize] FixedDeque[T, N] {
 
 pub struct ReadFixedDeque[T: Storable, const N: usize] { items: &FixedDeque[T, N], pos: usize = 0 }
 
-impl[T: Storable, const N: usize] Iterator[&T] for ReadFixedDeque[T, N] {
+impl[T: Storable, const N: usize] Iterator for ReadFixedDeque[T, N] {
+    type Item = &T
     fn next(self: &mut Self) -> Option[&T] {
         let items = self.items
         if self.pos == items.len() { return Option.None }
@@ -66,14 +67,15 @@ impl[T: Storable, const N: usize] Iterator[&T] for ReadFixedDeque[T, N] {
 }
 
 impl[T, const N: usize] FixedDeque[T, N] {
-    pub fn iter(self: &Self) -> Iter[ReadFixedDeque[T, N], &T] {
-        Iter[ReadFixedDeque[T, N], &T].new(ReadFixedDeque[T, N] { items = &self })
+    pub fn iter(self: &Self) -> Iter[ReadFixedDeque[T, N]] {
+        Iter[ReadFixedDeque[T, N]].new(ReadFixedDeque[T, N] { items = &self })
     }
 }
 
 pub struct EditFixedDeque[T: Storable, const N: usize] { items: &mut FixedDeque[T, N], pos: usize = 0 }
 
-impl[T: Storable, const N: usize] Iterator[&mut T] for EditFixedDeque[T, N] {
+impl[T: Storable, const N: usize] Iterator for EditFixedDeque[T, N] {
+    type Item = &mut T
     fn next(self: &mut Self) -> Option[&mut T] {
         let items = self.items
         if self.pos == items.len() { return Option.None }
@@ -84,39 +86,40 @@ impl[T: Storable, const N: usize] Iterator[&mut T] for EditFixedDeque[T, N] {
 }
 
 impl[T, const N: usize] FixedDeque[T, N] {
-    pub fn iter_mut(self: &mut Self) -> Iter[EditFixedDeque[T, N], &mut T] {
-        Iter[EditFixedDeque[T, N], &mut T].new(EditFixedDeque[T, N] { items = &mut self })
+    pub fn iter_mut(self: &mut Self) -> Iter[EditFixedDeque[T, N]] {
+        Iter[EditFixedDeque[T, N]].new(EditFixedDeque[T, N] { items = &mut self })
     }
 }
 
 pub struct DrainFixedDeque[T: Storable, const N: usize] { items: FixedDeque[T, N] }
 
-impl[T: Storable, const N: usize] Iterator[T] for DrainFixedDeque[T, N] {
+impl[T: Storable, const N: usize] Iterator for DrainFixedDeque[T, N] {
+    type Item = T
     fn next(self: &mut Self) -> Option[T] {
         self.items.pop_front()
     }
 }
 
 impl[T, const N: usize] FixedDeque[T, N] {
-    pub fn into_iter(self) -> Iter[DrainFixedDeque[T, N], T] {
-        Iter[DrainFixedDeque[T, N], T].new(DrainFixedDeque[T, N] { items = self })
+    pub fn into_iter(self) -> Iter[DrainFixedDeque[T, N]] {
+        Iter[DrainFixedDeque[T, N]].new(DrainFixedDeque[T, N] { items = self })
     }
 }
 
 impl[T, const N: usize] FixedDeque[T, N] {
-    pub fn from_iter[I: Iterator[T]](var input: I) -> Result[Self, InsertError] {
+    pub fn from_iter[I: Iterator[Item = T]](var input: I) -> Result[Self, InsertError] {
         var result = Self.init()
         result.extend(input)?
         Result.Ok(result)
     }
-    pub fn extend[I: Iterator[T]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
+    pub fn extend[I: Iterator[Item = T]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
         loop {
             let item = input.next() ?? { break }
             self.push_back(item)?
         }
         Result.Ok(())
     }
-    pub fn extend_or_return[I: Iterator[T]](self: &mut Self, input: &mut I)
+    pub fn extend_or_return[I: Iterator[Item = T]](self: &mut Self, input: &mut I)
         -> Result[void, (InsertError, T)]
     {
         loop {
@@ -126,7 +129,7 @@ impl[T, const N: usize] FixedDeque[T, N] {
         Result.Ok(())
     }
     // Stop at capacity before asking the cursor for another owner.
-    pub fn fill_from[I: Iterator[T]](self: &mut Self, input: &mut I) -> usize {
+    pub fn fill_from[I: Iterator[Item = T]](self: &mut Self, input: &mut I) -> usize {
         let start = self.len()
         while self.len() < N {
             let item = input.next() ?? { break }

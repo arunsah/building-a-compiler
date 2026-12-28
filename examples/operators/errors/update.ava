@@ -1,0 +1,13 @@
+struct Reading { value: i32 }
+trait Total {
+    @operator("+")
+    fn total(self, y: Self) -> i32
+}
+impl Total for Reading {
+    fn total(self, y: Self) -> i32 { self.value + y.value }
+}
+fn main() -> i32 {
+    var a = Reading { value = 20 }
+    a += Reading { value = 22 }
+    a.value
+}

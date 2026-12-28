@@ -1,0 +1,9 @@
+trait First {
+    @operator("⊗", precedence = .multiplicative)
+    fn first(self, x: Self) -> Self
+}
+trait Second {
+    @operator("⊗", precedence = .additive)
+    fn second(self, x: Self) -> Self
+}
+fn main() -> i32 { 0 }

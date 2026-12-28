@@ -1,0 +1,3 @@
+trait Convert { type Output }
+impl Convert for i32 { type Output = Self.Output }
+fn main() -> i32 { 0 }

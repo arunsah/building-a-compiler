@@ -55,7 +55,7 @@ fn prepare(entries: &ArrayList[Entry]) -> Result[HashMap[i32, ArrayList[usize]],
 }
 
 // The caller has checked the count and prepared a row for each distinct digit.
-fn evaluate[I: Iterator[Entry]](var input: I, positions: &mut HashMap[i32, ArrayList[usize]])
+fn evaluate[I: Iterator[Item = Entry]](var input: I, positions: &mut HashMap[i32, ArrayList[usize]])
     -> Result[Report, Problem]
 {
     var index = 0usize

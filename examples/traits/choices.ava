@@ -1,0 +1,16 @@
+trait Collection { type Item }
+trait Cursor { type Item }
+
+struct Window { size: usize }
+impl Collection for Window { type Item = u8 }
+impl Cursor for Window { type Item = i32 }
+
+fn choose[T: Collection + Cursor](window: T,
+    stored: Collection[Self = T].Item, yielded: Cursor[Self = T].Item
+) -> Cursor[Self = T].Item {
+    yielded
+}
+
+fn main() -> i32 {
+    choose(Window { size = 1 }, 255u8, 42)
+}

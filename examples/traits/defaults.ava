@@ -1,0 +1,18 @@
+trait Scale {
+    fn scale(self: Self, factor: i32) -> i32
+
+    fn doubled(self: Self) -> i32 {
+        self.scale(2)
+    }
+}
+
+impl Scale for i32 {
+    fn scale(self: Self, factor: i32) -> i32 {
+        self * factor
+    }
+}
+
+fn main() -> i32 {
+    let value: i32 = 21
+    value.doubled()
+}

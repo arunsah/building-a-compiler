@@ -101,22 +101,23 @@ impl[P: Storable, V: Storable] HeapPriorityQueue[P, V] {
 
 pub struct DrainHeapPriorityQueue[P: Storable, V: Storable] { heap: HeapPriorityQueue[P, V] }
 
-impl[P: Storable, V: Storable] Iterator[(P, V)] for DrainHeapPriorityQueue[P, V] {
+impl[P: Storable, V: Storable] Iterator for DrainHeapPriorityQueue[P, V] {
+    type Item = (P, V)
     fn next(self: &mut Self) -> Option[(P, V)] { self.heap.pop() }
 }
 
 impl[P: Storable, V: Storable] HeapPriorityQueue[P, V] {
-    pub fn into_iter(self) -> Iter[DrainHeapPriorityQueue[P, V], (P, V)] {
-        Iter[DrainHeapPriorityQueue[P, V], (P, V)].new(DrainHeapPriorityQueue[P, V] { heap = self })
+    pub fn into_iter(self) -> Iter[DrainHeapPriorityQueue[P, V]] {
+        Iter[DrainHeapPriorityQueue[P, V]].new(DrainHeapPriorityQueue[P, V] { heap = self })
     }
-    pub fn extend[I: Iterator[(P, V)]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
+    pub fn extend[I: Iterator[Item = (P, V)]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
         loop {
             let item = input.next() ?? { break }
             self.push_entry(item)?
         }
         Result.Ok(())
     }
-    pub fn extend_or_return[I: Iterator[(P, V)]](self: &mut Self, input: &mut I)
+    pub fn extend_or_return[I: Iterator[Item = (P, V)]](self: &mut Self, input: &mut I)
         -> Result[void, (InsertError, P, V)]
     {
         loop {
@@ -141,7 +142,7 @@ impl[P: Order + Storable, V: Storable] HeapPriorityQueue[P, V] {
         heap.reserve(n)?
         Result.Ok(heap)
     }
-    pub fn from_iter[I: Iterator[(P, V)], A: Allocator](var input: I) -> Result[Self, InsertError] with (allocator: &mut A) {
+    pub fn from_iter[I: Iterator[Item = (P, V)], A: Allocator](var input: I) -> Result[Self, InsertError] with (allocator: &mut A) {
         var result = Self.init()
         result.extend(input)?
         Result.Ok(result)

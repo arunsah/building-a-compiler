@@ -148,7 +148,8 @@ pub struct FixedReadMap[K: HashKey + Storable, V: Storable, const N: usize] {
     map: &FixedHashMap[K, V, N], pos: usize = 0,
 }
 
-impl[K: HashKey + Storable, V: Storable, const N: usize] Iterator[(&K, &V)] for FixedReadMap[K, V, N] {
+impl[K: HashKey + Storable, V: Storable, const N: usize] Iterator for FixedReadMap[K, V, N] {
+    type Item = (&K, &V)
     fn next(self: &mut Self) -> Option[(&K, &V)] {
         let map = self.map
         let i = map.occupied_from(self.pos) ?? { return Option.None }
@@ -158,8 +159,8 @@ impl[K: HashKey + Storable, V: Storable, const N: usize] Iterator[(&K, &V)] for 
 }
 
 impl[K, V, const N: usize] FixedHashMap[K, V, N] {
-    pub fn iter(self: &Self) -> Iter[FixedReadMap[K, V, N], (&K, &V)] {
-        Iter[FixedReadMap[K, V, N], (&K, &V)].new(FixedReadMap[K, V, N] { map = &self })
+    pub fn iter(self: &Self) -> Iter[FixedReadMap[K, V, N]] {
+        Iter[FixedReadMap[K, V, N]].new(FixedReadMap[K, V, N] { map = &self })
     }
 }
 
@@ -167,7 +168,8 @@ pub struct FixedEditMap[K: HashKey + Storable, V: Storable, const N: usize] {
     map: &mut FixedHashMap[K, V, N], pos: usize = 0,
 }
 
-impl[K: HashKey + Storable, V: Storable, const N: usize] Iterator[(&K, &mut V)] for FixedEditMap[K, V, N] {
+impl[K: HashKey + Storable, V: Storable, const N: usize] Iterator for FixedEditMap[K, V, N] {
+    type Item = (&K, &mut V)
     fn next(self: &mut Self) -> Option[(&K, &mut V)] {
         let map = self.map
         let i = map.occupied_from(self.pos) ?? { return Option.None }
@@ -177,8 +179,8 @@ impl[K: HashKey + Storable, V: Storable, const N: usize] Iterator[(&K, &mut V)] 
 }
 
 impl[K, V, const N: usize] FixedHashMap[K, V, N] {
-    pub fn iter_mut(self: &mut Self) -> Iter[FixedEditMap[K, V, N], (&K, &mut V)] {
-        Iter[FixedEditMap[K, V, N], (&K, &mut V)].new(FixedEditMap[K, V, N] { map = &mut self })
+    pub fn iter_mut(self: &mut Self) -> Iter[FixedEditMap[K, V, N]] {
+        Iter[FixedEditMap[K, V, N]].new(FixedEditMap[K, V, N] { map = &mut self })
     }
 }
 
@@ -186,7 +188,8 @@ pub struct FixedMapKeys[K: HashKey + Storable, V: Storable, const N: usize] {
     map: &FixedHashMap[K, V, N], pos: usize = 0,
 }
 
-impl[K: HashKey + Storable, V: Storable, const N: usize] Iterator[&K] for FixedMapKeys[K, V, N] {
+impl[K: HashKey + Storable, V: Storable, const N: usize] Iterator for FixedMapKeys[K, V, N] {
+    type Item = &K
     fn next(self: &mut Self) -> Option[&K] {
         let map = self.map
         let i = map.occupied_from(self.pos) ?? { return Option.None }
@@ -196,8 +199,8 @@ impl[K: HashKey + Storable, V: Storable, const N: usize] Iterator[&K] for FixedM
 }
 
 impl[K, V, const N: usize] FixedHashMap[K, V, N] {
-    pub fn keys(self: &Self) -> Iter[FixedMapKeys[K, V, N], &K] {
-        Iter[FixedMapKeys[K, V, N], &K].new(FixedMapKeys[K, V, N] { map = &self })
+    pub fn keys(self: &Self) -> Iter[FixedMapKeys[K, V, N]] {
+        Iter[FixedMapKeys[K, V, N]].new(FixedMapKeys[K, V, N] { map = &self })
     }
 }
 
@@ -205,7 +208,8 @@ pub struct FixedMapValues[K: HashKey + Storable, V: Storable, const N: usize] {
     map: &FixedHashMap[K, V, N], pos: usize = 0,
 }
 
-impl[K: HashKey + Storable, V: Storable, const N: usize] Iterator[&V] for FixedMapValues[K, V, N] {
+impl[K: HashKey + Storable, V: Storable, const N: usize] Iterator for FixedMapValues[K, V, N] {
+    type Item = &V
     fn next(self: &mut Self) -> Option[&V] {
         let map = self.map
         let i = map.occupied_from(self.pos) ?? { return Option.None }
@@ -215,8 +219,8 @@ impl[K: HashKey + Storable, V: Storable, const N: usize] Iterator[&V] for FixedM
 }
 
 impl[K, V, const N: usize] FixedHashMap[K, V, N] {
-    pub fn values(self: &Self) -> Iter[FixedMapValues[K, V, N], &V] {
-        Iter[FixedMapValues[K, V, N], &V].new(FixedMapValues[K, V, N] { map = &self })
+    pub fn values(self: &Self) -> Iter[FixedMapValues[K, V, N]] {
+        Iter[FixedMapValues[K, V, N]].new(FixedMapValues[K, V, N] { map = &self })
     }
 }
 
@@ -224,7 +228,8 @@ pub struct FixedEditValues[K: HashKey + Storable, V: Storable, const N: usize] {
     map: &mut FixedHashMap[K, V, N], pos: usize = 0,
 }
 
-impl[K: HashKey + Storable, V: Storable, const N: usize] Iterator[&mut V] for FixedEditValues[K, V, N] {
+impl[K: HashKey + Storable, V: Storable, const N: usize] Iterator for FixedEditValues[K, V, N] {
+    type Item = &mut V
     fn next(self: &mut Self) -> Option[&mut V] {
         let map = self.map
         let i = map.occupied_from(self.pos) ?? { return Option.None }
@@ -234,8 +239,8 @@ impl[K: HashKey + Storable, V: Storable, const N: usize] Iterator[&mut V] for Fi
 }
 
 impl[K, V, const N: usize] FixedHashMap[K, V, N] {
-    pub fn values_mut(self: &mut Self) -> Iter[FixedEditValues[K, V, N], &mut V] {
-        Iter[FixedEditValues[K, V, N], &mut V].new(FixedEditValues[K, V, N] { map = &mut self })
+    pub fn values_mut(self: &mut Self) -> Iter[FixedEditValues[K, V, N]] {
+        Iter[FixedEditValues[K, V, N]].new(FixedEditValues[K, V, N] { map = &mut self })
     }
 }
 
@@ -253,27 +258,28 @@ pub struct FixedDrainMap[K: HashKey + Storable, V: Storable, const N: usize] {
     map: FixedHashMap[K, V, N], pos: usize = 0,
 }
 
-impl[K: HashKey + Storable, V: Storable, const N: usize] Iterator[(K, V)] for FixedDrainMap[K, V, N] {
+impl[K: HashKey + Storable, V: Storable, const N: usize] Iterator for FixedDrainMap[K, V, N] {
+    type Item = (K, V)
     fn next(self: &mut Self) -> Option[(K, V)] {
         drain_next(self.map, self.pos)
     }
 }
 
 impl[K, V, const N: usize] FixedHashMap[K, V, N] {
-    pub fn into_iter(self) -> Iter[FixedDrainMap[K, V, N], (K, V)] {
-        Iter[FixedDrainMap[K, V, N], (K, V)].new(FixedDrainMap[K, V, N] { map = self })
+    pub fn into_iter(self) -> Iter[FixedDrainMap[K, V, N]] {
+        Iter[FixedDrainMap[K, V, N]].new(FixedDrainMap[K, V, N] { map = self })
     }
 }
 
 impl[K, V, const N: usize] FixedHashMap[K, V, N] {
-    pub fn from_iter[I: Iterator[(K, V)]](var input: I) -> Result[Self, InsertError]
+    pub fn from_iter[I: Iterator[Item = (K, V)]](var input: I) -> Result[Self, InsertError]
     {
         var result = Self.init()
         result.extend(input)?
         Result.Ok(result)
     }
 
-    pub fn extend[I: Iterator[(K, V)]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
+    pub fn extend[I: Iterator[Item = (K, V)]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
         loop {
             let item = input.next() ?? { break }
             self.accept_item(item)?
@@ -291,7 +297,7 @@ impl[K, V, const N: usize] Sink[(K, V)] for FixedHashMap[K, V, N] {
 }
 
 impl[K, V, const N: usize] FixedHashMap[K, V, N] {
-    pub fn extend_or_return[I: Iterator[(K, V)]](self: &mut Self, input: &mut I)
+    pub fn extend_or_return[I: Iterator[Item = (K, V)]](self: &mut Self, input: &mut I)
         -> Result[void, (InsertError, K, V)]
     {
         loop {

@@ -86,22 +86,23 @@ impl[T: Storable] BinaryHeap[T] {
 
 pub struct DrainBinaryHeap[T: Storable] { heap: BinaryHeap[T] }
 
-impl[T: Storable] Iterator[T] for DrainBinaryHeap[T] {
+impl[T: Storable] Iterator for DrainBinaryHeap[T] {
+    type Item = T
     fn next(self: &mut Self) -> Option[T] { self.heap.pop() }
 }
 
 impl[T: Storable] BinaryHeap[T] {
-    pub fn into_iter(self) -> Iter[DrainBinaryHeap[T], T] {
-        Iter[DrainBinaryHeap[T], T].new(DrainBinaryHeap[T] { heap = self })
+    pub fn into_iter(self) -> Iter[DrainBinaryHeap[T]] {
+        Iter[DrainBinaryHeap[T]].new(DrainBinaryHeap[T] { heap = self })
     }
-    pub fn extend[I: Iterator[T]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
+    pub fn extend[I: Iterator[Item = T]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
         loop {
             let item = input.next() ?? { break }
             self.push(item)?
         }
         Result.Ok(())
     }
-    pub fn extend_or_return[I: Iterator[T]](self: &mut Self, input: &mut I)
+    pub fn extend_or_return[I: Iterator[Item = T]](self: &mut Self, input: &mut I)
         -> Result[void, (InsertError, T)]
     {
         loop {
@@ -124,7 +125,7 @@ impl[T: Order + Storable] BinaryHeap[T] {
         heap.reserve(n)?
         Result.Ok(heap)
     }
-    pub fn from_iter[I: Iterator[T], A: Allocator](var input: I) -> Result[Self, InsertError] with (allocator: &mut A) {
+    pub fn from_iter[I: Iterator[Item = T], A: Allocator](var input: I) -> Result[Self, InsertError] with (allocator: &mut A) {
         var result = Self.init()
         result.extend(input)?
         Result.Ok(result)

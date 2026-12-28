@@ -1,0 +1,10 @@
+trait Add {
+    @operator("+")
+    fn add(self, y: Self) -> Self
+}
+
+impl Add for i32 {
+    fn add(self, y: i32) -> i32 { self - y }
+}
+
+fn main() -> i32 { 20 + 22 }

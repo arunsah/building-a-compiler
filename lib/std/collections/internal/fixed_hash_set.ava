@@ -35,7 +35,8 @@ impl[T, const N: usize] FixedHashSet[T, N] {
 
 pub struct FixedDrainSet[T: HashKey + Storable, const N: usize] { set: FixedHashSet[T, N], pos: usize = 0 }
 
-impl[T: HashKey + Storable, const N: usize] Iterator[T] for FixedDrainSet[T, N] {
+impl[T: HashKey + Storable, const N: usize] Iterator for FixedDrainSet[T, N] {
+    type Item = T
     fn next(self: &mut Self) -> Option[T] {
         let (key, _) = drain_next[T, void, N](self.set.map, self.pos)?
         Option.Some(key)
@@ -43,21 +44,21 @@ impl[T: HashKey + Storable, const N: usize] Iterator[T] for FixedDrainSet[T, N] 
 }
 
 impl[T, const N: usize] FixedHashSet[T, N] {
-    pub fn iter(self: &Self) -> Iter[FixedMapKeys[T, void, N], &T] { self.map.keys() }
-    pub fn into_iter(self) -> Iter[FixedDrainSet[T, N], T] {
-        Iter[FixedDrainSet[T, N], T].new(FixedDrainSet[T, N] { set = self })
+    pub fn iter(self: &Self) -> Iter[FixedMapKeys[T, void, N]] { self.map.keys() }
+    pub fn into_iter(self) -> Iter[FixedDrainSet[T, N]] {
+        Iter[FixedDrainSet[T, N]].new(FixedDrainSet[T, N] { set = self })
     }
 }
 
 impl[T, const N: usize] FixedHashSet[T, N] {
-    pub fn from_iter[I: Iterator[T]](var input: I) -> Result[Self, InsertError]
+    pub fn from_iter[I: Iterator[Item = T]](var input: I) -> Result[Self, InsertError]
     {
         var result = Self.init()
         result.extend(input)?
         Result.Ok(result)
     }
 
-    pub fn extend[I: Iterator[T]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
+    pub fn extend[I: Iterator[Item = T]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
         loop {
             let item = input.next() ?? { break }
             self.accept_item(item)?
@@ -74,7 +75,7 @@ impl[T, const N: usize] Sink[T] for FixedHashSet[T, N] {
 }
 
 impl[T, const N: usize] FixedHashSet[T, N] {
-    pub fn extend_or_return[I: Iterator[T]](self: &mut Self, input: &mut I)
+    pub fn extend_or_return[I: Iterator[Item = T]](self: &mut Self, input: &mut I)
         -> Result[void, (InsertError, T)]
     {
         loop {

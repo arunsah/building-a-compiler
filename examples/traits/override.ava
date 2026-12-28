@@ -1,0 +1,25 @@
+trait Measure[Unit] {
+    type Reading
+    fn read(self: Self, unit: Unit) -> Self.Reading
+    fn sample(self: Self, unit: Unit) -> Self.Reading { self.read(unit) }
+}
+
+struct Probe { offset: i32 }
+
+impl Measure[i32] for Probe {
+    type Reading = i32
+    fn read(self: Self, unit: i32) -> i32 { self.offset + unit }
+}
+
+impl Measure[u8] for Probe {
+    type Reading = i32
+    fn read(self: Self, unit: u8) -> i32 { self.offset + (unit as i32) }
+    fn sample(self: Self, unit: u8) -> i32 { self.offset - (unit as i32) }
+}
+
+fn main() -> i32 {
+    let probe = Probe { offset = 21 }
+    const high = Measure[i32].sample(Probe { offset = 21 }, 2)
+    let low = Measure[u8].sample(probe, 2u8)
+    high + low
+}

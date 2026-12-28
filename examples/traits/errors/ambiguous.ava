@@ -1,0 +1,4 @@
+trait Left { type Item }
+trait Right { type Item }
+fn read[T: Left + Right](value: T, x: T.Item) -> T.Item { x }
+fn main() -> i32 { 0 }

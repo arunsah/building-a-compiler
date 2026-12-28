@@ -1,0 +1,4 @@
+trait Convert { type Output }
+impl Convert for i32 { type Output = bool }
+impl Convert for i32 { type Output = u8 }
+fn main() -> i32 { 0 }

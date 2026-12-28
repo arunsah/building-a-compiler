@@ -47,22 +47,23 @@ impl[T: Storable, const N: usize] FixedStableHeap[T, N] {
 
 pub struct DrainFixedStableHeap[T: Storable, const N: usize] { heap: FixedStableHeap[T, N] }
 
-impl[T: Storable, const N: usize] Iterator[T] for DrainFixedStableHeap[T, N] {
+impl[T: Storable, const N: usize] Iterator for DrainFixedStableHeap[T, N] {
+    type Item = T
     fn next(self: &mut Self) -> Option[T] { self.heap.pop() }
 }
 
 impl[T: Storable, const N: usize] FixedStableHeap[T, N] {
-    pub fn into_iter(self) -> Iter[DrainFixedStableHeap[T, N], T] {
-        Iter[DrainFixedStableHeap[T, N], T].new(DrainFixedStableHeap[T, N] { heap = self })
+    pub fn into_iter(self) -> Iter[DrainFixedStableHeap[T, N]] {
+        Iter[DrainFixedStableHeap[T, N]].new(DrainFixedStableHeap[T, N] { heap = self })
     }
-    pub fn extend[I: Iterator[T]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
+    pub fn extend[I: Iterator[Item = T]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
         loop {
             let item = input.next() ?? { break }
             self.push(item)?
         }
         Result.Ok(())
     }
-    pub fn extend_or_return[I: Iterator[T]](self: &mut Self, input: &mut I)
+    pub fn extend_or_return[I: Iterator[Item = T]](self: &mut Self, input: &mut I)
         -> Result[void, (InsertError, T)]
     {
         loop {
@@ -80,7 +81,7 @@ impl[T: Storable, const N: usize] Sink[T] for FixedStableHeap[T, N] {
 }
 
 impl[T: Order + Storable, const N: usize] FixedStableHeap[T, N] {
-    pub fn from_iter[I: Iterator[T]](var input: I) -> Result[Self, InsertError] {
+    pub fn from_iter[I: Iterator[Item = T]](var input: I) -> Result[Self, InsertError] {
         var result = Self.init()
         result.extend(input)?
         Result.Ok(result)
@@ -112,7 +113,7 @@ impl[T: Storable, const N: usize] traits.Heap[T] for FixedStableHeap[T, N] {
 }
 
 impl[T: Storable, const N: usize] FixedStableHeap[T, N] {
-    pub fn fill_from[I: Iterator[T]](self: &mut Self, input: &mut I) -> usize {
+    pub fn fill_from[I: Iterator[Item = T]](self: &mut Self, input: &mut I) -> usize {
         let start = self.len()
         while self.queue.can_push() {
             let item = input.next() ?? { break }

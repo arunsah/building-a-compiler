@@ -1,0 +1,39 @@
+import "std/collections" { Iterator }
+
+struct Countdown { left: i32 }
+
+impl Iterator for Countdown {
+    type Item = i32
+
+    fn next(self: &mut Self) -> Option[Self.Item] {
+        if self.left == 0 { return Option.None }
+        self.left -= 1
+        Option.Some(self.left)
+    }
+}
+
+fn first[I: Iterator](var cursor: I) -> Option[I.Item] {
+    cursor.next()
+}
+
+fn contains[I: Iterator](var cursor: I, target: I.Item) -> bool
+    where I.Item: Equal + Copy
+{
+    for value in cursor {
+        if value == target { return true }
+    }
+    false
+}
+
+fn sum[I: Iterator[Item = i32]](var cursor: I) -> i32 {
+    var total = 0
+    for value in cursor { total += value }
+    total
+}
+
+fn main() -> i32 {
+    let answer = first(Countdown { left = 7 }) ?? 0
+    if contains(Countdown { left = 4 }, 2) {
+        answer + sum(Countdown { left = 9 })
+    } else { 0 }
+}

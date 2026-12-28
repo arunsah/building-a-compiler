@@ -29,6 +29,7 @@ def tables():
     # on Python builds whose identifier profile excludes them.
     yield 'UnicodeRange', 'xid_continue', list(intervals(
         lambda ch: ('a' + ch).isidentifier() or ord(ch) in (0x200c, 0x200d)))
+    yield 'UnicodeRange', 'math_symbols', list(intervals(lambda ch: u.category(ch) == 'Sm'))
     classes, decompositions, pairs = [], [], []
     for cp in range(0x110000):
         ch = chr(cp)

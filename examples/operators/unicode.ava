@@ -1,0 +1,28 @@
+fn main() -> i32 {
+    (2 ⊗ 10) ⊕ 22
+}
+
+trait Combine {
+    type Output
+    @operator("+^")
+    @operator("⊕")
+    @operator("⊕⊕")
+    @operator("⊗+")
+    fn combine(self: Self, right: Self) -> Self.Output
+}
+
+impl Combine for i32 {
+    type Output = i32
+    fn combine(self: Self, right: Self) -> Self.Output { self + right }
+}
+
+trait Multiply {
+    type Output
+    @operator("⊗", precedence = .multiplicative)
+    fn multiply(self: Self, right: Self) -> Self.Output
+}
+
+impl Multiply for i32 {
+    type Output = i32
+    fn multiply(self: Self, right: Self) -> Self.Output { self * right }
+}

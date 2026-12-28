@@ -32,7 +32,8 @@ impl[T, const N: usize] FixedStack[T, N] {
 
 pub struct ReadFixedStack[T: Storable, const N: usize] { items: &FixedStack[T, N], pos: usize = 0 }
 
-impl[T: Storable, const N: usize] Iterator[&T] for ReadFixedStack[T, N] {
+impl[T: Storable, const N: usize] Iterator for ReadFixedStack[T, N] {
+    type Item = &T
     fn next(self: &mut Self) -> Option[&T] {
         let items = self.items
         if self.pos == items.len() { return Option.None }
@@ -43,14 +44,15 @@ impl[T: Storable, const N: usize] Iterator[&T] for ReadFixedStack[T, N] {
 }
 
 impl[T, const N: usize] FixedStack[T, N] {
-    pub fn iter(self: &Self) -> Iter[ReadFixedStack[T, N], &T] {
-        Iter[ReadFixedStack[T, N], &T].new(ReadFixedStack[T, N] { items = &self })
+    pub fn iter(self: &Self) -> Iter[ReadFixedStack[T, N]] {
+        Iter[ReadFixedStack[T, N]].new(ReadFixedStack[T, N] { items = &self })
     }
 }
 
 pub struct EditFixedStack[T: Storable, const N: usize] { items: &mut FixedStack[T, N], pos: usize = 0 }
 
-impl[T: Storable, const N: usize] Iterator[&mut T] for EditFixedStack[T, N] {
+impl[T: Storable, const N: usize] Iterator for EditFixedStack[T, N] {
+    type Item = &mut T
     fn next(self: &mut Self) -> Option[&mut T] {
         let items = self.items
         if self.pos == items.len() { return Option.None }
@@ -61,39 +63,40 @@ impl[T: Storable, const N: usize] Iterator[&mut T] for EditFixedStack[T, N] {
 }
 
 impl[T, const N: usize] FixedStack[T, N] {
-    pub fn iter_mut(self: &mut Self) -> Iter[EditFixedStack[T, N], &mut T] {
-        Iter[EditFixedStack[T, N], &mut T].new(EditFixedStack[T, N] { items = &mut self })
+    pub fn iter_mut(self: &mut Self) -> Iter[EditFixedStack[T, N]] {
+        Iter[EditFixedStack[T, N]].new(EditFixedStack[T, N] { items = &mut self })
     }
 }
 
 pub struct DrainFixedStack[T: Storable, const N: usize] { items: FixedStack[T, N] }
 
-impl[T: Storable, const N: usize] Iterator[T] for DrainFixedStack[T, N] {
+impl[T: Storable, const N: usize] Iterator for DrainFixedStack[T, N] {
+    type Item = T
     fn next(self: &mut Self) -> Option[T] {
         self.items.pop()
     }
 }
 
 impl[T, const N: usize] FixedStack[T, N] {
-    pub fn into_iter(self) -> Iter[DrainFixedStack[T, N], T] {
-        Iter[DrainFixedStack[T, N], T].new(DrainFixedStack[T, N] { items = self })
+    pub fn into_iter(self) -> Iter[DrainFixedStack[T, N]] {
+        Iter[DrainFixedStack[T, N]].new(DrainFixedStack[T, N] { items = self })
     }
 }
 
 impl[T, const N: usize] FixedStack[T, N] {
-    pub fn from_iter[I: Iterator[T]](var input: I) -> Result[Self, InsertError] {
+    pub fn from_iter[I: Iterator[Item = T]](var input: I) -> Result[Self, InsertError] {
         var result = Self.init()
         result.extend(input)?
         Result.Ok(result)
     }
-    pub fn extend[I: Iterator[T]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
+    pub fn extend[I: Iterator[Item = T]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
         loop {
             let item = input.next() ?? { break }
             self.push(item)?
         }
         Result.Ok(())
     }
-    pub fn extend_or_return[I: Iterator[T]](self: &mut Self, input: &mut I)
+    pub fn extend_or_return[I: Iterator[Item = T]](self: &mut Self, input: &mut I)
         -> Result[void, (InsertError, T)]
     {
         loop {
@@ -103,7 +106,7 @@ impl[T, const N: usize] FixedStack[T, N] {
         Result.Ok(())
     }
     // Stop at capacity before asking the cursor for another owner.
-    pub fn fill_from[I: Iterator[T]](self: &mut Self, input: &mut I) -> usize {
+    pub fn fill_from[I: Iterator[Item = T]](self: &mut Self, input: &mut I) -> usize {
         let start = self.len()
         while self.len() < N {
             let item = input.next() ?? { break }

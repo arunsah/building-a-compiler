@@ -1,0 +1,27 @@
+trait Sum {
+    @operator("+^")
+    @operator("⊕")
+    @operator("⊗+")
+    @operator("⊕⊕")
+    fn sum(self, x: Self) -> Self
+}
+
+impl Sum for i32 {
+    fn sum(self, x: Self) -> Self { self + x }
+}
+
+trait Multiply {
+    @operator("⊗", precedence = .multiplicative)
+    fn product(self, x: Self) -> Self
+}
+
+impl Multiply for i32 {
+    fn product(self, x: Self) -> Self { self * x }
+}
+
+fn main() -> i32 {
+    const a = 2⊕3⊗4
+    let b = 2⊕⊕3⊗4
+    let c = 2⊗+/* gap */3⊗4
+    if (20 +^ 22) == 42 { a + b + c } else { 0 }
+}

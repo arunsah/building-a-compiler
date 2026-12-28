@@ -1,0 +1,9 @@
+trait Sum {
+    @operator("⊕")
+    fn sum(self, other: Self) -> Self
+}
+impl Sum for i32 {
+    fn sum(self, other: Self) -> Self { self + other }
+}
+
+pub fn combine(a: i32, b: i32) -> i32 { a ⊕ b }

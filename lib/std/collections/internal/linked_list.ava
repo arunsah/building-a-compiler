@@ -119,7 +119,8 @@ impl[T] LinkedList[T] {
 }
 
 pub struct ReadLinkedList[T: Storable] { list: &LinkedList[T], reverse: bool, at: usize }
-impl[T: Storable] Iterator[&T] for ReadLinkedList[T] {
+impl[T: Storable] Iterator for ReadLinkedList[T] {
+    type Item = &T
     fn next(self: &mut Self) -> Option[&T] {
         let items = self.list
         let node = items.nodes.get_ref(self.at)?
@@ -129,18 +130,19 @@ impl[T: Storable] Iterator[&T] for ReadLinkedList[T] {
 }
 
 impl[T] LinkedList[T] {
-    pub fn iter(self: &Self) -> Iter[ReadLinkedList[T], &T] {
+    pub fn iter(self: &Self) -> Iter[ReadLinkedList[T]] {
         let at = self.head
-        Iter[ReadLinkedList[T], &T].new(ReadLinkedList[T] { list = &self, reverse = false, at })
+        Iter[ReadLinkedList[T]].new(ReadLinkedList[T] { list = &self, reverse = false, at })
     }
-    pub fn rev_iter(self: &Self) -> Iter[ReadLinkedList[T], &T] {
+    pub fn rev_iter(self: &Self) -> Iter[ReadLinkedList[T]] {
         let at = self.tail
-        Iter[ReadLinkedList[T], &T].new(ReadLinkedList[T] { list = &self, reverse = true, at })
+        Iter[ReadLinkedList[T]].new(ReadLinkedList[T] { list = &self, reverse = true, at })
     }
 }
 
 pub struct EditLinkedList[T: Storable] { list: &mut LinkedList[T], reverse: bool, at: usize }
-impl[T: Storable] Iterator[&mut T] for EditLinkedList[T] {
+impl[T: Storable] Iterator for EditLinkedList[T] {
+    type Item = &mut T
     fn next(self: &mut Self) -> Option[&mut T] {
         let items = self.list
         let node = items.nodes.get_mut(self.at)?
@@ -150,46 +152,47 @@ impl[T: Storable] Iterator[&mut T] for EditLinkedList[T] {
 }
 
 impl[T] LinkedList[T] {
-    pub fn iter_mut(self: &mut Self) -> Iter[EditLinkedList[T], &mut T] {
+    pub fn iter_mut(self: &mut Self) -> Iter[EditLinkedList[T]] {
         let at = self.head
-        Iter[EditLinkedList[T], &mut T].new(EditLinkedList[T] { list = &mut self, reverse = false, at })
+        Iter[EditLinkedList[T]].new(EditLinkedList[T] { list = &mut self, reverse = false, at })
     }
-    pub fn rev_iter_mut(self: &mut Self) -> Iter[EditLinkedList[T], &mut T] {
+    pub fn rev_iter_mut(self: &mut Self) -> Iter[EditLinkedList[T]] {
         let at = self.tail
-        Iter[EditLinkedList[T], &mut T].new(EditLinkedList[T] { list = &mut self, reverse = true, at })
+        Iter[EditLinkedList[T]].new(EditLinkedList[T] { list = &mut self, reverse = true, at })
     }
 }
 
 pub struct DrainLinkedList[T: Storable] { list: LinkedList[T], reverse: bool }
-impl[T: Storable] Iterator[T] for DrainLinkedList[T] {
+impl[T: Storable] Iterator for DrainLinkedList[T] {
+    type Item = T
     fn next(self: &mut Self) -> Option[T] {
         if self.reverse { self.list.pop_back() } else { self.list.pop_front() }
     }
 }
 
 impl[T] LinkedList[T] {
-    pub fn into_iter(self) -> Iter[DrainLinkedList[T], T] {
-        Iter[DrainLinkedList[T], T].new(DrainLinkedList[T] { list = self, reverse = false })
+    pub fn into_iter(self) -> Iter[DrainLinkedList[T]] {
+        Iter[DrainLinkedList[T]].new(DrainLinkedList[T] { list = self, reverse = false })
     }
-    pub fn rev_into_iter(self) -> Iter[DrainLinkedList[T], T] {
-        Iter[DrainLinkedList[T], T].new(DrainLinkedList[T] { list = self, reverse = true })
+    pub fn rev_into_iter(self) -> Iter[DrainLinkedList[T]] {
+        Iter[DrainLinkedList[T]].new(DrainLinkedList[T] { list = self, reverse = true })
     }
 }
 
 impl[T] LinkedList[T] {
-    pub fn from_iter[I: Iterator[T], A: Allocator](var input: I) -> Result[Self, InsertError] with (allocator: &mut A) {
+    pub fn from_iter[I: Iterator[Item = T], A: Allocator](var input: I) -> Result[Self, InsertError] with (allocator: &mut A) {
         var result = Self.init()
         result.extend(input)?
         Result.Ok(result)
     }
-    pub fn extend[I: Iterator[T]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
+    pub fn extend[I: Iterator[Item = T]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
         loop {
             let item = input.next() ?? { break }
             self.append(item)?
         }
         Result.Ok(())
     }
-    pub fn extend_or_return[I: Iterator[T]](self: &mut Self, input: &mut I)
+    pub fn extend_or_return[I: Iterator[Item = T]](self: &mut Self, input: &mut I)
         -> Result[void, (InsertError, T)]
     {
         loop {

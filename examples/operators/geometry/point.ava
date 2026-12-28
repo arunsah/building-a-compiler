@@ -1,0 +1,13 @@
+pub struct Point { pub x: i32 }
+
+pub trait PointSum {
+    type Output
+    @operator("+")
+    @operator("⊕")
+    fn point_sum(self: Self, right: Self) -> Self.Output
+}
+
+impl PointSum for Point {
+    type Output = i32
+    fn point_sum(self: Self, right: Self) -> i32 { self.x + right.x }
+}

@@ -1,0 +1,38 @@
+import "std/collections" { Iterator }
+
+trait ReadAs[T] {
+    fn read(self: &mut Self) -> Option[T]
+}
+
+struct Meter { count: i32 = 0 }
+impl ReadAs[u8] for Meter {
+    fn read(self: &mut Self) -> Option[u8] {
+        self.count += 1
+        Option.Some(20u8)
+    }
+}
+impl ReadAs[i32] for Meter {
+    fn read(self: &mut Self) -> Option[i32] {
+        self.count += 1
+        Option.Some(22)
+    }
+}
+
+struct Readings[S, T] { meter: &mut S }
+
+impl[S: ReadAs[T], T] Iterator for Readings[S, T] {
+    type Item = T
+    fn next(self: &mut Self) -> Option[T] {
+        let source = self.meter
+        source.read()
+    }
+}
+
+fn main() -> i32 {
+    var m = Meter {}
+    var bytes = Readings[Meter, u8] { meter = &mut m }
+    let first = bytes.next() ?? 0u8
+    var words = Readings[Meter, i32] { meter = &mut m }
+    let second = words.next() ?? 0
+    if m.count == 2 { (first as i32) + second } else { 0 }
+}

@@ -1,0 +1,21 @@
+trait Convert {
+    type Output
+    fn convert(self: Self) -> Self.Output
+}
+
+impl Convert for i32 {
+    type Output = bool
+    fn convert(self: Self) -> Self.Output { self > 0 }
+}
+
+impl Convert for bool {
+    type Output = i32
+    fn convert(self: Self) -> Self.Output { if self { 42 } else { 0 } }
+}
+
+fn change[T: Convert](x: T) -> T.Output { x.convert() }
+
+fn main() -> i32 {
+    let positive: Convert[Self = i32].Output = change(7)
+    change(positive)
+}

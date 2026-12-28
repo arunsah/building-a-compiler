@@ -1,0 +1,33 @@
+import "std/collections" { Iterator, Iter }
+
+struct Samples { index: usize = 0 }
+
+impl Iterator for Samples {
+    type Item = i32
+
+    fn next(self: &mut Self) -> Option[Self.Item] {
+        if self.index == 5 { return Option.None }
+        let i = self.index
+        self.index += 1
+        let values = [2, 4, 19, 23, 99]
+        Option.Some(values[i])
+    }
+}
+
+trait Combine {
+    @operator("⊕")
+    fn combine(self, rhs: Self) -> Self
+}
+
+impl Combine for i32 {
+    fn combine(self, rhs: i32) -> i32 { self + rhs }
+}
+
+fn कुल(limit: i32) -> i32 {
+    let events = Iter[Samples].new(Samples {})
+        .filter(fn(x) { x ≥ limit })
+        .take(2)
+    events.fold(0, fn(total, sample) { total ⊕ sample })
+}
+
+fn main() -> i32 { कुल(10) }

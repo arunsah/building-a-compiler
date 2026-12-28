@@ -36,7 +36,8 @@ impl[T] HashSet[T] {
 
 pub struct DrainSet[T: HashKey + Storable] { set: HashSet[T], pos: usize = 0 }
 
-impl[T: HashKey + Storable] Iterator[T] for DrainSet[T] {
+impl[T: HashKey + Storable] Iterator for DrainSet[T] {
+    type Item = T
     fn next(self: &mut Self) -> Option[T] {
         let (key, _) = drain_next(self.set.map, self.pos)?
         Option.Some(key)
@@ -44,9 +45,9 @@ impl[T: HashKey + Storable] Iterator[T] for DrainSet[T] {
 }
 
 impl[T] HashSet[T] {
-    pub fn iter(self: &Self) -> Iter[MapKeys[T, void], &T] { self.map.keys() }
-    pub fn into_iter(self) -> Iter[DrainSet[T], T] {
-        Iter[DrainSet[T], T].new(DrainSet[T] { set = self })
+    pub fn iter(self: &Self) -> Iter[MapKeys[T, void]] { self.map.keys() }
+    pub fn into_iter(self) -> Iter[DrainSet[T]] {
+        Iter[DrainSet[T]].new(DrainSet[T] { set = self })
     }
 }
 
@@ -61,13 +62,13 @@ impl[T] Destination[T] for HashSet[T] {
 }
 
 impl[T] HashSet[T] {
-    pub fn from_iter[I: Iterator[T], A: Allocator](input: I) -> Result[Self, InsertError]
+    pub fn from_iter[I: Iterator[Item = T], A: Allocator](input: I) -> Result[Self, InsertError]
         with (allocator: &mut A)
     {
         build_from[T, Self, I, A](input)
     }
 
-    pub fn extend[I: Iterator[T]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
+    pub fn extend[I: Iterator[Item = T]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
         transfer[T, Self, I](self, input)
     }
 }
@@ -80,7 +81,7 @@ impl[T] Sink[T] for HashSet[T] {
 }
 
 impl[T] HashSet[T] {
-    pub fn extend_or_return[I: Iterator[T]](self: &mut Self, input: &mut I)
+    pub fn extend_or_return[I: Iterator[Item = T]](self: &mut Self, input: &mut I)
         -> Result[void, (InsertError, T)]
     {
         loop {

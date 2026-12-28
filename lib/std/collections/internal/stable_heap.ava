@@ -51,22 +51,23 @@ impl[T: Storable] StableHeap[T] {
 
 pub struct DrainStableHeap[T: Storable] { heap: StableHeap[T] }
 
-impl[T: Storable] Iterator[T] for DrainStableHeap[T] {
+impl[T: Storable] Iterator for DrainStableHeap[T] {
+    type Item = T
     fn next(self: &mut Self) -> Option[T] { self.heap.pop() }
 }
 
 impl[T: Storable] StableHeap[T] {
-    pub fn into_iter(self) -> Iter[DrainStableHeap[T], T] {
-        Iter[DrainStableHeap[T], T].new(DrainStableHeap[T] { heap = self })
+    pub fn into_iter(self) -> Iter[DrainStableHeap[T]] {
+        Iter[DrainStableHeap[T]].new(DrainStableHeap[T] { heap = self })
     }
-    pub fn extend[I: Iterator[T]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
+    pub fn extend[I: Iterator[Item = T]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
         loop {
             let item = input.next() ?? { break }
             self.push(item)?
         }
         Result.Ok(())
     }
-    pub fn extend_or_return[I: Iterator[T]](self: &mut Self, input: &mut I)
+    pub fn extend_or_return[I: Iterator[Item = T]](self: &mut Self, input: &mut I)
         -> Result[void, (InsertError, T)]
     {
         loop {
@@ -89,7 +90,7 @@ impl[T: Order + Storable] StableHeap[T] {
         heap.reserve(n)?
         Result.Ok(heap)
     }
-    pub fn from_iter[I: Iterator[T], A: Allocator](var input: I) -> Result[Self, InsertError] with (allocator: &mut A) {
+    pub fn from_iter[I: Iterator[Item = T], A: Allocator](var input: I) -> Result[Self, InsertError] with (allocator: &mut A) {
         var result = Self.init()
         result.extend(input)?
         Result.Ok(result)

@@ -1,0 +1,5 @@
+trait Deref {
+    @operator("*", fixity = .prefix)
+    fn load(self) -> i32
+}
+fn main() -> i32 { 0 }

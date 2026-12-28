@@ -84,7 +84,8 @@ impl[T] ArrayDeque[T] {
 
 pub struct ReadArrayDeque[T: Storable] { items: &ArrayDeque[T], pos: usize = 0 }
 
-impl[T: Storable] Iterator[&T] for ReadArrayDeque[T] {
+impl[T: Storable] Iterator for ReadArrayDeque[T] {
+    type Item = &T
     fn next(self: &mut Self) -> Option[&T] {
         let items = self.items
         if self.pos == items.len() { return Option.None }
@@ -95,14 +96,15 @@ impl[T: Storable] Iterator[&T] for ReadArrayDeque[T] {
 }
 
 impl[T] ArrayDeque[T] {
-    pub fn iter(self: &Self) -> Iter[ReadArrayDeque[T], &T] {
-        Iter[ReadArrayDeque[T], &T].new(ReadArrayDeque[T] { items = &self })
+    pub fn iter(self: &Self) -> Iter[ReadArrayDeque[T]] {
+        Iter[ReadArrayDeque[T]].new(ReadArrayDeque[T] { items = &self })
     }
 }
 
 pub struct EditArrayDeque[T: Storable] { items: &mut ArrayDeque[T], pos: usize = 0 }
 
-impl[T: Storable] Iterator[&mut T] for EditArrayDeque[T] {
+impl[T: Storable] Iterator for EditArrayDeque[T] {
+    type Item = &mut T
     fn next(self: &mut Self) -> Option[&mut T] {
         let items = self.items
         if self.pos == items.len() { return Option.None }
@@ -113,39 +115,40 @@ impl[T: Storable] Iterator[&mut T] for EditArrayDeque[T] {
 }
 
 impl[T] ArrayDeque[T] {
-    pub fn iter_mut(self: &mut Self) -> Iter[EditArrayDeque[T], &mut T] {
-        Iter[EditArrayDeque[T], &mut T].new(EditArrayDeque[T] { items = &mut self })
+    pub fn iter_mut(self: &mut Self) -> Iter[EditArrayDeque[T]] {
+        Iter[EditArrayDeque[T]].new(EditArrayDeque[T] { items = &mut self })
     }
 }
 
 pub struct DrainArrayDeque[T: Storable] { items: ArrayDeque[T] }
 
-impl[T: Storable] Iterator[T] for DrainArrayDeque[T] {
+impl[T: Storable] Iterator for DrainArrayDeque[T] {
+    type Item = T
     fn next(self: &mut Self) -> Option[T] {
         self.items.pop_front()
     }
 }
 
 impl[T] ArrayDeque[T] {
-    pub fn into_iter(self) -> Iter[DrainArrayDeque[T], T] {
-        Iter[DrainArrayDeque[T], T].new(DrainArrayDeque[T] { items = self })
+    pub fn into_iter(self) -> Iter[DrainArrayDeque[T]] {
+        Iter[DrainArrayDeque[T]].new(DrainArrayDeque[T] { items = self })
     }
 }
 
 impl[T] ArrayDeque[T] {
-    pub fn from_iter[I: Iterator[T], A: Allocator](var input: I) -> Result[Self, InsertError] with (allocator: &mut A) {
+    pub fn from_iter[I: Iterator[Item = T], A: Allocator](var input: I) -> Result[Self, InsertError] with (allocator: &mut A) {
         var result = Self.init()
         result.extend(input)?
         Result.Ok(result)
     }
-    pub fn extend[I: Iterator[T]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
+    pub fn extend[I: Iterator[Item = T]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
         loop {
             let item = input.next() ?? { break }
             self.push_back(item)?
         }
         Result.Ok(())
     }
-    pub fn extend_or_return[I: Iterator[T]](self: &mut Self, input: &mut I)
+    pub fn extend_or_return[I: Iterator[Item = T]](self: &mut Self, input: &mut I)
         -> Result[void, (InsertError, T)]
     {
         loop {

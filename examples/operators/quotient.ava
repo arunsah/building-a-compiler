@@ -1,0 +1,16 @@
+enum Problem { Zero }
+trait Divide {
+    @operator("÷", precedence = .multiplicative)
+    fn quotient(self, rhs: Self) -> Result[Self, Problem]
+}
+impl Divide for u32 {
+    fn quotient(self, rhs: u32) -> Result[u32, Problem] {
+        if rhs == 0 { return Result.Err(Problem.Zero) }
+        Result.Ok(self / rhs)
+    }
+}
+fn main() -> i32 {
+    const good = (80u32 ÷ 2u32) catch _ { 0u32 }
+    let extra = (1u32 ÷ 0u32) catch _ { 2u32 }
+    (good + extra) as i32
+}

@@ -97,22 +97,23 @@ impl[P: Storable, V: Storable, const N: usize] FixedHeapPriorityQueue[P, V, N] {
 
 pub struct DrainFixedHeapPriorityQueue[P: Storable, V: Storable, const N: usize] { heap: FixedHeapPriorityQueue[P, V, N] }
 
-impl[P: Storable, V: Storable, const N: usize] Iterator[(P, V)] for DrainFixedHeapPriorityQueue[P, V, N] {
+impl[P: Storable, V: Storable, const N: usize] Iterator for DrainFixedHeapPriorityQueue[P, V, N] {
+    type Item = (P, V)
     fn next(self: &mut Self) -> Option[(P, V)] { self.heap.pop() }
 }
 
 impl[P: Storable, V: Storable, const N: usize] FixedHeapPriorityQueue[P, V, N] {
-    pub fn into_iter(self) -> Iter[DrainFixedHeapPriorityQueue[P, V, N], (P, V)] {
-        Iter[DrainFixedHeapPriorityQueue[P, V, N], (P, V)].new(DrainFixedHeapPriorityQueue[P, V, N] { heap = self })
+    pub fn into_iter(self) -> Iter[DrainFixedHeapPriorityQueue[P, V, N]] {
+        Iter[DrainFixedHeapPriorityQueue[P, V, N]].new(DrainFixedHeapPriorityQueue[P, V, N] { heap = self })
     }
-    pub fn extend[I: Iterator[(P, V)]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
+    pub fn extend[I: Iterator[Item = (P, V)]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
         loop {
             let item = input.next() ?? { break }
             self.push_entry(item)?
         }
         Result.Ok(())
     }
-    pub fn extend_or_return[I: Iterator[(P, V)]](self: &mut Self, input: &mut I)
+    pub fn extend_or_return[I: Iterator[Item = (P, V)]](self: &mut Self, input: &mut I)
         -> Result[void, (InsertError, P, V)]
     {
         loop {
@@ -132,7 +133,7 @@ impl[P: Storable, V: Storable, const N: usize] Sink[(P, V)] for FixedHeapPriorit
 }
 
 impl[P: Order + Storable, V: Storable, const N: usize] FixedHeapPriorityQueue[P, V, N] {
-    pub fn from_iter[I: Iterator[(P, V)]](var input: I) -> Result[Self, InsertError] {
+    pub fn from_iter[I: Iterator[Item = (P, V)]](var input: I) -> Result[Self, InsertError] {
         var result = Self.init()
         result.extend(input)?
         Result.Ok(result)
@@ -168,7 +169,7 @@ impl[P: Storable, V: Storable, const N: usize] FixedHeapPriorityQueue[P, V, N] {
 }
 
 impl[P: Storable, V: Storable, const N: usize] FixedHeapPriorityQueue[P, V, N] {
-    pub fn fill_from[I: Iterator[(P, V)]](self: &mut Self, input: &mut I) -> usize {
+    pub fn fill_from[I: Iterator[Item = (P, V)]](self: &mut Self, input: &mut I) -> usize {
         let start = self.len()
         while self.can_push() {
             let item = input.next() ?? { break }

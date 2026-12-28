@@ -31,29 +31,30 @@ impl[T] LinkedStack[T] {
 }
 
 pub struct DrainLinkedStack[T: Storable] { items: LinkedStack[T] }
-impl[T: Storable] Iterator[T] for DrainLinkedStack[T] {
+impl[T: Storable] Iterator for DrainLinkedStack[T] {
+    type Item = T
     fn next(self: &mut Self) -> Option[T] { self.items.pop() }
 }
 impl[T] LinkedStack[T] {
-    pub fn iter(self: &Self) -> Iter[ReadLinkedList[T], &T] { self.items.rev_iter() }
-    pub fn iter_mut(self: &mut Self) -> Iter[EditLinkedList[T], &mut T] { self.items.rev_iter_mut() }
-    pub fn into_iter(self) -> Iter[DrainLinkedStack[T], T] { Iter[DrainLinkedStack[T], T].new(DrainLinkedStack[T] { items = self }) }
+    pub fn iter(self: &Self) -> Iter[ReadLinkedList[T]] { self.items.rev_iter() }
+    pub fn iter_mut(self: &mut Self) -> Iter[EditLinkedList[T]] { self.items.rev_iter_mut() }
+    pub fn into_iter(self) -> Iter[DrainLinkedStack[T]] { Iter[DrainLinkedStack[T]].new(DrainLinkedStack[T] { items = self }) }
 }
 
 impl[T] LinkedStack[T] {
-    pub fn from_iter[I: Iterator[T], A: Allocator](var input: I) -> Result[Self, InsertError] with (allocator: &mut A) {
+    pub fn from_iter[I: Iterator[Item = T], A: Allocator](var input: I) -> Result[Self, InsertError] with (allocator: &mut A) {
         var result = Self.init()
         result.extend(input)?
         Result.Ok(result)
     }
-    pub fn extend[I: Iterator[T]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
+    pub fn extend[I: Iterator[Item = T]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
         loop {
             let item = input.next() ?? { break }
             self.push(item)?
         }
         Result.Ok(())
     }
-    pub fn extend_or_return[I: Iterator[T]](self: &mut Self, input: &mut I)
+    pub fn extend_or_return[I: Iterator[Item = T]](self: &mut Self, input: &mut I)
         -> Result[void, (InsertError, T)]
     {
         loop {

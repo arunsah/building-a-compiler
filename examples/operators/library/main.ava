@@ -1,0 +1,2 @@
+import "./units.ava" { combine }
+fn main() -> i32 { combine(20, 22) }

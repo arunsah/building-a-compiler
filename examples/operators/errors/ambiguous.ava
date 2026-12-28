@@ -1,0 +1,11 @@
+trait Add {
+    @operator("⊕")
+    fn add(self, x: Self) -> Self
+}
+trait Sub {
+    @operator("⊕")
+    fn sub(self, x: Self) -> Self
+}
+impl Add for i32 { fn add(self, x: i32) -> i32 { self + x } }
+impl Sub for i32 { fn sub(self, x: i32) -> i32 { self - x } }
+fn main() -> i32 { 20 ⊕ 22 }

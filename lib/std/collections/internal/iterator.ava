@@ -3,31 +3,34 @@ pub import "./insertion.ava" { InsertError }
 
 // Item includes the permission of the returned value. A cursor always
 // advances through an exclusive receiver, even on a shared traversal.
-pub trait Iterator[Item] {
-    fn next(self: &mut Self) -> Option[Item]
+pub trait Iterator {
+    type Item
+    fn next(self: &mut Self) -> Option[Self.Item]
 }
 
-pub struct Iter[S, Item] { source: S }
+pub struct Iter[S] { source: S }
 
-impl[S: Iterator[Item], Item] Iter[S, Item] {
+impl[S: Iterator] Iter[S] {
     pub fn new(source: S) -> Self { Self { source } }
-    pub fn next(self: &mut Self) -> Option[Item] { self.source.next() }
+    pub fn next(self: &mut Self) -> Option[S.Item] { self.source.next() }
 }
 
-impl[S: Iterator[Item], Item] Iterator[Item] for Iter[S, Item] {
-    fn next(self: &mut Self) -> Option[Item] { self.source.next() }
+impl[S: Iterator] Iterator for Iter[S] {
+    type Item = S.Item
+    fn next(self: &mut Self) -> Option[S.Item] { self.source.next() }
 }
 
 // Each stage owns its upstream cursor. Construction never asks for an item.
-pub struct Filter[S, T, F] { source: Iter[S, T], keep: F }
-pub struct Transform[S, T, U, F] { source: Iter[S, T], apply: F }
-pub struct Select[S, T, U, F] { source: Iter[S, T], choose: F }
-pub struct Take[S, T] { source: Iter[S, T], left: usize }
-pub struct Skip[S, T] { source: Iter[S, T], left: usize }
-pub struct Enumerate[S, T] { source: Iter[S, T], index: usize, done: bool = false }
+pub struct Filter[S, F] { source: Iter[S], keep: F }
+pub struct Transform[S, U, F] { source: Iter[S], apply: F }
+pub struct Select[S, U, F] { source: Iter[S], choose: F }
+pub struct Take[S] { source: Iter[S], left: usize }
+pub struct Skip[S] { source: Iter[S], left: usize }
+pub struct Enumerate[S] { source: Iter[S], index: usize, done: bool = false }
 
-impl[S: Iterator[T], T, F: CallMut(&T) -> bool] Iterator[T] for Filter[S, T, F] {
-    fn next(self: &mut Self) -> Option[T] {
+impl[S: Iterator, F: CallMut(&S.Item) -> bool] Iterator for Filter[S, F] {
+    type Item = S.Item
+    fn next(self: &mut Self) -> Option[S.Item] {
         loop {
             let item = self.source.next()?
             if self.keep(item) { return Option.Some(item) }
@@ -35,14 +38,16 @@ impl[S: Iterator[T], T, F: CallMut(&T) -> bool] Iterator[T] for Filter[S, T, F] 
     }
 }
 
-impl[S: Iterator[T], T, U: Storable, F: CallMut(T) -> U] Iterator[U] for Transform[S, T, U, F] {
+impl[S: Iterator, U: Storable, F: CallMut(S.Item) -> U] Iterator for Transform[S, U, F] {
+    type Item = U
     fn next(self: &mut Self) -> Option[U] {
         let item = self.source.next()?
         Option.Some(self.apply(item))
     }
 }
 
-impl[S: Iterator[T], T, U: Storable, F: CallMut(T) -> Option[U]] Iterator[U] for Select[S, T, U, F] {
+impl[S: Iterator, U: Storable, F: CallMut(S.Item) -> Option[U]] Iterator for Select[S, U, F] {
+    type Item = U
     fn next(self: &mut Self) -> Option[U] {
         loop {
             let item = self.source.next()?
@@ -52,16 +57,18 @@ impl[S: Iterator[T], T, U: Storable, F: CallMut(T) -> Option[U]] Iterator[U] for
     }
 }
 
-impl[S: Iterator[T], T] Iterator[T] for Take[S, T] {
-    fn next(self: &mut Self) -> Option[T] {
+impl[S: Iterator] Iterator for Take[S] {
+    type Item = S.Item
+    fn next(self: &mut Self) -> Option[S.Item] {
         if self.left == 0 { return Option.None }
         self.left -= 1
         self.source.next()
     }
 }
 
-impl[S: Iterator[T], T] Iterator[T] for Skip[S, T] {
-    fn next(self: &mut Self) -> Option[T] {
+impl[S: Iterator] Iterator for Skip[S] {
+    type Item = S.Item
+    fn next(self: &mut Self) -> Option[S.Item] {
         while self.left > 0 {
             let discarded = self.source.next()?
             drop(discarded)
@@ -71,8 +78,9 @@ impl[S: Iterator[T], T] Iterator[T] for Skip[S, T] {
     }
 }
 
-impl[S: Iterator[T], T] Iterator[(usize, T)] for Enumerate[S, T] {
-    fn next(self: &mut Self) -> Option[(usize, T)] {
+impl[S: Iterator] Iterator for Enumerate[S] {
+    type Item = (usize, S.Item)
+    fn next(self: &mut Self) -> Option[(usize, S.Item)] {
         if self.done { return Option.None }
         let i = self.index
         self.done = i == 0usize - 1
@@ -82,38 +90,38 @@ impl[S: Iterator[T], T] Iterator[(usize, T)] for Enumerate[S, T] {
     }
 }
 
-impl[S: Iterator[T], T] Iter[S, T] {
-    pub fn filter[F: CallMut(&T) -> bool](self, keep: F) -> Iter[Filter[S, T, F], T] {
-        Iter[Filter[S, T, F], T].new(Filter[S, T, F] { source = self, keep })
+impl[S: Iterator] Iter[S] {
+    pub fn filter[F: CallMut(&S.Item) -> bool](self, keep: F) -> Iter[Filter[S, F]] {
+        Iter[Filter[S, F]].new(Filter[S, F] { source = self, keep })
     }
-    pub fn map[U: Storable, F: CallMut(T) -> U](self, apply: F) -> Iter[Transform[S, T, U, F], U] {
-        Iter[Transform[S, T, U, F], U].new(Transform[S, T, U, F] { source = self, apply })
+    pub fn map[U: Storable, F: CallMut(S.Item) -> U](self, apply: F) -> Iter[Transform[S, U, F]] {
+        Iter[Transform[S, U, F]].new(Transform[S, U, F] { source = self, apply })
     }
-    pub fn filter_map[U: Storable, F: CallMut(T) -> Option[U]](self, choose: F) -> Iter[Select[S, T, U, F], U] {
-        Iter[Select[S, T, U, F], U].new(Select[S, T, U, F] { source = self, choose })
+    pub fn filter_map[U: Storable, F: CallMut(S.Item) -> Option[U]](self, choose: F) -> Iter[Select[S, U, F]] {
+        Iter[Select[S, U, F]].new(Select[S, U, F] { source = self, choose })
     }
-    pub fn take(self, count: usize) -> Iter[Take[S, T], T] {
-        Iter[Take[S, T], T].new(Take[S, T] { source = self, left = count })
+    pub fn take(self, count: usize) -> Iter[Take[S]] {
+        Iter[Take[S]].new(Take[S] { source = self, left = count })
     }
-    pub fn skip(self, count: usize) -> Iter[Skip[S, T], T] {
-        Iter[Skip[S, T], T].new(Skip[S, T] { source = self, left = count })
+    pub fn skip(self, count: usize) -> Iter[Skip[S]] {
+        Iter[Skip[S]].new(Skip[S] { source = self, left = count })
     }
-    pub fn enumerate(self, start: usize = 0) -> Iter[Enumerate[S, T], (usize, T)] {
-        Iter[Enumerate[S, T], (usize, T)].new(Enumerate[S, T] { source = self, index = start })
+    pub fn enumerate(self, start: usize = 0) -> Iter[Enumerate[S]] {
+        Iter[Enumerate[S]].new(Enumerate[S] { source = self, index = start })
     }
-    pub fn find(self: &mut Self, var predicate: CallMut(&T) -> bool) -> Option[T] {
+    pub fn find(self: &mut Self, var predicate: CallMut(&S.Item) -> bool) -> Option[S.Item] {
         loop {
             let x = self.next()?
             if predicate(x) { return Option.Some(x) }
         }
     }
-    pub fn any(self: &mut Self, var predicate: CallMut(&T) -> bool) -> bool {
+    pub fn any(self: &mut Self, var predicate: CallMut(&S.Item) -> bool) -> bool {
         loop {
             let x = self.next() ?? { return false }
             if predicate(x) { return true }
         }
     }
-    pub fn all(self: &mut Self, var predicate: CallMut(&T) -> bool) -> bool {
+    pub fn all(self: &mut Self, var predicate: CallMut(&S.Item) -> bool) -> bool {
         loop {
             let x = self.next() ?? { return true }
             if not predicate(x) { return false }
@@ -124,11 +132,11 @@ impl[S: Iterator[T], T] Iter[S, T] {
         for _ in self { n += 1 }
         n
     }
-    pub fn fold[A](var self, var seed: A, var combine: CallMut(A, T) -> A) -> A {
+    pub fn fold[A](var self, var seed: A, var combine: CallMut(A, S.Item) -> A) -> A {
         for item in self { seed = combine(seed, item) }
         seed
     }
-    pub fn try_fold[A, E](self: &mut Self, var seed: A, var combine: CallMut(A, T) -> Result[A, E]) -> Result[A, E] {
+    pub fn try_fold[A, E](self: &mut Self, var seed: A, var combine: CallMut(A, S.Item) -> Result[A, E]) -> Result[A, E] {
         loop {
             let item = self.next() ?? { break }
             seed = combine(seed, item)?
@@ -137,8 +145,10 @@ impl[S: Iterator[T], T] Iter[S, T] {
     }
 }
 
-impl[S: Iterator[T], T: Storable] Iter[S, T] {
-    pub fn reduce(var self, var combine: CallMut(T, T) -> T) -> Option[T] {
+impl[S: Iterator] Iter[S] {
+    pub fn reduce(var self, var combine: CallMut(S.Item, S.Item) -> S.Item) -> Option[S.Item]
+        where S.Item: Storable
+    {
         let first = self.next()?
         Option.Some(self.fold(first, combine))
     }
@@ -146,8 +156,12 @@ impl[S: Iterator[T], T: Storable] Iter[S, T] {
 
 fn copy_value[T: Copy](x: &T) -> T { x }
 
-impl[S: Iterator[&T], T: Copy + Storable] Iter[S, &T] {
-    pub fn copied(self) -> Iter[Transform[S, &T, T, fn(&T) -> T], T] { self.map(copy_value[T]) }
+impl[S] Iter[S] {
+    pub fn copied[T: Copy + Storable](self) -> Iter[Transform[S, T, fn(&T) -> T]]
+        where S: Iterator[Item = &T]
+    {
+        self.map(copy_value[T])
+    }
 }
 
 // The source decides traversal order. The destination decides what a
@@ -162,7 +176,7 @@ pub trait Destination[Item] {
     fn accept(self: &mut Self, item: Item) -> Result[void, InsertError]
 }
 
-pub fn transfer[T: Storable, D: Destination[T], I: Iterator[T]](dst: &mut D, input: &mut I)
+pub fn transfer[T: Storable, D: Destination[T], I: Iterator[Item = T]](dst: &mut D, input: &mut I)
     -> Result[void, InsertError]
 {
     loop {
@@ -172,7 +186,7 @@ pub fn transfer[T: Storable, D: Destination[T], I: Iterator[T]](dst: &mut D, inp
     Result.Ok(())
 }
 
-pub fn build_from[T: Storable, D: Destination[T], I: Iterator[T], A: Allocator](var input: I)
+pub fn build_from[T: Storable, D: Destination[T], I: Iterator[Item = T], A: Allocator](var input: I)
     -> Result[D, InsertError] with (allocator: &mut A)
 {
     var dst = D.empty(ReservationSource.capture(allocator))
@@ -180,16 +194,19 @@ pub fn build_from[T: Storable, D: Destination[T], I: Iterator[T], A: Allocator](
     Result.Ok(dst)
 }
 
-impl[S: Iterator[T], T: Storable] Iter[S, T] {
-    pub fn collect[D: Destination[T], A: Allocator](self) -> Result[D, InsertError]
+impl[S: Iterator] Iter[S] {
+    pub fn collect[D: Destination[S.Item], A: Allocator](self) -> Result[D, InsertError]
         with (allocator: &mut A)
+        where S.Item: Storable
     {
-        build_from[T, D, Self, A](self)
+        build_from[S.Item, D, Self, A](self)
     }
 }
 
-impl[S: Iterator[T], T: Storable] Iter[S, T] {
-    pub fn collect_into[D: Sink[T]](var self, var dst: D) -> Result[D, InsertError] {
+impl[S: Iterator] Iter[S] {
+    pub fn collect_into[D: Sink[S.Item]](var self, var dst: D) -> Result[D, InsertError]
+        where S.Item: Storable
+    {
         loop {
             let item = self.next() ?? { break }
             dst.accept_item(item)?
@@ -198,10 +215,12 @@ impl[S: Iterator[T], T: Storable] Iter[S, T] {
     }
 }
 
-impl Iterator[char] for Chars {
+impl Iterator for Chars {
+    type Item = char
     fn next(self: &mut Self) -> Option[char] { self.next() }
 }
 
-impl Iterator[(usize, char)] for CharIndices {
+impl Iterator for CharIndices {
+    type Item = (usize, char)
     fn next(self: &mut Self) -> Option[(usize, char)] { self.next() }
 }

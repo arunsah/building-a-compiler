@@ -1,0 +1,12 @@
+trait Convert {
+    type Out
+    fn get(self) -> Self.Out
+}
+impl Convert for i32 {
+    type Out = i32
+    fn get(self) -> i32 { self }
+}
+fn choose[T: Convert[Out = i32]](x: T) -> Convert[Out = bool, Self = T].Out {
+    x.get()
+}
+fn main() -> i32 { 42 }

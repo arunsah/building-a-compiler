@@ -1,0 +1,9 @@
+import "./point.ava" { Point }
+
+fn main() -> i32 {
+    let first = Point { x = 20 }
+    let second = Point { x = 22 }
+    let ordinary = first + second
+    let alternate = first ⊕ second
+    if ordinary == alternate { ordinary } else { 0 }
+}

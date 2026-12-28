@@ -1,0 +1,33 @@
+struct Vec2 { x: i32, y: i32 }
+
+trait Mul[Right] {
+    type Output
+    fn mul(self: Self, rhs: Right) -> Self.Output
+}
+
+impl Mul[i32] for Vec2 {
+    type Output = Self
+    fn mul(self: Self, rhs: i32) -> Vec2 {
+        Vec2 { x = self.x * rhs, y = self.y * rhs }
+    }
+}
+
+impl Mul[Vec2] for Vec2 {
+    type Output = i32
+    fn mul(self: Self, rhs: Vec2) -> i32 {
+        self.x * rhs.x + self.y * rhs.y
+    }
+}
+
+fn both[T: Mul[i32] + Mul[Vec2] + Copy](v: T, w: Vec2)
+    -> (Mul[i32, Self = T].Output, Mul[Vec2, Self = T].Output)
+{
+    (Mul[i32, Self = T].mul(v, 2), Mul[Vec2, Self = T].mul(v, w))
+}
+
+fn main() -> i32 {
+    let v = Vec2 { x = 3, y = 4 }
+    let w = Vec2 { x = 4, y = 6 }
+    let (scaled, dot) = both(v, w)
+    scaled.x + dot
+}

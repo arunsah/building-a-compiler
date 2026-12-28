@@ -4,7 +4,7 @@ import "std/collections" { Iterator, ArrayList }
 import "std/memory" { AllocError, Arena, Box, Resettable }
 import "std/testing" { assert_eq }
 
-fn sum[I: Iterator[i32]](var input: I) -> i32 {
+fn sum[I: Iterator[Item = i32]](var input: I) -> i32 {
     var total = 0
     for x in input { total += x }
     total

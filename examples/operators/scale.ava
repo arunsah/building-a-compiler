@@ -1,0 +1,21 @@
+trait Scale[Right] {
+    type Output
+    @operator("⊗", precedence = .multiplicative)
+    fn scale(self, factor: Right) -> Self.Output
+}
+
+struct Row { values: [2]i32 }
+
+impl Scale[i32] for Row {
+    type Output = Self
+    fn scale(self, factor: i32) -> Self {
+        Self { values = [self.values[0] * factor, self.values[1] * factor] }
+    }
+}
+
+fn twice[T: Scale[i32]](row: T) -> T.Output { row ⊗ 2 }
+
+fn main() -> i32 {
+    let scaled = twice(Row { values = [10, 11] })
+    scaled.values[0] + scaled.values[1]
+}

@@ -88,7 +88,8 @@ pub struct ReadList[T: Storable] { list: &ArrayList[T], pos: usize = 0 }
 pub struct EditList[T: Storable] { list: &mut ArrayList[T], pos: usize = 0 }
 pub struct DrainList[T: Storable] { list: ArrayList[T] }
 
-impl[T: Storable] Iterator[&T] for ReadList[T] {
+impl[T: Storable] Iterator for ReadList[T] {
+    type Item = &T
     fn next(self: &mut Self) -> Option[&T] {
         let list = self.list
         if self.pos == list.len() { return Option.None }
@@ -98,7 +99,8 @@ impl[T: Storable] Iterator[&T] for ReadList[T] {
     }
 }
 
-impl[T: Storable] Iterator[&mut T] for EditList[T] {
+impl[T: Storable] Iterator for EditList[T] {
+    type Item = &mut T
     fn next(self: &mut Self) -> Option[&mut T] {
         let list = self.list
         if self.pos == list.len() { return Option.None }
@@ -108,23 +110,24 @@ impl[T: Storable] Iterator[&mut T] for EditList[T] {
     }
 }
 
-impl[T: Storable] Iterator[T] for DrainList[T] {
+impl[T: Storable] Iterator for DrainList[T] {
+    type Item = T
     fn next(self: &mut Self) -> Option[T] { self.list.pop() }
 }
 
 impl[T] ArrayList[T] {
-    pub fn iter(self: &Self) -> Iter[ReadList[T], &T] {
-        Iter[ReadList[T], &T].new(ReadList[T] { list = &self })
+    pub fn iter(self: &Self) -> Iter[ReadList[T]] {
+        Iter[ReadList[T]].new(ReadList[T] { list = &self })
     }
 
-    pub fn iter_mut(self: &mut Self) -> Iter[EditList[T], &mut T] {
-        Iter[EditList[T], &mut T].new(EditList[T] { list = &mut self })
+    pub fn iter_mut(self: &mut Self) -> Iter[EditList[T]] {
+        Iter[EditList[T]].new(EditList[T] { list = &mut self })
     }
 
-    pub fn into_iter(self) -> Iter[DrainList[T], T] {
+    pub fn into_iter(self) -> Iter[DrainList[T]] {
         var drain = DrainList[T] { list = self }
         drain.list.buffer.reverse()
-        Iter[DrainList[T], T].new(drain)
+        Iter[DrainList[T]].new(drain)
     }
 }
 
@@ -134,7 +137,7 @@ impl[T] Destination[T] for ArrayList[T] {
 }
 
 impl[T] ArrayList[T] {
-    pub fn from_iter[I: Iterator[T], A: Allocator](var input: I, capacity: usize = 0)
+    pub fn from_iter[I: Iterator[Item = T], A: Allocator](var input: I, capacity: usize = 0)
         -> Result[Self, InsertError] with (allocator: &mut A)
     {
         var dst = Self.with_capacity(capacity).map_err(InsertError.Allocation)?
@@ -142,7 +145,7 @@ impl[T] ArrayList[T] {
         Result.Ok(dst)
     }
 
-    pub fn extend[I: Iterator[T]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
+    pub fn extend[I: Iterator[Item = T]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
         transfer[T, Self, I](self, input)
     }
 }
@@ -174,7 +177,7 @@ impl[T: Copy + Storable] ArrayList[T] {
 }
 
 impl[T] ArrayList[T] {
-    pub fn extend_or_return[I: Iterator[T]](self: &mut Self, input: &mut I)
+    pub fn extend_or_return[I: Iterator[Item = T]](self: &mut Self, input: &mut I)
         -> Result[void, (InsertError, T)]
     {
         loop {

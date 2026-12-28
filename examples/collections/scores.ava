@@ -4,7 +4,8 @@ import "std/testing" { assert_eq }
 struct Score { active: bool, points: i32 }
 struct Source { offset: usize = 0 }
 
-impl Iterator[Score] for Source {
+impl Iterator for Source {
+    type Item = Score
     fn next(self: &mut Self) -> Option[Score] {
         let i = self.offset
         if i == 5 { return Option.None }
@@ -14,7 +15,7 @@ impl Iterator[Score] for Source {
     }
 }
 
-fn rows() -> Iter[Source, Score] { Iter[Source, Score].new(Source {}) }
+fn rows() -> Iter[Source] { Iter[Source].new(Source {}) }
 
 fn add(total: i32, points: i32) -> Result[i32, i32] {
     if points < 0 { return Result.Err(points) }

@@ -1,0 +1,21 @@
+struct Count { n: i32 }
+
+trait Add {
+    @operator("+")
+    fn add(self, other: Self) -> Self
+}
+
+impl Add for Count {
+    fn add(self, other: Self) -> Self { Self { n = self.n + other.n } }
+}
+
+fn main() -> i32 {
+    var counters: [2]Count = [Count { n = 20 }, Count { n = 100 }]
+    var i = 0usize
+    counters[i] += {
+        i += 1
+        counters[0].n = 99
+        Count { n = 22 }
+    }
+    counters[0].n
+}

@@ -1,0 +1,8 @@
+fn जोड़(left: i32, right: i32) -> i32 { left + right }
+
+fn main() -> i32 {
+    let Δinput = 20
+    let café = 22
+    let ℘ = जोड़(Δinput, café)
+    if ℘ ≥ 42 and ℘ ≤ 42 and ℘ ≠ 0 { ℘ } else { 0 }
+}

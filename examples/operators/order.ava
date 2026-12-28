@@ -1,0 +1,16 @@
+trait Difference {
+    @operator("⊖", associativity = .right)
+    fn difference(self, rhs: Self) -> Self
+}
+
+impl Difference for i32 {
+    fn difference(self, rhs: Self) -> Self { self - rhs }
+}
+
+fn main() -> i32 {
+    var trace = 0
+    let result = { trace = trace * 10 + 1; 41 } ⊖
+                 { trace = trace * 10 + 2; 42 } ⊖
+                 { trace = trace * 10 + 3; 43 }
+    if trace == 123 { result } else { 0 }
+}

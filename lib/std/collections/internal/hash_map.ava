@@ -197,7 +197,8 @@ pub struct ReadMap[K: HashKey + Storable, V: Storable] {
     map: &HashMap[K, V], pos: usize = 0,
 }
 
-impl[K: HashKey + Storable, V: Storable] Iterator[(&K, &V)] for ReadMap[K, V] {
+impl[K: HashKey + Storable, V: Storable] Iterator for ReadMap[K, V] {
+    type Item = (&K, &V)
     fn next(self: &mut Self) -> Option[(&K, &V)] {
         let map = self.map
         let i = map.occupied_from(self.pos) ?? { return Option.None }
@@ -207,8 +208,8 @@ impl[K: HashKey + Storable, V: Storable] Iterator[(&K, &V)] for ReadMap[K, V] {
 }
 
 impl[K, V] HashMap[K, V] {
-    pub fn iter(self: &Self) -> Iter[ReadMap[K, V], (&K, &V)] {
-        Iter[ReadMap[K, V], (&K, &V)].new(ReadMap[K, V] { map = &self })
+    pub fn iter(self: &Self) -> Iter[ReadMap[K, V]] {
+        Iter[ReadMap[K, V]].new(ReadMap[K, V] { map = &self })
     }
 }
 
@@ -216,7 +217,8 @@ pub struct EditMap[K: HashKey + Storable, V: Storable] {
     map: &mut HashMap[K, V], pos: usize = 0,
 }
 
-impl[K: HashKey + Storable, V: Storable] Iterator[(&K, &mut V)] for EditMap[K, V] {
+impl[K: HashKey + Storable, V: Storable] Iterator for EditMap[K, V] {
+    type Item = (&K, &mut V)
     fn next(self: &mut Self) -> Option[(&K, &mut V)] {
         let map = self.map
         let i = map.occupied_from(self.pos) ?? { return Option.None }
@@ -226,8 +228,8 @@ impl[K: HashKey + Storable, V: Storable] Iterator[(&K, &mut V)] for EditMap[K, V
 }
 
 impl[K, V] HashMap[K, V] {
-    pub fn iter_mut(self: &mut Self) -> Iter[EditMap[K, V], (&K, &mut V)] {
-        Iter[EditMap[K, V], (&K, &mut V)].new(EditMap[K, V] { map = &mut self })
+    pub fn iter_mut(self: &mut Self) -> Iter[EditMap[K, V]] {
+        Iter[EditMap[K, V]].new(EditMap[K, V] { map = &mut self })
     }
 }
 
@@ -235,7 +237,8 @@ pub struct MapKeys[K: HashKey + Storable, V: Storable] {
     map: &HashMap[K, V], pos: usize = 0,
 }
 
-impl[K: HashKey + Storable, V: Storable] Iterator[&K] for MapKeys[K, V] {
+impl[K: HashKey + Storable, V: Storable] Iterator for MapKeys[K, V] {
+    type Item = &K
     fn next(self: &mut Self) -> Option[&K] {
         let map = self.map
         let i = map.occupied_from(self.pos) ?? { return Option.None }
@@ -245,8 +248,8 @@ impl[K: HashKey + Storable, V: Storable] Iterator[&K] for MapKeys[K, V] {
 }
 
 impl[K, V] HashMap[K, V] {
-    pub fn keys(self: &Self) -> Iter[MapKeys[K, V], &K] {
-        Iter[MapKeys[K, V], &K].new(MapKeys[K, V] { map = &self })
+    pub fn keys(self: &Self) -> Iter[MapKeys[K, V]] {
+        Iter[MapKeys[K, V]].new(MapKeys[K, V] { map = &self })
     }
 }
 
@@ -254,7 +257,8 @@ pub struct MapValues[K: HashKey + Storable, V: Storable] {
     map: &HashMap[K, V], pos: usize = 0,
 }
 
-impl[K: HashKey + Storable, V: Storable] Iterator[&V] for MapValues[K, V] {
+impl[K: HashKey + Storable, V: Storable] Iterator for MapValues[K, V] {
+    type Item = &V
     fn next(self: &mut Self) -> Option[&V] {
         let map = self.map
         let i = map.occupied_from(self.pos) ?? { return Option.None }
@@ -264,8 +268,8 @@ impl[K: HashKey + Storable, V: Storable] Iterator[&V] for MapValues[K, V] {
 }
 
 impl[K, V] HashMap[K, V] {
-    pub fn values(self: &Self) -> Iter[MapValues[K, V], &V] {
-        Iter[MapValues[K, V], &V].new(MapValues[K, V] { map = &self })
+    pub fn values(self: &Self) -> Iter[MapValues[K, V]] {
+        Iter[MapValues[K, V]].new(MapValues[K, V] { map = &self })
     }
 }
 
@@ -273,7 +277,8 @@ pub struct EditValues[K: HashKey + Storable, V: Storable] {
     map: &mut HashMap[K, V], pos: usize = 0,
 }
 
-impl[K: HashKey + Storable, V: Storable] Iterator[&mut V] for EditValues[K, V] {
+impl[K: HashKey + Storable, V: Storable] Iterator for EditValues[K, V] {
+    type Item = &mut V
     fn next(self: &mut Self) -> Option[&mut V] {
         let map = self.map
         let i = map.occupied_from(self.pos) ?? { return Option.None }
@@ -283,8 +288,8 @@ impl[K: HashKey + Storable, V: Storable] Iterator[&mut V] for EditValues[K, V] {
 }
 
 impl[K, V] HashMap[K, V] {
-    pub fn values_mut(self: &mut Self) -> Iter[EditValues[K, V], &mut V] {
-        Iter[EditValues[K, V], &mut V].new(EditValues[K, V] { map = &mut self })
+    pub fn values_mut(self: &mut Self) -> Iter[EditValues[K, V]] {
+        Iter[EditValues[K, V]].new(EditValues[K, V] { map = &mut self })
     }
 }
 
@@ -302,15 +307,16 @@ pub struct DrainMap[K: HashKey + Storable, V: Storable] {
     map: HashMap[K, V], pos: usize = 0,
 }
 
-impl[K: HashKey + Storable, V: Storable] Iterator[(K, V)] for DrainMap[K, V] {
+impl[K: HashKey + Storable, V: Storable] Iterator for DrainMap[K, V] {
+    type Item = (K, V)
     fn next(self: &mut Self) -> Option[(K, V)] {
         drain_next(self.map, self.pos)
     }
 }
 
 impl[K, V] HashMap[K, V] {
-    pub fn into_iter(self) -> Iter[DrainMap[K, V], (K, V)] {
-        Iter[DrainMap[K, V], (K, V)].new(DrainMap[K, V] { map = self })
+    pub fn into_iter(self) -> Iter[DrainMap[K, V]] {
+        Iter[DrainMap[K, V]].new(DrainMap[K, V] { map = self })
     }
 }
 
@@ -324,13 +330,13 @@ impl[K, V] Destination[(K, V)] for HashMap[K, V] {
 }
 
 impl[K, V] HashMap[K, V] {
-    pub fn from_iter[I: Iterator[(K, V)], A: Allocator](input: I) -> Result[Self, InsertError]
+    pub fn from_iter[I: Iterator[Item = (K, V)], A: Allocator](input: I) -> Result[Self, InsertError]
         with (allocator: &mut A)
     {
         build_from[(K, V), Self, I, A](input)
     }
 
-    pub fn extend[I: Iterator[(K, V)]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
+    pub fn extend[I: Iterator[Item = (K, V)]](self: &mut Self, input: &mut I) -> Result[void, InsertError] {
         transfer[(K, V), Self, I](self, input)
     }
 }
@@ -344,7 +350,7 @@ impl[K, V] Sink[(K, V)] for HashMap[K, V] {
 }
 
 impl[K, V] HashMap[K, V] {
-    pub fn extend_or_return[I: Iterator[(K, V)]](self: &mut Self, input: &mut I)
+    pub fn extend_or_return[I: Iterator[Item = (K, V)]](self: &mut Self, input: &mut I)
         -> Result[void, (InsertError, K, V)]
     {
         loop {

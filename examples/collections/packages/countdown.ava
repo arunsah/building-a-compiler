@@ -2,7 +2,8 @@ import "std/collections" { Iterator }
 
 pub struct Countdown { pub remaining: i32 }
 
-impl Iterator[i32] for Countdown {
+impl Iterator for Countdown {
+    type Item = i32
     fn next(self: &mut Self) -> Option[i32] {
         if self.remaining == 0 { return Option.None }
         let n = self.remaining

@@ -1,0 +1,12 @@
+trait Magnitude {
+    @operator("∥", fixity = .prefix)
+    fn magnitude(self) -> i32
+}
+
+impl Magnitude for i32 {
+    fn magnitude(self) -> i32 { if self < 0 { -self } else { self } }
+}
+
+fn main() -> i32 {
+    ∥(-21) + ∥21
+}
