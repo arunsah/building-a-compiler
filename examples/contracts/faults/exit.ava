@@ -1,0 +1,6 @@
+fn answer(x: i32) -> i32
+    ensures result == x + 1
+{
+    x
+}
+fn main() -> i32 { answer(41) }

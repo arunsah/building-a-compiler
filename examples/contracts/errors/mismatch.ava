@@ -1,0 +1,18 @@
+type Share = fn(d: u32) -> u32
+    requires d != 0
+    requires 84u32 % d == 0
+    ensures result * d == 84u32
+
+fn apply(op: checked Share) -> u32 {
+    op(2)
+}
+
+fn portion(divisor: u32) -> u32
+    requires divisor > 0
+    requires 84u32 % divisor == 0
+    ensures result * divisor == 84u32
+{
+    84u32 / divisor
+}
+
+fn main() -> i32 { apply(portion) as i32 }

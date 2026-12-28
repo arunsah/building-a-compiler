@@ -1,0 +1,5 @@
+import "./supply.ava" { next }
+fn valid(x:u32) -> bool { x < 100 }
+type Step = fn(x:u32) -> u32 requires valid(x) ensures result == x + 1
+fn apply(op:checked Step) -> i32 { op(41) as i32 }
+fn main() -> i32 { apply(next) }

@@ -1,0 +1,9 @@
+fn value(x: i32) -> Option[i32]
+    ensures match result {
+        Option.Some(y) -> old(y) == x,
+        Option.None -> false,
+    }
+{
+    Option.Some(x)
+}
+fn main() -> i32 { 42 }

@@ -1,0 +1,10 @@
+fn exchange(var a: u32, var b: u32, other: u32) -> (u32, u32, u32)
+    ensures result.0 == old(b)
+    ensures result.1 == old(a)
+    ensures result.2 == other
+{
+    (a, b) = (b, a)
+    (a, b, other)
+}
+
+fn main() -> i32 { exchange(2, 42, 3).0 as i32 }

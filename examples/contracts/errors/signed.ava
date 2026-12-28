@@ -1,0 +1,7 @@
+fn exact(n: i8, d: i8) -> i8
+    requires d != 0
+    requires n % d == 0
+{
+    n / d
+}
+fn main() -> i32 { 42 }

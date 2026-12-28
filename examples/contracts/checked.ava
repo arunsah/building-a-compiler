@@ -1,0 +1,20 @@
+fn split(n: u32, d: u32, visits: &mut u32) -> u32
+    requires d != 0
+    requires n % d == 0
+    ensures visits == old(visits) + 1
+    ensures result * d == n
+{
+    visits += 1
+    n / d
+}
+
+fn main() -> i32 {
+    var visits = 0u32
+    var calls = 0
+    let a = split.checked(84, { calls += 1; 0u32 }, visits)
+    let b = split.checked(84, 5, visits)
+    if a != Result.Err(PreconditionError.Condition(1)) { return -1 }
+    if b != Result.Err(PreconditionError.Condition(2)) { return -2 }
+    let q = split.checked(84, 2, visits) catch _ { return -3 }
+    if visits == 1 and calls == 1 { q as i32 } else { 0 }
+}

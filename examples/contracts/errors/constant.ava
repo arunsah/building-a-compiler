@@ -1,0 +1,7 @@
+fn answer(x: i32) -> i32
+    ensures result == x + 1
+{
+    x
+}
+const WRONG = answer(41)
+fn main() -> i32 { WRONG }

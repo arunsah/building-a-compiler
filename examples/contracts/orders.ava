@@ -1,0 +1,10 @@
+struct Span { start: u32, end: u32, where start <= end }
+
+fn main() -> i32 {
+    var trace = 0
+    let failed = Span {
+        end = { trace = trace * 10 + 4; 10u32 },
+        start = { trace = trace * 10 + 2; 12u32 }
+    }
+    if failed.is_err() { trace } else { 0 }
+}

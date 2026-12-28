@@ -1,0 +1,21 @@
+@derive(Equal)
+struct Span {
+    start: u32 where start <= 100,
+    end: u32 where end <= 100,
+    visits: u32 = 0,
+    where start <= end
+}
+
+fn replace(s: &mut Span, start: u32, end: u32) -> Result[void, ConstraintError] {
+    s = Span { start, end, visits = s.visits }?
+    Result.Ok(())
+}
+
+fn main() -> i32 {
+    const original: Span = Span { start = 10, end = 20 }
+    var span = original
+    span.visits += 1
+    replace(span, 30, 40) catch _ { return -1 }
+    let rejected = replace(span, 50, 40)
+    if rejected.is_err() and span.start == 30 { (span.end + span.visits + 1) as i32 } else { 0 }
+}

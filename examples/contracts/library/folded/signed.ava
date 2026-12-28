@@ -1,0 +1,1 @@
+pub struct Limit { pub n: i8 where n + 1 > 0 }

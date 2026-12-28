@@ -1,0 +1,4 @@
+fn valid(x:u32) -> bool { x < 40 }
+pub fn next(n:u32) -> u32 requires valid(n) ensures result == n + 1 {
+    n + 1
+}

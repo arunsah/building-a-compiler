@@ -1,0 +1,7 @@
+struct Row { a: [2]i32 where a[0] < a[1] }
+fn main() -> i32 {
+    const x: Row = Row { a = [1, 2] }
+    var row = x
+    for v in &mut row.a { v = 3 }
+    row.a[0] * 10 + row.a[1]
+}

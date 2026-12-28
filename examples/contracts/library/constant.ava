@@ -1,0 +1,17 @@
+const LIMIT = 100u32
+fn limit(x: u32) -> bool { x <= LIMIT }
+fn allowed(x: u32) -> bool { limit(x) }
+
+pub struct Span {
+    pub start: u32 where allowed(start),
+    pub end: u32,
+    where start <= end
+}
+
+pub fn portion(n: u32, d: u32) -> u32
+    requires d != 0
+    requires n % d == 0
+    ensures result * d == n
+{
+    n / d
+}

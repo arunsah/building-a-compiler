@@ -1,0 +1,13 @@
+fn main() -> i32 {
+    var total = 5
+    var inc = fn(x: i32) -> i32
+        ensures total == old(total) + x
+        ensures result == total
+    {
+        total += x
+        total
+    }
+    let a = inc(10)
+    let b = inc(12)
+    a + b
+}

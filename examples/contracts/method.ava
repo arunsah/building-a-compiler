@@ -1,0 +1,20 @@
+struct Stepper { n: u32 }
+
+impl Stepper {
+    fn raise(self: &mut Self, d: u32 = 2) -> u32 with (limit: u32)
+        requires d <= limit
+        ensures self.n == old(self.n) + d
+        ensures result == self.n
+    {
+        self.n += d
+        self.n
+    }
+}
+
+fn main() -> i32 {
+    var s = Stepper { n = 40 }
+    let bad = s.raise.checked(6) with (limit = 5)
+    if bad.is_err() {
+        (s.raise.checked() with (limit = 5) catch _ { 0 }) as i32
+    } else { 0 }
+}

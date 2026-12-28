@@ -1,0 +1,6 @@
+struct Packet { tag: u32, address: *u32 }
+fn change(p: &mut Packet) -> void
+    ensures old(p).tag == p.tag
+{
+}
+fn main() -> i32 { 42 }

@@ -48,7 +48,7 @@ pub struct ShapeError {
 }
 
 @derive(Equal)
-pub enum PreconditionError { Shape(ShapeError) }
+pub enum PreconditionError { Shape(ShapeError), Condition(usize) }
 
 @derive(Equal)
 pub enum LayoutError { NotContiguous, ZeroSizedElement, Overflow }

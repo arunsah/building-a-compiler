@@ -1,0 +1,13 @@
+struct Region {
+    offset: u32,
+    alignment: u32 where alignment != 0,
+    where offset % alignment == 0
+}
+
+fn main() -> i32 {
+    let a = Region { offset = 12, alignment = 0 }
+    let b = Region { offset = 12, alignment = 5 }
+    let c = Region { offset = 42, alignment = 7 } catch _ { return -1 }
+    let first = a.map_err(fn(e) { e.rule })
+    if first.is_err() and b.is_err() { c.offset as i32 } else { 0 }
+}

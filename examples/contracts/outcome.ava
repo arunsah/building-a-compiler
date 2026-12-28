@@ -1,0 +1,21 @@
+enum Problem { Zero }
+
+fn half(x: i32) -> Result[i32, Problem] {
+    if x == 0 { return Result.Err(Problem.Zero) }
+    Result.Ok(x / 2)
+}
+
+fn decode(x: i32) -> Result[i32, Problem]
+    ensures match result {
+        Result.Ok(y) -> y == x / 2,
+        Result.Err(_) -> x == 0,
+    }
+{
+    let y = half(x)?
+    Result.Ok(y)
+}
+
+fn main() -> i32 {
+    let failure = decode(0)
+    if failure.is_err() { decode(84) catch _ { 0 } } else { 0 }
+}

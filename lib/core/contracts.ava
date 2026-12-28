@@ -1,0 +1,10 @@
+import "./core.ava" { Equal }
+import "./text.ava" { StaticStr }
+
+// A rule names its defining declaration and position within that declaration.
+// Only the constraint checker constructs an identity.
+@derive(Equal)
+pub struct RuleId { identity: StaticStr }
+
+@derive(Equal)
+pub struct ConstraintError { pub rule: RuleId }

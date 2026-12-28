@@ -1,0 +1,8 @@
+type Share = fn(d: u32) -> u32
+    requires d != 0
+    requires 84u32 % d == 0
+    ensures result * d == 84u32
+
+fn apply(op: checked Share) -> u32 { op(2) }
+
+fn main() -> i32 { apply(fn(n) { 84u32 / n }) as i32 }

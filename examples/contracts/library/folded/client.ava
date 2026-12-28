@@ -1,0 +1,3 @@
+import "./l.ava" { Limit }
+const YES: Limit = Limit { n = 127 }
+fn main() -> i32 { YES.n as i32 }

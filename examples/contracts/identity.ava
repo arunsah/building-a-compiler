@@ -1,0 +1,17 @@
+struct Span {
+    start: u32 where start <= 100,
+    end: u32 where end <= 100,
+    where start <= end
+}
+fn reason(lo: u32, hi: u32) -> i32 {
+    let a = Span { start = lo, end = hi }
+    let b = Span { start = 101, end = 0 }
+    match a {
+        Result.Ok(_) -> 0,
+        Result.Err(first) -> match b {
+            Result.Ok(_) -> 0,
+            Result.Err(other) -> if first.rule == other.rule { 40 } else { 2 },
+        },
+    }
+}
+fn main() -> i32 { reason(120, 130) + reason(30, 10) }

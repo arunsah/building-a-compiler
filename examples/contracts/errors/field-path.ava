@@ -1,0 +1,8 @@
+struct Index { n: u32 where n <= 10 }
+fn f(i: Index) -> u32 { i.n }
+fn main() -> i32 {
+   const x: Index = Index { n = 10 }
+   var a = [x, x]
+   a[1].n += 50
+   f(a[1]) as i32
+}

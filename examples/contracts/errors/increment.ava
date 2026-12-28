@@ -1,0 +1,3 @@
+fn positive(x: &mut u32) -> bool { x += 1; x > 0 }
+fn test_value(x: &mut u32) -> void requires positive(x) { }
+fn main() -> i32 { 42 }

@@ -1,0 +1,14 @@
+fn finish(x: &mut i32, stop: bool) -> i32
+    ensures x == old(x) + 1
+    ensures result == old(x)
+{
+    defer { x += 1 }
+    if stop { return x }
+    x
+}
+fn main() -> i32 {
+    var value = 20
+    let a = finish(value, true)
+    let b = finish(value, false)
+    if a == 20 and b == 21 { a + value } else { 0 }
+}

@@ -1,0 +1,9 @@
+import "./units.ava" { Span, portion }
+
+const INTERVAL: Span = Span { start = 2, end = 86 }
+
+fn main() -> i32 {
+    let n = INTERVAL.end - INTERVAL.start
+    let v = portion.checked(n, 2) catch _ { return -1 }
+    v as i32
+}

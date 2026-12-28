@@ -1,0 +1,10 @@
+fn main() -> i32 {
+    var counter = 0
+    var add = fn(n: i32) -> i32
+        requires counter < 10
+    {
+        counter += n
+        counter
+    }
+    add(42)
+}

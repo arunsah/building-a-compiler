@@ -1,0 +1,13 @@
+struct Span { start: i32, end: i32, where start <= end }
+struct Page {
+    span: Span,
+    limit: i32 = 42,
+    where span.end <= limit
+}
+const GOOD: Page = Page { span = Span { start = 10, end = 42 } }
+fn page(hi: i32) -> Result[Page, ConstraintError] {
+    Page { span = Span { start = 10, end = hi }? }
+}
+fn main() -> i32 {
+    if page(8).is_err() and page(60).is_err() { GOOD.span.end } else { 0 }
+}

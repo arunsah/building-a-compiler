@@ -1,0 +1,7 @@
+type Step = fn(n: u32) -> u32
+    requires n < 100
+    ensures result == n + 1
+
+pub fn run(step: checked Step) -> u32 {
+    step(41)
+}

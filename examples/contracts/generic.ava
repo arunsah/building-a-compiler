@@ -1,0 +1,11 @@
+fn increment[T](x: T, n: u32) -> u32
+    requires n < 100
+    ensures result == n + 1
+{
+    n + 1
+}
+fn main() -> i32 {
+    let a = increment(true, 19)
+    let b = increment(1, 21)
+    (a + b) as i32
+}

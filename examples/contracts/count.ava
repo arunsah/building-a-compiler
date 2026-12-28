@@ -1,0 +1,16 @@
+fn increase(n: &mut i32, amount: i32) -> i32
+    requires amount >= 0
+    ensures n == old(n) + amount
+    ensures result == n
+{
+    if amount == 0 { return n }
+    n += amount
+    n
+}
+
+fn main() -> i32 {
+    var n = 40
+    let first = increase(n, 0)
+    let answer = increase(n, 2)
+    if first == 40 { answer } else { 0 }
+}

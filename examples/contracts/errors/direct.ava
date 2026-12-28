@@ -1,0 +1,7 @@
+struct Span { start: i32, end: i32, where start <= end }
+fn main() -> i32 {
+    const initial: Span = Span { start = 10, end = 20 }
+    var s = initial
+    s.start = 30
+    s.start
+}

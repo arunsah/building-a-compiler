@@ -1,0 +1,3 @@
+fn valid(i: u32) -> bool { valid(i) }
+struct Index { n: u32 where valid(n) }
+fn main() -> i32 { 42 }

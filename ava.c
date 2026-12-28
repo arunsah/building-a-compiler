@@ -1625,6 +1625,8 @@ typedef struct {
     TypeSyntaxKind kind;
     bool impl_head;
     bool requirement_site;
+    bool checked;
+    struct Function *contract; // Owned by the type syntax table.
     unsigned permission; // Call, CallMut and CallOnce in increasing order of access.
     size_t implicit_call; // One-based syntax index of an anonymous callable bound.
     size_t mut_start; // Zero unless a prefix & is followed by mut.
@@ -1917,6 +1919,13 @@ typedef struct {
     size_t numeric_call; // One plus a concrete operator or conversion method.
     bool grouped; // Parentheses separate two otherwise adjacent grouping rules.
     size_t operator_id; // Source declaration chosen before specialisation.
+    const struct Structure *candidate; // A value to validate before publishing it.
+    bool required_literal;
+    bool protected_field;
+    bool result_value;
+    bool snapshot;
+
+
     bool calls_equality; // A structure comparison has a concrete call target.
     const Trait *bound_trait; // Choice made in the abstract body, before substitution.
     bool forms_address;    // Address formation is independent of the import name.
@@ -2065,6 +2074,16 @@ typedef struct {
     TypeParameter *inputs; // Only while resolving a declared input or impl target.
 } TypeScope;
 
+typedef struct {
+    Token keyword;
+    size_t expression, first, limit, end;
+    bool post;
+    bool source_bound; // A free name may select a different declaration in another file.
+    char *key; // Canonical token stream. Ordinary inputs use positions.
+    Token *names; // Original parameter spellings for contextual literals.
+    size_t count;
+} Clause;
+
 typedef struct Function {
     struct Function *syntax; // Owned by the abstract check, borrowed by its instances.
     const struct Function *field_template; // A field scope lives outside Program.functions.
@@ -2076,6 +2095,18 @@ typedef struct Function {
     const struct Structure *derived; // Borrowed by a generated equality method.
     size_t default_body; // One-based index of a source function shared by implementations.
     bool default_helper; // Generic body visible through its trait only.
+    bool validator; // A private predicate over one field or a complete candidate.
+    unsigned predicate_state;
+    size_t source_end;
+    bool contract_source; // Ship this helper with a published predicate.
+    bool contract_used;
+
+    bool inherits_contract;
+    Clause *clauses;
+    size_t clause_count, clause_capacity, preconditions;
+    bool omit_contracts;
+
+
     bool is_requirement; // A header owned by a trait, with no executable body.
     size_t owner_count; // Leading type parameters supplied by the impl.
     TypeId receiver_type; // Self in this checked member.
@@ -2178,6 +2209,7 @@ typedef struct {
     TypeId type_kind; // Resolved in the module that declared the structure.
     bool has_default;
     size_t default_index;
+    bool guarded;
 } Field;
 
 typedef enum {
@@ -2227,6 +2259,14 @@ typedef struct Enumeration {
 
 typedef enum { AVA_RECORD, C_OPAQUE, C_RECORD } RecordKind;
 
+typedef struct {
+    Token where;
+    size_t function, field; // One-based field or zero for a whole-value rule.
+    size_t end;
+    Literal identity;
+    uint64_t address;
+} ValueRule;
+
 typedef struct Structure {
     Token name;
     RecordKind record_kind;
@@ -2256,6 +2296,10 @@ typedef struct Structure {
     Token debug_request;
     size_t derive_impl; // One-based index of an attached request, or zero.
     Function defaults; // Own the expression trees, as for parameter defaults.
+    ValueRule *rules;
+    size_t rule_count, rule_capacity;
+    bool rules_used;
+
     // Associated names never participate in field layout.
     TypeMembers members;
     TypeId call_type;
@@ -2323,6 +2367,13 @@ typedef struct {
 } SuiteCase;
 
 typedef struct {
+    Token name;
+    size_t module;
+    TypeSyntaxIndex syntax;
+    bool resolving, is_public;
+} Alias;
+
+typedef struct {
     Function *functions;
     size_t count;
     size_t capacity;
@@ -2330,6 +2381,8 @@ typedef struct {
     size_t operator_count, operator_capacity;
     Projection *projections;
     size_t projection_depth;
+    Alias *aliases;
+    size_t alias_count, alias_capacity;
     size_t main_index;
 
     SuiteCase *cases;
@@ -2519,6 +2572,7 @@ typedef enum {
     NAME_FUNCTION,
     NAME_NAMESPACE,
     NAME_CONSTANT,
+    NAME_ALIAS,
     NAME_STRUCTURE,
     NAME_TRAIT,
     // Members of these owners are never inserted into module scope.
@@ -2530,6 +2584,7 @@ static const char *const module_name_kinds[] = {
     [NAME_FUNCTION] = "function",
     [NAME_NAMESPACE] = "module",
     [NAME_CONSTANT] = "constant",
+    [NAME_ALIAS] = "type alias",
     [NAME_STRUCTURE] = "structure",
     [NAME_TRAIT] = "trait",
     [NAME_PRIMITIVE] = "primitive",
@@ -2671,6 +2726,8 @@ typedef struct {
     TypeId *parameters;
     DimensionUse *dimensions;
     size_t dimension_count;
+    const Clause *clauses;
+    size_t clause_count;
     Token *roles; // One token per contextual input, borrowed source text.
     size_t ordinary_count;
     size_t count;
@@ -2815,6 +2872,7 @@ typedef struct {
     bool resolving_fields; // Signatures can mention a type without demanding its layout.
     size_t error_owner, layout_error_owner, traversal_owner, array_owner, alloc_error_owner;
     TypeId shape_error, precondition_error;
+    TypeId rule_id, constraint_error;
     TypeId text, static_text;
     TypeId owned_text;
     size_t buffer_owner;
@@ -3015,6 +3073,7 @@ typedef struct {
     size_t service_module;
     const char *case_filter;
     bool no_prelude;
+    bool omit_contracts;
     bool has_core;
     size_t core_id;
     BuiltinMembers arrays;
@@ -3116,6 +3175,13 @@ static void free_function(Function *function) {
     if (function->requirement) {
         free_function(function->requirement);
         free(function->requirement);
+    }
+    if (!function->syntax || function->inherits_contract) {
+        for (size_t i = 0; i < function->clause_count; i++) {
+            free(function->clauses[i].key);
+            free(function->clauses[i].names);
+        }
+        free(function->clauses);
     }
     free(function->external_symbol);
     free(function->member_symbol);
@@ -3230,6 +3296,7 @@ static void free_instances(Program *p) {
 static void truncate_types(TypeNodes *types, size_t mark) {
     while (types->count > mark) {
         TypeSyntax *node = &types->nodes[--types->count];
+        if (node->contract) { free_function(node->contract); free(node->contract); }
         free(node->arguments);
         free(node->inputs);
         free(node->tuple.elements);
@@ -3237,6 +3304,7 @@ static void truncate_types(TypeNodes *types, size_t mark) {
 }
 
 static void free_program(Program *program) {
+    free(program->aliases);
     free(program->cases);
     free_instances(program);
     // The appended instances borrow syntax from earlier declarations.
@@ -3264,6 +3332,9 @@ static void free_program(Program *program) {
             free(e->properties);
             free(e);
         }
+        for (size_t j = 0; j < program->structures[i].rule_count; j++)
+            free(program->structures[i].rules[j].identity.bytes);
+        free(program->structures[i].rules);
         free(program->structures[i].fields);
         free(program->structures[i].members.items);
         free_function(&program->structures[i].defaults);
@@ -3745,7 +3816,12 @@ static bool parse_type_inputs(Parser *parser, TypeSyntax *node,
 
     while (parser->current.kind != TOKEN_RIGHT_PAREN) {
         TypeInput input = {0};
-        if (contextual) {
+        bool named = contextual;
+        if (!named && parser->current.kind == TOKEN_IDENTIFIER) {
+            Parser probe = *parser;
+            if (advance_token(&probe) && probe.current.kind == TOKEN_COLON) named = true;
+        }
+        if (named) {
             if (!take_token(parser, TOKEN_IDENTIFIER, "expected a contextual name", &input.role) ||
                 !expect_token(parser, TOKEN_COLON, "expected ':' after contextual name"))
                 return false;
@@ -3758,6 +3834,10 @@ static bool parse_type_inputs(Parser *parser, TypeSyntax *node,
     }
     return take_token(parser, TOKEN_RIGHT_PAREN, "expected ')' after input types", &node->last);
 }
+
+static bool clause_name(const Parser *, const char *);
+static bool parse_contract(Parser *, Function *);
+static bool append_parameter(Function *, Parameter);
 
 static bool parse_function_type(Parser *parser, TypePosition position, TypeSyntax *node) {
     const Source *source = parser->lexer.source;
@@ -3787,15 +3867,34 @@ static bool parse_function_type(Parser *parser, TypePosition position, TypeSynta
         return false;
     node->last = type_node(&parser->program->types, node->child)->last;
 
-    if (!at_with(parser)) return true;
+    bool with = at_with(parser);
+    if (!with && !clause_name(parser, "requires") && !clause_name(parser, "ensures")) return true;
     // Both the returned function and the enclosing function could own this list.
     if (position == TYPE_AFTER_ARROW) {
         if (parser->probing_types) return false;
         return declaration_error(source, parser->current,
-            "ambiguous 'with': put parentheses around the returned function type, "
-            "including 'with' if it belongs to that type");
+            with ? "ambiguous 'with': put parentheses around the returned function type, "
+                   "including 'with' if it belongs to that type" :
+                   "ambiguous contract: put parentheses around the returned function type");
     }
-    return advance_token(parser) && parse_type_inputs(parser, node, &capacity, true);
+    if (with && (!advance_token(parser) || !parse_type_inputs(parser, node, &capacity, true))) return false;
+    if (!clause_name(parser, "requires") && !clause_name(parser, "ensures")) return true;
+    if (parser->probing_types) return false;
+    Function *spec = node->contract = calloc(1, sizeof *spec);
+    if (!spec) return false;
+    *spec = (Function){.name = node->first, .is_requirement = true, .module_id = parser->module_id,
+                       .ordinary_parameter_count = node->ordinary_count, .abi = node->abi,
+                       .return_type = node->child};
+    for (size_t i = 0; i < node->input_count; i++) {
+        Token name = node->inputs[i].role;
+        if (!name.length) return declaration_error(source, node->first, "name the inputs of a contracted function type");
+        if (!append_parameter(spec, (Parameter){.name = name, .type = node->inputs[i].type})) return false;
+    }
+    Expressions *outer = parser->expressions;
+    parser->expressions = &spec->expressions;
+    bool ok = parse_contract(parser, spec);
+    parser->expressions = outer;
+    return ok;
 }
 
 static bool parse_parenthesised_type(Parser *parser, TypeSyntax *node) {
@@ -3834,6 +3933,16 @@ static bool parse_type(Parser *parser, TypePosition position,
         return advance_token(parser) && parse_array_axis(parser, position, index);
     TypeSyntax node = {.first = first, .last = first};
     bool ok;
+    if (clause_name(parser, "checked")) {
+        Parser next = *parser;
+        if (advance_token(&next) && (next.current.kind == TOKEN_FN ||
+                                     next.current.kind == TOKEN_IDENTIFIER)) {
+            *parser = next;
+            first = parser->current;
+            node.first = node.last = first;
+            node.checked = true;
+        }
+    }
     if (first.kind == TOKEN_BIT_AND || first.kind == TOKEN_STAR) {
         node.kind = first.kind == TOKEN_STAR ? TYPE_SYNTAX_POINTER : TYPE_SYNTAX_REFERENCE;
         if (!advance_token(parser) || !take_mut(parser, &node.mut_start) ||
@@ -3895,6 +4004,7 @@ static bool parse_type(Parser *parser, TypePosition position,
 
     // Completed children belong to the collection even if the parent fails.
     if (ok && append_type(&parser->program->types, node, index)) return true;
+    if (node.contract) { free_function(node.contract); free(node.contract); }
     free(node.arguments);
     free(node.tuple.elements);
     free(node.inputs);
@@ -6353,6 +6463,92 @@ static bool parse_function_prefix(Parser *parser, Function *function) {
     return true;
 }
 
+static bool clause_name(const Parser *p, const char *name);
+
+// Compare complete streams, not hashes. Exclude whitespace and comments;
+// keep field names even if they happen to match a parameter name.
+static bool clause_key(const Source *source, Clause *cl, const Function *fn) {
+    Token start = cl->keyword;
+    Lexer lex = {.source = source, .source_id = start.source_id, .position = start.start,
+                 .line = start.line, .column = start.column};
+    if (fn->parameter_count) {
+        cl->names = calloc(fn->parameter_count, sizeof *cl->names);
+        if (!cl->names) return false;
+        cl->count = fn->parameter_count;
+        for (size_t i = 0; i < cl->count; i++) cl->names[i] = fn->parameters[i].name;
+    }
+    size_t used = 0, capacity = 0;
+    while (lex.position < cl->end) {
+        bool member = lex.after_dot;
+        Token t;
+        if (!next_token(&lex, &t)) return false;
+        if (t.start >= cl->end || t.kind == TOKEN_EOF) break;
+        size_t slot = 0;
+        if (!member && t.kind == TOKEN_IDENTIFIER)
+            for (size_t i = 0; i < cl->count; i++)
+                if (same_name(source, t, cl->names[i])) { slot = i + 1; break; }
+        if (t.start != start.start && !member && !slot && t.kind == TOKEN_IDENTIFIER &&
+            !(cl->post && (spelling_equals(source, &t, "result") || spelling_equals(source, &t, "old")))) {
+            bool primitive = false;
+            for (TypeId id = TYPE_UNIT; id < FIRST_DYNAMIC; id++)
+                if (spelling_equals(source, &t, type_names[id])) primitive = true;
+            if (!primitive) cl->source_bound = true;
+        }
+        size_t n = key_length(t);
+        if (used + n + 48 >= capacity) {
+            capacity = 2 * (used + n + 48);
+            char *key = realloc(cl->key, capacity);
+            if (!key) return false;
+            cl->key = key;
+        }
+        if (slot) used += (size_t)snprintf(cl->key + used, capacity - used, "#%zu;", slot);
+        else {
+            used += (size_t)snprintf(cl->key + used, capacity - used, "%zu:", n);
+            memcpy(cl->key + used, key_bytes(source, t), n);
+            used += n;
+            cl->key[used] = 0;
+        }
+    }
+    return used != 0;
+}
+
+static bool same_clauses(const Clause *x, size_t nx, const Clause *y, size_t ny) {
+    if (nx != ny) return false;
+    for (size_t i = 0; i < nx; i++) {
+        if (strcmp(x[i].key, y[i].key)) return false;
+        // Source indices are local to this compilation. Never serialize them.
+        if ((x[i].source_bound || y[i].source_bound) &&
+            x[i].keyword.source_id != y[i].keyword.source_id) return false;
+    }
+    return true;
+}
+
+static bool parse_contract(Parser *p, Function *fn) {
+    while (clause_name(p, "requires") || clause_name(p, "ensures")) {
+        bool post = clause_name(p, "ensures");
+        if (!post && fn->preconditions != fn->clause_count)
+            return declaration_error(p->lexer.source, p->current, "put requires before ensures");
+        if (fn->abi != ABI_AVA || fn->implementation == IMPL_INTRINSIC || fn->pack_name.length)
+            return declaration_error(p->lexer.source, p->current, "contracts require a fixed Ava signature");
+        if (fn->return_type == NO_TYPE_SYNTAX)
+            return declaration_error(p->lexer.source, p->current, "write the function result type before a contract");
+        if (fn->clause_count == fn->clause_capacity) {
+            Clause *more = grow_type_array(fn->clauses, &fn->clause_capacity, sizeof *more);
+            if (!more) return false;
+            fn->clauses = more;
+        }
+        Clause *cl = &fn->clauses[fn->clause_count++];
+        *cl = (Clause){.post = post, .keyword = p->current, .first = fn->expressions.count};
+        if (!advance_token(p) || !parse_condition(p, &cl->expression,
+                "expected a Boolean condition in the contract")) return false;
+        cl->limit = fn->expressions.count;
+        cl->end = p->current.start;
+        if (!clause_key(p->lexer.source, cl, fn)) return false;
+        if (!post) fn->preconditions++;
+    }
+    return true;
+}
+
 static bool parse_function(Parser *parser, Function *function) {
     const Source *source = parser->lexer.source;
     parser->expressions = &function->expressions;
@@ -6402,6 +6598,7 @@ static bool parse_function(Parser *parser, Function *function) {
     if (function->return_type != NO_TYPE_SYNTAX)
         parser->program->types.nodes[function->return_type].requirement_site = true;
     if (!parse_context_parameters(parser, function) || !parse_where(parser, function)) return false;
+    if (!parse_contract(parser, function)) return false;
 
     if (function->is_requirement) {
         if (function->type_parameter_count || function->ellipsis.kind == TOKEN_ELLIPSIS)
@@ -6414,6 +6611,7 @@ static bool parse_function(Parser *parser, Function *function) {
 
     if (function->implementation == IMPL_SOURCE) {
         bool ok = parse_block(parser, &function->body);
+        function->source_end = parser->current.start;
         parser->pack = NULL;
         return ok;
     }
@@ -7572,6 +7770,60 @@ static bool parse_enum(Parser *p, Structure *decl) {
 }
 
 // Publish the zeroed entry first. free_program owns even a partial declaration.
+static bool clause_name(const Parser *p, const char *name) {
+    return p->current.kind == TOKEN_IDENTIFIER && spelling_equals(p->lexer.source, &p->current, name);
+}
+
+// Keep the expression in the provider's module. A field rule sees only
+// that parameter. A whole-value rule takes the fields in declaration order.
+static bool parse_value_rule(Parser *p, Structure *decl, size_t field) {
+    const Source *src = p->lexer.source;
+    if (decl->type_parameter_count)
+        return declaration_error(src, p->current, "value constraints require a concrete structure");
+    if (decl->rule_count == decl->rule_capacity) {
+        ValueRule *items = grow_type_array(decl->rules, &decl->rule_capacity, sizeof *items);
+        if (!items) return false;
+        decl->rules = items;
+    }
+    ValueRule *rule = &decl->rules[decl->rule_count++];
+    *rule = (ValueRule){.where = p->current, .field = field};
+    Function fn = {.name = p->current, .module_id = p->module_id, .validator = true};
+    for (size_t i = 0; i < decl->field_count; i++) {
+        if (field && field != i + 1) continue;
+        Field *f = &decl->fields[i];
+        if (!append_parameter(&fn, (Parameter){.name = f->name, .type = f->type})) goto failed;
+    }
+    fn.ordinary_parameter_count = fn.parameter_count;
+    TypeSyntax result = {.kind = TYPE_SYNTAX_NAME, .first = fn.name, .last = fn.name,
+                         .ordinal_type = TYPE_BOOL};
+    if (!append_type(&p->program->types, result, &fn.return_type)) goto failed;
+    Statement body = {.kind = STMT_RESULT, .keyword = p->current};
+    p->expressions = &fn.expressions;
+    bool ok = advance_token(p) &&
+        parse_condition(p, &body.value_index, "expected a Boolean condition after 'where'");
+    p->expressions = &decl->defaults.expressions;
+    if (!ok || !append_statement(&fn.body, body)) goto failed;
+    rule->end = p->current.start;
+    // Also protect fields used under a subscript or as a call argument.
+    for (size_t i = 0; i < decl->field_count; i++) {
+        Field *f = &decl->fields[i];
+        if (field) {
+            if (field == i + 1) f->guarded = true;
+            continue;
+        }
+        for (size_t k = 0; k < fn.expressions.count; k++) {
+            Expression *e = &fn.expressions.nodes[k];
+            if (e->kind == EXPR_LEAF && e->token.kind == TOKEN_IDENTIFIER &&
+                same_name(src, f->name, e->token)) f->guarded = true;
+        }
+    }
+    rule->function = p->program->count;
+    if (append_function(p->program, &fn)) return true;
+failed:
+    free_function(&fn);
+    return false;
+}
+
 static bool parse_structure(Parser *parser, bool is_public, Token module) {
     Program *program = parser->program;
     if (program->structure_count == program->structure_capacity) {
@@ -7623,6 +7875,14 @@ static bool parse_structure(Parser *parser, bool is_public, Token module) {
 
     parser->expressions = &decl->defaults.expressions;
     while (parser->current.kind != TOKEN_RIGHT_BRACE) {
+        Parser look = *parser;
+        if (clause_name(parser, "where") && advance_token(&look) && look.current.kind != TOKEN_COLON) {
+            do {
+                if (!parse_value_rule(parser, decl, 0)) return false;
+                if (parser->current.kind == TOKEN_COMMA && !advance_token(parser)) return false;
+            } while (clause_name(parser, "where"));
+            break;
+        }
         Field field = {.is_public = parser->current.kind == TOKEN_PUB};
         if (field.is_public && !advance_token(parser)) return false;
         if (!take_token(parser, TOKEN_IDENTIFIER, "expected a field name", &field.name) ||
@@ -7641,6 +7901,8 @@ static bool parse_structure(Parser *parser, bool is_public, Token module) {
             decl->fields = fields;
         }
         decl->fields[decl->field_count++] = field;
+        while (clause_name(parser, "where"))
+            if (!parse_value_rule(parser, decl, decl->field_count)) return false;
         if (parser->current.kind != TOKEN_COMMA) break;
         if (!advance_token(parser)) return false;
     }
@@ -8084,6 +8346,23 @@ static bool parse_one_declaration(Compilation *compilation, Module *module, Pars
 
     Token first = p->current;
     bool matched;
+    if (clause_name(p, "type")) {
+        Parser probe = *p;
+        if (!advance_token(&probe)) return false;
+        Token name = probe.current;
+        if (name.kind == TOKEN_IDENTIFIER && advance_token(&probe) && probe.current.kind == TOKEN_ASSIGN) {
+            *p = probe;
+            Program *program = p->program;
+            if (program->alias_count == program->alias_capacity) {
+                Alias *more = grow_type_array(program->aliases, &program->alias_capacity, sizeof *more);
+                if (!more) return false;
+                program->aliases = more;
+            }
+            Alias *alias = &program->aliases[program->alias_count++];
+            *alias = (Alias){.name = name, .module = p->module_id, .is_public = is_public};
+            return advance_token(p) && parse_type(p, TYPE_INDEPENDENT, "expected an alias target", &alias->syntax);
+        }
+    }
     if (!try_type_declaration(p, is_public, (Token){0}, request, repr, move, &matched))
         return false;
     if (matched) return true;
@@ -8323,6 +8602,7 @@ typedef struct ActiveBindings {
     const Statement *constant;
     bool allow_unsafe;
     const Function *default_owner;
+    bool postcondition, in_snapshot;
     Compilation *compilation;
     const ScopeLink *outer;
     ResultInference results;
@@ -8531,7 +8811,7 @@ static bool check_selection(Function *fn, ActiveBindings *active, const Expressi
     const Expression *nodes = fn->expressions.nodes, *root;
     size_t depth = path_depth(nodes, node, &root);
     if (root->kind != EXPR_LEAF || root->token.kind != TOKEN_IDENTIFIER ||
-        root->is_function_ref || root->is_module_constant) return true;
+        root->is_function_ref || root->is_module_constant || root->result_value) return true;
     IrStep *steps = depth ? calloc(depth, sizeof *steps) : NULL;
     if (depth && !steps) return false;
     collect_steps(nodes, node, root, steps, depth);
@@ -8634,6 +8914,7 @@ static bool resolve_name(const Source *source, Function *scope,
             node->type = fn->signature_id;
         }
         node->is_function_ref = true;
+        if (index < program->count) program->functions[index].contract_used = true;
         node->function_index = index;
     } else {
         if (node->type_argument_count) return reject_type_arguments(source, node);
@@ -9240,6 +9521,7 @@ static bool same_dimensions(const Signature *a, const Signature *b) {
 }
 
 static bool same_signature(const Sources *sources, const Signature *a, const Signature *b) {
+    if (!same_clauses(a->clauses, a->clause_count, b->clauses, b->clause_count)) return false;
     if (a->abi != b->abi || a->is_unsafe != b->is_unsafe ||
         a->result != b->result || a->ordinary_count != b->ordinary_count ||
         a->count != b->count || !same_dimensions(a, b)) return false;
@@ -9857,10 +10139,21 @@ static void write_input_type(FILE *out, const Compilation *c, TypeId id, const c
 static void write_result_type(FILE *out, const Compilation *c, TypeId id,
                               bool outer_context, const char *alias) {
     const Signature *result = signature_for(&c->types, id);
-    bool group = result && (outer_context || result->ordinary_count < result->count);
+    bool group = result && (outer_context || result->clause_count || result->ordinary_count < result->count);
     if (group) fputc('(', out);
     write_resolved_type(out, c, id, alias);
     if (group) fputc(')', out);
+}
+
+static void write_conditions(FILE *out, const Sources *sources, const Clause *clauses, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        Token start = clauses[i].keyword;
+        const Source *src = &sources->items[start.source_id];
+        size_t end = clauses[i].end;
+        while (end > start.start && strchr(" \t\r\n", src->bytes[end - 1])) end--;
+        fputc(' ', out);
+        fwrite(src->bytes + start.start, 1, end - start.start, out);
+    }
 }
 
 static void write_resolved_type(FILE *out, const Compilation *c, TypeId id, const char *alias) {
@@ -10028,11 +10321,19 @@ static void write_resolved_type(FILE *out, const Compilation *c, TypeId id, cons
     fputs("fn(", out);
     for (size_t i = 0; i < s->ordinary_count; i++) {
         if (i) fputs(", ", out);
+        if (s->clause_count && i < s->clauses[0].count) {
+            Token label = s->clauses[0].names[i];
+            fwrite(c->sources.items[label.source_id].bytes + label.start, 1, label.length, out);
+            fputs(": ", out);
+        }
         write_input_type(out, c, s->parameters[i], alias, s, i, NO_TYPE_SYNTAX);
     }
     fputs(") -> ", out);
     write_result_type(out, c, s->result, s->ordinary_count < s->count, alias);
-    if (s->ordinary_count == s->count) return;
+    if (s->ordinary_count == s->count) {
+        write_conditions(out, &c->sources, s->clauses, s->clause_count);
+        return;
+    }
 
     fputs(" with (", out);
     for (size_t i = s->ordinary_count; i < s->count; i++) {
@@ -10044,6 +10345,7 @@ static void write_resolved_type(FILE *out, const Compilation *c, TypeId id, cons
         write_input_type(out, c, s->parameters[i], alias, s, i, NO_TYPE_SYNTAX);
     }
     fputc(')', out);
+    write_conditions(out, &c->sources, s->clauses, s->clause_count);
 }
 
 static void write_checked_type(FILE *out, const Compilation *c, TypeId id) {
@@ -10833,6 +11135,8 @@ static bool check_direct_call(const Source *source, Function *caller,
     Compilation *c = active->compilation;
     const Sources *sources = &c->sources;
     const Function *callee = checked_callee(c, call);
+    if (is_external_ava(callee) && call->function_index < c->program.count)
+        c->program.functions[call->function_index].contract_used = true;
     if (callee->intrinsic_kind == MEMORY_LIVE && !call->has_receiver)
         return declaration_error(source, call->token, "borrow a buffer view through its receiver");
     if (callee->is_unsafe && !active->allow_unsafe) {
@@ -11542,7 +11846,10 @@ static bool check_subscript(const Source *, Function *, ActiveBindings *, Expres
 
 static bool writable_indices(const Source *source, Function *fn, const Expression *place) {
     const Expression *x = place;
-    while (x->kind == EXPR_BRACKETS || x->kind == EXPR_PROJECT) {
+    while (x->kind == EXPR_BRACKETS || x->kind == EXPR_PROJECT || view_transform(x)) {
+        if (x->protected_field)
+            return declaration_error(source, x->token,
+                "field participates in a constraint, replace the complete value instead");
         if (x->projection[0]) {
             if (!x->projection[1])
                 return declaration_error(source, x->token, "indexed place needs IndexMut");
@@ -12032,6 +12339,10 @@ static bool check_expected_type(const Compilation *c, Token at, TypeId expected,
     fprintf(stderr, "' as %s, found '", role);
     write_checked_type(stderr, c, actual);
     fputs("'\n", stderr);
+    const Signature *want = signature_for(&c->types, expected);
+    const Signature *got = signature_for(&c->types, actual);
+    if (want && got && !same_clauses(want->clauses, want->clause_count, got->clauses, got->clause_count))
+        fputs("note: callback contracts differ, including entry and exit conditions\n", stderr);
     explain_type_owners(c, expected, actual);
     return false;
 }
@@ -12366,6 +12677,45 @@ static bool check_piece(const Source *src, Function *fn, ActiveBindings *a, Expr
            prepare_shape(c, x->type, 0);
 }
 
+// Use the static text pool for immutable provider-qualified identities. This
+// keeps host pointers out of constants. A rule number alone is not unique.
+static bool independent_value(const Compilation *, TypeId, size_t);
+
+static bool prepare_rules(Compilation *c) {
+    TypeTable *types = &c->types;
+    for (size_t i = 0; i < c->program.structure_count; i++) {
+        Structure *decl = &c->program.structures[i];
+        if (!decl->rule_count) continue;
+        const Source *src = &c->sources.items[decl->name.source_id];
+        if (!types->rule_id || !types->constraint_error || !types->static_text ||
+            !types->result.owner ||
+            structure_for(c, types->rule_id)->fields[0].type_kind != types->static_text ||
+            structure_for(c, types->constraint_error)->fields[0].type_kind != types->rule_id)
+            return declaration_error(src, decl->name, "constraints require core RuleId, ConstraintError and Result");
+        if (!independent_value(c, decl->id, 0))
+            return declaration_error(src, decl->name, "validation requires an independently copyable candidate");
+        const char *owner = c->library_module && decl->is_public ? c->library_module : src->path;
+        size_t length = strlen(owner);
+        Token name = decl->external_name.length ? decl->external_name : decl->name;
+        if (decl->external_module.length) {
+            owner = (const char *)src->bytes + decl->external_module.start + 1;
+            length = decl->external_module.length - 2;
+        }
+        for (size_t j = 0; j < decl->rule_count; j++) {
+            ValueRule *r = &decl->rules[j];
+            size_t n = length + key_length(name) + 40;
+            r->identity.bytes = malloc(n);
+            if (!r->identity.bytes) return false;
+            int len = snprintf((char *)r->identity.bytes, n, "%.*s/%.*s#%zu",
+                (int)length, owner, (int)key_length(name), key_bytes(src, name), j + 1);
+            if (len < 0 || (size_t)len >= n) return false;
+            r->identity.length = (size_t)len;
+            if (!pool_text(types, &r->identity, &r->address)) return false;
+        }
+    }
+    return true;
+}
+
 static bool check_structure_literal(const Source *source, Function *scope,
                                     ActiveBindings *active, Expression *node, TypeId expected,
                                     const FieldContext *inference) {
@@ -12433,6 +12783,10 @@ static bool check_structure_literal(const Source *source, Function *scope,
         item->parameter_index = index;
         if (decl->type_parameter_count) continue;
         const Field *field = &decl->fields[index];
+        if (node->required_literal) {
+            Expression *child = &scope->expressions.nodes[item->value_index];
+            if (child->kind == EXPR_STRUCT) child->required_literal = true;
+        }
         if (!visit_expected_expression(source, scope, active, item->value_index,
                                        field->type_kind, "the field value")) {
             name_location(sources, field->name, "note: field declared here\n");
@@ -12456,7 +12810,16 @@ static bool check_structure_literal(const Source *source, Function *scope,
         return infer_fields(source, scope, active, node, path, declaration, expected, inference, NULL);
     }
     node->type = decl->id;
-    return true;
+    if (!decl->rule_count) return true;
+    node->candidate = decl;
+    c->program.structures[declaration].rules_used = true;
+    if (node->required_literal && expected == decl->id) return true;
+    node->required_literal = false;
+    TypeTable *types = &active->compilation->types;
+    TypeId args[] = {decl->id, types->constraint_error};
+    return types->result.owner && types->constraint_error &&
+        intern_structure(types, types->result.owner - 1, args, 2, &node->type) &&
+        prepare_shape(active->compilation, node->type, 0);
 }
 
 // A short call needs a visible trait. Two spellings of one trait
@@ -13066,6 +13429,7 @@ static bool set_projection_type(const Source *source, const Compilation *c,
         const Field *field = &decl->fields[index];
         if (!field->is_public && (decl->external_module.length || module_id != decl->module_id))
             return private_field(&c->sources, node->token, field);
+        node->protected_field = field->guarded;
 
         // Preserve the written name while sharing a checked projection with tuples.
         node->kind = EXPR_PROJECT;
@@ -14552,12 +14916,58 @@ static bool push_loop(const Source *src, ActiveBindings *active, LoopScope *loop
     return true;
 }
 
+// A snapshot must be self-contained. A copied pointer still observes
+// changes to its pointee. Inspect the result of old, not its input loan.
+static bool independent_value(const Compilation *c, TypeId type, size_t depth) {
+    if (depth > MAX_INLINE_DEPTH || !can_copy(c, type)) return false;
+    const TypeEntry *e = type_entry(&c->types, type);
+    if (!e || type == c->types.static_text) return true;
+    if (e->kind == KIND_ARRAY) {
+        const ArrayType *a = array_for(&c->types, type);
+        return a && independent_value(c, a->element, depth + 1);
+    }
+    if (e->kind != KIND_STRUCTURE && e->kind != KIND_TUPLE) return false;
+    const AggregateType *a = aggregate_for(&c->types, type);
+    if (!a) return false;
+    for (size_t i = 0; i < a->count; i++)
+        if (!independent_value(c, a->elements[i], depth + 1)) return false;
+    return true;
+}
+
 static bool visit_node(const Source *source, Function *function, ActiveBindings *active, size_t index,
                        TypeId expected) {
     Expression *node = &function->expressions.nodes[index];
 
     resolve_brackets(function, active, node);
     bool constructor;
+    if (active->postcondition) {
+        if (node->kind == EXPR_LEAF && node->token.kind == TOKEN_IDENTIFIER &&
+            spelling_equals(source, &node->token, "result")) {
+            if (active->in_snapshot)
+                return declaration_error(source, node->token, "result is unavailable at entry");
+            node->result_value = true;
+            node->type = function->result_kind;
+            return true;
+        }
+        if (node->kind == EXPR_CALL) {
+            const Expression *base = &function->expressions.nodes[node->callee_index];
+            if (base->kind == EXPR_LEAF && spelling_equals(source, &base->token, "old")) {
+                if (active->in_snapshot || node->argument_count != 1 || node->arguments[0].named ||
+                    base->type_argument_count)
+                    return declaration_error(source, base->token, "old expects one entry expression");
+                size_t inner = node->arguments[0].value_index;
+                active->in_snapshot = true;
+                bool ok = visit_expression(source, function, active, inner, expected);
+                active->in_snapshot = false;
+                if (!ok) return false;
+                node->type = function->expressions.nodes[inner].type;
+                node->snapshot = true;
+                if (!independent_value(active->compilation, node->type, 0))
+                    return declaration_error(source, base->token, "old needs an independent value without borrowed storage or pointers");
+                return true;
+            }
+        }
+    }
     if (!check_constructor(source, function, active, node, expected, NULL, &constructor))
         return false;
     if (constructor) return true;
@@ -15161,6 +15571,8 @@ static bool check_initialiser(const Source *source, Function *function, ActiveBi
     LoopScope *loop = active->loop;
     bool dead = active->unreachable;
     if (statement->keyword.kind == TOKEN_CONST) {
+        Expression *root = &function->expressions.nodes[statement->value_index];
+        if (statement->has_type && root->kind == EXPR_STRUCT) root->required_literal = true;
         active->constant = statement;
         active->loop = NULL;
         active->unreachable = false;
@@ -16044,6 +16456,7 @@ static bool check_walk(const Source *src, Function *fn, ActiveBindings *a, State
         const TypeEntry *parent = reference_for(c, b->type);
         if (p->writable && !(parent ? parent->exclusive : b->is_mutable))
             return declaration_error(src, x->token, "writable traversal requires mutable storage");
+        if (p->writable && !writable_indices(src, fn, x)) return false;
         if (!check_selection(fn, a, x, p->writable)) return false;
         if (!parent) b->address_taken = true;
         if (a->needs_flow) *a->needs_flow = true;
@@ -17719,6 +18132,8 @@ static bool resolve_use(Compilation *c, size_t module_id, TypeScope scope,
         return resolve_application(c, module_id, scope, node, id);
     if (node->kind != TYPE_SYNTAX_FUNCTION) {
         *id = type_from_syntax(source, node);
+        if (node->checked && *id != TYPE_UNKNOWN)
+            return declaration_error(source, node->first, "checked requires a contracted function type");
         if (*id != TYPE_UNKNOWN) return true;
         int width = integer_alias(source, node->first);
         if (node->kind == TYPE_SYNTAX_NAME && width)
@@ -17726,6 +18141,23 @@ static bool resolve_use(Compilation *c, size_t module_id, TypeScope scope,
 
         const ModuleName *entry = type_path(c, module_id, node);
         if (!entry) return false;
+        if (entry->kind == NAME_ALIAS) {
+            Alias *a = &c->program.aliases[entry->target];
+            if (a->resolving) return declaration_error(source, node->last, "cyclic type alias");
+            a->resolving = true;
+            bool ok = resolve_type(c, a->module, (TypeScope){0}, a->syntax, id);
+            a->resolving = false;
+            if (ok && node->checked) {
+                const Signature *sig = signature_for(&c->types, *id);
+                if (!sig || !sig->clause_count)
+                    return declaration_error(source, node->first, "checked requires a contracted function type");
+                if (c->omit_contracts)
+                    return declaration_error(source, node->first, "checked callback requires enabled contracts");
+            }
+            return ok;
+        }
+        if (node->checked)
+            return declaration_error(source, node->first, "checked requires a contracted function type");
         if (!is_type_name(entry))
             return call_error(&c->sources, node->last, "expected a type, found", node->last);
         if (entry->kind == NAME_STRUCTURE && c->program.structures[entry->target].type_parameter_count) {
@@ -17740,7 +18172,15 @@ static bool resolve_use(Compilation *c, size_t module_id, TypeScope scope,
 
     if (node->permission && !node->requirement_site)
         return declaration_error(source, node->first, "use a callable requirement on a parameter, bound or result");
+    if (node->checked && !node->contract)
+        return declaration_error(source, node->first, "checked requires a contracted function type");
+    if (node->checked && c->omit_contracts)
+        return declaration_error(source, node->first, "checked callback requires enabled contracts");
     Signature s = {.abi = node->abi, .is_unsafe = node->is_unsafe};
+    if (node->contract) {
+        s.clauses = node->contract->clauses;
+        s.clause_count = node->contract->clause_count;
+    }
     if (!allocate_inputs(&s, node->ordinary_count, node->input_count)) return false;
     for (size_t i = 0; i < s.count; i++) {
         TypeInput input = node->inputs[i];
@@ -18363,6 +18803,8 @@ static bool plan_layouts(Compilation *c) {
 
 static bool record_signature(Compilation *c, Function *fn) {
     Signature s = {.abi = fn->abi, .is_unsafe = fn->is_unsafe, .result = fn->result_kind};
+    s.clauses = fn->clauses;
+    s.clause_count = fn->clause_count;
     if (!allocate_inputs(&s, fn->ordinary_parameter_count, fn->parameter_count)) return false;
     for (size_t i = 0; i < s.count; i++) {
         s.parameters[i] = fn->parameters[i].type_kind;
@@ -19328,6 +19770,7 @@ static bool check_cursor(const Source *src, Function *fn, ActiveBindings *a, Sta
         const TypeEntry *parent = reference_for(c, b->type);
         if (p->writable && !(parent ? parent->exclusive : b->is_mutable))
             return declaration_error(src, x->token, "advancing a cursor requires write access");
+        if (p->writable && !writable_indices(src, fn, x)) return false;
         if (!check_selection(fn, a, x, p->writable)) return false;
         if (!parent) b->address_taken = true;
         if (a->needs_flow) *a->needs_flow = true;
@@ -20574,6 +21017,8 @@ static bool match_requirement(Compilation *c, Function *fn, Function *decl, Type
         return false;
     if (fn->is_method != header->is_method)
         return declaration_error(source, fn->name, "receiver does not match the trait requirement");
+    if (!same_clauses(fn->clauses, fn->clause_count, header->clauses, header->clause_count))
+        return declaration_error(source, fn->name, "contract differs from the trait requirement");
     if (fn->is_unsafe != header->is_unsafe || fn->abi != header->abi)
         return declaration_error(source, fn->name, "safety or ABI differs from the trait requirement");
     if (fn->ordinary_parameter_count != header->ordinary_parameter_count ||
@@ -20972,7 +21417,7 @@ static bool select_entry(Compilation *compilation) {
     const Source *entry_source = &compilation->sources.items[root->source_id];
     for (size_t i = 0; i < program->count; i++) {
         const Function *fn = &program->functions[i];
-        if (fn->default_helper || fn->is_anonymous || fn->impl_id) continue;
+        if (fn->validator || fn->default_helper || fn->is_anonymous || fn->impl_id) continue;
         if (fn->module_id == 0 && spelling_equals(entry_source, &fn->name, "main")) {
             program->main_index = i;
             break;
@@ -21346,13 +21791,13 @@ static bool bind_module_names(Compilation *compilation) {
     // on imported types, so assemble the namespaces before resolving them.
     for (size_t i = 0; i < program->count; i++) {
         const Function *function = &program->functions[i];
-        if (function->default_helper || function->pack_owner || function->is_case ||
+        if (function->validator || function->default_helper || function->pack_owner || function->is_case ||
             function->is_anonymous || function->impl_id) continue;
         Token name = function->name;
         const Source *source = &sources->items[name.source_id];
         for (size_t j = 0; j < i; j++) {
             const Function *earlier = &program->functions[j];
-            if (earlier->default_helper || earlier->pack_owner || earlier->is_case ||
+            if (earlier->validator || earlier->default_helper || earlier->pack_owner || earlier->is_case ||
                 earlier->is_anonymous || earlier->impl_id ||
                 earlier->module_id != function->module_id) continue;
 
@@ -21401,6 +21846,13 @@ static bool bind_module_names(Compilation *compilation) {
         ModuleName entry = {.name = trait->name, .site = trait->name, .kind = NAME_TRAIT,
                             .target = i, .is_public = trait->is_public};
         if (!add_module_name(sources, &modules->items[trait->module_id], entry)) return false;
+    }
+
+    for (size_t i = 0; i < program->alias_count; i++) {
+        const Alias *a = &program->aliases[i];
+        ModuleName entry = {.name = a->name, .site = a->name, .kind = NAME_ALIAS,
+                            .target = i, .is_public = a->is_public};
+        if (!add_module_name(sources, &modules->items[a->module], entry)) return false;
     }
 
     // At this point in the traversal each dependency has its re-exports too.
@@ -21565,6 +22017,10 @@ static bool collect_outcome_roles(Compilation *c) {
                     if (spelling_equals(src, &decl->name, "StaticStr")) c->types.static_text = decl->id;
                 }
             }
+            if (!e && !decl->type_parameter_count && decl->field_count == 1) {
+                if (spelling_equals(src, &decl->name, "RuleId")) c->types.rule_id = decl->id;
+                if (spelling_equals(src, &decl->name, "ConstraintError")) c->types.constraint_error = decl->id;
+            }
             if (!e && spelling_equals(src, &decl->name, "ShapeError") &&
                 !decl->type_parameter_count && decl->field_count == 4) {
                 const char *labels[] = {"parameter", "axis", "expected", "actual"};
@@ -21575,7 +22031,7 @@ static bool collect_outcome_roles(Compilation *c) {
                 if (valid) c->types.shape_error = decl->id;
             }
             if (e && spelling_equals(src, &decl->name, "PreconditionError") &&
-                !decl->type_parameter_count && e->length == 1)
+                !decl->type_parameter_count && e->length == 2)
                 c->types.precondition_error = decl->id;
             if (e && spelling_equals(src, &decl->name, "BorrowError") && e->length == 2 &&
                 spelling_equals(src, &e->variants[0].name, "Bounds") &&
@@ -21646,7 +22102,8 @@ static bool collect_outcome_roles(Compilation *c) {
     if (c->types.precondition_error) {
         const Structure *decl = structure_for(c, c->types.precondition_error);
         const Source *src = &c->sources.items[decl->name.source_id];
-        if (!c->types.shape_error || !outcome_case(src, decl, 0, "Shape", c->types.shape_error))
+        if (!c->types.shape_error || !outcome_case(src, decl, 0, "Shape", c->types.shape_error) ||
+            !outcome_case(src, decl, 1, "Condition", TYPE_USIZE))
             c->types.precondition_error = TYPE_UNKNOWN;
     }
     return true;
@@ -24048,14 +24505,29 @@ static bool check_function(Compilation *compilation, Function *function,
 
     bind_parameters(function, &active);
     if (outer) function->bindings.items[function->bindings.count++].type = TYPE_UNIT;
+    for (size_t i = function->preconditions; i < function->clause_count; i++)
+        for (size_t j = 0; j < function->parameter_count; j++)
+            if (spelling_equals(source, &function->parameters[j].name, "result")) {
+                free(active.indices);
+                return declaration_error(source, function->parameters[j].name, "result names the returned value in ensures");
+            }
     bool ok = check_defaults(source, function, &active);
+    if (ok && function->clause_count && !function->is_requirement)
+        ok = bind_dimensions(compilation, function, &active);
+    for (size_t i = 0; ok && i < function->clause_count; i++) {
+        const Clause *cl = &function->clauses[i];
+        active.postcondition = cl->post;
+        ok = visit_expected_expression(source, function, &active, cl->expression,
+                                       TYPE_BOOL, cl->post ? "ensures" : "requires");
+        active.postcondition = false;
+    }
     if (function->is_requirement) {
         free(active.indices);
         free_inference(&active.results);
         return ok;
     }
     if (ok && function->implementation == IMPL_SOURCE) {
-        ok = bind_dimensions(compilation, function, &active) &&
+        ok = (function->clause_count || bind_dimensions(compilation, function, &active)) &&
              visit_block(source, function, &active, &function->body, function->result_kind, 0);
         if (ok && function->result_kind == TYPE_UNKNOWN)
             ok = finish_result(source, function, &active);
@@ -24103,6 +24575,49 @@ static bool check_function(Compilation *compilation, Function *function,
     return ok;
 }
 
+// Only a literal has a fresh body in which to install contextual checks.
+// Reparse at the recorded clause positions, preserving original diagnostics.
+// Resolve parameter occurrences by position even when the literal renames d.
+static bool inherit_contract(Compilation *c, Function *child, const Signature *expected) {
+    if (!expected || !expected->clause_count || child->clause_count) return true;
+    const Clause *first = expected->clauses;
+    if (child->parameter_count != first->count) return true; // check_signature diagnoses arity.
+    Token start = first->keyword;
+    const Source *src = &c->sources.items[start.source_id];
+    if (child->name.source_id != start.source_id)
+        return declaration_error(&c->sources.items[child->name.source_id], child->name,
+            "write the callback contract explicitly across modules");
+    Parser p = {.program = &c->program, .expressions = &child->expressions,
+                .module_id = child->module_id, .lexer = {.source = src,
+                .source_id = start.source_id, .position = start.start,
+                .line = start.line, .column = start.column}};
+    child->inherits_contract = true;
+    TypeSyntaxIndex original = child->return_type;
+    child->return_type = 0; // The expected signature supplies the result.
+    bool ok = advance_token(&p) && parse_contract(&p, child);
+    child->return_type = original;
+    if (!ok || child->clause_count != expected->clause_count) return false;
+    for (size_t i = 0; i < child->clause_count; i++) {
+        Clause *cl = &child->clauses[i];
+        size_t length = strlen(first[i].key) + 1;
+        free(cl->key);
+        cl->key = malloc(length);
+        if (!cl->key) return false;
+        memcpy(cl->key, first[i].key, length);
+        cl->source_bound = first[i].source_bound;
+        for (size_t k = cl->first; k < cl->limit; k++) {
+            Expression *x = &child->expressions.nodes[k];
+            if (x->kind != EXPR_LEAF || x->token.kind != TOKEN_IDENTIFIER) continue;
+            for (size_t j = 0; j < first->count; j++)
+                if (same_name(src, x->token, first->names[j])) {
+                    x->token = child->parameters[j].name;
+                    break;
+                }
+        }
+    }
+    return true;
+}
+
 static bool check_anonymous_function(Function *parent, const ActiveBindings *active,
                                      Expression *node, const Signature *expected) {
     Compilation *c = active->compilation;
@@ -24115,6 +24630,7 @@ static bool check_anonymous_function(Function *parent, const ActiveBindings *act
         if (!child) return false;
         child->abstract_result = parent->abstract_result;
     }
+    if (!inherit_contract(c, child, expected)) return false;
     if (!check_signature(c, child, expected)) return false;
 
     ScopeLink link = {
@@ -25341,7 +25857,8 @@ static void print_statements(const TreePrinter *printer, const Block *block, int
 // to separate slots for mutable bindings. Tokens locate errors in the source.
 
 // A failed required lookup may have an arbitrary key and no numeric length.
-typedef enum { ACCESS_NO_END, ACCESS_BAD_STEP, ACCESS_ABSENT } AccessFailure;
+typedef enum { ACCESS_NO_END, ACCESS_BAD_STEP, ACCESS_ABSENT,
+               ACCESS_CONSTRAINT, ACCESS_REQUIRES, ACCESS_ENSURES } AccessFailure;
 
 typedef enum {
     IR_UNSUPPORTED,
@@ -25494,6 +26011,7 @@ typedef struct {
     TypeId signature_id;
     Token name;
     const Function *external_ava; // Borrowed declaration for provider diagnostics.
+    const Function *definition; // The checked contracts belong to the declaration.
     bool memory_body; // Allowed to reconstitute a loan to a checked place.
     ImplementationKind implementation;
     FunctionAbi abi;
@@ -26149,7 +26667,10 @@ static void print_ir(const Compilation *c, size_t index, const IrFunction *progr
             break;
         }
         case IR_ACCESS_FAIL:
-            puts(instruction.literal == ACCESS_ABSENT ? "    missing_element" :
+            puts(instruction.literal == ACCESS_CONSTRAINT ? "    invalid_constraint" :
+                 instruction.literal == ACCESS_REQUIRES ? "    requires_failed" :
+                 instruction.literal == ACCESS_ENSURES ? "    ensures_failed" :
+                 instruction.literal == ACCESS_ABSENT ? "    missing_element" :
                  instruction.literal == ACCESS_BAD_STEP ? "    invalid_step" : "    missing_endpoint");
             break;
         case IR_INVALID_VARIANT:
@@ -26521,7 +27042,7 @@ static bool build_flow(const IrFunction *program, ControlFlow *flow) {
             continue;
         }
         if (op == IR_ACCESS_FAIL || op == IR_INVALID_VARIANT) {
-            if (op == IR_ACCESS_FAIL && instruction.literal > ACCESS_ABSENT) return false;
+            if (op == IR_ACCESS_FAIL && instruction.literal > ACCESS_ENSURES) return false;
             if (instruction.type != TYPE_UNKNOWN || instruction.result != IR_NO_VALUE) return false;
             continue;
         }
@@ -29129,6 +29650,9 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
             vm->stop = TEST_FAULT;
             if (phase) fprintf(stderr, "%s:%zu:%zu: %s error: %s\n", source->path,
                     instruction.token.line, instruction.token.column, phase,
+                    instruction.literal == ACCESS_CONSTRAINT ? "required constant violates a constraint" :
+                    instruction.literal == ACCESS_REQUIRES ? "precondition failed" :
+                    instruction.literal == ACCESS_ENSURES ? "postcondition failed" :
                     instruction.literal == ACCESS_ABSENT ? "required lookup found no element" :
                     instruction.literal == ACCESS_BAD_STEP ? "invalid step or stride" :
                     "range iteration requires an upper endpoint");
@@ -29749,6 +30273,8 @@ typedef struct {
     size_t local_capacity;
     Expansion *expansion;
     bool terminated; // No path falls through the expression being lowered.
+    size_t *snapshots;
+    size_t return_value;
 } Lowering;
 
 // Private to lowering. SIZE_MAX already means an unavailable binding.
@@ -30964,6 +31490,41 @@ static bool parameter_extent(IrFunction *ir, TypeId type, size_t value,
            vector_part(ir, at, shape, axis, out);
 }
 
+static bool install_storage(Lowering *, size_t, size_t);
+
+// Evaluate a precondition against the already evaluated arguments. Only
+// the expression uses the provider's names. Temporary slots belong to the caller.
+static bool try_entry(Lowering *caller, const Function *fn, const IrInstruction *call,
+                      const Clause *cl, size_t *condition) {
+    Lowering test = {.source = &caller->program->owner->sources->items[fn->name.source_id],
+                     .function = fn, .purpose = caller->purpose, .resolved = caller->resolved,
+                     .program = caller->program, .local_capacity = caller->local_capacity};
+    size_t n = fn->bindings.count;
+    test.locations = malloc((n ? n : 1) * sizeof *test.locations);
+    if (!test.locations) return false;
+    bool ok = reserve_cleanup_slots(&test, n + caller->function->bindings.count +
+                                       caller->function->bindings.iteration_slots);
+    for (size_t i = 0; i < n; i++) test.locations[i] = SIZE_MAX;
+    for (size_t i = 0; ok && i < call->argument_count; i++) {
+        const Parameter *param = &fn->parameters[i];
+        size_t value = param->type_kind == TYPE_UNIT ? LOWERED_UNIT : call->arguments[i].index;
+        ok = install_storage(&test, i, value);
+    }
+    for (size_t i = call->argument_count; ok && i < n; i++) {
+        const Binding *b = &fn->bindings.items[i];
+        if (!b->extent_of) continue;
+        size_t k = b->extent_of - 1;
+        ok = parameter_extent(test.program, fn->parameters[k].type_kind,
+                              call->arguments[k].index, b->extent_axis, b->name, &test.locations[i]);
+    }
+    if (ok) ok = lower_expression(&test, cl->expression, condition);
+    caller->local_capacity = test.local_capacity;
+    free(test.locations);
+    free(test.actions);
+    free(test.tails);
+    return ok;
+}
+
 // Arguments are already evaluated and in parameter order. All failure edges
 // supply an Err to the same expression join. Only the final true edge calls.
 static bool lower_checked_call(Lowering *l, const Expression *node,
@@ -30972,8 +31533,10 @@ static bool lower_checked_call(Lowering *l, const Expression *node,
     const IrProgram *owner = ir->owner;
     const Signature *s = ir_signature(owner, owner->functions[call.function_index].signature_id);
     size_t count = node->validate_axes ? s->dimension_count : 0, failures = 0;
-    size_t *jumps = count ? calloc(count, sizeof *jumps) : NULL;
-    if (count && !jumps) goto fail;
+    const Function *fn = owner->functions[call.function_index].definition;
+    size_t clauses = fn ? fn->preconditions : 0;
+    size_t *jumps = count + clauses ? calloc(count + clauses, sizeof *jumps) : NULL;
+    if ((count || clauses) && !jumps) goto fail;
     for (size_t i = 0; i < count; i++) {
         if (!node->validate_axes[i]) continue;
         DimensionUse d = s->dimensions[i], first = s->dimensions[d.first];
@@ -30990,6 +31553,22 @@ static bool lower_checked_call(Lowering *l, const Expression *node,
             !leave_scope(l, depth) ||
             !shape_failure(ir, node, d, eq.left, eq.right, &error) ||
             !jump_to_join(l, node->type, error, &jumps[failures++])) goto fail;
+        ir->instructions[pc].target = ir->count;
+        if (!start_block(l, TYPE_UNKNOWN, NULL)) goto fail;
+    }
+    for (size_t i = 0; i < clauses; i++) {
+        size_t ok, number, error, failure;
+        if (!try_entry(l, fn, &call, &fn->clauses[i], &ok)) goto fail;
+        size_t pc = ir->count;
+        IrInstruction branch = {.opcode = IR_BRANCH, .token = node->token, .operand = ok,
+                                .otherwise = pc + 1};
+        IrInstruction tag = {.opcode = IR_CONST, .type = TYPE_USIZE,
+                             .token = node->token, .literal = i + 1};
+        if (!emit_ir(ir, branch) || !start_block(l, TYPE_UNKNOWN, NULL) ||
+            !leave_scope(l, depth) || !emit_result(ir, tag, &number) ||
+            !wrap_variant(ir, node->token, owner->types->precondition_error, 1, number, &error) ||
+            !wrap_variant(ir, node->token, node->type, owner->types->result.failure, error, &failure) ||
+            !jump_to_join(l, node->type, failure, &jumps[failures++])) goto fail;
         ir->instructions[pc].target = ir->count;
         if (!start_block(l, TYPE_UNKNOWN, NULL)) goto fail;
     }
@@ -31293,8 +31872,82 @@ static bool lower_call(Lowering *lowering, const Expression *node, size_t *resul
     return false;
 }
 
+static bool guard_condition(Lowering *l, Token at, size_t condition, AccessFailure why) {
+    IrFunction *ir = l->program;
+    size_t branch = ir->count;
+    IrInstruction test = {.opcode = IR_BRANCH, .token = at, .operand = condition,
+                          .otherwise = branch + 1};
+    IrInstruction failure = {.opcode = IR_ACCESS_FAIL, .result = IR_NO_VALUE,
+                             .token = at, .literal = why};
+    if (!emit_ir(ir, test) || !start_block(l, TYPE_UNKNOWN, NULL) || !emit_ir(ir, failure))
+        return false;
+    ir->instructions[branch].target = ir->count;
+    return start_block(l, TYPE_UNKNOWN, NULL);
+}
+
+// Evaluate the fields once. Validators receive their operands in declaration
+// order. Only the successful path can introduce an inhabitant of the type.
+static bool lower_candidate(Lowering *l, const Expression *x, IrInstruction build, size_t *out) {
+    IrFunction *ir = l->program;
+    const TypeTable *types = ir->owner->types;
+    const Structure *s = x->candidate;
+    bool required = x->required_literal;
+    size_t *edges = calloc(s->rule_count + 1, sizeof *edges);
+    if (!edges) goto failed;
+    for (size_t i = 0; i < s->rule_count; i++) {
+        const ValueRule *r = &s->rules[i];
+        size_t count = r->field ? 1 : s->field_count;
+        IrInstruction call = {.opcode = IR_CALL, .type = TYPE_BOOL, .token = x->token,
+                              .function_index = r->function, .argument_count = count};
+        if (count) {
+            call.arguments = malloc(sizeof *call.arguments * count);
+            if (!call.arguments) goto failed;
+            memcpy(call.arguments, build.arguments + (r->field ? r->field - 1 : 0),
+                   count * sizeof *call.arguments);
+        }
+        size_t ok;
+        if (!emit_result(ir, call, &ok)) { free(call.arguments); goto failed; }
+        if (required) {
+            if (!guard_condition(l, r->where, ok, ACCESS_CONSTRAINT)) goto failed;
+            continue;
+        }
+        size_t branch = ir->count;
+        IrInstruction test = {.opcode = IR_BRANCH, .token = x->token, .operand = ok,
+                              .otherwise = branch + 1};
+        if (!emit_ir(ir, test) || !start_block(l, TYPE_UNKNOWN, NULL)) goto failed;
+        const AggregateType *text = ir_aggregate(ir->owner, types->static_text);
+        Value parts[] = {{.type = TYPE_USIZE, .bits = r->identity.length},
+                         {.type = text->elements[1], .bits = r->address}};
+        size_t error, failure;
+        if (!emit_saved(ir, x->token, (Value){.type = types->constraint_error}, parts, &error) ||
+            !wrap_variant(ir, x->token, x->type, types->result.failure, error, &failure) ||
+            !jump_to_join(l, x->type, failure, &edges[i])) goto failed;
+        ir->instructions[branch].target = ir->count;
+        if (!start_block(l, TYPE_UNKNOWN, NULL)) goto failed;
+    }
+    size_t candidate;
+    if (!emit_result(ir, build, &candidate)) goto failed;
+    build.arguments = NULL;
+    if (required) {
+        *out = candidate;
+    } else {
+        size_t success;
+        if (!wrap_variant(ir, x->token, x->type, types->result.success, candidate, &success) ||
+            !jump_to_join(l, x->type, success, &edges[s->rule_count])) goto failed;
+        for (size_t i = 0; i <= s->rule_count; i++) ir->instructions[edges[i]].target = ir->count;
+        if (!start_block(l, x->type, out)) goto failed;
+    }
+    free(edges);
+    return true;
+failed:
+    free(build.arguments);
+    free(edges);
+    return false;
+}
+
 static bool lower_aggregate(Lowering *lowering, const Expression *node, size_t *result) {
     size_t depth_at_entry = lowering->action_count;
+    TypeId aggregate = node->candidate ? node->candidate->id : node->type;
     bool named = node->kind == EXPR_STRUCT || node->alternative;
     size_t first = 0;
     size_t supplied_count = named ? node->argument_count : node->tuple.count;
@@ -31303,11 +31956,11 @@ static bool lower_aggregate(Lowering *lowering, const Expression *node, size_t *
     size_t structure_index = 0;
     if (named) {
         const IrProgram *ir = lowering->program->owner;
-        const TypeEntry *entry = type_entry(ir->types, node->type);
+        const TypeEntry *entry = type_entry(ir->types, aggregate);
         if (!entry || entry->kind != KIND_STRUCTURE ||
             entry->index >= ir->types->structure_count) return false;
         structure_index = entry->argument_count ? ir->types->structure_count + entry->default_row : entry->index;
-        shape = aggregate_for(ir->types, node->type);
+        shape = aggregate_for(ir->types, aggregate);
         if (!shape) return false;
         count = shape->count;
         if (node->alternative) {
@@ -31320,7 +31973,7 @@ static bool lower_aggregate(Lowering *lowering, const Expression *node, size_t *
         .opcode = node->alternative ? IR_VARIANT :
                   node->kind == EXPR_ARRAY ? IR_ARRAY : IR_AGGREGATE,
         .variant = node->alternative ? node->alternative - 1 : 0,
-        .type = node->type, .token = node->token,
+        .type = aggregate, .token = node->token,
         .argument_count = count
     };
     if (count) {
@@ -31365,6 +32018,7 @@ static bool lower_aggregate(Lowering *lowering, const Expression *node, size_t *
     }
 
     if (!commit_pending(lowering, depth_at_entry)) { free(op.arguments); return false; }
+    if (node->candidate) return lower_candidate(lowering, node, op, result);
     if (emit_result(lowering->program, op, result)) return true;
     free(op.arguments);
     return false;
@@ -31545,8 +32199,9 @@ static size_t stored_root(const Lowering *l, const Expression *node, const Expre
                           IrLocation *loc) {
     loc->depth = path_depth(l->function->expressions.nodes, node, root);
     node = *root;
+    // The contract result is an SSA value, even when parameter zero has a local slot.
     if (node->kind != EXPR_LEAF || node->token.kind != TOKEN_IDENTIFIER ||
-        node->is_module_constant || node->is_function_ref) return SIZE_MAX;
+        node->is_module_constant || node->is_function_ref || node->result_value) return SIZE_MAX;
     const Binding *binding = &l->function->bindings.items[node->binding_index];
     loc->through_reference = ir_ref(l->program->owner, binding->type) != NULL;
     loc->root_type = node->type;
@@ -31623,6 +32278,13 @@ static bool lower_value(Lowering *lowering, size_t index, size_t *result);
 static bool lower_operand(Lowering *, size_t, size_t *);
 
 static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
+    const Expression *term = &lowering->function->expressions.nodes[index];
+    if (term->result_value) { *result = lowering->return_value; return true; }
+    if (term->snapshot) {
+        if (!lowering->snapshots) return false;
+        *result = lowering->snapshots[index];
+        return true;
+    }
     size_t depth = lowering->action_count;
     bool ok = lower_operand(lowering, index, result);
     if (lowering->terminated) lowering->action_count = depth;
@@ -32588,7 +33250,36 @@ fail:
     return false;
 }
 
+// Guard every exit, including propagation, after running any deferred
+// actions. The SSA value being returned is already fixed at this point.
+static bool contract_phase(Lowering *l, bool post, size_t value) {
+    const Function *fn = l->function;
+    if (!fn || !fn->clause_count || (fn->omit_contracts && l->purpose == LOWER_RUNTIME) ||
+        (l->purpose != LOWER_RUNTIME && l->purpose != LOWER_EVALUATION)) return true;
+    l->return_value = value;
+    for (size_t i = 0; i < fn->clause_count; i++) {
+        const Clause *cl = &fn->clauses[i];
+        if (cl->post && !post) {
+            for (size_t j = cl->first; j < cl->limit; j++) {
+                const Expression *x = &fn->expressions.nodes[j];
+                if (!x->snapshot) continue;
+                if (!l->snapshots) {
+                    l->snapshots = calloc(fn->expressions.count, sizeof *l->snapshots);
+                    if (!l->snapshots) return false;
+                }
+                if (!lower_expression(l, x->arguments[0].value_index, &l->snapshots[j])) return false;
+            }
+        }
+        if (cl->post != post) continue;
+        size_t condition;
+        if (!lower_expression(l, cl->expression, &condition) ||
+            !guard_condition(l, cl->keyword, condition, post ? ACCESS_ENSURES : ACCESS_REQUIRES)) return false;
+    }
+    return true;
+}
+
 static bool emit_return(Lowering *lowering, size_t value) {
+    if (!contract_phase(lowering, true, value)) return false;
     IrInstruction ret = {
         .opcode = IR_RETURN,
         .type = lowering->program->result_kind
@@ -33741,7 +34432,8 @@ static bool lower_pass(const Source *source, const Function *function,
     } else if (purpose == LOWER_MODULE_CONSTANT) {
         ok = lower_expression(&lowering, program->module_constant->value_index, &result);
     } else {
-        ok = lower_parameters(&lowering) && lower_block(&lowering, &function->body, &result);
+        ok = lower_parameters(&lowering) && contract_phase(&lowering, false, 0) &&
+             lower_block(&lowering, &function->body, &result);
     }
     if (ok && !lowering.terminated) {
         // The checker guarantees a final value when the function falls through.
@@ -33750,6 +34442,7 @@ static bool lower_pass(const Source *source, const Function *function,
     if (ok) ok = emit_return_tails(&lowering);
     *owners = lowering.serial;
     free(lowering.actions);
+    free(lowering.snapshots);
     free(lowering.tails);
     free(lowering.locations);
     return ok;
@@ -33967,11 +34660,14 @@ typedef enum {
     NULL_CALLBACK_ARGUMENT,
     NULL_CALLBACK_RESULT,
     INDEX_OUT_OF_BOUNDS, INVALID_RANGE, INVALID_STEP, MISSING_ENDPOINT,
-    RAW_NULL, RAW_ALIGNMENT, RAW_ADDRESS_OVERFLOW, MISSING_ELEMENT, INVALID_SCALAR, FAULT_COUNT
+    RAW_NULL, RAW_ALIGNMENT, RAW_ADDRESS_OVERFLOW, MISSING_ELEMENT, CONSTRAINT_FAILED, REQUIRES_FAILED, ENSURES_FAILED, INVALID_SCALAR, FAULT_COUNT
 } RuntimeFault;
 
 static const char *const fault_text[FAULT_COUNT] = {
     [INVALID_SCALAR] = "invalid Unicode scalar",
+    [CONSTRAINT_FAILED] = "required constant violates a constraint",
+    [REQUIRES_FAILED] = "precondition failed",
+    [ENSURES_FAILED] = "postcondition failed",
     [MISSING_ELEMENT] = "required lookup found no element",
     [MISSING_ENDPOINT] = "range iteration requires an upper endpoint",
     [INVALID_RANGE] = "invalid range",
@@ -36372,6 +37068,9 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
         switch (instruction.opcode) {
         case IR_ACCESS_FAIL:
             if (!emit_fault_branch(machine, X64_JMP,
+                    instruction.literal == ACCESS_CONSTRAINT ? CONSTRAINT_FAILED :
+                    instruction.literal == ACCESS_REQUIRES ? REQUIRES_FAILED :
+                    instruction.literal == ACCESS_ENSURES ? ENSURES_FAILED :
                     instruction.literal == ACCESS_ABSENT ? MISSING_ELEMENT :
                     instruction.literal == ACCESS_BAD_STEP ? INVALID_STEP : MISSING_ENDPOINT,
                     instruction.token)) return false;
@@ -40208,11 +40907,14 @@ typedef enum {
     SECTION_STRTAB,
     SECTION_SHSTRTAB,
     SECTION_GNU_STACK,
+    SECTION_CONTRACTS,
     SECTION_COUNT
 } ElfSectionIndex;
 
 typedef struct {
     ElfSectionHeader sections[SECTION_COUNT];
+    ByteBuffer contracts;
+    size_t section_count;
     ByteBuffer section_names;
     ByteBuffer symbol_names;
     ByteBuffer symbols;
@@ -40222,6 +40924,7 @@ typedef struct {
 } ElfTables;
 
 static void free_elf_tables(ElfTables *tables) {
+    free(tables->contracts.bytes);
     free(tables->section_names.bytes);
     free(tables->symbol_names.bytes);
     free(tables->symbols.bytes);
@@ -40247,9 +40950,10 @@ static bool build_section_names(ElfTables *tables) {
         [SECTION_STRTAB] = ".strtab",
         [SECTION_SHSTRTAB] = ".shstrtab",
         [SECTION_GNU_STACK] = ".note.GNU-stack",
+        [SECTION_CONTRACTS] = ".ava.contracts",
     };
 
-    for (size_t i = 0; i < SECTION_COUNT; i++) {
+    for (size_t i = 0; i < tables->section_count; i++) {
         ElfSectionHeader *section = &tables->sections[i];
         if (!append_name(&tables->section_names, names[i], &section->name)) {
             return false;
@@ -40564,7 +41268,7 @@ static bool install_elf_header(ByteBuffer *out, const ElfHeader *header) {
     return ok;
 }
 
-static bool finish_elf_header(ByteBuffer *out, size_t section_offset) {
+static bool finish_elf_header(ByteBuffer *out, size_t section_offset, uint16_t count) {
     ElfHeader header = {
         .ident = {0x7f, 'E', 'L', 'F', ELFCLASS64, ELFDATA2LSB, EV_CURRENT},
         .type = ET_REL,
@@ -40573,7 +41277,7 @@ static bool finish_elf_header(ByteBuffer *out, size_t section_offset) {
         .section_offset = section_offset,
         .header_size = ELF_HEADER_SIZE,
         .section_entry_size = ELF_SECTION_HEADER_SIZE,
-        .section_count = SECTION_COUNT,
+        .section_count = count,
         .section_names = SECTION_SHSTRTAB,
     };
 
@@ -40595,28 +41299,186 @@ static bool layout_object(const EncodedProgram *encoded, ElfTables *tables,
         [SECTION_STRTAB] = &tables->symbol_names,
         [SECTION_SHSTRTAB] = &tables->section_names,
         [SECTION_GNU_STACK] = &empty,
+        [SECTION_CONTRACTS] = &tables->contracts,
     };
 
-    for (size_t i = 1; i < SECTION_COUNT; i++) {
+    for (size_t i = 1; i < tables->section_count; i++) {
         if (!append_section(out, &tables->sections[i], contents[i])) return false;
     }
 
     if (!align_buffer(out, ELF_TABLE_ALIGNMENT)) return false;
     size_t section_offset = out->count;
-    for (size_t i = 0; i < SECTION_COUNT; i++) {
+    for (size_t i = 0; i < tables->section_count; i++) {
         if (!write_section_header(out, &tables->sections[i])) return false;
     }
 
-    return finish_elf_header(out, section_offset);
+    return finish_elf_header(out, section_offset, (uint16_t)tables->section_count);
 }
 
-static bool make_elf_object(const MachineProgram *program,
+// Full, length-delimited identities survive elimination of the original call.
+// Record each reachable definition once per declaration in first-use order.
+static bool contract_text(ByteBuffer *out, const char *s) {
+    size_t n = strlen(s);
+    if (!n || n > UINT32_MAX || !emit_u32_le(out, (uint32_t)n)) return false;
+    for (size_t i = 0; i < n; i++) if (!emit_byte(out, (uint8_t)s[i])) return false;
+    return true;
+}
+
+static bool contract_shape(ByteBuffer *, const Compilation *, TypeId);
+
+static bool contract_dependencies(const Compilation *c, const IrProgram *evaluation,
+                                  const Function *fn, size_t start,
+                                  size_t end, bool publish, bool *seen, ByteBuffer *out) {
+    for (size_t i = start; i < end; i++) {
+        const Expression *x = &fn->expressions.nodes[i];
+        if (x->is_module_constant) {
+            ModuleConstant *item = &c->program.constants[x->constant_index];
+            const Function *scope = &item->scope;
+            Value v = evaluation->module_constants[x->constant_index].saved.value;
+            if (item->metadata || scope->impl_id || scope->module_id != fn->module_id ||
+                !v.type || v.type >= FIRST_DYNAMIC)
+                return declaration_error(&c->sources.items[x->token.source_id], x->token,
+                    "a published predicate needs a local scalar constant");
+            // The interface materialises the computed value. The source of
+            // its initializer (and its private dependencies) stays local.
+            if (publish) item->scope.contract_source = true;
+            if (!emit_byte(out, 'K') || !contract_text(out, type_names[v.type]) ||
+                !emit_u64_le(out, v.bits)) return false;
+        }
+        if (!x->numeric_call && !x->calls_equality &&
+            (x->kind != EXPR_CALL || x->snapshot || x->alternative ||
+             x->layout_type || x->array_role == ARRAY_LEN)) continue;
+        size_t id = x->numeric_call ? x->numeric_call - 1 : x->function_index;
+        if (id >= c->program.count || seen[id]) continue;
+        Function *dep = &c->program.functions[id];
+        if (dep->predicate_state != 2) continue;
+        seen[id] = true;
+        const Source *src = &c->sources.items[dep->name.source_id];
+        if (dep->impl_id || dep->is_public || dep->module_id != fn->module_id || !dep->source_end)
+            return declaration_error(src, dep->name,
+                "a published predicate needs a private helper in its own module");
+        if (publish) dep->contract_source = true;
+        Clause body = {.keyword = dep->pack_start, .end = dep->source_end};
+        bool ok = clause_key(src, &body, dep) && emit_byte(out, 'H') &&
+                  contract_text(out, body.key);
+        free(body.key);
+        free(body.names);
+        if (!ok || !contract_dependencies(c, evaluation, dep, 0, dep->expressions.count, publish, seen, out))
+            return false;
+    }
+    return true;
+}
+
+static bool minimum_checks(const Compilation *c, TypeSyntaxIndex id) {
+    return id != NO_TYPE_SYNTAX && id < c->program.types.count && ungroup_type(&c->program.types, id)->checked;
+}
+
+static const Signature *nested_contract(const Compilation *c, const Function *fn, size_t i) {
+    TypeId type = i == fn->parameter_count ? fn->result_kind : fn->parameters[i].type_kind;
+    const Signature *sig = signature_for(&c->types, type);
+    return sig && sig->clause_count ? sig : NULL;
+}
+
+static bool contract_record(ByteBuffer *out, const Compilation *c, const IrProgram *evaluation,
+                            const char *name,
+                            const Structure *s, const Function *fn, bool publish) {
+    if (fn && !fn->clause_count) {
+        bool nested = false;
+        for (size_t i = 0; i <= fn->parameter_count; i++)
+            if (nested_contract(c, fn, i)) nested = true;
+        if (!nested) return true;
+    }
+    if (!out->count && !emit_u32_le(out, 1)) return false;
+    if (!emit_byte(out, publish) || !emit_byte(out, s || !c->omit_contracts) ||
+        !contract_text(out, name)) return false;
+    size_t length = out->count;
+    if (!emit_u32_le(out, 0)) return false;
+    bool *seen = calloc(c->program.count, sizeof *seen);
+    if (!seen) return false;
+    bool ok = true;
+    if (s) {
+        // A folded client can lose its last symbol reference. Keep the
+        // field types that determined the meaning of its rule here too.
+        ok = contract_shape(out, c, s->id);
+        for (size_t i = 0; ok && i < s->rule_count; i++) {
+            ValueRule rule = s->rules[i];
+            const Function *check = &c->program.functions[rule.function];
+            const Source *src = &c->sources.items[rule.where.source_id];
+            Clause body = {.keyword = rule.where, .end = rule.end};
+            ok = clause_key(src, &body, check) && emit_byte(out, 'V') &&
+                 emit_u32_le(out, (uint32_t)rule.field) && contract_text(out, body.key) &&
+                 contract_dependencies(c, evaluation, check, 0, check->expressions.count, publish, seen, out);
+            free(body.key);
+            free(body.names);
+        }
+    } else {
+        for (size_t i = 0; ok && i < fn->clause_count; i++) {
+            Clause cl = fn->clauses[i];
+            ok = emit_byte(out, cl.post ? 'Q' : 'P') && contract_text(out, cl.key) &&
+                 contract_dependencies(c, evaluation, fn, cl.first, cl.limit, publish, seen, out);
+        }
+        for (size_t i = 0; ok && i <= fn->parameter_count; i++) {
+            const Signature *sig = nested_contract(c, fn, i);
+            if (!sig) continue;
+            TypeSyntaxIndex syntax = i == fn->parameter_count ? fn->return_type : fn->parameters[i].type;
+            ok = emit_byte(out, 'F') && emit_u32_le(out, (uint32_t)i) &&
+                 emit_byte(out, minimum_checks(c, syntax)) && emit_u32_le(out, (uint32_t)sig->clause_count);
+            for (size_t j = 0; ok && j < sig->clause_count; j++) {
+                const Clause *cl = &sig->clauses[j];
+                if (cl->source_bound) {
+                    ok = declaration_error(&c->sources.items[cl->keyword.source_id], cl->keyword,
+                        "write a self-contained callback contract across modules");
+                    break;
+                }
+                ok = contract_text(out, cl->key);
+            }
+        }
+    }
+    free(seen);
+    size_t n = out->count - length - 4;
+    if (!ok || n > UINT32_MAX) return false;
+    for (unsigned i = 0; i < 4; i++) out->bytes[length + i] = (uint8_t)(n >> (8*i));
+    return true;
+}
+
+static bool describe_contracts(const Compilation *c, const IrProgram *evaluation, ElfTables *tables) {
+    ByteBuffer *out = &tables->contracts;
+    for (size_t i = 0; i < c->program.structure_count; i++) {
+        const Structure *s = &c->program.structures[i];
+        bool external = s->external_module.length != 0;
+        if (!s->rule_count || !(external ? s->rules_used : s->described)) continue;
+        if (!contract_record(out, c, evaluation, (const char *)s->rules[0].identity.bytes, s, NULL, !external))
+            return false;
+    }
+    for (size_t i = 0; i < c->program.count; i++) {
+        const Function *fn = &c->program.functions[i];
+        if (fn->external_symbol && fn->contract_used &&
+            !contract_record(out, c, evaluation, fn->external_symbol, NULL, fn, false)) return false;
+        if (fn->member_symbol &&
+            !contract_record(out, c, evaluation, fn->member_symbol, NULL, fn, true)) return false;
+    }
+    const Module *root = &c->modules.items[0];
+    for (size_t i = 0; i < root->name_count; i++) {
+        const ModuleName *m = &root->names[i];
+        if (m->export_symbol &&
+            !contract_record(out, c, evaluation, m->export_symbol, NULL, &c->program.functions[m->target], true))
+            return false;
+    }
+    tables->section_count = out->count ? SECTION_COUNT : SECTION_CONTRACTS;
+    tables->sections[SECTION_CONTRACTS].type = SHT_PROGBITS;
+    tables->sections[SECTION_CONTRACTS].alignment = 1;
+    return true;
+}
+
+static bool make_elf_object(const Compilation *c, const IrProgram *evaluation,
+                            const MachineProgram *program,
                             const EncodedProgram *encoded, ByteBuffer *out) {
     ElfTables tables = {0};
     describe_sections(&tables);
     if (program->has_tables) tables.sections[SECTION_RODATA].alignment = 8;
 
-    bool ok = build_section_names(&tables)
+    bool ok = describe_contracts(c, evaluation, &tables)
+           && build_section_names(&tables)
            && build_symbols(program, encoded, &tables)
            && build_relocations(program, encoded, &tables)
            && layout_object(encoded, &tables, out);
@@ -42288,6 +43150,111 @@ static bool finish_image(ByteBuffer *out, const LinkObject *objects, size_t coun
 }
 
 // Both producers keep their bytes alive. Only decoded metadata belongs here.
+typedef struct {
+    const Source *file;
+    bool provides, checked;
+    const unsigned char *key, *body;
+    uint32_t name_length, length;
+} LinkContract;
+
+static bool contract_piece(const unsigned char **cursor, size_t *left,
+                           const unsigned char **bytes, uint32_t *size) {
+    if (*left < 4) return false;
+    *size = read_u32_le(*cursor);
+    if (!*size || *size > *left - 4) return false;
+    *bytes = *cursor + 4;
+    *cursor = *bytes + *size;
+    *left -= 4 + (size_t)*size;
+    return true;
+}
+
+static bool read_contracts(const LinkObject *o, LinkContract **records,
+                           size_t *count, size_t *capacity) {
+    const Source *file = o->file;
+    const ElfSectionHeader *strings = &o->sections[o->section_names_index].header;
+    bool found = false;
+    for (size_t i = 1; i < o->section_count; i++) {
+        const ElfSectionHeader *s = &o->sections[i].header;
+        if (!string_equals(table_string(file, strings, s->name), ".ava.contracts")) continue;
+        if (found || s->flags || s->type != SHT_PROGBITS || s->size <= 4)
+            return object_error(file, "invalid .ava.contracts section");
+        found = true;
+        const unsigned char *p = file->bytes + s->offset;
+        if (read_u32_le(p) != 1) return object_error(file, "unsupported Ava contract version");
+        size_t left = s->size - 4;
+        p += 4;
+        while (left) {
+            if (left < 2 || p[0] > 1 || p[1] > 1)
+                return object_error(file, "invalid Ava contract flags");
+            LinkContract item = {.file = file, .provides = p[0], .checked = p[1]};
+            p += 2;
+            left -= 2;
+            if (!contract_piece(&p, &left, &item.key, &item.name_length) ||
+                !contract_piece(&p, &left, &item.body, &item.length))
+                return object_error(file, "truncated Ava contract record");
+            if (*count == *capacity) {
+                LinkContract *more = grow_type_array(*records, capacity, sizeof *more);
+                if (!more) return false;
+                *records = more;
+            }
+            (*records)[(*count)++] = item;
+        }
+    }
+    return true;
+}
+
+static bool check_link_contracts(const LinkObject *objects, size_t count) {
+    LinkContract *items = NULL;
+    size_t used = 0, capacity = 0;
+    bool ok = true;
+    for (size_t i = 0; ok && i < count; i++)
+        ok = read_contracts(&objects[i], &items, &used, &capacity);
+    for (size_t i = 0; ok && i < used; i++) {
+        const LinkContract *a = &items[i], *b = NULL;
+        if (a->provides) continue;
+        for (size_t j = 0; j < used; j++) {
+            const LinkContract *candidate = &items[j];
+            if (!candidate->provides || a->name_length != candidate->name_length ||
+                memcmp(a->key, candidate->key, a->name_length)) continue;
+            if (b) { ok = object_error(candidate->file, "duplicate contract provider"); break; }
+            b = candidate;
+        }
+        if (!ok) break;
+        const char *why = !b ? "missing contract provider" :
+            b->length != a->length || memcmp(b->body, a->body, a->length) ?
+            "incompatible contract" : a->checked && !b->checked ? "contract checks disabled" : NULL;
+        if (why) {
+            fprintf(stderr, "%s: %s for %.*s\n", a->file->path, why, (int)a->name_length, a->key);
+            if (b) fprintf(stderr, "%s: note: contract provided here\n", b->file->path);
+            ok = false;
+        }
+    }
+    // Also protect a caller compiled before its callee gained a contract.
+    // The old object can still use the exact same physical calling convention.
+    for (size_t i = 0; ok && used && i < count; i++) {
+        const LinkObject *obj = &objects[i];
+        const ElfSectionHeader *table = &obj->sections[obj->symbols_index].header;
+        const ElfSectionHeader *strings = &obj->sections[table->link].header;
+        for (size_t j = 1; ok && j < table->size / ELF_SYMBOL_SIZE; j++) {
+            ElfSymbol symbol = read_symbol(obj->file, table, j);
+            if (symbol.section != SHN_UNDEF) continue;
+            const char *name = table_string(obj->file, strings, symbol.name);
+            if (!name) { ok = object_error(obj->file, "invalid symbol name"); break; }
+            size_t n = strlen(name);
+            bool requires = false, declares = false;
+            for (size_t k = 0; k < used; k++) {
+                if (items[k].name_length != n || memcmp(name, items[k].key, n)) continue;
+                if (items[k].provides) requires = true;
+                else if (items[k].file == obj->file) declares = true;
+            }
+            if (requires && !declares)
+                ok = object_error(obj->file, "missing contract expectation for imported function");
+        }
+    }
+    free(items);
+    return ok;
+}
+
 static bool link_objects(const Source *generated, const Sources *files,
                          const char *output_path) {
     size_t first_disk = generated ? 1 : 0;
@@ -42303,6 +43270,7 @@ static bool link_objects(const Source *generated, const Sources *files,
     for (size_t i = 0; ok && i < files->count; i++) {
         ok = decode_object(&files->items[i], &objects[first_disk + i]);
     }
+    if (ok) ok = check_link_contracts(objects, count);
 
     GlobalSymbols globals = {0};
     for (size_t i = 0; ok && i < count; i++) {
@@ -42599,6 +43567,16 @@ static bool symbol_type(SymbolWriter *writer, TypeId type, size_t depth) {
     const Signature *sig = signature_for(&c->types, type);
     return sig && symbol_text(out, sig->abi == ABI_C ? ".fn.c" : ".fn.ava") &&
            symbol_signature(writer, sig, depth + 1);
+}
+
+static bool contract_shape(ByteBuffer *out, const Compilation *c, TypeId type) {
+    ByteBuffer bytes = {0};
+    SymbolWriter writer = {.compilation = c, .out = &bytes};
+    bool ok = symbol_type(&writer, type, 0) && emit_byte(&bytes, 0) &&
+              emit_byte(out, 'T') && contract_text(out, (const char *)bytes.bytes);
+    free(writer.numbers);
+    free(bytes.bytes);
+    return ok;
 }
 
 // Encode equal dimensions by the order of their first occurrence across
@@ -43076,6 +44054,17 @@ static bool interface_field_default(FILE *out, const Compilation *c, const IrPro
 
 // Never distribute the defaults for a closed constructor. A whole saved
 // value of that type can still appear in another declaration.
+static void write_value_rules(FILE *out, const Compilation *c, const Structure *decl, size_t field) {
+    for (size_t i = 0; i < decl->rule_count; i++) {
+        ValueRule r = decl->rules[i];
+        if (r.field != field) continue;
+        if (!field) fputs("       ", out);
+        Clause clause = {.keyword = r.where, .end = r.end};
+        write_conditions(out, &c->sources, &clause, 1);
+        if (!field) fputs(",\n", out);
+    }
+}
+
 static bool interface_field(FILE *out, const Compilation *c, const IrProgram *ir,
                             const Structure *decl, size_t j, bool open) {
     const Field *field = &decl->fields[j];
@@ -43089,6 +44078,7 @@ static bool interface_field(FILE *out, const Compilation *c, const IrProgram *ir
         if (out) fputs(" = ", out);
         if (!interface_field_default(out, c, ir, decl, j)) return false;
     }
+    if (out) write_value_rules(out, c, decl, j + 1);
     if (out) fputs(",\n", out);
     return true;
 }
@@ -43584,6 +44574,7 @@ static bool write_interface_parameters(FILE *out, const Compilation *c,
             else fprintf(out, "input%zu", i);
         } else write_interface_name(out, &c->sources, p->name);
         fputs(": ", out);
+        if (minimum_checks(c, p->type)) fputs("checked ", out);
         write_input_type(out, c, p->type_kind, c->core_alias, NULL, i, p->type);
         if (!p->has_default) continue;
 
@@ -43599,12 +44590,13 @@ static bool write_interface_signature(FILE *out, const Compilation *c,
     size_t split = decl->ordinary_parameter_count;
     if (!write_interface_parameters(out, c, decl, fn, 0, split)) return false;
     fputs(" -> ", out);
-    write_result_type(out, c, decl->result_kind, split < decl->parameter_count, c->core_alias);
+    write_result_type(out, c, decl->result_kind, split < decl->parameter_count || decl->clause_count, c->core_alias);
     if (split < decl->parameter_count) {
         fputs(" with ", out);
         if (!write_interface_parameters(out, c, decl, fn, split, decl->parameter_count))
             return false;
     }
+    write_conditions(out, &c->sources, decl->clauses, decl->clause_count);
     fputc('\n', out);
     return true;
 }
@@ -43692,6 +44684,7 @@ static bool write_interface_structure(FILE *out, const Compilation *c,
         bool open = decl->is_public && open_structure(decl);
         for (size_t i = 0; i < decl->field_count; i++)
             if (!interface_field(out, c, ir, decl, i, open)) return false;
+        write_value_rules(out, c, decl, 0);
     }
     fputs("    }\n", out);
     if (decl->closure_entry) {
@@ -43807,6 +44800,26 @@ static bool write_interface(FILE *out, const Compilation *c,
                 return false;
         }
         fputs("}\n", out);
+    }
+    for (size_t i = 0; i < c->program.constant_count; i++) {
+        const ModuleConstant *item = &c->program.constants[i];
+        if (!item->scope.contract_source) continue;
+        Value v = evaluation->module_constants[i].saved.value;
+        fputs("const ", out);
+        write_interface_name(out, &c->sources, item->declaration.name);
+        fprintf(out, ": %s = ", type_names[v.type]);
+        write_value(out, v);
+        fputc('\n', out);
+    }
+    for (size_t i = 0; i < c->program.count; i++) {
+        const Function *fn = &c->program.functions[i];
+        if (!fn->contract_source) continue;
+        Token start = fn->pack_start;
+        const Source *src = &c->sources.items[start.source_id];
+        size_t end = fn->source_end;
+        while (end > start.start && strchr(" \t\n\r", src->bytes[end-1])) end--;
+        fwrite(src->bytes + start.start, 1, end - start.start, out);
+        fputc('\n', out);
     }
     if (fflush(out) == EOF || ferror(out)) {
         fputs("ava: could not finish writing interface\n", stderr);
@@ -44000,7 +45013,7 @@ static bool output_bytes(const Compilation *c, const IrProgram *evaluation,
 
     if (ok) {
         if (action == EMIT_OBJ || action == BUILD_PROGRAM) {
-            ok = make_elf_object(program, &result, &image);
+            ok = make_elf_object(c, evaluation, program, &result, &image);
         } else {
             // In a flat image the messages follow the code, so we can patch
             // their references now. An ELF object leaves this to the linker.
@@ -44051,6 +45064,7 @@ static bool prepare_signatures(const Program *program, IrProgram *ir) {
         target->signature_id = function->signature_id;
         target->name = function->name;
         target->associated_owner = owner_name(program, function);
+        target->definition = function;
         if (is_external_ava(function)) target->external_ava = function;
         target->implementation = function->implementation;
         target->abi = function->abi;
@@ -46198,6 +47212,302 @@ static bool parse_modules(Compilation *compilation) {
     return true;
 }
 
+// Conditions must be safe to ask. Follow short-circuit edges, keeping
+// facts about stable bindings. A helper must justify its own operations.
+typedef struct Fact {
+    const struct Fact *outer;
+    const Function *fn;
+    size_t expression;
+    bool truth, entry;
+} Fact;
+
+typedef struct {
+    const Compilation *c;
+    const Function *fn;
+    const Fact *facts;
+    size_t depth;
+    bool after, snapshot, helper;
+} Predicate;
+
+static bool condition_error_at(Predicate p, Token at, const char *why) {
+    return declaration_error(&p.c->sources.items[at.source_id], at, why);
+}
+
+static bool integer_bits(const Function *fn, size_t index, uint64_t *bits) {
+    const Expression *x = &fn->expressions.nodes[index];
+    if (!is_integer(x->type)) return false;
+    if (x->kind == EXPR_LEAF && x->token.kind == TOKEN_INTEGER) {
+        *bits = x->magnitude;
+        return true;
+    }
+    if (x->kind != EXPR_UNARY || x->token.kind != TOKEN_MINUS ||
+        !integer_bits(fn, x->operand, bits)) return false;
+    *bits = (0 - *bits) & value_mask(x->type);
+    return true;
+}
+
+static bool same_subject(Predicate p, size_t index, const Fact *fact, size_t test) {
+    const Expression *a = &p.fn->expressions.nodes[index];
+    const Expression *b = &fact->fn->expressions.nodes[test];
+    if (a->kind != b->kind || a->type != b->type) return false;
+    if (a->kind == EXPR_PROJECT)
+        return a->position == b->position && same_subject(p, a->base_index, fact, b->base_index);
+    if (a->result_value && b->result_value) return true;
+    if (a->kind != EXPR_LEAF || !a->is_binding || !b->is_binding) return false;
+    // A whole-value predicate can reuse a successful field check. Those
+    // private predicates receive the same values at different positions.
+    if (p.fn != fact->fn)
+        return p.fn->validator && fact->fn->validator &&
+            a->binding_index < p.fn->parameter_count && b->binding_index < fact->fn->parameter_count &&
+            same_spelling(&p.c->sources, a->token, b->token);
+    if (p.after && fact->entry) {
+        const Binding *v = &p.fn->bindings.items[a->binding_index];
+        if (v->is_mutable || reference_for(p.c, v->type) || v->captured_field) return false;
+    }
+    return a->binding_index == b->binding_index;
+}
+
+// Queries are "different from k" and "strictly below k". Do not infer
+// mathematical, unbounded inequalities from wrapping arithmetic.
+static bool fact_proves(Predicate p, size_t subject, const Fact *f, uint64_t k, bool upper) {
+    const Expression *x = &f->fn->expressions.nodes[f->expression];
+    if (x->kind == EXPR_UNARY && x->token.kind == TOKEN_NOT) {
+        Fact next = *f;
+        next.expression = x->operand;
+        next.truth = !f->truth;
+        return fact_proves(p, subject, &next, k, upper);
+    }
+    if (x->kind != EXPR_BINARY || x->numeric_call || x->calls_equality) return false;
+    TokenKind op = x->token.kind;
+    if ((op == TOKEN_AND && f->truth) || (op == TOKEN_OR && !f->truth)) {
+        Fact left = *f, right = *f;
+        left.expression = x->left;
+        right.expression = x->right;
+        return fact_proves(p, subject, &left, k, upper) ||
+               fact_proves(p, subject, &right, k, upper);
+    }
+    size_t value = x->left, number = x->right;
+    if (!same_subject(p, subject, f, value)) {
+        value = x->right;
+        number = x->left;
+        if (!same_subject(p, subject, f, value)) return false;
+        if (op == TOKEN_LESS) op = TOKEN_GREATER;
+        else if (op == TOKEN_GREATER) op = TOKEN_LESS;
+        else if (op == TOKEN_LESS_EQUAL) op = TOKEN_GREATER_EQUAL;
+        else if (op == TOKEN_GREATER_EQUAL) op = TOKEN_LESS_EQUAL;
+    }
+    uint64_t n;
+    if (!integer_bits(f->fn, number, &n)) return false;
+    if (!f->truth) {
+        switch (op) {
+        case TOKEN_EQUAL: op = TOKEN_NOT_EQUAL; break;
+        case TOKEN_NOT_EQUAL: op = TOKEN_EQUAL; break;
+        case TOKEN_LESS: op = TOKEN_GREATER_EQUAL; break;
+        case TOKEN_GREATER: op = TOKEN_LESS_EQUAL; break;
+        case TOKEN_LESS_EQUAL: op = TOKEN_GREATER; break;
+        case TOKEN_GREATER_EQUAL: op = TOKEN_LESS; break;
+        default: return false;
+        }
+    }
+    if (upper && is_signed_integer(f->fn->expressions.nodes[value].type) &&
+        op != TOKEN_EQUAL) return false;
+    if (upper) return (op == TOKEN_LESS && n <= k) ||
+        ((op == TOKEN_LESS_EQUAL || op == TOKEN_EQUAL) && n < k);
+    return (op == TOKEN_NOT_EQUAL && n == k) || (op == TOKEN_EQUAL && n != k) ||
+        ((op == TOKEN_LESS || op == TOKEN_GREATER) && n == k);
+}
+
+static bool established(Predicate p, size_t subject, uint64_t k, bool upper) {
+    uint64_t bits;
+    if (integer_bits(p.fn, subject, &bits)) return upper ? bits < k : bits != k;
+    for (const Fact *f = p.facts; f; f = f->outer)
+        if (fact_proves(p, subject, f, k, upper)) return true;
+    return false;
+}
+
+static bool safe_term(Predicate p, size_t id);
+
+static bool safe_sequence(Predicate p, const Block *b) {
+    if (b->is_unsafe || b->repeats) return condition_error_at(p, p.fn->name,
+        "a predicate needs a finite safe expression");
+    for (size_t i = 0; i < b->count; i++) {
+        const Statement *s = &b->statements[i];
+        if (s->kind != STMT_RESULT && !(p.helper && s->kind == STMT_RETURN) &&
+            !(p.helper && s->kind == STMT_DECLARATION && s->keyword.kind == TOKEN_LET &&
+              !s->is_contextual && !s->has_pattern))
+            return condition_error_at(p, s->keyword, "a predicate cannot modify state, loop or transfer control");
+        if (!safe_term(p, s->value_index)) return false;
+    }
+    return true;
+}
+
+static bool safe_helper(Predicate p, Token at, size_t id) {
+    if (id >= p.c->program.count) return condition_error_at(p, at, "unresolved predicate helper");
+    Function *fn = &p.c->program.functions[id];
+    if (fn->predicate_state == 1)
+        return condition_error_at(p, at, "recursive predicate helper needs a termination proof");
+    if (fn->predicate_state == 2) return true;
+    if (p.depth > 64 || fn->implementation != IMPL_SOURCE || fn->is_unsafe || fn->is_anonymous ||
+        fn->clause_count || fn->ordinary_parameter_count != fn->parameter_count ||
+        fn->type_parameter_count || fn->constructor || fn->destruction_entry)
+        return condition_error_at(p, at, "predicate helper needs a finite, pure, visible body without prior obligations");
+    for (size_t j = 0; j < fn->parameter_count; j++) {
+        const Parameter *arg = &fn->parameters[j];
+        if (!independent_value(p.c, arg->type_kind, 0) || arg->has_default)
+            return condition_error_at(p, at, "predicate helper needs independent, explicit arguments");
+    }
+    if (!independent_value(p.c, fn->result_kind, 0))
+        return condition_error_at(p, at, "predicate helper cannot return a loan or owner");
+    Predicate inner = {.c = p.c, .fn = fn, .depth = p.depth + 1, .helper = true};
+    fn->predicate_state = 1;
+    if (safe_sequence(inner, &fn->body)) { fn->predicate_state = 2; return true; }
+    name_location(&p.c->sources, at, "note: used by this predicate\n");
+    return false;
+}
+
+static bool safe_term(Predicate p, size_t id) {
+    const Expression *nodes = p.fn->expressions.nodes;
+    const Expression *x = &nodes[id];
+    Token at = x->token;
+    if (++p.depth > 128) return condition_error_at(p, at, "predicate expansion is too deep");
+    if (x->pointer_index || x->pointer_offset || x->forms_address || x->projection[0] ||
+        x->compares_with_calls || x->operation_call || x->candidate || x->slice)
+        return condition_error_at(p, at, "predicate needs a stable value and a defined operation");
+    if ((x->numeric_call || x->calls_equality) &&
+        !safe_helper(p, at, x->numeric_call ? x->numeric_call - 1 : x->function_index)) return false;
+    switch (x->kind) {
+    case EXPR_UNIT: return true;
+    case EXPR_LEAF:
+        if (x->is_binding && x->binding_index < p.fn->bindings.count) {
+            const Binding *b = &p.fn->bindings.items[x->binding_index];
+            if (p.snapshot && !b->is_parameter && !b->captured_field && !b->extent_of)
+                return condition_error_at(p, at, "old can only read bindings already available at entry");
+            if ((b->captured_field || (p.fn->is_anonymous && x->binding_index == 0 &&
+                p.fn->parameter_count && p.fn->parameters[0].type == NO_TYPE_SYNTAX &&
+                p.fn->parameters[0].name.kind == TOKEN_FN)) && !p.after && !p.snapshot)
+                return condition_error_at(p, at, "a precondition cannot require hidden closure state");
+            if (p.after && !can_copy(p.c, b->type) && !reference_for(p.c, b->type))
+                return condition_error_at(p, at, "cannot observe a possibly consumed owner at exit");
+        }
+        return true;
+    case EXPR_PROJECT: return safe_term(p, x->base_index);
+    case EXPR_UNARY:
+        if (at.kind == TOKEN_STAR || at.kind == TOKEN_BIT_AND)
+            return condition_error_at(p, at, "a predicate cannot access raw storage or create a loan");
+        return safe_term(p, x->operand);
+    case EXPR_CAST:
+        if (!is_integer(x->type) || !is_integer(nodes[x->operand].type))
+            return condition_error_at(p, at, "predicate conversion needs two integer types");
+        return safe_term(p, x->operand);
+    case EXPR_BINARY: {
+        if (!safe_term(p, x->left)) return false;
+        Fact f = {p.facts, p.fn, x->left, at.kind == TOKEN_AND, false};
+        if (at.kind == TOKEN_AND || at.kind == TOKEN_OR) p.facts = &f;
+        if (!safe_term(p, x->right)) return false;
+        if (x->numeric_call) return true;
+        TypeId t = nodes[x->left].type;
+        if (at.kind == TOKEN_SLASH || at.kind == TOKEN_PERCENT) {
+            if (!is_integer(t) || !established(p, x->right, 0, false))
+                return condition_error_at(p, at, "establish a nonzero divisor before this predicate");
+            if (is_signed_integer(t) && !established(p, x->right, value_mask(t), false) &&
+                !established(p, x->left, UINT64_C(1) << (value_width(t) - 1), false))
+                return condition_error_at(p, at, "exclude signed minimum divided by -1 in this predicate");
+        }
+        if ((at.kind == TOKEN_SHIFT_LEFT || at.kind == TOKEN_SHIFT_RIGHT) &&
+            (!is_integer(t) || !established(p, x->right, value_width(t), true)))
+            return condition_error_at(p, at, "establish a valid shift count before this predicate");
+        return true;
+    }
+    case EXPR_IF: {
+        if (!safe_term(p, x->condition_index)) return false;
+        Fact f = {p.facts, p.fn, x->condition_index, true, false};
+        p.facts = &f;
+        if (!safe_term(p, x->then_index)) return false;
+        f.truth = false;
+        return !x->has_else || safe_term(p, x->else_index);
+    }
+    case EXPR_BLOCK: return safe_sequence(p, &x->block);
+    case EXPR_MATCH:
+        if (x->operand == SIZE_MAX) return condition_error_at(p, at, "use a subject for a contract match");
+        if (!safe_term(p, x->operand)) return false;
+        for (size_t i = 0; i < x->arm_count; i++) {
+            MatchArm arm = x->arms[i];
+            if (arm.guard != SIZE_MAX && !safe_term(p, arm.guard)) return false;
+            if (!safe_term(p, arm.body)) return false;
+        }
+        return true;
+    case EXPR_BRACKETS: {
+        if (!safe_term(p, x->base_index)) return false;
+        TypeId type = nodes[x->base_index].type;
+        for (size_t i = 0; i < x->tuple.count; i++) {
+            size_t arg = x->tuple.elements[i];
+            if (!safe_term(p, arg)) return false;
+            const ArrayType *arr = array_for(&p.c->types, type);
+            if (!arr || arr->symbolic || !established(p, arg, arr->length, true))
+                return condition_error_at(p, at, "establish an in-bounds index before this predicate");
+            type = arr->element;
+        }
+        return true;
+    }
+    case EXPR_TUPLE: case EXPR_ARRAY:
+        for (size_t i = 0; i < x->tuple.count; i++)
+            if (!safe_term(p, x->tuple.elements[i])) return false;
+        return true;
+    case EXPR_CALL:
+        if (x->snapshot) {
+            // All snapshots run at entry even beneath a skipped exit branch.
+            p.after = false;
+            p.snapshot = true;
+            while (p.facts && !p.facts->entry) p.facts = p.facts->outer;
+            return safe_term(p, x->arguments[0].value_index);
+        }
+        if (x->is_indirect || x->checked_invocation)
+            return condition_error_at(p, at, "a predicate requires a directly checked helper");
+        if (x->has_receiver && !safe_term(p, x->base_index)) return false;
+        for (size_t i = 0; i < x->argument_count; i++)
+            if (!safe_term(p, x->arguments[i].value_index)) return false;
+        if (x->alternative || x->layout_type || x->array_role == ARRAY_LEN) return true;
+        return safe_helper(p, at, x->function_index);
+    default:
+        return condition_error_at(p, at, "expected a pure finite predicate without control transfer");
+    }
+}
+
+static bool check_predicates(Compilation *c) {
+    Program *p = &c->program;
+    for (size_t i = 0; i < p->structure_count; i++) {
+        Structure *s = &p->structures[i];
+        if (!s->rule_count) continue;
+        Fact *chain = calloc(s->rule_count, sizeof *chain);
+        if (!chain) return false;
+        Predicate check = {.c = c};
+        for (size_t j = 0; j < s->rule_count; j++) {
+            check.fn = &p->functions[s->rules[j].function];
+            size_t term = check.fn->body.statements[0].value_index;
+            if (!safe_term(check, term)) { free(chain); return false; }
+            chain[j] = (Fact){check.facts, check.fn, term, true, false};
+            check.facts = &chain[j];
+        }
+        free(chain);
+    }
+    for (size_t i = 0; i < p->count + p->types.count; i++) {
+        Function *fn = i < p->count ? &p->functions[i] : p->types.nodes[i - p->count].contract;
+        if (!fn || !fn->clause_count || is_template(fn)) continue;
+        Fact *chain = calloc(fn->clause_count, sizeof *chain);
+        if (!chain) return false;
+        Predicate check = {.c = c, .fn = fn};
+        for (size_t j = 0; j < fn->clause_count; j++) {
+            Clause cl = fn->clauses[j];
+            check.after = cl.post;
+            if (!safe_term(check, cl.expression)) { free(chain); return false; }
+            chain[j] = (Fact){check.facts, fn, cl.expression, true, !cl.post};
+            check.facts = &chain[j];
+        }
+        free(chain);
+    }
+    return true;
+}
+
 static int process_program(Compilation *compilation, ParsedAction action,
                            const char *output_path) {
     const Sources *sources = &compilation->sources;
@@ -46259,6 +47569,7 @@ static int process_program(Compilation *compilation, ParsedAction action,
         if (!collect_signatures(compilation) || !check_external_members(compilation)) return 1;
         if (!generate_equal_methods(compilation)) return 1;
         if (!check_implementations(compilation) || !register_operations(compilation)) return 1;
+        if (!prepare_rules(compilation)) return 1;
         // Concrete derived bodies already exist even when never called.
         for (size_t i = 0; i < program->structure_count; i++) {
             const Structure *decl = &program->structures[i];
@@ -46283,6 +47594,16 @@ static int process_program(Compilation *compilation, ParsedAction action,
         if (!compilation->early && !compilation->case_check && !compilation->case_run && !select_c_exports(compilation))
             return 1;
         if (!compilation->early && !select_ava_exports(compilation)) return 1;
+        for (size_t i = 0; i < program->alias_count; i++) {
+            Alias a = program->aliases[i];
+            TypeId target;
+            if (!resolve_type(compilation, a.module, (TypeScope){0}, a.syntax, &target)) return 1;
+        }
+        for (size_t i = 0; i < program->types.count; i++) {
+            Function *spec = program->types.nodes[i].contract;
+            if (spec && (!check_signature(compilation, spec, NULL) ||
+                         !check_function(compilation, spec, NULL))) return 1;
+        }
         if (!check_module_constants(compilation)) return 1;
         if (!check_public_types(compilation)) return 1;
         if (!check_field_defaults(compilation)) return 1;
@@ -46319,7 +47640,10 @@ static int process_program(Compilation *compilation, ParsedAction action,
         }
         if (!complete_instances(compilation) || !add_destruction_entries(compilation) ||
             !check_field_bounds(compilation)) return 1;
+        if (!check_predicates(compilation)) return 1;
         // No active checker holds a pointer into the declaration table now.
+        for (size_t k = 0; k < program->count; k++)
+            program->functions[k].omit_contracts = compilation->omit_contracts;
         for (size_t i = 0; i < program->pending_count; i++)
             if (!append_module_constant(program, program->pending_constants[i])) return 1;
         if (!plan_layouts(compilation)) return 1;
@@ -46571,7 +47895,7 @@ static int usage(void) {
           "       ava show {source|tokens|modules|syntax|ast|signatures|names|calls|link-names|interface|typed|layout|eval-ir|ir|target-ir|mir|asm|bytes} SOURCE_FILE\n"
           "       ava show {target|config}\n"
           "Options: --target NAME, --arch ARCH, --os OS, --cpu-features LIST\n"
-          "         --no-prelude, --enable NAME, --lib-root DIR, --library NAME=PATH\n"
+          "         --contracts=on|off, --no-prelude, --enable NAME, --lib-root DIR, --library NAME=PATH\n"
           "         --as-library [--module NAME] (check, show and emit obj only)\n",
           stderr);
     return 1;
@@ -47454,6 +48778,10 @@ static bool read_options(Compilation *compilation, int *argc, char **argv) {
             }
             compilation->case_exact = string_equals(argv[i], "--exact");
             if (!take_option(*argc, argv, &i, &compilation->case_filter)) return false;
+        } else if (options && string_equals(argv[i], "--contracts=off")) {
+            compilation->omit_contracts = true;
+        } else if (options && string_equals(argv[i], "--contracts=on")) {
+            compilation->omit_contracts = false;
         } else if (options && string_equals(argv[i], "--no-prelude")) {
             compilation->no_prelude = true;
         } else if (options && string_equals(argv[i], "--as-library")) {

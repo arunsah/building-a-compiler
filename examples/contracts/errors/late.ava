@@ -1,0 +1,7 @@
+fn exact(n: u32, d: u32) -> u32
+    requires n % d == 0
+    requires d != 0
+{
+    n / d
+}
+fn main() -> i32 { 42 }

@@ -1,0 +1,12 @@
+fn divides(n: u32, d: u32) -> bool {
+    d != 0 and n % d == 0
+}
+fn quotient(n: u32, d: u32) -> u32
+    requires divides(n, d)
+    ensures result * d == n
+{
+    n / d
+}
+fn main() -> i32 {
+    if quotient.checked(84, 0).is_err() { quotient(84, 2) as i32 } else { 0 }
+}

@@ -1,0 +1,13 @@
+struct Packet { header: u32, data: [4096]u8 }
+
+fn bump(packet: &mut Packet) -> void
+    ensures packet.header == old(packet.header) + 1
+{
+    packet.header += 1
+}
+fn main() -> i32 {
+    let page: [4096]u8 = 0
+    var p = Packet { header = 41, data = page }
+    bump(p)
+    p.header as i32
+}
