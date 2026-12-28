@@ -1,0 +1,11 @@
+fn increment(x: i32) -> i32 { x + 1 }
+fn double(x: i32) -> i32 { x * 2 }
+
+fn select(add: bool) -> fn(i32) -> i32 {
+    if add { increment } else { double }
+}
+
+fn main() -> i32 {
+    let stages = [select(true), select(false)]
+    stages[1](stages[0](20))
+}

@@ -1,0 +1,98 @@
+import "std/memory" { AllocError, AllocatedAction, Allocator, Arena, Box, Buffer, ReservationSource }
+
+struct Registry {
+    slots: Buffer[AllocatedAction],
+    source: ReservationSource,
+}
+
+impl Registry {
+    fn init[A: Allocator]() -> Self with (allocator: &mut A) {
+        Self { slots = Buffer[AllocatedAction].init(allocator), source = ReservationSource.capture(allocator) }
+    }
+    fn add_or_return[F: CallMut(i32) -> i32 + Storable](self: &mut Self, f: F) -> Result[void, (AllocError, F)] {
+        let capacity = self.slots.capacity()
+        if capacity == self.slots.len() {
+            if capacity > (0usize - 1) / 2 { return Result.Err((AllocError.Overflow, f)) }
+            self.slots.reserve(if capacity == 0 { 1usize } else { capacity * 2 }) catch e {
+                return Result.Err((e, f))
+            }
+        }
+        let callback = AllocatedAction.try_keep(self.source, f)?
+        self.slots.push(callback)
+        Result.Ok(())
+    }
+    fn add[F: CallMut(i32) -> i32 + Storable](self: &mut Self, f: F) -> Result[void, AllocError] {
+        self.add_or_return(f) catch failure { return Result.Err(failure.0) }
+        Result.Ok(())
+    }
+    fn send(self: &mut Self, input: i32) -> i32 {
+        var x = input
+        for i in 0usize..self.slots.len() {
+            let item = self.slots.get_mut(i) ?? { return -9 }
+            x = item.call(x)
+        }
+        x
+    }
+    fn clear(self: &mut Self) -> void { self.slots.clear() }
+}
+
+fn retry[const N: usize]() -> Result[i32, AllocError] {
+    var bytes: [N]u8 = 0
+    var small = Arena.new(bytes)
+    var first = Registry.init() with (allocator = small)
+    var storage: [512]u8 = 0
+    var arena = Arena.new(storage)
+    var second = Registry.init() with (allocator = arena)
+    let n = Box[i32].new(22) with (allocator = arena)?
+    first.add_or_return(fn(x: i32) { x + n.value() }) catch failure {
+        let (cause, original) = failure
+        if cause != AllocError.Full or first.slots.len() != 0 { return Result.Ok(-2) }
+        if first.slots.capacity() != (if N == 1 { 0usize } else { 1usize }) { return Result.Ok(-7) }
+        if arena.retired() != 0 { return Result.Ok(-3) }
+        second.add(original)?
+        var item = second.slots.pop() ?? { return Result.Ok(-4) }
+        let result = item.call(20)
+        drop(item)
+        if arena.retired() != 2 { return Result.Ok(-5) }
+        return Result.Ok(result)
+    }
+    Result.Ok(-6)
+}
+fn discard[const N: usize]() -> Result[i32, AllocError] {
+    var bytes: [N]u8 = 0
+    var small = Arena.new(bytes)
+    var first = Registry.init() with (allocator = small)
+    var storage: [128]u8 = 0
+    var arena = Arena.new(storage)
+    let n = Box[i32].new(22) with (allocator = arena)?
+    first.add(fn(x: i32) { x + n.value() }) catch e {
+        if e != AllocError.Full or first.slots.len() != 0 { return Result.Ok(-2) }
+        if arena.retired() != 1 { return Result.Ok(-3) }
+        return Result.Ok(42)
+    }
+    Result.Ok(-4)
+}
+
+fn grow() -> Result[i32, AllocError] {
+    var bytes: [1024]u8 = 0
+    var arena = Arena.new(bytes)
+    var first = Registry.init() with (allocator = arena)
+    var count = 0
+    first.add(fn(x: i32) { count += 1; x + count })?
+    let twice = Box[i32].new(2) with (allocator = arena)?
+    first.add(fn(x: i32) { twice.value() * x })?
+    var moved = first
+    if moved.send(20) != 42 or moved.send(20) != 44 { return Result.Ok(-1) }
+    let before = arena.retired()
+    moved.clear()
+    if arena.retired() != before + 3 or moved.send(20) != 20 { return Result.Ok(-2) }
+    Result.Ok(42)
+}
+
+fn main() -> i32 {
+    if (retry[1]() catch _ { -1 }) != 42 { return -1 }
+    if (retry[72]() catch _ { -1 }) != 42 { return -2 }
+    if (discard[1]() catch _ { -1 }) != 42 { return -3 }
+    if (discard[72]() catch _ { -1 }) != 42 { return -4 }
+    grow() catch _ { -5 }
+}

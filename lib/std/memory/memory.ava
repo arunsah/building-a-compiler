@@ -1612,3 +1612,51 @@ impl Buffer[u8] {
         Result.Ok(())
     }
 }
+
+// A retained, repeatable i32 callback for the Lesson 43 registry.
+fn perform_action[F: CallMut(i32) -> i32](f: &mut F, x: i32) -> i32 { f(x) }
+
+fn run_action[F: CallMut(i32) -> i32 + Storable](p: *mut u8, x: i32) -> i32 {
+    // SAFETY: try_keep stores exactly one F and installs both matching entries.
+    let f = unsafe { p as *mut F }
+    unsafe { perform_action[F](&mut *f, x) }
+}
+
+fn release_action[F: CallMut(i32) -> i32 + Storable](p: *mut u8) -> void {
+    // Drop takes the live value once, before MemoryBlock retires the storage.
+    drop(take[F](unsafe { p as *mut F }))
+}
+
+pub struct AllocatedAction {
+    block: MemoryBlock,
+    invoke: fn(*mut u8, i32) -> i32,
+    destroy: fn(*mut u8) -> void,
+}
+
+impl AllocatedAction {
+    pub fn call(self: &mut Self, x: i32) -> i32 {
+        let invoke = self.invoke
+        invoke(self.block.data, x)
+    }
+}
+
+impl Drop for AllocatedAction {
+    fn drop(self: &mut Self) -> void {
+        let destroy = self.destroy
+        destroy(self.block.data)
+    }
+}
+
+
+// Fallible storage is acquired before moving the user's value into it.
+impl AllocatedAction {
+    pub fn try_keep[F: CallMut(i32) -> i32 + Storable](source: &mut ReservationSource, f: F)
+        -> Result[Self, (AllocError, F)]
+    {
+        let layout = repeated[F](1) catch e { return Result.Err((e, f)) }
+        let block = source.reserve(layout) catch e { return Result.Err((e, f)) }
+        if block.layout != layout { return Result.Err((AllocError.WrongLayout, f)) }
+        initialise[F](unsafe { block.data as *mut F }, f)
+        Result.Ok(Self { block, invoke = run_action[F], destroy = release_action[F] })
+    }
+}

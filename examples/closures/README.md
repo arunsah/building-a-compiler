@@ -25,3 +25,10 @@ In [row](row.ava) and [reverse](reverse.ava), one access names an individual cel
 - [apply](apply.ava) uses a closure once and [evidence](evidence.ava) supplies a mutable operation to that same contract. [generic](generic.ava) infers the type of a plain generic function.
 - [twice](twice.ava) needs two calls. [read](read.ava) only needs shared access. [choose](choose.ava) uses two independent concrete types.
 - [scale](scale.ava) distinguishes an inherent method from an explicitly registered operation. [activate](activate.ava) chooses a scalar or matrix operation and infers the two dimensions at each matrix call.
+
+## What survives a return?
+
+- [factory](factory.ava) returns two independent thresholds. [keep](keep.ava) specialises one definition for integer and Boolean values. [borrowed](borrowed.ava) carries a caller loan through a generic field.
+- [scores](scores.ava) changes the limit before the first pull. Run the five tests with `./ava test examples/closures/scores.ava`. [Two sensors](sensors/main.ava) own independent detectors from [one factory](sensors/rules.ava). [probe](sensors/probe.ava) alternates them at compile time.
+- [sort](sort.ava) borrows a table and counts calls while preserving equal-key order. [addresses](addresses.ava), [handlers](handlers.ava), [records](records.ava), [stages](stages.ava) and [either](either.ava) compare storage choices.
+- [registry](registry.ava) tries two failing capacities with two ownership policies. Follow the returned handler through a retry, then check growth, two calls and retirement of three allocations on clear.

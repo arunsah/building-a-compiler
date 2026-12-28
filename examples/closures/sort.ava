@@ -1,0 +1,35 @@
+fn sort[T: Copy, F: CallMut(&T, &T) -> bool](a: &mut [?]T, before: &mut F) -> void {
+    for i in 1usize..a.len() {
+        let item = a[i]
+        var j = i
+        while j > 0 and before(item, a[j - 1]) {
+            a[j] = a[j - 1]
+            j -= 1
+        }
+        a[j] = item
+    }
+}
+
+fn order(column: usize, descending: bool) -> i32 {
+    let data = [[4, 1], [1, 2], [4, 0]]
+    let keys = &data
+    var calls = 0
+    let count = &mut calls
+    var before = fn(a: &usize, b: &usize) {
+        count += 1
+        let x = keys[a, column]
+        let y = keys[b, column]
+        if descending { x > y } else { x < y }
+    }
+    var ids: [3]usize = [0, 1, 2]
+    sort(ids, before)
+    if calls == 0 { return -1 }
+    (100 * ids[0] + 10 * ids[1] + ids[2]) as i32
+}
+
+fn main() -> i32 {
+    if order(0, false) != 102 { return -1 }
+    if order(0, true) != 21 { return -2 }
+    if order(1, false) != 201 { return -3 }
+    42
+}

@@ -1,0 +1,19 @@
+import "std/collections" { ArrayList, InsertError }
+import "std/memory" { Arena }
+
+fn add(n: i32) { fn(x: i32) { x + n } }
+
+fn compose[F: Storable + Copy + Call(i32) -> i32](a: F, b: F) -> Result[i32, InsertError] {
+    var bytes: [256]u8 = 0
+    var arena = Arena.new(bytes)
+    var steps = ArrayList[F].init() with (allocator = arena)
+    steps.append(a)?
+    steps.append(b)?
+    let f = steps[0]
+    let g = steps[1]
+    Result.Ok(g(f(20)))
+}
+
+fn main() -> i32 {
+    compose(add(1), add(21)) catch _ { -1 }
+}

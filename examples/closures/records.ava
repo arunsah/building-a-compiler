@@ -1,0 +1,31 @@
+import "std/collections" { ArrayList, InsertError }
+import "std/memory" { Arena }
+
+struct Step {
+    apply: fn(i32, i32) -> i32,
+    amount: i32,
+}
+
+fn add(x: i32, n: i32) -> i32 { x + n }
+fn multiply(x: i32, n: i32) -> i32 { x * n }
+
+fn stage(shift: bool, amount: i32) -> Step {
+    let op = if shift { add } else { multiply }
+    Step { apply = op, amount }
+}
+
+fn run() -> Result[i32, InsertError] {
+    var bytes: [256]u8 = 0
+    var arena = Arena.new(bytes)
+    var steps = ArrayList[Step].init() with (allocator = arena)
+    steps.append(stage(true, 1))?
+    steps.append(stage(false, 2))?
+    var x = 20
+    for i in 0..2 {
+        let s = steps[i]
+        x = s.apply(x, s.amount)
+    }
+    Result.Ok(x)
+}
+
+fn main() -> i32 { run() catch _ { -1 } }

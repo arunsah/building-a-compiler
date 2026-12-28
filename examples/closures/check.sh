@@ -67,3 +67,14 @@ bad_result 'fn f() { f() }' 'recursive inference needs an explicit result type'
 bad_result 'fn f(x: i32) { if x == 0 { return 7 }; false }' 'cannot supply this result'
 bad_result 'fn f(var x: i32) -> Call() -> i32 { fn() { x += 1; x } }' 'does not satisfy this callable promise'
 bad_result 'fn f() { var g = 10; let n = &mut g; fn() { n += 1; n } }' 'cannot return a loan of local storage'
+
+sed 's/twice.value() \* x/drop(twice); x/' "$dir/registry.ava" >"$tmp/probe.ava"
+reject check 'does not satisfy the callable requirement'
+sed '1s/Allocator,/Allocator, Resettable,/; /var moved = first/a\
+    arena.reset()
+' "$dir/registry.ava" >"$tmp/probe.ava"
+reject check 'invalidate a live allocation'
+sed 's/First(first)/First(second)/' "$dir/either.ava" >"$tmp/probe.ava"
+reject check 'expected'
+sed 's/add(21)/fn(x: i32) { x + 21 }/' "$dir/handlers.ava" >"$tmp/probe.ava"
+reject check 'as the type argument'

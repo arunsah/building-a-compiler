@@ -1,0 +1,35 @@
+import "std/collections" { ArrayList, InsertError }
+import "std/memory" { Arena }
+
+enum Either[F, G] {
+    First(F),
+    Second(G),
+}
+
+fn apply[F: Call(i32) -> i32, G: Call(i32) -> i32](step: Either[F, G], x: i32) -> i32 {
+    match step {
+        .First(f) -> f(x),
+        .Second(g) -> g(x),
+    }
+}
+
+fn run[F: Call(i32) -> i32 + Copy + Storable, G: Call(i32) -> i32 + Copy + Storable](
+    first: F, second: G,
+) -> Result[i32, InsertError] {
+    var bytes: [256]u8 = 0
+    var arena = Arena.new(bytes)
+    var steps = ArrayList[Either[F, G]].init() with (allocator = arena)
+    steps.append(Either[F, G].First(first))?
+    steps.append(Either[F, G].Second(second))?
+    var x = 20
+    for i in 0..2 {
+        x = apply(steps[i], x)
+    }
+    Result.Ok(x)
+}
+
+fn main() -> i32 {
+    let n = 1
+    let k = 2
+    run(fn(x: i32) { x + n }, fn(x: i32) { k * x }) catch _ { -1 }
+}

@@ -1,0 +1,29 @@
+import "std/collections" { ArrayList, InsertError }
+import "std/memory" { Arena }
+
+enum Step {
+    Shift(i32),
+    Affine(i32, i32),
+}
+
+fn apply(step: Step, x: i32) -> i32 {
+    match step {
+        .Shift(n) -> x + n,
+        .Affine(scale, bias) -> scale * x + bias,
+    }
+}
+
+fn run() -> Result[i32, InsertError] {
+    var bytes: [256]u8 = 0
+    var arena = Arena.new(bytes)
+    var steps = ArrayList[Step].init() with (allocator = arena)
+    steps.append(Step.Shift(1))?
+    steps.append(Step.Affine(2, 0))?
+    var x = 20
+    for i in 0..2 {
+        x = apply(steps[i], x)
+    }
+    Result.Ok(x)
+}
+
+fn main() -> i32 { run() catch _ { -1 } }

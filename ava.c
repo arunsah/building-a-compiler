@@ -18905,6 +18905,7 @@ static bool plan_input(CallInference *m, Function *caller, size_t value,
                             t->tuple.elements[i])) return false;
     } else if (sig && node->kind == EXPR_ANONYMOUS_FUNCTION) {
         const Function *child = &m->c->program.functions[node->function_index];
+        if (child->syntax) child = child->syntax;
         if (!callback_annotations(m, caller, child, *sig)) return false;
     }
     if (m->count == m->capacity) {
@@ -18953,6 +18954,7 @@ static InputStage input_stage(const CallInference *m, Function *caller, const In
     if (needs_pointer_type(caller, in->value) && !type_ready(m, in->formal)) return WAIT_INPUT;
     if (node->kind == EXPR_ANONYMOUS_FUNCTION) {
         Function *child = &m->c->program.functions[node->function_index];
+        if (child->syntax) child = child->syntax;
         const Signature *sig = callback_hint(m->c, in->formal);
         if (!sig) {
             if (!type_ready(m, in->formal)) {
