@@ -1,0 +1,17 @@
+// A fixture for comparing entry signatures. All four inputs are literals.
+// Real process arguments are bytes and may fail UTF-8 validation.
+pub struct Arguments { values: [4]StaticStr }
+pub struct Context { pub args: Arguments }
+
+pub fn sample() -> Context {
+    let values: [4]StaticStr = ["source.ava", "two words", "", "λ"]
+    Context { args = Arguments { values } }
+}
+
+impl Arguments {
+    pub fn len(self: &Self) -> usize { self.values.len() }
+
+    pub fn get(self: &Self, i: usize) -> Option[StaticStr] {
+        self.values.get(i)
+    }
+}

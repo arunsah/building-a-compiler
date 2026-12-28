@@ -1,0 +1,9 @@
+import "std/process"
+import "std/strings" { validate }
+
+fn main(args: &process.Arguments) -> i32 {
+    if args.is_empty() { return 0 }
+    validate(args[0].bytes()) catch _ { return -1 }
+    if args[0].bytes().len() != 1 { return -2 }
+    args[0].bytes()[0] as i32
+}

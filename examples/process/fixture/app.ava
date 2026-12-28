@@ -1,0 +1,17 @@
+import "./model.ava" { Context, Arguments }
+
+pub fn score(args: &Arguments) -> i32 {
+    let first = args.get(0) ?? { return -1 }
+    let second = args.get(1) ?? { return -2 }
+    let third = args.get(2) ?? { return -3 }
+    let last = args.get(3) ?? { return -4 }
+    if first.as_str() != "source.ava" or second.as_str() != "two words" { return -5 }
+    if not third.as_str().is_empty() or not args.get(4).is_none() { return -6 }
+    (args.len() * 10 + last.as_str().byte_len()) as i32
+}
+
+pub fn main(ctx: &Context) -> i32 { score(ctx.args) }
+
+fn forwarded() -> i32 with (args: &Arguments) { score(args) }
+
+pub fn contextual() -> i32 with (args: &Arguments) { forwarded() }

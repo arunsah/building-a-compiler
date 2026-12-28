@@ -950,3 +950,13 @@ Start with the [guide to all three parts](views/README.md) for commands, expecte
 * [Compare three inputs that add to 42](collections/report.ava). Use the first repeated digit to distinguish the reports, then [link a separate client](collections/check-boundary.sh).
 
 * [Choose a stack, queue, deque, map, set or heap](collections/README.md#e--which-job-should-run-next) with growable or fixed storage. [Schedule work](collections/scheduler.ava) and [recover a refused box](collections/transfer-jobs.ava).
+
+## Program arguments and environment · Lesson 47
+
+[Follow arguments from the shell to main](process/README.md). In [score.ava](process/score.ava) the empty argument occupies a slot. Keeping it gives 42. Removing it gives -4.
+
+```sh
+./ava run examples/process/score.ava -- source.ava 'two words' '' λ
+```
+
+[Return two borrowed views through a callback](process/views/indirect.ava) and check that the second call leaves the first result intact.

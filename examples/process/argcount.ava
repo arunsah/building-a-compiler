@@ -1,0 +1,11 @@
+import "std/process"
+
+fn main(ctx: &process.Context) -> i32 {
+    let prefix = (ctx.env.text("LINES_PREFIX") catch _ { return -1 }) ?? ""
+    var count = 0
+    for i in 0usize..ctx.args.len() {
+        let word = ctx.args.text(i) catch _ { return -2 }
+        if word.starts_with(prefix) { count += 1 }
+    }
+    count
+}

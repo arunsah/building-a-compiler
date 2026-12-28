@@ -1,0 +1,154 @@
+import "std/strings" { TextError, from_utf8 }
+import "std/memory" { borrow_slot }
+
+// Private bridge for read-only launch storage. Both hosts keep it live
+// through the last call to main. A pointer alone cannot establish this.
+unsafe builtin "memory.bytes" fn borrow_bytes(data: *u8, count: usize) -> &[?]u8
+
+pub struct Argument { data: *u8 }
+pub struct Arguments { slots: *Argument, count: usize }
+pub enum ArgError { Missing(usize), Encoding(usize, TextError) }
+
+fn terminated_length(data: *u8) -> usize {
+    var n = 0usize
+    unsafe { while data[n] != 0 { n += 1 } }
+    n
+}
+
+impl Argument {
+    pub fn bytes(self: &Self) -> &[?]u8 {
+        unsafe { borrow_bytes(self.data, terminated_length(self.data)) }
+    }
+    pub fn text(self: &Self) -> Result[str, TextError] {
+        let raw = self.bytes()
+        from_utf8(raw)
+    }
+}
+
+impl Arguments {
+    pub fn len(self: &Self) -> usize { self.count }
+    pub fn is_empty(self: &Self) -> bool { self.count == 0 }
+    pub fn get(self: &Self, i: usize) -> Option[&Argument] {
+        unsafe { borrow_slot(self.count, self.slots, self.count, i) }
+    }
+    pub fn text(self: &Self, i: usize) -> Result[str, ArgError] {
+        let arg = self.get(i) ?? { return Result.Err(ArgError.Missing(i)) }
+        let value = arg.text() catch e { return Result.Err(ArgError.Encoding(i, e)) }
+        Result.Ok(value)
+    }
+}
+
+impl Index[usize, Argument] for Arguments {
+    fn index(self: &Self, key: &usize) -> Option[&Argument] { self.get(key) }
+}
+
+// The first word counts the invocation name if present. Each slot has
+// exactly the representation of Argument and points at a terminated run.
+unsafe fn arguments(stack: *usize) -> Arguments {
+    unsafe {
+        let n = *stack
+        if n == 0 { return Arguments { slots = null, count = 0 } }
+        let slots = stack.offset(2) as *u8 as *Argument
+        Arguments { slots, count = n - 1 }
+    }
+}
+
+unsafe fn launch_arguments(stack: *usize, entry: fn(&Arguments) -> i32) -> i32 {
+    let args = unsafe { arguments(stack) }
+    entry(args)
+}
+
+pub struct Entry { data: *u8 }
+pub struct Environment { slots: *Entry, count: usize }
+pub enum EnvError { InvalidName, Encoding(TextError) }
+
+impl Entry {
+    // Only a nonempty name with a separator can reach the public accessors.
+    fn matches(self: &Self, key: &[?]u8) -> bool {
+        unsafe {
+            for i in 0usize..key.len() {
+                if self.data[i] != key[i] { return false }
+            }
+            self.data[key.len()] == 61
+        }
+    }
+    fn separator(self: &Self) -> usize {
+        var i = 0usize
+        unsafe { while self.data[i] != 61 { i += 1 } }
+        i
+    }
+    pub fn name_bytes(self: &Self) -> &[?]u8 {
+        unsafe { borrow_bytes(self.data, self.separator()) }
+    }
+    pub fn value_bytes(self: &Self) -> &[?]u8 {
+        unsafe {
+            let p = self.data.offset((self.separator() + 1) as isize)
+            borrow_bytes(p, terminated_length(p))
+        }
+    }
+    pub fn name(self: &Self) -> Result[str, TextError] {
+        let bytes = self.name_bytes()
+        from_utf8(bytes)
+    }
+    pub fn value(self: &Self) -> Result[str, TextError] {
+        let bytes = self.value_bytes()
+        from_utf8(bytes)
+    }
+}
+
+impl Environment {
+    pub fn get_by_bytes(self: &Self, key: &[?]u8) -> Result[Option[&Entry], EnvError] {
+        if key.is_empty() { return Result.Err(EnvError.InvalidName) }
+        for b in key {
+            if b == 0 or b == 61 { return Result.Err(EnvError.InvalidName) }
+        }
+        for i in 0usize..self.count {
+            let slot = unsafe { borrow_slot(self.count, self.slots, self.count, i) }
+            let entry = slot ?? { continue }
+            if entry.matches(key) { return Result.Ok(Option.Some(&entry)) }
+        }
+        Result.Ok(Option.None)
+    }
+    pub fn get(self: &Self, name: str) -> Result[Option[&Entry], EnvError] {
+        let key = name.as_bytes()
+        self.get_by_bytes(key)
+    }
+    pub fn contains(self: &Self, name: str) -> Result[bool, EnvError] {
+        let found = self.get(name)?
+        Result.Ok(found.is_some())
+    }
+    pub fn text(self: &Self, name: str) -> Result[Option[str], EnvError] {
+        let found = self.get(name)?
+        let entry = found ?? { return Result.Ok(Option.None) }
+        let text = entry.value() catch e { return Result.Err(EnvError.Encoding(e)) }
+        Result.Ok(Option.Some(text))
+    }
+}
+
+pub struct Context {
+    pub args: Arguments,
+    pub env: Environment,
+    pub program_name: Option[Argument],
+}
+
+unsafe fn launch_context(stack: *usize, entry: fn(&Context) -> i32) -> i32 {
+    unsafe {
+        let args = arguments(stack)
+        let n = *stack
+        let program_name: Option[Argument] = if n == 0 { Option.None } else {
+            let slot = stack.offset(1) as *u8 as *Argument
+            Option.Some(*slot)
+        }
+        // The null between the two tables is present even when argc is zero.
+        let slots = stack.offset((n + 2) as isize) as *u8 as *Entry
+        var count = 0usize
+        loop {
+            let slot = slots[count]
+            if slot.data == null { break }
+            count += 1
+        }
+        let env = Environment { slots, count }
+        let ctx = Context { args, env, program_name }
+        entry(ctx)
+    }
+}

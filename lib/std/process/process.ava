@@ -1,3 +1,8 @@
 if target.os == .linux and target.arch == .x86_64 {
     pub import "../os/linux/x86_64/process.ava" {id, parent_id}
 }
+
+// The Linux id wrappers also work in programs without automatic core lookup.
+if build.prelude {
+    pub import "./launch/launch.ava" { Argument, Arguments, ArgError, Context, Entry, Environment, EnvError }
+}

@@ -1694,3 +1694,13 @@ fn route_step[F: CallMut(i32) -> i32](p: *mut u8, x: i32) -> i32 {
     let f = unsafe { p as *mut F }
     unsafe { perform_action[F](&mut *f, x) }
 }
+
+// SAFETY: the caller guarantees that data names count consecutive live
+// elements, readable and unchanged for the entire loan of anchor.
+pub unsafe fn borrow_slot[T: Storable](anchor: &usize, data: *T, count: usize, index: usize)
+    -> Option[&T]
+{
+    if index >= count { return Option.None }
+    let p = unsafe { data.offset(index as isize) }
+    unsafe { Option.Some(& *p) }
+}

@@ -1,0 +1,6 @@
+fn wrap(a: &[?]i32) -> &[?]i32 { &a[..] }
+fn write(a: &mut [1]i32) -> usize { a[0] = 99; 0 }
+fn main() -> i32 {
+    var a: [1]i32 = [42]
+    wrap(a).get(write(a)) ?? 0
+}

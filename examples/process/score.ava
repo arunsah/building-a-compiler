@@ -1,0 +1,13 @@
+import "std/process"
+
+fn main(args: &process.Arguments) -> i32 {
+    let first = args.text(0) catch _ { return -1 }
+    let second = args.text(1) catch _ { return -2 }
+    let third = args.get(2) ?? { return -3 }
+    let last = args.get(3) ?? { return -4 }
+    if first != "source.ava" or second != "two words" { return -5 }
+    let raw = third.bytes()
+    if raw.len() != 0 or not args.get(4).is_none() { return -6 }
+    let tail = last.bytes()
+    (args.len() * 10 + tail.len()) as i32
+}

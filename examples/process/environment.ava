@@ -1,0 +1,33 @@
+import "std/process" { Context, Environment, EnvError }
+import "std/strings" { TextError }
+
+fn settings(env: &Environment) -> Result[i32, EnvError] {
+    let mode = env.text("MODE")? ?? "debug"
+    if mode != "fast" or (env.text("EMPTY")? ?? "absent") != "" { return Result.Ok(-1) }
+    let key = "LABEL".as_bytes()
+    let found = env.get_by_bytes(key)?
+    let entry = found ?? { return Result.Ok(-2) }
+    let name = entry.name() catch _ { return Result.Ok(-3) }
+    let value = entry.value() catch _ { return Result.Ok(-4) }
+    if name != "LABEL" or value != "a=b" { return Result.Ok(-5) }
+    if env.get("A=B").is_ok() or env.contains("").is_ok() { return Result.Ok(-6) }
+    if env.contains("MISSING_47")? or not env.contains("BAD")? { return Result.Ok(-7) }
+    let raw = env.get("BAD")? ?? { return Result.Ok(-8) }
+    let bytes = raw.value_bytes()
+    if bytes.len() != 2 or bytes[1] != 255 { return Result.Ok(-9) }
+    let _ = env.text("BAD") catch err {
+        match err {
+            EnvError.Encoding(e) -> {
+                if e == TextError.InvalidUtf8(1) { return Result.Ok(42) }
+                return Result.Ok(-10)
+            },
+            EnvError.InvalidName -> { return Result.Ok(-11) },
+        }
+    }
+    Result.Ok(-12)
+}
+
+fn main(ctx: &Context) -> i32 {
+    if ctx.program_name.is_none() or not ctx.args.is_empty() { return -13 }
+    settings(ctx.env) catch _ { -14 }
+}

@@ -1819,7 +1819,7 @@ typedef enum {
     INTRINSIC_PTR_FROM,
     INTRINSIC_PTR_FROM_MUT,
     INTRINSIC_PTR_DATA, INTRINSIC_PTR_DATA_MUT,
-    MEMORY_BASE, MEMORY_GRANT, MEMORY_RETIRE, MEMORY_INDEX, MEMORY_INIT, MEMORY_TAKE, MEMORY_LIVE,
+    MEMORY_BASE, MEMORY_GRANT, MEMORY_RETIRE, MEMORY_INDEX, MEMORY_INIT, MEMORY_TAKE, MEMORY_BYTES, MEMORY_LIVE,
     INTRINSIC_SIZE,
     INTRINSIC_ALIGN,
     INTRINSIC_OFFSET,
@@ -1937,6 +1937,7 @@ typedef struct {
     bool temporary_self, lends, operation_call;
     TypeId operation_signature;
     size_t text_adjustment; // Two reserved expression slots for an implicit as_str call.
+    bool queried_view; // Query or index a returned shared view without another borrow.
     bool text_bytes; // The caller supplies the borrowed byte descriptor.
     bool live_prefix; // The same lifetime for a grant backed by a growable owner.
     TypeId pointer_source; // Before a conversion that removes outer write permission.
@@ -2384,6 +2385,7 @@ typedef struct {
     Alias *aliases;
     size_t alias_count, alias_capacity;
     size_t main_index;
+    size_t launcher; // One-based std/process entry, zero for an ordinary direct call.
 
     SuiteCase *cases;
     size_t case_count, case_capacity;
@@ -3063,6 +3065,13 @@ typedef enum {
 typedef struct {
     Sources sources;
     Modules modules;
+    // Only ava run constructs an interpreted launch image.
+    bool interpreting;
+    char **application_args;
+    size_t application_count;
+    char **environment;
+    size_t environment_count, launch_bytes;
+    TypeId launch_storage, launch_loan;
     EarlyJob *early;
     struct NumberBytes *numbers;
     char **queries;
@@ -10982,14 +10991,18 @@ static bool check_input(const Source *source, Function *fn, ActiveBindings *acti
     TypeId referent = ref ? ref->referent : TYPE_UNKNOWN;
     bool marked = value->kind == EXPR_UNARY && value->token.kind == TOKEN_BIT_AND;
     Expression *place = marked ? &fn->expressions.nodes[value->operand] : value;
-    // A byte descriptor is built in the caller. It already is a loan.
+    // A returned view descriptor already represents a loan. In a
+    // generic call, match its concrete type after checking the producer.
     if (!marked && value->kind == EXPR_CALL && view_element(&c->types, referent)) {
         const Expression *callee = &fn->expressions.nodes[value->callee_index];
-        if (callee->kind == EXPR_MEMBER &&
-            ((!exclusive && spelling_equals(source, &callee->token, "as_bytes")) ||
-             spelling_equals(source, &callee->token, exclusive ? "as_view_mut" : "as_view"))) {
-            if (!visit_expected_expression(source, fn, active, arg->value_index, expected,
-                                           "the byte view")) return false;
+        bool selection = callee->kind == EXPR_MEMBER &&
+            (spelling_equals(source, &callee->token, "step_by") ||
+             spelling_equals(source, &callee->token, "reversed") ||
+             spelling_equals(source, &callee->token, "flat"));
+        if ((!exclusive && !selection) || (callee->kind == EXPR_MEMBER &&
+            spelling_equals(source, &callee->token, "as_view_mut"))) {
+            if (!visit_expected_expression(source, fn, active, arg->value_index,
+                                           infer ? TYPE_UNKNOWN : expected, "the byte view")) return false;
             if (infer) arg->borrow_type = value->type;
             return true;
         }
@@ -11876,7 +11889,8 @@ static bool check_indices(const Source *source, Function *fn, ActiveBindings *ac
     TypeTable *types = &active->compilation->types;
     Expression *base = &fn->expressions.nodes[node->base_index];
     TypeId type = base->type;
-    if (base->text_bytes) {
+    if (base->text_bytes || (base->kind == EXPR_CALL && returns_view(types, type))) {
+        base->queried_view = true;
         base->exposure = type;
         base->type = type = reference_for(active->compilation, type)->referent;
     }
@@ -13619,7 +13633,9 @@ static bool check_projection(const Source *source, Function *function,
                                          TYPE_ISIZE, "a pointer displacement");
     }
     Expression *selected = &function->expressions.nodes[base];
-    if (selected->text_bytes && (role == ARRAY_GET || role == ARRAY_LEN || role == VIEW_EMPTY)) {
+    if ((selected->text_bytes || (selected->kind == EXPR_CALL && returns_view(&c->types, type))) &&
+        (role == ARRAY_GET || role == ARRAY_LEN || role == VIEW_EMPTY)) {
+        selected->queried_view = true;
         selected->exposure = type;
         selected->type = reference_for(c, type)->referent;
         return check_view_call(source, function, active, call, base, role);
@@ -16743,6 +16759,7 @@ static void identify_intrinsic(const Source *source, Function *function) {
         [MEMORY_INDEX] = "memory.index",
         [MEMORY_INIT] = "memory.init",
         [MEMORY_TAKE] = "memory.take",
+        [MEMORY_BYTES] = "memory.bytes",
         [MEMORY_LIVE] = "memory.live",
         [INTRINSIC_SIZE] = "layout.size",
         [INTRINSIC_ALIGN] = "layout.align",
@@ -16831,6 +16848,18 @@ static bool check_benchmark_service(const Compilation *c, const Function *fn) {
 
 static bool check_memory_service(const Compilation *c, const Function *f) {
     IntrinsicKind k = f->intrinsic_kind;
+    if (k == MEMORY_BYTES) {
+        if (f->parameter_count != 2 || f->ordinary_parameter_count != 2 ||
+            !f->is_unsafe || f->is_public || f->impl_id || f->type_parameter_count ||
+            f->abi != ABI_AVA || f->parameters[1].type_kind != TYPE_USIZE ||
+            !returns_view(&c->types, f->result_kind)) return false;
+        const TypeEntry *p = pointer_for(&c->types, f->parameters[0].type_kind);
+        TypeId axis = reference_for(c, f->result_kind)->referent;
+        return p && !p->writable && p->referent == TYPE_U8 &&
+               view_element(&c->types, axis) == TYPE_U8 && !type_entry(&c->types, axis)->index &&
+               (standard_file(c, f->module_id, "process/launch/launch.ava") ||
+                standard_file(c, f->module_id, "memory/memory.ava"));
+    }
     if (k == MEMORY_LIVE) {
         const TypeEntry *a = f->parameter_count == 1 ? reference_for(c, f->parameters[0].type_kind) : NULL;
         const TypeEntry *r = reference_for(c, f->result_kind);
@@ -20668,7 +20697,9 @@ static bool solve_inputs(CallInference *m, const Source *source, Function *calle
             // as_bytes already produces a complete view descriptor. The
             // inferred reference participates in matching only. Lowering
             // it as a second borrow would require a nonexistent local.
-            if (node->text_bytes || node->live_prefix) next->borrow->borrow_type = TYPE_UNKNOWN;
+            if (node->text_bytes || node->live_prefix || (node->kind == EXPR_CALL &&
+                returns_view(&active->compilation->types, node->type)))
+                next->borrow->borrow_type = TYPE_UNKNOWN;
             next->checked = true;
             continue;
         }
@@ -21417,6 +21448,61 @@ static bool check_external_members(Compilation *c) {
     return true;
 }
 
+// Validate the actual declaration, including its private launcher. Aliases
+// resolve to the same declaration. Merely reusing a name grants no privileges.
+static bool select_launcher(Compilation *c, const Function *entry) {
+    if (entry->parameter_count != 1 || entry->ordinary_parameter_count != 1 ||
+        entry->abi != ABI_AVA || entry->implementation != IMPL_SOURCE) return false;
+    const TypeEntry *loan = reference_for(c, entry->parameters[0].type_kind);
+    if (!loan || loan->exclusive) return false;
+    const Structure *record = structure_for(c, loan->referent);
+    if (!record || !standard_file(c, record->module_id, "process/launch/launch.ava")) return false;
+    const Source *src = &c->sources.items[record->name.source_id];
+    bool context = spelling_equals(src, &record->name, "Context");
+    if (!context && !spelling_equals(src, &record->name, "Arguments")) return false;
+    const char *name = context ? "launch_context" : "launch_arguments";
+    for (size_t i = 0; i < c->program.count; i++) {
+        const Function *launch = &c->program.functions[i];
+        if (launch->module_id != record->module_id || launch->impl_id || launch->is_anonymous ||
+            !spelling_equals(src, &launch->name, name)) continue;
+        if (launch->parameter_count != 2 || launch->ordinary_parameter_count != 2 ||
+            launch->implementation != IMPL_SOURCE || launch->abi != ABI_AVA ||
+            !launch->is_unsafe || launch->is_public || launch->type_parameter_count ||
+            launch->parameters[1].type_kind != entry->signature_id ||
+            launch->result_kind != TYPE_I32) return false;
+        const TypeEntry *p = pointer_for(&c->types, launch->parameters[0].type_kind);
+        if (!p || p->writable || p->referent != TYPE_USIZE) return false;
+        c->program.launcher = i + 1;
+        return true;
+    }
+    return false;
+}
+
+extern char **environ;
+
+static bool plan_invocation(Compilation *c, const Function *entry) {
+    const char *file = c->sources.items[entry->name.source_id].path;
+    const Function *launch = &c->program.functions[c->program.launcher - 1];
+    if (spelling_equals(&c->sources.items[launch->name.source_id], &launch->name, "launch_context")) {
+        c->environment = environ;
+        while (c->environment && c->environment[c->environment_count]) c->environment_count++;
+    }
+    // argc, invocation name, application slots, zero, environment slots, zero.
+    size_t count = c->application_count + c->environment_count;
+    if (count > UINT32_MAX / 8 - 4) return false;
+    size_t bytes = (count + 4) * 8;
+    for (size_t i = 0; i <= count; i++) {
+        const char *s = !i ? file : i <= c->application_count ? c->application_args[i-1]
+                                     : c->environment[i-1-c->application_count];
+        size_t n = strlen(s) + 1;
+        if (n > UINT32_MAX - bytes) return false;
+        bytes += n;
+    }
+    c->launch_bytes = bytes;
+    return intern_array(c, TYPE_U8, bytes, entry->name, &c->launch_storage) &&
+           intern_reference(&c->types, c->launch_storage, false, &c->launch_loan);
+}
+
 static bool select_entry(Compilation *compilation) {
     Program *program = &compilation->program;
     program->main_index = NO_MAIN;
@@ -21452,18 +21538,18 @@ static bool select_entry(Compilation *compilation) {
         return false;
     }
 
-    if (entry->parameter_count != 0) {
-        Token name = entry->name;
-        fprintf(stderr, "%s:%zu:%zu: error: main takes no parameters\n",
-                entry_source->path, name.line, name.column);
-        return false;
-    }
-
     if (entry->result_kind != TYPE_I32) {
         Token result = type_location(&program->types, entry->return_type, entry->name);
         fprintf(stderr, "%s:%zu:%zu: error: main must declare 'i32' as its return type\n",
                 entry_source->path, result.line, result.column);
         return false;
+    }
+    if (entry->parameter_count) {
+        if (!select_launcher(compilation, entry))
+            return declaration_error(entry_source, entry->name,
+                "main takes no parameters or one shared process.Arguments or process.Context");
+        if (compilation->interpreting && !plan_invocation(compilation, entry))
+            return declaration_error(entry_source, entry->name, "cannot prepare process input");
     }
     return true;
 }
@@ -22790,7 +22876,13 @@ static size_t access_test(BorrowFlow *g, size_t index, size_t yes, size_t no) {
 // Visit indices in evaluation order, without treating a projection as a
 // simultaneous read of every enclosing aggregate.
 static size_t access_place(BorrowFlow *, const Expression *, Access);
+static void keep_result(BorrowFlow *, size_t, size_t, size_t);
 static size_t coordinates(BorrowFlow *g, const Expression *x, size_t next) {
+    // An inline descriptor has no binding to record its last use. Its
+    // backing loan must survive the evaluation of every subscript.
+    const Expression *root;
+    path_depth(g->nodes, x, &root);
+    if (root->queried_view) next = add_access(g, (Access){.next = next});
     size_t use = next;
     while ((x->kind == EXPR_PROJECT || x->kind == EXPR_BRACKETS || view_transform(x)) && !x->property_owner) {
         if (view_transform(x))
@@ -22815,7 +22907,10 @@ static size_t coordinates(BorrowFlow *g, const Expression *x, size_t next) {
     if (x->kind == EXPR_UNARY && x->token.kind == TOKEN_STAR)
         return access_expr(g, x->operand, next);
     if (x->property_owner) return access_expr(g, x->base_index, next);
-    return access_expr(g, (size_t)(x - g->nodes), next);
+    size_t index = (size_t)(x - g->nodes);
+    next = access_expr(g, index, next);
+    if (x->queried_view) keep_result(g, index, 0, use);
+    return next;
 }
 
 static size_t access_place(BorrowFlow *g, const Expression *x, Access event) {
@@ -22906,7 +23001,7 @@ static void keep_result(BorrowFlow *g, size_t index, size_t dest, size_t until) 
         retention(g, g->fn->bindings.count + 1, dest, x->token, false);
         if (!g->failed) g->links[g->link_count - 1].descriptor = true;
     }
-    if (g->failed || !borrowed_parts(g->c, x->type)) return;
+    if (g->failed || !borrowed_parts(g->c, x->queried_view ? x->exposure : x->type)) return;
     switch (x->kind) {
     case EXPR_UNARY:
         if (x->token.kind == TOKEN_BIT_AND) {
@@ -22993,6 +23088,18 @@ static void keep_pattern(BorrowFlow *g, const Expression *p, size_t value) {
         keep_result(g, value, p->binding_index + 1, 0);
 }
 
+// A UTF-8 conversion retains bytes but cannot retain the view descriptor.
+// Only reject escape when the result actually stores a view handle.
+static bool contains_view_descriptor(const TypeTable *types, TypeId type) {
+    if (view_reference(types, type)) return true;
+    const ArrayType *a = array_for(types, type);
+    if (a) return contains_view_descriptor(types, a->element);
+    const AggregateType *shape = aggregate_for(types, type);
+    for (size_t i = 0; shape && i < shape->count; i++)
+        if (contains_view_descriptor(types, shape->elements[i])) return true;
+    return false;
+}
+
 static bool check_retention(BorrowFlow *g) {
     size_t result = g->fn->bindings.count + 1;
     bool *reaches = calloc(result + 1, sizeof *reaches);
@@ -23009,11 +23116,12 @@ static bool check_retention(BorrowFlow *g) {
             }
         }
     } while (changed);
-    bool copied = returns_view(&g->c->types, g->fn->result_kind);
+    bool escapes = !returns_view(&g->c->types, g->fn->result_kind) &&
+                   contains_view_descriptor(&g->c->types, g->fn->result_kind);
     size_t first = 0;
     for (size_t i = 0; ok && i < g->link_count; i++) {
         Retention r = g->links[i];
-        if (reaches[r.dest] && r.source == result && r.descriptor && !copied) {
+        if (reaches[r.dest] && r.source == result && r.descriptor && escapes) {
             ok = declaration_error(&g->c->sources.items[r.at.source_id], r.at,
                                    "cannot return a local view descriptor");
             break;
@@ -23023,7 +23131,7 @@ static bool check_retention(BorrowFlow *g) {
         const Source *src = &g->c->sources.items[r.at.source_id];
         if (b->yielded)
             ok = declaration_error(src, r.at, "a loop loan cannot escape its advance");
-        else if (r.descriptor && !copied)
+        else if (r.descriptor && escapes)
             ok = declaration_error(src, r.at, "cannot return a local view descriptor");
         else if (r.address && !reference_for(g->c, b->type)) {
             ok = declaration_error(src, r.at, "cannot return a loan of local storage");
@@ -23133,7 +23241,11 @@ static size_t access_call(BorrowFlow *g, const Expression *x, size_t next) {
         return coordinates(g, base, next);
     }
     if (base && x->array_role) {
-        if (base->text_bytes) return access_expr(g, x->base_index, next);
+        if (base->queried_view) {
+            next = access_expr(g, x->base_index, next);
+            keep_result(g, x->base_index, 0, call);
+            return next;
+        }
         if ((x->array_role == ARRAY_GET || x->array_role == VIEW_COPY) &&
             !require_copy(g->c, x->type, x->token, "copying from an array or view")) g->failed = true;
         return coordinates(g, base, access_place(g, base, (Access){.next = next}));
@@ -23702,6 +23814,9 @@ static bool check_access_graph(const BorrowFlow *g, size_t entry) {
                 name_location(sources, event->at, "error: owner access conflicts with a live borrow\n");
                 name_location(sources, loan->at, "note: borrow begins here\n");
                 name_location(sources, g->events[use[i]].at, "note: borrow still needed here\n");
+            } else if (loan->keep_until && !loan->write && loan->until != loan->keep_until) {
+                name_location(sources, event->at, "error: access conflicts with a pending borrowed result\n");
+                name_location(sources, loan->at, "note: backing storage still needed here\n");
             } else {
                 name_location(sources, event->at, relation == UNPROVED
                               ? "error: cannot prove indexed selections are separate\n"
@@ -23813,8 +23928,12 @@ static bool check_borrow_flow(const Compilation *c, const Function *fn, size_t e
     BorrowFlow g = {.c = c, .fn = fn, .nodes = fn->expressions.nodes, .owners = fn->bindings.count};
     bool owners = false;
     for (size_t i = 0; !owners && i < fn->bindings.count; i++) owners = owned_binding(&g, i);
-    for (size_t i = 0; !owners && i < fn->expressions.count; i++)
-        owners = owner_type_needed(c, g.nodes[i].type);
+    for (size_t i = 0; !owners && i < fn->expressions.count; i++) {
+        const Expression *x = &g.nodes[i];
+        owners = owner_type_needed(c, x->type);
+        if (x->queried_view || (x->kind == EXPR_CALL && returns_view(&c->types, x->type)))
+            loans = true;
+    }
     if (!loans && !owners && !borrowed_parts(c, fn->result_kind)) return true;
     g.tracks_owners = owners;
     add_access(&g, (Access){0});
@@ -26055,6 +26174,7 @@ typedef struct IrProgram {
     IrFunction *functions;
     size_t function_count;
     size_t main_index;
+    size_t launcher; // One-based std/process entry, zero for an ordinary direct call.
     // Indexed by the checker's module constant index, only in evaluation IR.
     struct IrCalculation *module_constants;
     size_t module_constant_count;
@@ -26743,6 +26863,11 @@ static void print_ir(const Compilation *c, size_t index, const IrFunction *progr
             };
             const char *name = instruction.opcode == IR_VIEW_QUERY ? methods[instruction.method] :
                                names[instruction.opcode - IR_VIEW_SHARED];
+            if (instruction.opcode == IR_VIEW_SHARED && instruction.method == MEMORY_BYTES) {
+                printf("    %%%zu = view.bytes %%%zu, %%%zu\n", instruction.result,
+                       instruction.operand, instruction.right);
+                break;
+            }
             printf("    %%%zu = view.%s %%%zu", instruction.result, name, instruction.operand);
             if (instruction.opcode == IR_VIEW_QUERY && instruction.method == ARRAY_LEN && instruction.position)
                 printf(", axis %zu", instruction.position);
@@ -27674,6 +27799,13 @@ static bool verify_view(const IrFunction *fn, const ControlFlow *flow, size_t pc
     size_t parent = op->opcode == IR_CHECK_INDEX ? op->right : op->operand;
     if (!value_available(flow, pc, parent)) return false;
     TypeId input = flow->definitions[parent].type;
+    if (op->opcode == IR_VIEW_SHARED && op->method == MEMORY_BYTES) {
+        const TypeEntry *p = pointer_for(types, input);
+        const TypeEntry *r = ir_ref(fn->owner, op->type);
+        return p && !p->writable && p->referent == TYPE_U8 && r && !r->exclusive &&
+               view_element(types, r->referent) == TYPE_U8 && !type_entry(types, r->referent)->index &&
+               !op->position && verify_operand(flow, pc, op->right, TYPE_USIZE);
+    }
     if (op->opcode == IR_VIEW_SHARED && text_type(types, input)) {
         const TypeEntry *target = ir_ref(fn->owner, op->type);
         return target && !target->exclusive && !op->position &&
@@ -29043,9 +29175,12 @@ static bool derive_view(Interpreter *vm, const IrInstruction *op, const Source *
     const TypeTable *types = program->types;
     Value *values = frame->values;
     Value parent = values[op->operand];
-    if (op->opcode == IR_VIEW_SHARED && text_type(types, parent.type)) {
-        const Value *parts = component_data(frame, &parent);
-        uint64_t size = parts[0].bits, word = parts[1].bits;
+    if (op->opcode == IR_VIEW_SHARED &&
+        (op->method == MEMORY_BYTES || text_type(types, parent.type))) {
+        bool raw = op->method == MEMORY_BYTES;
+        const Value *parts = raw ? NULL : component_data(frame, &parent);
+        uint64_t size = raw ? values[op->right].bits : parts[0].bits;
+        uint64_t word = raw ? parent.bits : parts[1].bits;
         Value base = {0};
         if (word || size) {
             const PointerRegion *r = live_region(vm, word);
@@ -30100,14 +30235,56 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
     abort();
 }
 
-static bool execute_program(const Sources *sources, const IrFunction *program,
-                            SavedValue *result) {
+// Build a private launch image in the initial frame. Give each string its
+// own read-only region, so even a missing terminator cannot reach a neighbour.
+// The vector holds VM words, never native addresses from the compiler.
+static bool enter_process(Interpreter *vm, const Compilation *c) {
+    Frame *f = current_frame(vm);
+    const IrFunction *launch = f->function;
+    const IrFunction *main = &launch->owner->functions[launch->owner->main_index];
+    size_t slot = launch->local_count - 1, n = c->application_count;
+    if (!c->launch_bytes || launch->parameter_count != 2 || launch->count < 2 ||
+        launch->parameters[1].type_kind != main->signature_id) return false;
+    unsigned char *data = f->bytes + f->locals[slot].first;
+    size_t slots = n + c->environment_count + 4, offset = slots * 8;
+    memset(data, 0, offset);
+    write_bits(data, 8, n + 1);
+    Value root = {.type = c->launch_loan, .owner = 0, .ref = {.slot = slot}};
+    uint64_t table;
+    if (!issue_region(vm, root, offset, true, &table)) return false;
+    for (size_t i = 1; i < slots - 1; i++) {
+        if (i == n + 2) continue;
+        const char *s = i == 1 ? c->sources.items[main->name.source_id].path :
+                        i <= n + 1 ? c->application_args[i - 2] : c->environment[i - n - 3];
+        size_t len = strlen(s) + 1;
+        uint64_t word;
+        root.ref.offset = offset;
+        if (len > c->launch_bytes - offset || !issue_region(vm, root, len, true, &word))
+            return false;
+        write_bits(data + 8 * i, 8, word);
+        memcpy(data + offset, s, len);
+        offset += len;
+    }
+    f->values[launch->instructions[0].result] =
+        (Value){.type = launch->parameters[0].type_kind, .bits = table};
+    f->values[launch->instructions[1].result] =
+        function_value(main->signature_id, launch->owner->main_index);
+    f->pc = 2;
+    return offset == c->launch_bytes;
+}
+
+static bool execute_with_input(const Sources *sources, const IrFunction *program,
+                               SavedValue *result, const Compilation *invocation) {
     Interpreter vm = {.mode = EXEC_RUNTIME, .remaining = CONST_INSTRUCTION_LIMIT};
     if (program->initialiser) {
         vm.mode = probing_let(program) ? EXEC_PROBE : EXEC_REQUIRED;
     }
 
     bool ok = push_frame(&vm, program, NULL, NULL);
+    if (ok && invocation && !enter_process(&vm, invocation)) {
+        fputs("ava: cannot prepare interpreter launch storage\n", stderr);
+        ok = false;
+    }
     if (ok) {
         ok = interpret_ir(sources, &vm, result);
         if (!ok && vm.mode == EXEC_PROBE) {
@@ -30120,6 +30297,34 @@ static bool execute_program(const Sources *sources, const IrFunction *program,
     free(vm.regions);
     free(vm.frames);
     return ok;
+}
+
+// Extend the launcher's frame plan for this invocation only. Using an
+// ordinary compact local keeps all load, loan and memory-limit checks intact.
+static bool run_process(const Compilation *c, const IrProgram *ir, SavedValue *out) {
+    IrFunction launch = ir->functions[ir->launcher - 1];
+    size_t n = launch.local_count;
+    TypeId *types = calloc(n + 1, sizeof *types);
+    bool *readonly = calloc(n + 1, sizeof *readonly);
+    if (!types || !readonly) { free(types); free(readonly); return false; }
+    for (size_t i = 0; i < n; i++) {
+        types[i] = launch.local_types[i];
+        readonly[i] = launch.local_readonly[i];
+    }
+    types[n] = c->launch_storage;
+    readonly[n] = true;
+    launch.local_count++;
+    launch.local_types = types;
+    launch.local_readonly = readonly;
+    bool ok = execute_with_input(&c->sources, &launch, out, c);
+    free(types);
+    free(readonly);
+    return ok;
+}
+
+static bool execute_program(const Sources *sources, const IrFunction *program,
+                            SavedValue *result) {
+    return execute_with_input(sources, program, result, NULL);
 }
 
 // The parameter is an aggregate with one u32 component. No Ava caller exists
@@ -31861,6 +32066,13 @@ static bool lower_call(Lowering *lowering, const Expression *node, size_t *resul
         const IrFunction *fn = &caller->owner->functions[call.function_index];
         IntrinsicKind k = fn->intrinsic_kind;
         size_t data = call.arguments[0].index;
+        if (k == MEMORY_BYTES) {
+            size_t size = call.arguments[1].index;
+            free(call.arguments);
+            return emit_result(caller, (IrInstruction){.opcode = IR_VIEW_SHARED, .operand = data,
+                               .right = size, .method = MEMORY_BYTES, .type = call.type,
+                               .token = call.token}, result);
+        }
         if (k == MEMORY_LIVE) {
             free(call.arguments);
             return emit_result(caller, (IrInstruction){.opcode = IR_VIEW_SHARED, .operand = data,
@@ -32621,7 +32833,7 @@ static bool lower_array_call(Lowering *l, const Expression *node, size_t *result
     }
     IrLocation loc = {0};
     loc.slot = stored_root(l, receiver, &base, &loc);
-    if (receiver->text_bytes) {
+    if (receiver->queried_view) {
         if (!lower_expression(l, node->base_index, &loc.slot)) return false;
         if (l->terminated) return true;
         loc.through_reference = true;
@@ -32744,7 +32956,7 @@ static bool lower_array_call(Lowering *l, const Expression *node, size_t *result
 static bool lower_place(Lowering *l, const Expression *node, const Expression **root, IrLocation *loc) {
     loc->slot = stored_root(l, node, root, loc);
     const Expression *x = *root;
-    if (x->text_bytes) {
+    if (x->queried_view) {
         loc->through_reference = true;
         loc->root_type = x->type;
         return lower_expression(l, (size_t)(x - l->function->expressions.nodes), &loc->slot);
@@ -32889,6 +33101,11 @@ static bool lower_value(Lowering *lowering, size_t index, size_t *result) {
     if (node->kind == EXPR_LEAF && node->token.kind == TOKEN_NULL) {
         instruction.opcode = IR_CONST;
         return emit_result(lowering->program, instruction, result);
+    }
+    if (node->queried_view && !node->text_bytes) {
+        Expression call = *node;
+        call.type = call.exposure;
+        return lower_call(lowering, &call, result);
     }
     if (node->text_bytes) {
         if (node->exposure) instruction.type = node->exposure;
@@ -34869,13 +35086,22 @@ enum {
 };
 
 // Save main's result in edi before loading the Linux exit number into eax.
-static bool emit_start(MachineProgram *program, const char *entry) {
+static bool emit_start(MachineProgram *program, const IrProgram *ir) {
     MachineOperand eax = reg(X64_RAX, WIDTH_32);
     MachineOperand edi = reg(X64_RDI, WIDTH_32);
 
-    return emit1(program, MACHINE_LABEL, label("_start"))
-        && emit2(program, X64_XOR, reg(X64_RBP, WIDTH_32), reg(X64_RBP, WIDTH_32))
-        && emit1(program, X64_CALL, label(entry))
+    const char *entry = program->functions[ir->main_index].symbol;
+    if (!emit1(program, MACHINE_LABEL, label("_start")) ||
+        !emit2(program, X64_XOR, reg(X64_RBP, WIDTH_32), reg(X64_RBP, WIDTH_32))) return false;
+    if (ir->launcher) {
+        // Preserve the initial stack pointer before CALL pushes a return address.
+        if (!emit2(program, X64_MOV, reg(X64_RDI, WIDTH_64), reg(X64_RSP, WIDTH_64)) ||
+            !emit_machine(program, (MachineInstruction){.opcode = X64_FUNCTION_ADDRESS,
+                .first = reg(X64_RSI, WIDTH_64), .second = label(entry),
+                .function_index = ir->main_index})) return false;
+        entry = program->functions[ir->launcher - 1].symbol;
+    }
+    return emit1(program, X64_CALL, label(entry))
         && emit2(program, X64_MOV, edi, eax)
         && emit2(program, X64_MOV, eax, imm(LINUX_X64_EXIT))
         && emit0(program, X64_SYSCALL);
@@ -36491,10 +36717,12 @@ static bool emit_view_descriptor(MachineProgram *m, const IrInstruction *op) {
     }
     size_t home = fn->regions[op->result];
     if (op->opcode == IR_VIEW_FLAT) return emit_view_layout(m, op, from);
-    if (op->opcode == IR_VIEW_SHARED && text_type(t, fn->value_types[op->operand])) {
-        VMOV(acc64, stack_slot(fn->values[op->operand].first + 1));
+    if (op->opcode == IR_VIEW_SHARED &&
+        (op->method == MEMORY_BYTES || text_type(t, fn->value_types[op->operand]))) {
+        bool raw = op->method == MEMORY_BYTES;
+        VMOV(acc64, raw ? input : stack_slot(fn->values[op->operand].first + 1));
         VMOV(view_word(home, 0), acc64);
-        VMOV(acc64, input);
+        VMOV(acc64, raw ? value_slot(fn, op->right) : input);
         VMOV(view_word(home, extent_offset(0)), acc64);
         VMOV(acc64, imm(1));
         VMOV(view_word(home, stride_offset(0)), acc64);
@@ -37872,7 +38100,7 @@ static bool select_machine(const Compilation *c, const IrProgram *ir, MachinePro
     if (machine->benchmark) {
         if (!emit_benchmark_start(machine, c)) return false;
     } else if (ir->main_index != NO_MAIN) {
-        if (!emit_start(machine, machine->functions[ir->main_index].symbol)) return false;
+        if (!emit_start(machine, ir)) return false;
     }
     machine->startup_end = machine->count;
     for (size_t i = 0; i < ir->function_count; i++) {
@@ -39525,7 +39753,8 @@ static bool verify_machine(const Compilation *compilation,
         (library && (next != 0 || ir->main_index != NO_MAIN)) ||
         (program->benchmark && !verify_benchmark_start(compilation, program, ir)) ||
         (!library && !program->benchmark &&
-         (next < 3 || ir->main_index >= program->function_count))) {
+         (next != (ir->launcher ? 8u : 6u) || ir->main_index >= program->function_count ||
+          ir->launcher > program->function_count))) {
         fputs("backend: invalid machine program layout\n", stderr);
         return false;
     }
@@ -39606,7 +39835,18 @@ static bool verify_machine(const Compilation *compilation,
             fputs("backend: missing frame sentinel\n", stderr);
             return false;
         }
-        MachineInstruction start = program->instructions[2];
+        if (ir->launcher) {
+            MachineInstruction stack = program->instructions[2], callback = program->instructions[3];
+            if (stack.opcode != X64_MOV || !is_register64(stack.first, X64_RDI) ||
+                !is_register64(stack.second, X64_RSP) || callback.opcode != X64_FUNCTION_ADDRESS ||
+                !is_register64(callback.first, X64_RSI) || callback.function_index != ir->main_index ||
+                !main_symbol || !string_equals(callback.second.label, main_symbol)) {
+                fputs("backend: invalid process launch arguments\n", stderr);
+                return false;
+            }
+            main_symbol = program->functions[ir->launcher - 1].symbol;
+        }
+        MachineInstruction start = program->instructions[ir->launcher ? 4 : 2];
         if (!main_symbol || start.opcode != X64_CALL ||
             !string_equals(start.first.label, main_symbol)) {
             fputs("backend: startup must call main\n", stderr);
@@ -39621,8 +39861,9 @@ static bool verify_machine(const Compilation *compilation,
             fputs("backend: unexpected address transfer outside a function\n", stderr);
             return false;
         }
-        if (op == X64_CALL_INDIRECT || op == X64_FUNCTION_ADDRESS || op == X64_GOT_LOAD ||
-            (op == X64_CALL && (program->benchmark ? i >= program->startup_end : library || i != 2))) {
+        if (op == X64_CALL_INDIRECT || (op == X64_FUNCTION_ADDRESS && !(ir->launcher && i == 3)) ||
+            op == X64_GOT_LOAD ||
+            (op == X64_CALL && (program->benchmark ? i >= program->startup_end : library || i != (ir->launcher ? 4u : 2u)))) {
             fputs("backend: unexpected call outside a function\n", stderr);
             return false;
         }
@@ -45129,6 +45370,7 @@ static bool prepare_signatures(const Program *program, IrProgram *ir) {
     }
     ir->function_count = program->count;
     ir->main_index = program->main_index;
+    ir->launcher = program->launcher;
 
     // Preserve the function indices established by the checker.
     for (size_t i = 0; i < ir->function_count; i++) {
@@ -45518,7 +45760,7 @@ static bool specialise_calls(const Compilation *compilation, IrFunction *body) {
 
 static bool is_runtime_root(const IrProgram *ir, size_t index) {
     const IrFunction *fn = &ir->functions[index];
-    return index == ir->main_index || fn->case_root || fn->is_c_export || fn->is_ava_export;
+    return index == ir->main_index || index + 1 == ir->launcher || fn->case_root || fn->is_c_export || fn->is_ava_export;
 }
 
 static bool carries_callback(const TypeTable *types, TypeId id) {
@@ -45889,9 +46131,10 @@ static bool process_ir(const Compilation *compilation, const IrProgram *ir,
     }
 
     if (action == RUN_PROGRAM) {
-        const IrFunction *entry = &ir->functions[ir->main_index];
         SavedValue result = {0};
-        if (!execute_program(sources, entry, &result)) return false;
+        if (ir->launcher) {
+            if (!run_process(compilation, ir, &result)) return false;
+        } else if (!execute_program(sources, &ir->functions[ir->main_index], &result)) return false;
         print_value(result.value);
         free(result.components);
         putchar('\n');
@@ -48114,7 +48357,7 @@ static int show_source(const Source *file) {
 
 static int usage(void) {
     fputs("Usage: ava check SOURCE_FILE\n"
-          "       ava run SOURCE_FILE\n"
+          "       ava run SOURCE_FILE [-- ARG...]\n"
           "       ava test PATH [--fail-fast] [--steps N] [--filter TEXT | --exact LABEL]\n"
           "       ava verify SOURCE_FILE FUNCTION [--induct | --unroll N] [--smt-dir DIR]\n"
           "       ava bench PATH [--fail-fast] [--timeout-ms N] [--filter TEXT | --exact LABEL]\n"
@@ -48377,6 +48620,12 @@ static bool resolve_condition(const Compilation *c, const Source *source,
     if (node->kind == EXPR_CALL) return resolve_query(c, source, nodes, node);
     if (node->kind == EXPR_LEAF &&
         (at.kind == TOKEN_TRUE || at.kind == TOKEN_FALSE || at.kind == TOKEN_INTEGER)) {
+        return true;
+    }
+    if (node->kind == EXPR_MEMBER &&
+        named_leaf(source, &nodes[node->base_index], "build") &&
+        spelling_equals(source, &at, "prelude")) {
+        set_boolean(node, !c->no_prelude);
         return true;
     }
     if (node->kind == EXPR_MEMBER &&
@@ -48932,8 +49181,14 @@ static bool read_options(Compilation *compilation, int *argc, char **argv) {
     int count = 2;
     bool suite = string_equals(argv[1], "test") || string_equals(argv[1], "bench");
     bool options = true;
+    compilation->interpreting = string_equals(argv[1], "run");
     for (int i = 2; i < *argc; i++) {
         if (options && string_equals(argv[i], "--")) {
+            if (compilation->interpreting && count == 3) {
+                compilation->application_args = argv + i + 1;
+                compilation->application_count = (size_t)(*argc - i - 1);
+                break;
+            }
             options = false;
         } else if (options && suite && string_equals(argv[i], "--fail-fast")) {
             if (compilation->fail_fast) {

@@ -1,0 +1,10 @@
+fn wrap(a: &[?]u8) -> &[?]u8 { &a[..] }
+fn count[T](a: &[?]T) -> i32 { a.len() as i32 }
+
+fn main() -> i32 {
+    var a: [2]u8 = [20, 18]
+    let sum = wrap(a)[0] + (wrap(a).get(1) ?? 0)
+    let n = count(wrap(a)) + count[u8](wrap(a))
+    a[0] = 0
+    sum as i32 + n
+}

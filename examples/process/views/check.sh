@@ -26,6 +26,7 @@ for src in "$d"/*.ava examples/sharing/returned-view.ava; do
 done
 for src in "$d"/errors/*.ava; do
     case "$src" in
+        */index.ava|*/get.ava|*/argument.ava) reason="pending borrowed result" ;;
         */local.ava|*/owner.ava) reason='loan of local storage' ;;
         */ambiguous.ava) reason='ambiguous returned loan origin' ;;
         *) reason='cannot return a local view descriptor' ;;

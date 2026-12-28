@@ -1,0 +1,7 @@
+fn wrap(a: &[?]i32) -> &[?]i32 { &a[..] }
+fn write(a: &mut [1]i32) -> usize { a[0] = 99; 0 }
+fn first[T](a: &[?]T, i: usize) -> i32 { a.len() as i32 }
+fn main() -> i32 {
+    var a: [1]i32 = [42]
+    first(wrap(a), write(a))
+}

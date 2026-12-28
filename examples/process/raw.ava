@@ -1,0 +1,23 @@
+import "std/process" { Arguments, ArgError }
+import "std/strings" { TextError }
+
+fn main(args: &Arguments) -> i32 {
+    if args.len() != 4 { return -1 }
+    let first = args.text(0) catch _ { return -2 }
+    let empty = args[1].text() catch _ { return -3 }
+    if first != "hi" or empty != "" { return -4 }
+    let bytes = args[2].bytes()
+    if bytes.len() != 2 or bytes[1] != 255 { return -5 }
+    let last = args.text(3) catch _ { return -6 }
+    if last != "λ" or args.get(4).is_some() { return -7 }
+    let _ = args.text(2) catch err {
+        match err {
+            ArgError.Encoding(i, e) -> {
+                if i == 2 and e == TextError.InvalidUtf8(1) { return 42 }
+                return -8
+            },
+            ArgError.Missing(_) -> { return -9 },
+        }
+    }
+    -10
+}

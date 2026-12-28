@@ -1,0 +1,10 @@
+import "./model.ava" as model
+import "./app.ava" as app
+
+fn main() -> i32 {
+    let ctx = model.sample()
+    let direct = app.main(ctx)
+    let threaded = app.contextual() with (args = ctx.args)
+    if direct != threaded { return -7 }
+    direct
+}
