@@ -1,0 +1,21 @@
+struct Table { cells: [128, 128]i32 }
+
+fn make(seed: i32) -> Table {
+    var cells: [128, 128]i32 = 0
+    for i in 0usize..128 {
+        for j in 0usize..128 {
+            cells[i, j] = seed + (i * 128 + j) as i32
+        }
+    }
+    Table { cells }
+}
+
+fn read(m: &Table, r: usize, c: usize) -> i32 { m.cells[r, c] }
+
+fn main() -> i32 {
+    const saved = make(1)
+    const a = read(saved, 0, 19)
+    let b = read(saved, 0, 21)
+    let total = a + b
+    total
+}

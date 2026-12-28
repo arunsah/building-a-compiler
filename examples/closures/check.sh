@@ -78,3 +78,15 @@ sed 's/First(first)/First(second)/' "$dir/either.ava" >"$tmp/probe.ava"
 reject check 'expected'
 sed 's/add(21)/fn(x: i32) { x + 21 }/' "$dir/handlers.ava" >"$tmp/probe.ava"
 reject check 'as the type argument'
+
+"$ava" show asm "$dir/matrix.ava" --no-prelude >"$tmp/asm"
+test "$(grep -c 'rep movsb' "$tmp/asm")" = 1
+grep -F 'sub rsp, 524384' "$tmp/asm"
+"$ava" show asm "$dir/table.ava" >"$tmp/asm"
+grep -F 'lea rax, [rip + .Larray_' "$tmp/asm"
+sed 's/seed + (i \* 128 + j) as i32/if i == 0 and j == 19 { 20 } else { 0 }/' "$dir/table.ava" >"$tmp/probe.ava"
+"$ava" show asm "$tmp/probe.ava" >"$tmp/asm"
+if grep -q 'Larray_' "$tmp/asm"; then exit 1; fi
+sed 's/let b = read/const b = read/' "$dir/table.ava" >"$tmp/probe.ava"
+"$ava" show ir "$tmp/probe.ava" >"$tmp/ir"
+if grep -q '65536 bytes' "$tmp/ir"; then exit 1; fi

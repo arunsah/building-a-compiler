@@ -1,0 +1,16 @@
+struct Snapshot { data: [128, 128]i32, later: i32 }
+
+fn read(s: &Snapshot) -> i32 { s.data[7, 9] + s.later }
+
+fn main() -> i32 {
+    var m: [128, 128]i32 = 0
+    m[7, 9] = 20
+    let saved = Snapshot {
+        data = m,
+        later = {
+            m[7, 9] = 90
+            22
+        },
+    }
+    read(saved)
+}

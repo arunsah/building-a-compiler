@@ -1,0 +1,9 @@
+fn main() -> i32 {
+    var weights: [256, 256]i32 = 0
+    weights[7, 9] = 21
+    let saved = fn(r: usize, c: usize) { weights[r, c] }
+    weights[7, 9] = 90
+    let a = saved(7, 9)
+    let b = saved(7, 9)
+    a + b
+}

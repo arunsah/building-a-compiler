@@ -1,0 +1,7 @@
+fn make(n: i32) { fn(x: i32) { x + n } }
+fn main() -> i32 {
+    const one = make(1)
+    const all = one(20)
+    let add = make(2)
+    all + add(19)
+}

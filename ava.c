@@ -30083,6 +30083,8 @@ static bool lend_temporary(Lowering *l, size_t index, TypeId loan, size_t *resul
     if (l->terminated) return true;
     if (!cleanup_slot(l, item->type, &slot) ||
         !emit_store(ir, slot, value, item->token)) return false;
+    if (!needs_drop(ir, item->type) && !ir_ref(ir->owner, loan)->exclusive)
+        ir->local_readonly[slot] = true;
     if (needs_drop(ir, item->type) &&
         !register_action(l, (CleanupAction){.type = item->type, .binding = SIZE_MAX,
                    .stored = true, .temporary = true, .value = slot, .site = item->token})) return false;
@@ -33058,6 +33060,13 @@ typedef struct Diagnostic {
     struct Diagnostic *next;
 } Diagnostic;
 
+typedef struct StaticTable {
+    char label[64];
+    const unsigned char *bytes; // Owned by the constant, valid through encoding.
+    size_t size, slot, value;
+    struct StaticTable *next;
+} StaticTable;
+
 // Indexed by IR function number. Only a local body has an instruction range.
 typedef struct {
     char *symbol;
@@ -33070,6 +33079,7 @@ typedef struct {
     TypeId *value_types;    // A projection needs the type of its source aggregate.
     ComponentRange *values; // Indexed by IR value number.
     ComponentRange *locals; // Indexed by IR local number.
+    StaticTable *tables;
     bool *byte_locals; // Arrays and direct loan roots use the target's byte layout.
     size_t *regions; // Compact bases, values followed by locals.
     size_t *starts;  // First machine instruction for each IR operation.
@@ -33096,6 +33106,7 @@ typedef struct {
     const Program *declarations; // Member exports belong to their named types.
     Diagnostic *diagnostics;
     bool *used_text;
+    bool has_tables;
 } MachineProgram;
 
 static void free_machine(MachineProgram *machine) {
@@ -33107,6 +33118,11 @@ static void free_machine(MachineProgram *machine) {
         free(message);
     }
     for (size_t i = 0; i < machine->function_count; i++) {
+        while (machine->functions[i].tables) {
+            StaticTable *t = machine->functions[i].tables;
+            machine->functions[i].tables = t->next;
+            free(t);
+        }
         free(machine->functions[i].byte_locals);
         free(machine->functions[i].regions);
         free(machine->functions[i].starts);
@@ -33340,8 +33356,8 @@ static bool place_region(const TypeTable *types, TypeId type, size_t *used,
     return true;
 }
 
-// Count consumers of compact values. Only a sole, adjacent whole-local
-// store can give a fill its destination. Loads still own their snapshots.
+// A destination must consume the entire definition exactly once.
+// In particular, a second use on an alternate edge prevents forwarding.
 static size_t *compact_uses(const IrFunction *ir) {
     size_t *uses = calloc(ir->value_count + 1, sizeof *uses);
     if (!uses) return NULL;
@@ -33399,7 +33415,98 @@ static size_t view_temporaries(const IrFunction *ir) {
     return words;
 }
 
-static bool compact_regions(const IrFunction *ir, const MachineFunction *fn,
+static bool direct_constructor(const IrInstruction *op) {
+    return op->opcode == IR_FILL || op->opcode == IR_AGGREGATE || op->opcode == IR_CONST;
+}
+
+// A single full-width field can share its destination with the preceding
+// load. No intervening block, effect, second field or partial store is allowed.
+static bool into_field(const IrFunction *ir, size_t pc, const size_t *uses) {
+    if (pc + 2 >= ir->count) return false;
+    const IrInstruction *op = &ir->instructions[pc], *ctor = op + 1, *store = op + 2;
+    const TypeTable *t = ir->owner->types;
+    return op->opcode == IR_LOAD && !op->location.depth &&
+        !op->location.through_reference && !op->location.through_pointer &&
+        array_for(t, op->type) && byte_size(t, op->type) && uses[op->result] == 1 &&
+        ctor->opcode == IR_AGGREGATE && ctor->argument_count == 1 &&
+        ctor->arguments[0].kind == IR_ARGUMENT_VALUE && ctor->arguments[0].index == op->result &&
+        byte_size(t, ctor->type) == byte_size(t, op->type) &&
+        type_entry(t, ctor->type)->layout.offsets[0] == 0 && uses[ctor->result] == 1 &&
+        stores_whole_local(store) && store->operand == ctor->result &&
+        op->location.slot != store->location.slot;
+}
+
+// Only substitute a static address when every observer is a known leaf
+// reader. No pointer conversion, foreign code, escape or writable loan.
+static bool table_reader(const IrFunction *ir, size_t value, const size_t *uses) {
+    if (uses[value] != 1) return false;
+    for (size_t i = 0; i < ir->count; i++) {
+        const IrInstruction *op = &ir->instructions[i];
+        if ((op->opcode == IR_PTR_FROM || op->opcode == IR_VIEW_SHARED) &&
+            op->operand == value) return false;
+        if ((op->opcode == IR_LOAD || op->opcode == IR_BORROW || op->opcode == IR_STORE) &&
+            op->location.through_reference && op->location.slot == value) return false;
+    }
+    for (size_t i = 0; i < ir->count; i++) {
+        const IrInstruction *op = &ir->instructions[i];
+        if (op->opcode != IR_CALL) continue;
+        for (size_t j = 0; j < op->argument_count; j++) {
+            IrArgument arg = op->arguments[j];
+            if (arg.kind != IR_ARGUMENT_VALUE || arg.index != value) continue;
+            const IrFunction *reader = &ir->owner->functions[op->function_index];
+            if (!reader->count || !is_integer(reader->result_kind)) return false;
+            for (size_t k = 0; k < reader->count; k++) {
+                switch (reader->instructions[k].opcode) {
+                case IR_PARAM: case IR_CONST: case IR_BLOCK: case IR_LOAD:
+                case IR_CHECK_INDEX: case IR_RETURN: break;
+                default: return false;
+                }
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool table_candidate(const IrFunction *ir, size_t pc, const size_t *uses) {
+    const IrInstruction *seed = &ir->instructions[pc], *store = seed + 1;
+    if (seed->opcode != IR_CONST || !stores_array(ir->owner->types, seed->type) ||
+        pc + 1 >= ir->count || !stores_whole_local(store) || store->operand != seed->result ||
+        uses[seed->result] != 1 || !ir->local_readonly[store->location.slot]) return false;
+    const TypeTable *types = ir->owner->types;
+    size_t n = byte_size(types, seed->type);
+    if (n < 4096 || !seed->bytes) return false;
+    TypeId t = seed->type;
+    const AggregateType *wrapper = aggregate_for(types, t);
+    if (wrapper && !wrapper->alternatives && wrapper->count == 1) t = wrapper->elements[0];
+    if (!array_for(types, t)) return false;
+    while (array_for(types, t)) t = array_for(types, t)->element;
+    if (!is_integer(t)) return false;
+    size_t borrows = 0;
+    for (size_t i = 0; i < ir->count; i++) {
+        const IrInstruction *op = &ir->instructions[i];
+        if (op->opcode != IR_BORROW && op->opcode != IR_LOAD && op->opcode != IR_STORE) continue;
+        IrLocation loc = op->location;
+        if (op == store || loc.through_reference || loc.through_pointer || loc.slot != store->location.slot)
+            continue;
+        if (op->opcode != IR_BORROW || loc.depth || ir_ref(ir->owner, op->type)->exclusive ||
+            !table_reader(ir, op->result, uses)) return false;
+        borrows++;
+    }
+    if (!borrows) return false;
+    // Keep a cheap zero-fill unless stack pressure alone warrants pooling.
+    size_t occupied = 0;
+    for (size_t j = 0; j < n; j++) occupied += seed->bytes[j] != 0;
+    return occupied > n / 8 || n >= NATIVE_FRAME_LIMIT / 2;
+}
+
+static const StaticTable *static_table(const MachineFunction *fn, size_t slot) {
+    for (const StaticTable *t = fn->tables; t; t = t->next)
+        if (t->slot == slot) return t;
+    return NULL;
+}
+
+static bool compact_regions(const IrFunction *ir, const MachineFunction *fn, StaticTable **build,
                             size_t *used, bool verify) {
     const TypeTable *types = ir->owner->types;
     size_t *uses = compact_uses(ir);
@@ -33422,8 +33529,30 @@ static bool compact_regions(const IrFunction *ir, const MachineFunction *fn,
             if (verify) ok = fn->regions[id] == 0;
             continue;
         }
+        if (table_candidate(ir, pc, uses)) {
+            size_t slot = op[1].location.slot;
+            if (verify) {
+                const StaticTable *t = static_table(fn, slot);
+                ok = t && t->value == id && t->bytes == op->bytes &&
+                     t->size == byte_size(types, type) && !fn->regions[id];
+            } else {
+                StaticTable *t = calloc(1, sizeof *t);
+                if (!t) { ok = false; break; }
+                *t = (StaticTable){.bytes = op->bytes, .size = byte_size(types, type),
+                                   .value = id, .slot = slot, .next = *build};
+                snprintf(t->label, sizeof t->label, ".Larray_%zu_%zu",
+                         (size_t)(ir - ir->owner->functions), slot);
+                *build = t;
+            }
+            continue;
+        }
+        if (into_field(ir, pc, uses)) {
+            size_t slot = ir->instructions[pc + 2].location.slot;
+            if (verify) ok = fn->regions[id] == fn->regions[ir->value_count + slot];
+            continue;
+        }
         const IrInstruction *next = op + 1;
-        if (op->opcode == IR_FILL && uses[id] == 1 && pc + 1 < ir->count &&
+        if (direct_constructor(op) && uses[id] == 1 && pc + 1 < ir->count &&
             stores_whole_local(next) && next->operand == id) {
             if (verify) ok = fn->regions[id] == fn->regions[ir->value_count + next->location.slot];
             continue;
@@ -33432,15 +33561,24 @@ static bool compact_regions(const IrFunction *ir, const MachineFunction *fn,
     }
     for (size_t i = 0; ok && i < ir->local_count; i++) {
         TypeId type = ir->local_types[i];
+        if (static_table(fn, i)) {
+            ok = !fn->regions[ir->value_count + i];
+            continue;
+        }
         if (fn->byte_locals[i])
             ok = place_region(types, type, used, &fn->regions[ir->value_count + i], verify);
     }
     if (ok && !verify) {
+        for (size_t i = 0; i < ir->count; i++)
+            if (into_field(ir, i, uses))
+                fn->regions[ir->instructions[i].result] =
+                    fn->regions[ir->value_count + ir->instructions[i+2].location.slot];
         for (size_t i = 1; i < ir->count; i++) {
             const IrInstruction *store = &ir->instructions[i];
             const IrInstruction *fill = store - 1;
             if (stores_whole_local(store) &&
-                fill->opcode == IR_FILL && store->operand == fill->result && uses[fill->result] == 1)
+                direct_constructor(fill) && stores_array(types, fill->type) &&
+                store->operand == fill->result && uses[fill->result] == 1)
                 fn->regions[fill->result] = fn->regions[ir->value_count + store->location.slot];
         }
     }
@@ -33489,7 +33627,7 @@ static bool plan_frame(const IrFunction *ir, MachineFunction *fn) {
     if (compact) {
         fn->regions = calloc(ir->value_count + ir->local_count, sizeof *fn->regions);
         if (!fn->regions) return false;
-        if (!compact_regions(ir, fn, &used, false) || used > SIZE_MAX - 7) {
+        if (!compact_regions(ir, fn, &fn->tables, &used, false) || used > SIZE_MAX - 7) {
             fprintf(stderr, "backend: frame size overflow in %s\n", fn->symbol);
             return false;
         }
@@ -34264,6 +34402,10 @@ static bool emit_compact_constructor(MachineProgram *m, const IrInstruction *op)
     const ArrayType *a = array_for(m->types, op->type);
     const AggregateType *shape = aggregate_for(m->types, op->type);
     size_t first = 0;
+    if (op->opcode == IR_AGGREGATE && op->argument_count == 1 &&
+        op->arguments[0].kind == IR_ARGUMENT_VALUE &&
+        array_for(m->types, shape->elements[0]) &&
+        fn->regions[op->arguments[0].index] == dst) return true;
     if (!a && !clear_region(m, dst, n)) return false;
     if (op->opcode == IR_VARIANT) {
         if (!region_address(m, X64_RDI, dst) ||
@@ -35481,6 +35623,10 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
 
         case IR_CONST:
             if (stores_array(types, instruction.type)) {
+                if (i + 1 < ir->count && stores_whole_local(&ir->instructions[i + 1])) {
+                    const StaticTable *t = static_table(function, ir->instructions[i+1].location.slot);
+                    if (t && t->value == instruction.result) continue;
+                }
                 if (!materialise_bytes(machine, instruction.type, instruction.bytes,
                                        function->regions[instruction.result], instruction.token))
                     return false;
@@ -35529,6 +35675,16 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
         case IR_LOAD:
         case IR_STORE: {
             IrLocation loc = instruction.location;
+            const StaticTable *t = loc.through_pointer || loc.through_reference
+                                 ? NULL : static_table(function, loc.slot);
+            if (t) {
+                if (instruction.opcode == IR_STORE) continue;
+                machine->has_tables = true;
+                if (instruction.opcode != IR_BORROW ||
+                    !emit2(machine, X64_LEA, rax, label(t->label)) ||
+                    !emit2(machine, X64_MOV, value_slot(function, instruction.result), rax)) return false;
+                continue;
+            }
             TypeId parent = loc.through_pointer ? loc.root_type : loc.through_reference
                 ? ir_ref(ir->owner, function->value_types[loc.slot])->referent
                 : ir->local_types[loc.slot];
@@ -36326,7 +36482,7 @@ static bool verify_frame(const MachineFunction *fn, const IrFunction *body, size
     if (next != fn->slot_count || outgoing > MAX_FRAME_SLOTS - next ||
         fn->frame_size % STACK_ALIGNMENT != 0) return false;
     size_t minimum = next * SLOT_BYTES;
-    if (fn->regions && !compact_regions(body, fn, &minimum, true)) return false;
+    if (fn->regions && !compact_regions(body, fn, NULL, &minimum, true)) return false;
     if (minimum > NATIVE_FRAME_LIMIT || fn->frame_size > NATIVE_FRAME_LIMIT) return false;
     minimum += outgoing * SLOT_BYTES;
     return fn->frame_size >= minimum && fn->frame_size - minimum < STACK_ALIGNMENT;
@@ -37195,6 +37351,15 @@ static bool verify_access(const MachineProgram *p, const MachineFunction *fn,
     if (project ? !stores_array(p->types, parent) :
         (!loc.through_reference && !loc.through_pointer && !fn->byte_locals[loc.slot])) return true;
     bool taking = op->opcode == IR_BORROW;
+    const StaticTable *t = project || loc.through_reference || loc.through_pointer
+                         ? NULL : static_table(fn, loc.slot);
+    if (t) {
+        if (!taking) return stores_whole_local(op) && op->operand == t->value && i == end;
+        const MachineInstruction *seq = p->instructions + i;
+        return end - i == 2 && seq[0].opcode == X64_LEA && is_register64(seq[0].first, X64_RAX) &&
+               seq[0].second.kind == OPERAND_LABEL && string_equals(seq[0].second.label, t->label) &&
+               moves_slot(fn, seq[1], X64_RAX, op->result, false);
+    }
     if (taking) {
         TypeId target = ir_ref(body->owner, op->type)->referent;
         if (!byte_size(p->types, target)) {
@@ -38389,6 +38554,7 @@ typedef struct {
     size_t data_offset;
     const Diagnostic *message;
     const TextConstant *text;
+    const StaticTable *table;
 } DataReference;
 
 typedef struct {
@@ -38432,6 +38598,26 @@ static bool collect_messages(const MachineProgram *program, EncodedProgram *resu
             continue;
         }
 
+        if (program->has_tables && !strncmp(item.second.label, ".Larray_", 8)) {
+            const StaticTable *table = NULL;
+            for (size_t j = 0; j < program->function_count && !table; j++)
+                for (const StaticTable *t = program->functions[j].tables; t; t = t->next)
+                    if (string_equals(t->label, item.second.label)) table = t;
+            if (!table) return false;
+            size_t offset = SIZE_MAX;
+            for (size_t j = 0; j < result->reference_count; j++)
+                if (result->references[j].table == table) offset = result->references[j].data_offset;
+            if (offset == SIZE_MAX) {
+                while (result->data.count % 8) if (!emit_byte(&result->data, 0)) return false;
+                offset = result->data.count;
+                for (size_t j = 0; j < table->size; j++)
+                    if (!emit_byte(&result->data, table->bytes[j])) return false;
+            }
+            result->references[result->reference_count++] = (DataReference){
+                .next = result->offsets[i + 1], .data_offset = offset, .table = table
+            };
+            continue;
+        }
         if (program->used_text && !strncmp(item.second.label, ".Lstr_", 6)) {
             const TextConstant *entry = NULL;
             for (size_t j = 0; j < program->types->string_count; j++) {
@@ -38872,8 +39058,16 @@ static bool print_machine(const MachineProgram *program, MachineView view) {
             printf(".Lresume%zu:\n", i);
     }
     if (view == MACHINE_ASSEMBLY) print_ava_labels(program, program->count);
-    if (program->diagnostics || program->used_text) {
+    if (program->diagnostics || program->used_text || program->has_tables) {
         puts(view == MACHINE_ASSEMBLY ? "\n.section .rodata" : "\ndata");
+        for (size_t i = 0; i < program->function_count; i++) {
+            for (const StaticTable *t = program->functions[i].tables; t; t = t->next) {
+                printf("    .balign 8\n%s:\n", t->label);
+                for (size_t j = 0; j < t->size; j++)
+                    printf("%s%u%s", j % 16 ? ", " : "    .byte ", t->bytes[j],
+                           j % 16 == 15 || j + 1 == t->size ? "\n" : "");
+            }
+        }
         if (program->used_text) for (size_t i = 0; i < program->types->string_count; i++) {
             if (!program->used_text[i]) continue;
             const TextConstant *item = &program->types->strings[i];
@@ -38936,6 +39130,8 @@ static void print_listing(const MachineProgram *program,
     printf("\ndata (%zu bytes)\n", result->data.count);
     for (size_t i = 0; i < result->reference_count; i++) {
         DataReference ref = result->references[i];
+        if (ref.table) printf("%04zx  %s: %zu table bytes\n", result->code.count + ref.data_offset,
+                              ref.table->label, ref.table->size);
         if (ref.text) printf("%04zx  %s: %zu text bytes\n", result->code.count + ref.data_offset,
                              ref.text->label, ref.text->text->length);
         if (!ref.message) continue; // The call table has its own listing.
@@ -39480,6 +39676,7 @@ static bool make_elf_object(const MachineProgram *program,
                             const EncodedProgram *encoded, ByteBuffer *out) {
     ElfTables tables = {0};
     describe_sections(&tables);
+    if (program->has_tables) tables.sections[SECTION_RODATA].alignment = 8;
 
     bool ok = build_section_names(&tables)
            && build_symbols(program, encoded, &tables)
