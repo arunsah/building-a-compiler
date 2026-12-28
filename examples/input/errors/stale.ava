@@ -1,0 +1,7 @@
+import "std/io"
+fn main() -> i32 {
+    var input = io.stdin()
+    let first = (input.next_line() catch _ { return 1 }) ?? { return 2 }
+    let _ = input.next_line()
+    first.byte_len() as i32
+}

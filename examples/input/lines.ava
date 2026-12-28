@@ -1,0 +1,61 @@
+import "./filter.ava" { selected }
+import "std/process"
+import "std/fs"
+import "std/io"
+
+enum Problem {
+    Usage, Prefix, Path, Overflow,
+    Input(io.ReadError),
+    File(fs.FileError),
+}
+
+fn run(ctx: &process.Context) -> Result[usize, Problem] {
+    if ctx.args.len() != 1 { return Result.Err(Problem.Usage) }
+
+    let prefix = (ctx.env.text("LINES_PREFIX") catch _ {
+        return Result.Err(Problem.Prefix)
+    }) ?? ""
+
+    let bytes = ctx.args[0].bytes()
+    let path = fs.Path.from_bytes(bytes) catch _ { return Result.Err(Problem.Path) }
+    let dir = fs.open_dir(path).map_err(Problem.File)?
+    var output = dir.stage_new("matches.txt").map_err(Problem.File)?
+    var input = io.stdin()
+
+    var count = 0usize
+    loop {
+        let line = selected(input, fn(line: str) { line.starts_with(prefix) }).map_err(Problem.Input)? ?? { break }
+
+        output.write_all(line.as_bytes()).map_err(Problem.File)?
+        output.write_all("\n".as_bytes()).map_err(Problem.File)?
+        count = count.checked_add(1) catch _ { return Result.Err(Problem.Overflow) }
+    }
+
+    output.commit().map_err(Problem.File)?
+    Result.Ok(count)
+}
+
+fn main(ctx: &process.Context) -> i32 {
+    let count = run(ctx) catch error {
+        match error {
+            Problem.Usage -> { io.eprintln("Usage: lines DIRECTORY") },
+            Problem.Prefix -> { io.eprintln("LINES_PREFIX must be valid UTF-8") },
+            Problem.Path -> { io.eprintln("Invalid directory path") },
+            Problem.Overflow -> { io.eprintln("Too many matching lines") },
+            Problem.Input(e) -> match e {
+                io.ReadError.InvalidUtf8(at) -> { io.eprintln("Invalid UTF-8 at byte", at) },
+                io.ReadError.Limit(at) -> { io.eprintln("Line exceeds 4096 bytes at byte", at) },
+                io.ReadError.SourceError(at, _) -> { io.eprintln("Input transfer failed at byte", at) },
+                _ -> { io.eprintln("Could not finish reading input") },
+            },
+            Problem.File(e) -> match e.publication() {
+                fs.Publication.Unpublished -> { io.eprintln("No new report was installed") },
+                fs.Publication.Published -> { io.eprintln("Report installed, but completion failed") },
+                fs.Publication.Unknown -> { io.eprintln("Check matches.txt before retrying") },
+            },
+        }
+        return 1
+    }
+    io.println(count)
+    0
+}

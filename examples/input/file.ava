@@ -1,0 +1,22 @@
+import "./filter.ava" { selected }
+import "std/io"
+import "std/fs"
+import "std/process"
+
+fn count[W: io.Window](input: &mut io.Reader[W], prefix: str) -> Result[usize, io.ReadError] {
+    var n = 0usize
+    loop {
+        let _ = selected(input, fn(line: str) { line.starts_with(prefix) })? ?? { break }
+        n += 1
+    }
+    Result.Ok(n)
+}
+fn main(args: &process.Arguments) -> i32 {
+    let name = args.text(0) catch _ { return 1 }
+    var file = fs.File.open_read(name) catch _ { return 2 }
+    var input = io.reader(file)
+    let n = count(input, "app") catch _ { return 3 }
+    file.close() catch _ { return 4 }
+    io.println(n)
+    0
+}

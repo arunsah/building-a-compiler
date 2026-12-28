@@ -1,3 +1,4 @@
+pub import "std/io" { Source }
 import "std/os/linux" { raw, numbers }
 pub import "std/fs/path.ava" { Path, PathBuf, PathError, JoinError, PathInput, Component, Components }
 import "std/testing" { assert }
@@ -33,10 +34,6 @@ pub struct FileError {
 }
 
 fn issue(cause: Problem) -> FileError { FileError { cause } }
-
-pub trait Source {
-    fn read(self: &mut Self, buffer: &mut [?]u8) -> Result[usize, Error]
-}
 
 // The owner never releases a copy of its handle to a caller. Its loan
 // lasts through any adapters that retain a reference to the file.

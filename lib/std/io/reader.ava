@@ -1,0 +1,318 @@
+import "./handle.ava" { Handle, Error, ErrorKind }
+import "std/memory" { AllocError }
+import "std/strings" { String, from_utf8, TextError }
+
+// For a nonempty request zero is EOF. Errors report no new bytes.
+// Retry interrupted system calls at the platform boundary.
+pub trait Source {
+    fn read(self: &mut Self, buffer: &mut [?]u8) -> Result[usize, Error]
+}
+impl Source for Handle {
+    fn read(self: &mut Self, buffer: &mut [?]u8) -> Result[usize, Error] { self.read(buffer) }
+}
+pub struct Borrow[S: Source] { source: &mut S }
+impl[S: Source] Source for Borrow[S] {
+    fn read(self: &mut Self, buffer: &mut [?]u8) -> Result[usize, Error] {
+        let source = self.source
+        source.read(buffer)
+    }
+}
+
+// A window separates storage choice from all cursor and parsing rules.
+pub trait Window {
+    fn refill(self: &mut Self) -> Result[usize, Error]
+    fn byte(self: &mut Self, i: usize) -> u8
+}
+pub struct Inline[S: Source] { source: S, bytes: [256]u8 = 0 }
+pub struct External[S: Source] { source: &mut S, bytes: &mut [?]u8 }
+
+fn checked(n: usize, size: usize) -> Result[usize, Error] {
+    if size == 0 or n > size { return Result.Err(Error { kind = ErrorKind.NoProgress }) }
+    Result.Ok(n)
+}
+impl[S: Source] Window for Inline[S] {
+    fn refill(self: &mut Self) -> Result[usize, Error] {
+        let n = self.source.read(self.bytes)?
+        checked(n, self.bytes.len())
+    }
+    fn byte(self: &mut Self, i: usize) -> u8 { self.bytes[i] }
+}
+impl[S: Source] Window for External[S] {
+    fn refill(self: &mut Self) -> Result[usize, Error] {
+        let data = self.bytes
+        let source = self.source
+        let n = source.read(data)?
+        checked(n, data.len())
+    }
+    fn byte(self: &mut Self, i: usize) -> u8 {
+        let data = self.bytes
+        data[i]
+    }
+}
+
+@derive(Equal)
+pub enum ReadError {
+    SourceError(usize, Error), InvalidUtf8(usize), Limit(usize), Storage(AllocError),
+    Pending, Overflow,
+}
+@derive(Equal)
+enum Mode { Idle, Line, Token, Discard }
+
+pub struct Reader[W: Window] {
+    window: W,
+    first: usize = 0,
+    end: usize = 0,
+    offset: usize = 0,
+    eof: bool = false,
+    mode: Mode = Mode.Idle,
+    start: usize = 0,
+    record: [4096]u8 = 0,
+    used: usize = 0,
+    cr: bool = false,
+    over: bool = false,
+}
+
+pub fn stdin() -> Reader[Inline[Handle]] {
+    Reader[Inline[Handle]] { window = Inline[Handle] { source = Handle.STDIN } }
+}
+pub fn reader[S: Source](source: &mut S) -> Reader[Inline[Borrow[S]]] {
+    let loan = Borrow[S] { source = &mut source }
+    Reader[Inline[Borrow[S]]] { window = Inline[Borrow[S]] { source = loan } }
+}
+pub fn reader_into[S: Source](source: &mut S, storage: &mut [?]u8)
+    -> Result[Reader[External[S]], Error]
+{
+    if storage.is_empty() { return Result.Err(Error { kind = ErrorKind.NoProgress }) }
+    if not storage.is_contiguous() { return Result.Err(Error { kind = ErrorKind.NotContiguous }) }
+    let window = External[S] { source = &mut source, bytes = &mut storage }
+    Result.Ok(Reader[External[S]] { window })
+}
+
+fn space(b: u8) -> bool { b == 32 or (b >= 9 and b <= 13) }
+
+impl[W: Window] Reader[W] {
+    pub fn position(self: &Self) -> usize { self.offset }
+    pub fn record_start(self: &Self) -> usize { self.start }
+
+    fn available(self: &mut Self) -> Result[bool, Error] {
+        if self.first < self.end { return Result.Ok(true) }
+        if self.eof { return Result.Ok(false) }
+        let n = self.window.refill()?
+        self.first = 0
+        self.end = n
+        self.eof = n == 0
+        Result.Ok(n != 0)
+    }
+    // A raw read consumes at most the currently available window.
+    pub fn read(self: &mut Self, dst: &mut [?]u8) -> Result[usize, Error] {
+        if dst.len() == 0 { return Result.Ok(0) }
+        if self.mode != Mode.Idle { return Result.Err(Error { kind = ErrorKind.NoProgress }) }
+        if not self.available()? { return Result.Ok(0) }
+        let left = self.end - self.first
+        let n = if dst.len() < left { dst.len() } else { left }
+        if n > (0usize - 1) - self.offset { return Result.Err(Error { kind = ErrorKind.NoProgress }) }
+        for i in 0usize..n { dst[i] = self.window.byte(self.first + i) }
+        self.first += n
+        self.offset += n
+        Result.Ok(n)
+    }
+    pub fn read_exact(self: &mut Self, dst: &mut [?]u8) -> Result[void, Error] {
+        var sent = 0usize
+        while sent < dst.len() {
+            let n = self.read(dst[sent..]) catch e {
+                return Result.Err(Error { kind = e.kind, transferred = sent })
+            }
+            if n == 0 { return Result.Err(Error { kind = ErrorKind.UnexpectedEof, transferred = sent }) }
+            sent += n
+        }
+        Result.Ok(())
+    }
+    fn save(self: &mut Self, b: u8) -> void {
+        if self.used == self.record.len() { self.over = true
+            return () }
+        self.record[self.used] = b
+        self.used += 1
+    }
+
+    // Resume the same operation after WouldBlock, including a pending CR.
+    // Drain an oversized record through its boundary before reporting it.
+    fn scan(self: &mut Self, mode: Mode) -> Result[bool, ReadError] {
+        if self.mode == Mode.Idle {
+            self.mode = mode
+            self.start = self.offset
+            self.used = 0
+            self.cr = false
+            self.over = false
+        } else if self.mode != mode { return Result.Err(ReadError.Pending) }
+        loop {
+            let more = self.available() catch e { return Result.Err(ReadError.SourceError(self.offset, e)) }
+            if not more {
+                if self.cr { self.save(13) }
+                break
+            }
+            let b = self.window.byte(self.first)
+            if mode == Mode.Token and self.used != 0 and space(b) { break }
+            if self.offset == 0usize - 1 { return Result.Err(ReadError.Overflow) }
+            self.first += 1
+            self.offset += 1
+            if mode == Mode.Token {
+                if space(b) { self.start = self.offset
+                    continue }
+                self.save(b)
+            } else {
+                if b == 10 { break }
+                if mode == Mode.Discard { continue }
+                if self.cr { self.save(13) }
+                self.cr = b == 13
+                if not self.cr { self.save(b) }
+            }
+        }
+        self.mode = Mode.Idle
+        if self.over { return Result.Err(ReadError.Limit(self.start)) }
+        Result.Ok(self.offset != self.start)
+    }
+    fn text(self: &Self) -> Result[Option[str], ReadError] {
+        let value = from_utf8(self.record[..self.used]) catch e {
+            match e {
+                TextError.InvalidUtf8(i) -> { return Result.Err(ReadError.InvalidUtf8(self.start + i)) },
+                _ -> { return Result.Err(ReadError.InvalidUtf8(self.start)) },
+            }
+        }
+        Result.Ok(Option.Some(value))
+    }
+    pub fn next_line(self: &mut Self) -> Result[Option[str], ReadError] {
+        if not self.scan(Mode.Line)? { return Result.Ok(Option.None) }
+        self.text()
+    }
+    pub fn next_token(self: &mut Self) -> Result[Option[str], ReadError] {
+        if not self.scan(Mode.Token)? { return Result.Ok(Option.None) }
+        self.text()
+    }
+    pub fn skip_line(self: &mut Self) -> Result[bool, ReadError] { self.scan(Mode.Discard) }
+
+    pub fn read_line_into(self: &mut Self, line: &mut String) -> Result[bool, ReadError] {
+        line.clear()
+        let value = self.next_line()? ?? { return Result.Ok(false) }
+        line.append(value).map_err(ReadError.Storage)?
+        Result.Ok(true)
+    }
+}
+
+
+pub trait FromText {
+    type Error
+    fn from_text(text: str) -> Result[Self, Self.Error]
+}
+
+@derive(Equal)
+pub enum InputError[E] {
+    End, Read(ReadError), Invalid { start: usize, cause: E },
+}
+
+impl[W: Window] Reader[W] {
+    pub fn read_next[T: FromText](self: &mut Self) -> Result[Option[T], InputError[T.Error]]
+        where T: Storable, T.Error: Storable
+    {
+        if not self.scan(Mode.Token).map_err(InputError[T.Error].Read)? {
+            return Result.Ok(Option.None)
+        }
+        let start = self.start
+        let text = self.text().map_err(InputError[T.Error].Read)? ?? { return Result.Ok(Option.None) }
+        let value = T.from_text(text) catch cause {
+            return Result.Err(InputError.Invalid { start, cause })
+        }
+        Result.Ok(Option.Some(value))
+    }
+    pub fn read_value[T: FromText](self: &mut Self) -> Result[T, InputError[T.Error]]
+        where T: Storable, T.Error: Storable
+    {
+        let item = self.read_next[T]()?
+        let value = item ?? { return Result.Err(InputError.End) }
+        Result.Ok(value)
+    }
+}
+
+impl FromText for i8 {
+    type Error = ParseError
+    fn from_text(text: str) -> Result[Self, Self.Error] { i8.parse(text) }
+}
+
+impl FromText for i16 {
+    type Error = ParseError
+    fn from_text(text: str) -> Result[Self, Self.Error] { i16.parse(text) }
+}
+
+impl FromText for i32 {
+    type Error = ParseError
+    fn from_text(text: str) -> Result[Self, Self.Error] { i32.parse(text) }
+}
+
+impl FromText for i64 {
+    type Error = ParseError
+    fn from_text(text: str) -> Result[Self, Self.Error] { i64.parse(text) }
+}
+
+impl[const Bits: usize] FromText for Int[Bits] {
+    type Error = ParseError
+    fn from_text(text: str) -> Result[Self, Self.Error] { Int[Bits].parse(text) }
+}
+
+impl FromText for isize {
+    type Error = ParseError
+    fn from_text(text: str) -> Result[Self, Self.Error] { isize.parse(text) }
+}
+
+impl FromText for u8 {
+    type Error = ParseError
+    fn from_text(text: str) -> Result[Self, Self.Error] { u8.parse(text) }
+}
+
+impl FromText for u16 {
+    type Error = ParseError
+    fn from_text(text: str) -> Result[Self, Self.Error] { u16.parse(text) }
+}
+
+impl FromText for u32 {
+    type Error = ParseError
+    fn from_text(text: str) -> Result[Self, Self.Error] { u32.parse(text) }
+}
+
+impl FromText for u64 {
+    type Error = ParseError
+    fn from_text(text: str) -> Result[Self, Self.Error] { u64.parse(text) }
+}
+
+impl[const Bits: usize] FromText for UInt[Bits] {
+    type Error = ParseError
+    fn from_text(text: str) -> Result[Self, Self.Error] { UInt[Bits].parse(text) }
+}
+
+impl FromText for usize {
+    type Error = ParseError
+    fn from_text(text: str) -> Result[Self, Self.Error] { usize.parse(text) }
+}
+
+impl FromText for f16 {
+    type Error = ParseError
+    fn from_text(text: str) -> Result[Self, Self.Error] { f16.parse(text) }
+}
+
+impl FromText for bf16 {
+    type Error = ParseError
+    fn from_text(text: str) -> Result[Self, Self.Error] { bf16.parse(text) }
+}
+
+impl FromText for f32 {
+    type Error = ParseError
+    fn from_text(text: str) -> Result[Self, Self.Error] { f32.parse(text) }
+}
+
+impl FromText for f64 {
+    type Error = ParseError
+    fn from_text(text: str) -> Result[Self, Self.Error] { f64.parse(text) }
+}
+
+impl FromText for f128 {
+    type Error = ParseError
+    fn from_text(text: str) -> Result[Self, Self.Error] { f128.parse(text) }
+}

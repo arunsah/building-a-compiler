@@ -970,3 +970,13 @@ Start with the [guide to all three parts](views/README.md) for commands, expecte
 ```
 
 On Linux x86-64, [inspect a directory](filesystem/README.md) and [publish its sorted inventory](filesystem/inventory.ava). Try a failed update and compare the previous report.
+
+## Reading streams of bytes and text · Lesson 49
+
+[Read tokens through a one-byte window](input/reader.ava). After a malformed number and an out-of-range percentage, the next valid value is 42.
+
+```sh
+./ava run examples/input/reader.ava
+```
+
+[Compare memory, files and standard input](input/README.md). On Linux x86-64, [select lines by prefix](input/lines.ava) and try creating the same report twice.

@@ -1,0 +1,27 @@
+import "std/io"
+import "std/memory" { Arena }
+import "std/strings" { String }
+
+fn main() -> i32 {
+    var input = io.stdin()
+    var bytes: [8192]u8 = 0
+    var pool = Arena.new(bytes)
+    var saved = String.init() with (allocator = pool)
+    var best = 0
+    var seen = false
+    loop {
+        let line = (input.next_line() catch _ { return 1 }) ?? { break }
+        let body = line.strip_prefix("name=") ?? { return 2 }
+        let (name, number) = body.rsplit_once(" score=") ?? { return 3 }
+        let score = i32.parse(number) catch _ { return 4 }
+        if name.is_empty() { return 5 }
+        if not seen or score > best {
+            saved.clear()
+            saved.append(name) catch _ { return 6 }
+            best = score
+            seen = true
+        }
+    }
+    if seen { io.println(saved.as_str(), best) }
+    0
+}

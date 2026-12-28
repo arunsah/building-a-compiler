@@ -1,0 +1,30 @@
+import "std/io"
+import "std/memory" { Arena }
+import "std/collections" { HashMap, ArrayList }
+
+fn main() -> i32 {
+    var space: [32768]u8 = 0
+    var pool = Arena.new(space)
+    var counts = HashMap[i32, usize].init() with (allocator = pool)
+    var keys = ArrayList[i32].init() with (allocator = pool)
+    var input = io.stdin()
+    loop {
+        let number = (input.read_next[i32]() catch _ { return 1 }) ?? { break }
+        let previous = counts.get(number) ?? 0usize
+        if previous == 0 { keys.append(number) catch _ { return 2 } }
+        let count = previous.checked_add(1) catch _ { return 3 }
+        let _ = counts.put(number, count) catch _ { return 4 }
+    }
+    for i in 1usize..keys.len() {
+        var j = i
+        while j > 0 and keys[j] < keys[j - 1] {
+            keys.swap(j, j - 1)
+            j -= 1
+        }
+    }
+    for i in 0usize..keys.len() {
+        let key = keys[i]
+        io.println(key, counts.get(key) ?? 0usize)
+    }
+    0
+}

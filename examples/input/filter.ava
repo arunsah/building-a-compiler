@@ -1,0 +1,12 @@
+import "std/io"
+
+// This one mutable argument owns the returned line. Keep the prefix
+// independent by accepting a checked static spelling or passing a predicate.
+pub fn selected[W: io.Window, F: Call(str) -> bool](input: &mut io.Reader[W], keep: F)
+    -> Result[Option[str], io.ReadError]
+{
+    loop {
+        let line = input.next_line()? ?? { return Result.Ok(Option.None) }
+        if keep(line) { return Result.Ok(Option.Some(line)) }
+    }
+}

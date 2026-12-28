@@ -1,0 +1,10 @@
+import "std/io"
+
+fn main() -> i32 {
+    var input = io.stdin()
+    loop {
+        let line = (input.next_line() catch _ { return 1 }) ?? { break }
+        io.println(line)
+    }
+    0
+}

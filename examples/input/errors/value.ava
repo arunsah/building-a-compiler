@@ -1,0 +1,13 @@
+import "std/io" { FromText, stdin }
+struct Saved { text: str }
+impl FromText for Saved {
+    type Error = ParseError
+    fn from_text(text: str) -> Result[Self, Self.Error] {
+        Result.Ok(Self { text })
+    }
+}
+fn main() -> i32 {
+    var input = stdin()
+    let _ = input.read_value[Saved]()
+    0
+}
