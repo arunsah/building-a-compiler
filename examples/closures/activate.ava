@@ -1,0 +1,30 @@
+struct LeakyRelu { alpha: f32 = 0.5 }
+
+impl LeakyRelu {
+    @call fn scalar(self: &Self, x: f32) -> f32 {
+        if x >= 0.0 { x } else { self.alpha * x }
+    }
+
+    @call fn matrix[const R: usize, const C: usize](
+        self: &Self, input: &[R, C]f32,
+    ) -> [R, C]f32 {
+        var out: [R, C]f32 = 0.0
+        for i in 0..R {
+            for j in 0..C {
+                out[i, j] = self.scalar(input[i, j])
+            }
+        }
+        out
+    }
+}
+
+fn main() -> i32 {
+    let f = LeakyRelu {}
+    let a = f(-4.0)
+    let b = f([[-4.0, 6.0], [8.0, -2.0]])
+    let c = f([[1.0, -6.0, 3.0]])
+    if a != -2.0 or b[0, 0] != -2.0 or b[0, 1] != 6.0 { return -1 }
+    if b[1, 0] != 8.0 or b[1, 1] != -1.0 { return -2 }
+    if c[0, 0] != 1.0 or c[0, 1] != -3.0 or c[0, 2] != 3.0 { return -3 }
+    42
+}

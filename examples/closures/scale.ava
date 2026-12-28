@@ -1,0 +1,25 @@
+
+struct Scale { factor: i32 }
+
+impl Scale {
+    fn call(self: &Self, value: i32) -> i32 {
+        self.factor + value
+    }
+}
+
+impl Call[i32, i32] for Scale {
+    fn call(self: &Self, value: i32) -> i32 {
+        self.factor * value
+    }
+}
+
+fn apply[F: Call[i32, i32]](f: F, x: i32) -> i32 {
+    f.call(x)
+}
+
+fn main() -> i32 {
+    let double = Scale { factor = 2 }
+    let a = double.call(21)
+    let b = double(21)
+    if a == 23 { b } else { 0 }
+}

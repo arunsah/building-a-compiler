@@ -30,3 +30,20 @@ test "$(grep -c 'check_index' "$tmp/ir")" = 1
 grep -F 'load.[3]i32 local.0[1]' "$tmp/ir"
 "$ava" show ir "$dir/visits.ava" --no-prelude > "$tmp/ir"
 test "$(grep -c '^fn ' "$tmp/ir")" = 1
+
+sed 's/m\[0, 1\] = 90/m[1, 1] = 90/' "$dir/loan.ava" >"$tmp/probe.ava"
+reject check 'owner access conflicts with a live borrow'
+sed '/let received/a\
+    let again = deliver()
+' "$dir/once.ava" >"$tmp/probe.ava"
+reject check "value 'deliver' is used after being moved"
+sed 's/CallMut/CallOnce/' "$dir/twice.ava" >"$tmp/probe.ava"
+reject check "value 'f' is used after being moved"
+sed 's/CallMut/Call/' "$dir/twice.ava" >"$tmp/probe.ava"
+reject check 'does not satisfy the callable requirement'
+sed 's/@call fn matrix/@call fn duplicate(self: \&Self, x: f32) -> bool { true }\
+    @call fn matrix/' "$dir/activate.ava" >"$tmp/probe.ava"
+reject check 'overlapping callable inputs'
+sed 's/trait Call/trait LocalCall/;s/impl Call/impl LocalCall/;s/F: Call/F: LocalCall/' "$dir/scale.ava" >"$tmp/body"
+{ echo 'trait LocalCall[I, O] { fn call(self: &Self, value: I) -> O }'; cat "$tmp/body"; } >"$tmp/probe.ava"
+reject check 'cannot call a value'

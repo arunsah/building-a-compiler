@@ -17,3 +17,17 @@ pub builtin "ops.drop" trait Drop {
 
 // Moving a value into this scope ends its lifetime on return.
 pub fn drop[T](value: T) -> void {}
+
+// A named unary operation can opt into invocation independently of an
+// inherent method named call. Other arities can mark an existing method.
+pub trait Call[Input, Output] {
+    fn call(self: &Self, value: Input) -> Output
+}
+
+pub trait CallMut[Input, Output] {
+    fn call(self: &mut Self, value: Input) -> Output
+}
+
+pub trait CallOnce[Input, Output] {
+    fn call(self, value: Input) -> Output
+}

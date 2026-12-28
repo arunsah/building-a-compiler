@@ -1,0 +1,10 @@
+fn main() -> i32 {
+    var total = 5
+    var inc = fn(x: i32) {
+        total += x
+        total
+    }
+    let a = inc(10)
+    let b = inc(7)
+    a + b + total
+}

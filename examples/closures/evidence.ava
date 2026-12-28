@@ -1,0 +1,7 @@
+fn apply[T, U](x: T, f: CallOnce(T) -> U) -> U { f(x) }
+
+fn main() -> i32 {
+    var total = 40
+    let a = apply(2, fn(x) { total += x; total })
+    a
+}

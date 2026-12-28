@@ -1,0 +1,2 @@
+fn apply(op: Call((i32, i32)) -> i32) -> i32 { op((20, 22)) }
+fn main() -> i32 { apply(fn(p) { p.0 + p.1 }) }

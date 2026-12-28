@@ -1,0 +1,9 @@
+@move_only
+struct Ticket { id: i32 }
+
+fn main() -> i32 {
+    let ticket = Ticket { id = 42 }
+    let deliver = fn() { ticket }
+    let received = deliver()
+    received.id
+}

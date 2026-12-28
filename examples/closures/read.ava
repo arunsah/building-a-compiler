@@ -1,0 +1,9 @@
+fn twice[F: Call(i32) -> i32](operation: &F) -> i32 {
+    operation(10) + operation(11)
+}
+
+fn main() -> i32 {
+    let n = 2
+    let f = fn(x: i32) { x * n }
+    twice(f)
+}

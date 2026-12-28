@@ -1,0 +1,6 @@
+fn apply[T, U](x: T, operation: CallOnce(T) -> U) -> U { operation(x) }
+
+fn main() -> i32 {
+    let n = 2
+    apply(21, fn(x) { x * n })
+}

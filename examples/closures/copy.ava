@@ -1,0 +1,9 @@
+fn main() -> i32 {
+    var n = 18
+    var first = fn() { n += 2; n }
+    let a = first()
+    var second = first
+    let b = first()
+    let c = second()
+    if a == 20 and b == 22 and c == 22 and n == 18 { a + b } else { 0 }
+}

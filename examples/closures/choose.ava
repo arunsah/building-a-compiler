@@ -1,0 +1,5 @@
+fn both(f: Call(i32) -> i32, g: Call(i32) -> i32) -> i32 { f(10) + g(10) }
+fn main() -> i32 {
+    let n = 2
+    both(fn(x) { x * n }, fn(x) { x * n + n })
+}

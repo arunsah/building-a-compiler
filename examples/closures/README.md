@@ -17,3 +17,11 @@ In [saved](saved.ava), change the original threshold after constructing the pred
 [Job](job.ava) keeps one field of a move-only value. [Paths](paths.ava) keeps three distinct matrix cells and a tuple component. The numbered fields in the IR distinguish repeated uses of the same name. [Sizes](sizes.ava) measures 4, 12 and 24 bytes for a cell, row and matrix. The layout query needs the prelude.
 
 In [row](row.ava) and [reverse](reverse.ava), one access names an individual cell and another can reach any cell in its row. Both must use the same saved row. Keeping a separate copy of the cell would lose the update. In [lazy](lazy.ava) enable the access and find the bounds error. In [visits](visits.ava) inspect the two different constants in main after compile-time execution.
+
+## What does an invocation need?
+
+- [counter](counter.ava) adds to its own saved integer. [loan](loan.ava) updates a row in the caller. Move the write to row 1 to see the overlap diagnostic.
+- [once](once.ava) transfers a ticket, while [cleanup](cleanup.ava) checks the order of two releases on normal completion, early return and a skipped call.
+- [apply](apply.ava) uses a closure once and [evidence](evidence.ava) supplies a mutable operation to that same contract. [generic](generic.ava) infers the type of a plain generic function.
+- [twice](twice.ava) needs two calls. [read](read.ava) only needs shared access. [choose](choose.ava) uses two independent concrete types.
+- [scale](scale.ava) distinguishes an inherent method from an explicitly registered operation. [activate](activate.ava) chooses a scalar or matrix operation and infers the two dimensions at each matrix call.

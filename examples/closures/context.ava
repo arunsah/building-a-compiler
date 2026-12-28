@@ -1,0 +1,7 @@
+fn report(x: i32, action: Call(i32) -> i32 with (scale: i32)) -> i32 {
+    action(x) with (scale = 2)
+}
+fn main() -> i32 {
+    let bias = 2
+    report(20, fn(x) with (scale: i32) { x * scale + bias })
+}

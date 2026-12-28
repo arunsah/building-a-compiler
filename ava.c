@@ -1606,6 +1606,8 @@ typedef enum {
 typedef struct {
     TypeSyntaxKind kind;
     bool impl_head;
+    unsigned permission; // Call, CallMut and CallOnce in increasing order of access.
+    size_t implicit_call; // One-based syntax index of an anonymous callable bound.
     size_t mut_start; // Zero unless a prefix & is followed by mut.
     Token formula_op; // Shared syntax for value arguments, lengths and defaults.
     TypeSyntaxIndex arg1, arg2, arg3;
@@ -1647,6 +1649,10 @@ typedef struct {
     Bound *bounds;
     size_t bound_count, bound_capacity;
     bool checking_default;
+    size_t call_path;
+    TypeId call_type;
+    unsigned permission;
+    bool implicit_call;
     TypeId fallback; // Checked once, in terms of earlier parameters.
 } TypeParameter;
 
@@ -1887,7 +1893,8 @@ typedef struct {
     bool write_index, key_place;
     bool pointer_index;  // p[i] starts a new place, independent of the binding holding p.
     bool pointer_offset;
-    bool temporary_self, lends;
+    bool temporary_self, lends, operation_call;
+    TypeId operation_signature;
     size_t text_adjustment; // Two reserved expression slots for an implicit as_str call.
     bool text_bytes; // The caller supplies the borrowed byte descriptor.
     bool live_prefix; // The same lifetime for a grant backed by a growable owner.
@@ -1927,6 +1934,7 @@ typedef struct {
     bool pattern_binding;
     size_t calculation; // Several names may share a single saved result.
     size_t first;       // First scalar component within that result.
+    size_t captured_field; // One-based incoming loan or unpacked owner.
     size_t enclosing; // One-based binding in the immediately enclosing function.
 } Binding;
 
@@ -2076,6 +2084,9 @@ typedef struct Function {
     Expressions expressions;
     Bindings bindings;
     // Materialised after the enclosing walk releases its node pointers.
+    bool operation, consumes_environment;
+    TypeId call_type;
+    unsigned permission;
     Expressions capture_inputs;
 } Function;
 
@@ -2201,6 +2212,9 @@ typedef struct Structure {
     Function defaults; // Own the expression trees, as for parameter defaults.
     // Associated names never participate in field layout.
     TypeMembers members;
+    TypeId call_type;
+    unsigned permission;
+    size_t operation_count;
     size_t closure_entry; // One-based body index of a lexical environment.
 } Structure;
 
@@ -3536,7 +3550,8 @@ static bool parse_function_type(Parser *parser, TypePosition position, TypeSynta
     }
 
     size_t capacity = 0;
-    if (!expect_token(parser, TOKEN_FN, "expected 'fn' in function type") ||
+    if (!(node->permission ? advance_token(parser) :
+          expect_token(parser, TOKEN_FN, "expected 'fn' in function type")) ||
         !parse_type_inputs(parser, node, &capacity, false)) return false;
     node->ordinary_count = node->input_count;
 
@@ -3601,7 +3616,20 @@ static bool parse_type(Parser *parser, TypePosition position,
         node.last = type_node(&parser->program->types, node.child)->last;
         return append_type(&parser->program->types, node, index);
     }
-    if (first.kind == TOKEN_LEFT_PAREN) {
+    if (first.kind == TOKEN_IDENTIFIER) {
+        const Source *source = parser->lexer.source;
+        unsigned mode = spelling_equals(source, &first, "Call") ? 1 :
+                        spelling_equals(source, &first, "CallMut") ? 2 :
+                        spelling_equals(source, &first, "CallOnce") ? 3 : 0;
+        if (mode) {
+            Parser probe = *parser;
+            if (advance_token(&probe) && probe.current.kind == TOKEN_LEFT_PAREN)
+                node.permission = mode;
+        }
+    }
+    if (node.permission) {
+        ok = parse_function_type(parser, position, &node);
+    } else if (first.kind == TOKEN_LEFT_PAREN) {
         ok = parse_parenthesised_type(parser, &node);
     } else if (first.kind == TOKEN_FN || first.kind == TOKEN_UNSAFE ||
                is_abi_word(parser->lexer.source, first)) {
@@ -3914,6 +3942,16 @@ static bool parse_bounds(Parser *parser, TypeParameter *parameter) {
     for (;;) {
         TypeSyntaxIndex path;
         if (!parse_type(parser, TYPE_INDEPENDENT, "expected a trait name", &path)) return false;
+        const TypeSyntax *t = type_node(&parser->program->types, path);
+        if (t->permission) {
+            if (parameter->call_path)
+                return declaration_error(parser->lexer.source, t->first, "duplicate callable requirement");
+            parameter->call_path = path + 1;
+            parameter->permission = t->permission;
+            if (parser->current.kind != TOKEN_PLUS) return true;
+            if (!advance_token(parser)) return false;
+            continue;
+        }
         if (parameter->bound_count == parameter->bound_capacity) {
             Bound *items = grow_type_array(parameter->bounds, &parameter->bound_capacity,
                                            sizeof *items);
@@ -5680,6 +5718,24 @@ static bool parse_parameter(Parser *parser, Function *function, bool ordinary) {
         return false;
     }
 
+    if (parameter.type != NO_TYPE_SYNTAX) {
+        TypeNodes *types = &parser->program->types;
+        const TypeSyntax *t = type_node(types, parameter.type);
+        if (t->permission) {
+            if (function->is_anonymous || !ordinary || receiver)
+                return declaration_error(parser->lexer.source, t->first, "name the callable type parameter here");
+            size_t n = function->type_parameter_count;
+            TypeParameter *items = realloc(function->type_parameters, (n + 1) * sizeof *items);
+            if (!items) return false;
+            function->type_parameters = items;
+            items[n] = (TypeParameter){.name = parameter.name, .default_type = NO_TYPE_SYNTAX,
+                .implicit_call = true, .call_path = parameter.type + 1, .permission = t->permission};
+            function->type_parameter_count++;
+            TypeSyntax hidden = {.kind = TYPE_SYNTAX_NAME, .first = parameter.name,
+                                 .last = parameter.name, .implicit_call = parameter.type + 1};
+            if (!append_type(types, hidden, &parameter.type)) return false;
+        }
+    }
     if (parser->current.kind == TOKEN_ASSIGN) {
         if (receiver)
             return declaration_error(parser->lexer.source, parser->current,
@@ -7494,6 +7550,15 @@ static bool parse_impl(Parser *parser, const Function *external) {
         if (parser->current.kind == TOKEN_EOF)
             return declaration_error(parser->lexer.source, parser->current,
                                      "expected '}' to close impl");
+        bool operation = !external && parser->current.kind == TOKEN_AT;
+        if (operation) {
+            Token at = parser->current;
+            if (!advance_token(parser)) return false;
+            if (block.trait_path != NO_TYPE_SYNTAX ||
+                !spelling_equals(parser->lexer.source, &parser->current, "call"))
+                return declaration_error(parser->lexer.source, at, "expected @call on an inherent method");
+            if (!advance_token(parser)) return false;
+        }
         Function fn = external ? *external : (Function){0};
         if (external && !parse_ownership(parser, &fn, NULL)) return false;
         bool is_public = parser->current.kind == TOKEN_PUB;
@@ -7504,7 +7569,10 @@ static bool parse_impl(Parser *parser, const Function *external) {
         if (fn.ownership_text.length && (!is_public || parser->current.kind == TOKEN_CONST))
             return declaration_error(parser->lexer.source, fn.ownership_text, "expected a public method after @ownership");
         if (!external || parser->current.kind == TOKEN_CONST) {
+            if (operation && parser->current.kind != TOKEN_FN)
+                return declaration_error(parser->lexer.source, parser->current, "expected a method after @call");
             if (!parse_definition(parser, is_public, NULL)) return false;
+            if (operation) program->functions[program->count - 1].operation = true;
             continue;
         }
         fn.impl_id = parser->impl_id;
@@ -10399,7 +10467,7 @@ static bool check_direct_call(const Source *source, Function *caller,
     if (data_builtin(callee->intrinsic_kind))
         return check_data_call(source, caller, active, call, callee);
     Expression *name = &caller->expressions.nodes[call->callee_index];
-    bool infer = is_template(callee) && !name->type;
+    bool infer = is_template(callee) && (call->operation_call || !name->type);
     if (infer) {
         if (!infer_call(source, caller, active, call, expected)) return false;
         callee = checked_callee(c, call);
@@ -10409,7 +10477,7 @@ static bool check_direct_call(const Source *source, Function *caller,
     // while the reference supplies the signature after substitution.
     Signature applied = {0};
     if (is_template(callee)) {
-        TypeId type = caller->expressions.nodes[call->callee_index].type;
+        TypeId type = call->operation_call ? call->operation_signature : caller->expressions.nodes[call->callee_index].type;
         const Signature *sig = signature_for(&active->compilation->types, type);
         if (!sig) return declaration_error(source, call->token, "missing generic signature");
         applied = *sig; // A nested argument can grow the signature table.
@@ -11213,6 +11281,17 @@ static bool check_receiver_call(const Source *source, Function *caller, ActiveBi
     }
     Binding *b = &caller->bindings.items[root->binding_index];
     const TypeEntry *parent = reference_for(c, b->type);
+    // A consuming parameter owns its one invocation. When its concrete
+    // operation needs a mutable loan, lend this private receiver once.
+    if (ref->exclusive && !parent && b->is_parameter && caller->type_scope.arguments &&
+        root == base && caller->template_index < c->program.count) {
+        const Function *abstract = &c->program.functions[caller->template_index];
+        if (root->binding_index < abstract->parameter_count) {
+            const TypeEntry *e = type_entry(&c->types, abstract->parameters[root->binding_index].type_kind);
+            if (e && e->kind == KIND_PARAMETER && e->parameter->permission == 3)
+                b->is_mutable = true;
+        }
+    }
     if (ref->exclusive && !(parent ? parent->exclusive : b->is_mutable))
         return declaration_error(source, base->token, "receiver requires write access");
     if (ref->exclusive && !writable_indices(source, caller, base)) return false;
@@ -11252,6 +11331,105 @@ static bool check_receiver_call(const Source *source, Function *caller, ActiveBi
     return true;
 }
 
+// Keep the logical inputs apart from the ABI receiver. Only the concrete
+// body knows whether the operation needs a load of an address or a receiver.
+static TypeId callable_signature(const Compilation *c, TypeId t, unsigned *permission) {
+    const TypeEntry *e = type_entry(&c->types, t);
+    if (!e) return TYPE_UNKNOWN;
+    if (e->kind == KIND_FUNCTION) {
+        *permission = 1;
+        return t;
+    }
+    if (e->kind == KIND_PARAMETER) {
+        *permission = e->parameter->permission;
+        return e->parameter->call_type;
+    }
+    const Structure *env = structure_for(c, t);
+    if (!env) return TYPE_UNKNOWN;
+    *permission = env->permission;
+    return env->call_type;
+}
+
+static const TypeParameter *call_requirement(const Compilation *c, TypeId t) {
+    const TypeEntry *e = type_entry(&c->types, t);
+    return e && e->kind == KIND_PARAMETER && e->parameter->call_path ? e->parameter : NULL;
+}
+
+static TypeId bare_input(const Compilation *c, TypeId t) {
+    const TypeEntry *ref = reference_for(c, t);
+    return ref ? ref->referent : t;
+}
+
+// Dispatch only on disjoint input shapes. An unknown coordinate or an
+// unsuffixed number keeps all viable candidates, without conversion ranking.
+static bool disjoint_inputs(const Compilation *c, TypeId a, TypeId b) {
+    a = bare_input(c, a);
+    b = bare_input(c, b);
+    if (!a || !b || a == b) return false;
+    const TypeEntry *x = type_entry(&c->types, a), *y = type_entry(&c->types, b);
+    if ((x && x->kind == KIND_PARAMETER) || (y && y->kind == KIND_PARAMETER)) return false;
+    const ArrayType *u = array_for(&c->types, a), *v = array_for(&c->types, b);
+    if (u && v) return (!u->symbolic && !v->symbolic && u->length != v->length) ||
+                       disjoint_inputs(c, u->element, v->element);
+    if (x && y && x->kind == KIND_STRUCTURE && y->kind == KIND_STRUCTURE && x->index == y->index)
+        return false;
+    return true;
+}
+
+static bool fits_operation(const Compilation *c, const Function *caller, const ActiveBindings *active,
+                           const Expression *call, const Function *fn) {
+    if (fn->ordinary_parameter_count != call->ordinary_argument_count + 1) return false;
+    for (size_t i = 0; i < call->ordinary_argument_count; i++) {
+        const Expression *x = &caller->expressions.nodes[call->arguments[i].value_index];
+        TypeId input = bare_input(c, fn->parameters[i + 1].type_kind);
+        while (x->kind == EXPR_ARRAY) {
+            const ArrayType *axis = array_for(&c->types, input);
+            if (!axis) return false;
+            if (!axis->symbolic && axis->length != x->tuple.count) return false;
+            input = axis->element;
+            if (!x->tuple.count) break;
+            x = &caller->expressions.nodes[x->tuple.elements[0]];
+        }
+        if (x->kind == EXPR_UNARY) x = &caller->expressions.nodes[x->operand];
+        if (x->kind != EXPR_LEAF) continue;
+        Token t = x->token;
+        if ((t.kind == TOKEN_INTEGER || t.floating) && array_for(&c->types, input)) return false;
+        size_t binding;
+        if (t.kind == TOKEN_IDENTIFIER &&
+            find_binding(&c->sources.items[t.source_id], &caller->bindings, active, t, &binding) &&
+            disjoint_inputs(c, caller->bindings.items[binding].type, input)) return false;
+        if (t.suffix_type && disjoint_inputs(c, t.suffix_type, input)) return false;
+    }
+    return true;
+}
+
+static bool select_operation(const Source *source, Function *caller, ActiveBindings *active,
+                             Expression *call, Expression *callee, TypeId expected) {
+    Compilation *c = active->compilation;
+    size_t chosen = SIZE_MAX;
+    for (size_t i = 0; i < c->program.count; i++) {
+        const Function *candidate = &c->program.functions[i];
+        if (!candidate->operation || candidate->receiver_type != callee->type ||
+            !fits_operation(c, caller, active, call, candidate)) continue;
+        if (chosen != SIZE_MAX)
+            return declaration_error(source, call->token, "ambiguous callable inputs");
+        chosen = i;
+    }
+    if (chosen == SIZE_MAX)
+        return declaration_error(source, call->token, "no callable operation matches these inputs");
+    const Function *method = &c->program.functions[chosen];
+    if (!method->is_public && method->module_id != caller->module_id && !method->requirement)
+        return declaration_error(source, call->token, "private callable operation");
+    for (size_t i = 0; i < call->ordinary_argument_count; i++)
+        if (call->arguments[i].named)
+            return declaration_error(source, call->arguments[i].label, "callable arguments must be positional");
+    call->has_receiver = true;
+    call->base_index = call->callee_index;
+    call->function_index = chosen;
+    call->operation_call = true;
+    return check_receiver_call(source, caller, active, call, callee, expected);
+}
+
 static bool check_call(const Source *source, Function *caller,
                        ActiveBindings *active, Expression *call, TypeId expected) {
     Expression *callee = &caller->expressions.nodes[call->callee_index];
@@ -11280,8 +11458,33 @@ static bool check_call(const Source *source, Function *caller,
     const Compilation *c = active->compilation;
     const Signature *sig = signature_for(&c->types, callee->type);
     if (sig) return check_indirect_call(source, caller, active, call, *sig);
+    const TypeParameter *promise = call_requirement(c, callee->type);
+    if (promise) {
+        Signature inputs = *signature_for(&c->types, promise->call_type);
+        if (promise->permission < 3) {
+            const Expression *root;
+            path_depth(caller->expressions.nodes, callee, &root);
+            bool exclusive = promise->permission == 2;
+            if (exclusive && root->is_binding) {
+                const Binding *b = &caller->bindings.items[root->binding_index];
+                const TypeEntry *via = reference_for(c, b->type);
+                if (!(via ? via->exclusive : b->is_mutable))
+                    return declaration_error(source, callee->token, "receiver requires write access");
+            }
+            call->has_receiver = true;
+            call->base_index = call->callee_index;
+            if (!intern_reference(&active->compilation->types, callee->type, exclusive,
+                                  &call->receiver_borrow)) return false;
+        }
+        return check_indirect_call(source, caller, active, call, inputs);
+    }
     const Structure *env = structure_for(c, callee->type);
+    if (env && env->operation_count)
+        return select_operation(source, caller, active, call, callee, expected);
     if (env && env->closure_entry) {
+        for (size_t i = 0; i < call->ordinary_argument_count; i++)
+            if (call->arguments[i].named)
+                return declaration_error(source, call->arguments[i].label, "callable arguments must be positional");
         call->has_receiver = true;
         call->base_index = call->callee_index;
         call->function_index = env->closure_entry - 1;
@@ -16626,6 +16829,13 @@ static bool resolve_use(Compilation *c, size_t module_id, TypeScope scope,
         for (size_t i = 0; i < scope.count; i++) {
             TypeId candidate = scope.first + (TypeId)i;
             const TypeEntry *entry = type_entry(&c->types, candidate);
+            if (entry->parameter->implicit_call || node->implicit_call) {
+                if (node->implicit_call && node->implicit_call == entry->parameter->call_path) {
+                    *id = scope.arguments ? scope.arguments[i] : candidate;
+                    return true;
+                }
+                continue;
+            }
             if (entry->parameter->is_self ? spelling_equals(source, &node->first, "Self")
                                           : same_spelling(&c->sources, node->first, entry->parameter->name)) {
                 if (entry->parameter->value_type)
@@ -17489,6 +17699,9 @@ static bool check_method(const Compilation *c, const Function *function) {
 }
 
 static bool resolve_bounds(Compilation *c, Function *fn, TypeParameter *parameter) {
+    if (parameter->call_path &&
+        !resolve_type(c, fn->module_id, fn->type_scope, parameter->call_path - 1, &parameter->call_type))
+        return false;
     for (size_t i = 0; i < parameter->bound_count; i++) {
         Bound *bound = &parameter->bounds[i];
         const TypeSyntax *path = type_node(&c->program.types, bound->path);
@@ -17897,6 +18110,29 @@ static bool check_layout_query(Compilation *c, Function *caller, Expression *cal
 // concrete implementation. Neither proof depends on short method lookup.
 static bool check_scoped_bounds(Compilation *c, const TypeParameter *p, TypeId type, Token at,
                                 size_t module, TypeScope scope) {
+    if (p->call_path) {
+        unsigned permission = 0;
+        TypeId actual = callable_signature(c, type, &permission);
+        TypeId expected = p->call_type;
+        if (scope.arguments && !resolve_type(c, module, scope, p->call_path - 1, &expected)) return false;
+        const Structure *owner = structure_for(c, type);
+        if (owner && owner->operation_count) {
+            actual = TYPE_UNKNOWN;
+            for (size_t i = 0; i < c->program.count; i++) {
+                const Function *fn = &c->program.functions[i];
+                if (!fn->operation || fn->receiver_type != type || fn->call_type != expected) continue;
+                if (fn->module_id != module && !fn->is_public && !fn->requirement) continue;
+                actual = fn->call_type;
+                permission = fn->permission;
+            }
+        }
+        if (!actual || actual != expected || permission > p->permission) {
+            name_location(&c->sources, at, "error: argument does not satisfy the callable requirement\n");
+            name_location(&c->sources, type_node(&c->program.types, p->call_path - 1)->first,
+                          "note: required signature and access declared here\n");
+            return false;
+        }
+    }
     for (size_t i = 0; i < p->bound_count; i++) {
         Bound bound = p->bounds[i];
         if (bound.trait && bound.trait->arity && scope.arguments) {
@@ -18525,6 +18761,11 @@ static bool check_type_defaults(Compilation *c, Function *fn) {
     return true;
 }
 
+static const Signature *callback_hint(const Compilation *c, TypeId t) {
+    const TypeParameter *p = call_requirement(c, t);
+    return signature_for(&c->types, p ? p->call_type : t);
+}
+
 // Prefer a default that unlocks a callback. If a literal can settle its
 // input, give the body a chance to determine the output before defaulting it.
 static bool waiting_result(CallInference *m, Function *caller, TypeId slot) {
@@ -18532,7 +18773,7 @@ static bool waiting_result(CallInference *m, Function *caller, TypeId slot) {
         InferenceInput *in = &m->inputs[i];
         if (in->checked || caller->expressions.nodes[in->value].kind != EXPR_ANONYMOUS_FUNCTION)
             continue;
-        const Signature *sig = signature_for(&m->c->types, in->formal);
+        const Signature *sig = callback_hint(m->c, in->formal);
         if (!sig || !mentions_parameters(m->c, sig->result, slot, 1)) continue;
         bool blocked = false, needed = false;
         for (size_t j = 0; j < sig->count; j++) {
@@ -18604,7 +18845,7 @@ static bool plan_input(CallInference *m, Function *caller, size_t value,
     Expression *node = &caller->expressions.nodes[value];
     if (!literal_dimensions(m, caller, formal, node)) return false;
     const AggregateType *tuple = tuple_for(&m->c->types, formal);
-    const Signature *sig = signature_for(&m->c->types, formal);
+    const Signature *sig = callback_hint(m->c, formal);
     bool split = tuple && node->kind == EXPR_TUPLE;
     if (split) {
         const TypeSyntax *t = ungroup_type(&m->c->program.types, syntax);
@@ -18633,7 +18874,8 @@ static bool plan_input(CallInference *m, Function *caller, size_t value,
 // body. Copy the header before resolving any type that might grow the table.
 static bool infer_callback(CallInference *m, Function *caller, ActiveBindings *active,
                            Expression *node, const InferenceInput *input, Signature sig) {
-    const TypeSyntax *t = ungroup_type(&m->c->program.types, input->syntax);
+    const TypeParameter *p = call_requirement(m->c, input->formal);
+    const TypeSyntax *t = ungroup_type(&m->c->program.types, p ? p->call_path - 1 : input->syntax);
     const TypeId *formals = sig.parameters;
     sig.parameters = sig.count ? calloc(sig.count, sizeof *sig.parameters) : NULL;
     if (sig.count && !sig.parameters) {
@@ -18664,7 +18906,7 @@ static InputStage input_stage(const CallInference *m, Function *caller, const In
     if (needs_pointer_type(caller, in->value) && !type_ready(m, in->formal)) return WAIT_INPUT;
     if (node->kind == EXPR_ANONYMOUS_FUNCTION) {
         Function *child = &m->c->program.functions[node->function_index];
-        const Signature *sig = signature_for(&m->c->types, in->formal);
+        const Signature *sig = callback_hint(m->c, in->formal);
         if (!sig) {
             if (!type_ready(m, in->formal)) {
                 for (size_t i = 0; i < child->parameter_count; i++)
@@ -18854,11 +19096,12 @@ static bool connect_reference(CallInference *m, InferenceInput *in, Function *ca
     CallInference *ref = in->reference;
     const Function *fn = ref->fn;
     Expression *node = &caller->expressions.nodes[in->value];
-    const Signature *sig = signature_for(&m->c->types, in->formal);
+    const Signature *sig = callback_hint(m->c, in->formal);
     if (sig) {
         Signature expected = *sig;
         if (!check_literal_shape(m->c, fn, &expected)) return false;
-        const TypeSyntax *t = ungroup_type(&m->c->program.types, in->syntax);
+        const TypeParameter *p = call_requirement(m->c, in->formal);
+        const TypeSyntax *t = ungroup_type(&m->c->program.types, p ? p->call_path - 1 : in->syntax);
         for (size_t i = 0; i <= expected.count; i++) {
             bool result = i == expected.count;
             TypeId left = result ? expected.result : expected.parameters[i];
@@ -18912,7 +19155,7 @@ static bool propagate_references(CallInference *m, Function *caller) {
 static bool infer_value_input(CallInference *m, const Source *source, Function *caller,
                               ActiveBindings *active, InferenceInput *next) {
     Expression *node = &caller->expressions.nodes[next->value];
-    const Signature *sig = signature_for(&m->c->types, next->formal);
+    const Signature *sig = callback_hint(m->c, next->formal);
     if (sig && node->kind == EXPR_ANONYMOUS_FUNCTION) {
         if (!infer_callback(m, caller, active, node, next, *sig)) return false;
     } else {
@@ -18950,6 +19193,12 @@ static bool infer_value_input(CallInference *m, const Source *source, Function *
     if (weaker_permission(actual, formal)) {
         node->pointer_source = node->type;
         if (!intern_pointer(&m->c->types, actual->referent, false, &node->type)) return false;
+    }
+    const TypeParameter *promise = call_requirement(m->c, next->formal);
+    if (promise) {
+        unsigned mode = 0;
+        TypeId type = callable_signature(m->c, node->type, &mode);
+        if (type && !match_type(m, promise->call_type, type, node->token)) return false;
     }
     return match_type(m, next->formal, node->type, node->token);
 }
@@ -19045,6 +19294,7 @@ static bool infer_call(const Source *source, Function *caller, ActiveBindings *a
     Compilation *c = active->compilation;
     const Function *fn = &c->program.functions[call->function_index];
     Expression *name = &caller->expressions.nodes[call->callee_index];
+    if (call->operation_call) name = call;
     CallInference m;
     bool ok = start_inference(&m, c, caller, name);
     if (call->array_hint && array_for(&c->types, fn->result_kind)) expected = call->array_hint;
@@ -19104,6 +19354,7 @@ static bool infer_call(const Source *source, Function *caller, ActiveBindings *a
     free_inference_inputs(&m);
     if (!ok) return false;
     call->function_index = name->function_index;
+    if (call->operation_call) call->operation_signature = name->type;
     const Signature *sig = signature_for(&c->types, name->type);
     return !call->forwarded_count || (sig && check_forwarded(source, caller, active, call, *sig));
 }
@@ -19647,6 +19898,54 @@ static bool collect_signatures(Compilation *compilation) {
         }
         if (function->ellipsis.kind != TOKEN_ELLIPSIS &&
             !record_signature(compilation, function)) return false;
+    }
+    return true;
+}
+
+static bool register_operations(Compilation *c) {
+    Program *p = &c->program;
+    for (size_t i = 0; i < p->count; i++) {
+        Function *fn = &p->functions[i];
+        if (!fn->impl_id || fn->is_anonymous) continue;
+        const Trait *trait = p->impls[fn->impl_id - 1].trait;
+        if (trait && is_core_source(c, trait->module_id)) {
+            const Source *src = &c->sources.items[trait->name.source_id];
+            if (spelling_equals(src, &trait->name, "Call") ||
+                spelling_equals(src, &trait->name, "CallMut") ||
+                spelling_equals(src, &trait->name, "CallOnce")) fn->operation = true;
+        }
+        if (!fn->operation) continue;
+        const Source *source = &c->sources.items[fn->name.source_id];
+        const Structure *target = structure_for(c, fn->receiver_type);
+        if (!fn->is_method || !target || fn->is_unsafe || fn->abi != ABI_AVA)
+            return declaration_error(source, fn->name, "expected a safe callable structure method");
+        Structure *owner = &p->structures[target->representative];
+        for (size_t j = 0; j < i; j++) {
+            const Function *other = &p->functions[j];
+            if (!other->operation || other->receiver_type != fn->receiver_type ||
+                other->ordinary_parameter_count != fn->ordinary_parameter_count) continue;
+            bool distinct = false;
+            for (size_t k = 1; k < fn->ordinary_parameter_count; k++)
+                distinct |= disjoint_inputs(c, fn->parameters[k].type_kind, other->parameters[k].type_kind);
+            if (!distinct) {
+                declaration_error(source, fn->name, "overlapping callable inputs");
+                name_location(&c->sources, other->name, "note: previous operation here\n");
+                return false;
+            }
+        }
+        Function logical = *fn;
+        logical.parameters++;
+        logical.parameter_count--;
+        logical.ordinary_parameter_count--;
+        if (!record_signature(c, &logical)) return false;
+        const TypeEntry *ref = reference_for(c, fn->parameters[0].type_kind);
+        fn->call_type = logical.signature_id;
+        fn->permission = !ref ? 3 : ref->exclusive ? 2 : 1;
+        owner->operation_count++;
+        if (owner->operation_count == 1) {
+            owner->call_type = fn->call_type;
+            owner->permission = fn->permission;
+        } else owner->call_type = TYPE_UNKNOWN;
     }
     return true;
 }
@@ -22012,7 +22311,8 @@ static bool check_owner_flow(const BorrowFlow *g, size_t entry) {
         bool named = slot <= g->fn->bindings.count;
         if (named && !owned_binding(g, slot - 1)) continue;
         memset(facts, 0, g->count * sizeof *facts);
-        facts[entry].state = named && g->fn->bindings.items[slot - 1].is_parameter
+        facts[entry].state = named && (g->fn->bindings.items[slot - 1].is_parameter ||
+                                       g->fn->bindings.items[slot - 1].captured_field)
             ? OWNER_LIVE : OWNER_UNAVAILABLE;
         work[0] = entry;
         size_t count = 1;
@@ -22062,6 +22362,11 @@ static bool check_borrow_flow(const Compilation *c, const Function *fn, size_t e
     g.tracks_owners = owners;
     add_access(&g, (Access){0});
     size_t entry = expr == SIZE_MAX ? access_block(&g, &fn->body, 0) : access_expr(&g, expr, 0);
+    for (size_t i = 0; i < fn->bindings.count; i++) {
+        const Binding *b = &fn->bindings.items[i];
+        if (b->captured_field && borrowed_parts(c, b->type))
+            retention(&g, 1, i + 1, b->name, false);
+    }
     // A by-value argument can become an exclusive access here even if
     // the earlier type check saw only reads and a temporary shared loan.
     bool ok = !g.failed && (!owners || check_owner_flow(&g, entry)) &&
@@ -22629,15 +22934,17 @@ static bool capture_paths(Compilation *c, Function *fn, const ScopeLink *link, s
         CapturePath *saved = &paths[match];
         Binding *b = &bindings[saved->binding];
         if (!saved->field) {
-            if (reference_for(c, b->type))
-                return declaration_error(&c->sources.items[b->name.source_id], b->name,
-                                         "cannot save this loan in a closure");
             saved->field = fields;
             env->fields[fields].type_kind = shape->elements[fields] = saved->type;
             env->fields[fields].name = b->name;
             if (!save_path(c, link->parent, b, saved, nodes[path->leaf].token,
                            &literal->arguments[fields])) return false;
             saved->field = ++fields;
+        }
+        if (reference_for(c, b->type) ||
+            (fn->consumes_environment && owner_type_needed(c, saved->type))) {
+            b->captured_field = saved->field;
+            continue;
         }
         CapturePath selected = *saved;
         selected.field--;
@@ -22676,7 +22983,10 @@ static bool close_function(Compilation *c, Function *fn, const ScopeLink *link, 
     bool writes = false;
     for (size_t i = 0; i < g.count; i++) {
         const Access *a = &g.events[i];
-        if (a->root && locals->items[a->root - 1].enclosing && a->write) writes = true;
+        if (a->root && locals->items[a->root - 1].enclosing) {
+            if (a->action == OWNER_TAKE) fn->consumes_environment = true;
+            if (a->write) writes = true;
+        }
     }
     free(g.events);
     free(g.links);
@@ -22690,17 +23000,24 @@ static bool close_function(Compilation *c, Function *fn, const ScopeLink *link, 
     free(paths);
     free(parents);
     if (!ok) return false;
-    for (size_t i = n + 1; i < locals->count; i++)
-        if (locals->items[i].enclosing) locals->items[i].type = TYPE_UNIT;
-    TypeId receiver;
-    if (!prepare_shape(c, env->id, 0) ||
+    for (size_t i = n + 1; i < locals->count; i++) {
+        Binding *b = &locals->items[i];
+        if (b->enclosing && !b->captured_field) b->type = TYPE_UNIT;
+        if (b->extent_of && b->extent_of <= n) b->extent_of++;
+    }
+    TypeId receiver = env->id;
+    if (!prepare_shape(c, env->id, 0) || !record_signature(c, fn)) return false;
+    env->call_type = fn->signature_id;
+    env->permission = fn->consumes_environment ? 3 : writes ? 2 : 1;
+    if (!fn->consumes_environment &&
         !intern_reference(&c->types, env->id, writes, &receiver)) return false;
     if (!append_parameter(fn, (Parameter){0})) return false;
     memmove(fn->parameters + 1, fn->parameters, n * sizeof *fn->parameters);
     memmove(locals->items + 1, locals->items, n * sizeof *locals->items);
     fn->parameters[0] = (Parameter){.name = fn->name, .type = NO_TYPE_SYNTAX, .type_kind = receiver};
     fn->ordinary_parameter_count++;
-    locals->items[0] = (Binding){.name = fn->name, .type = receiver, .is_parameter = true};
+    locals->items[0] = (Binding){.name = fn->name, .type = receiver, .is_parameter = true,
+                                  .is_mutable = fn->consumes_environment && writes};
     Expression self = {.kind = EXPR_LEAF, .token = fn->name, .is_binding = true, .type = env->id};
     self.token.kind = TOKEN_IDENTIFIER;
     if (!append_expression(&fn->expressions, self, &base)) return false;
@@ -22710,7 +23027,8 @@ static bool close_function(Compilation *c, Function *fn, const ScopeLink *link, 
             if (use->forwarded[j].binding_index < n) use->forwarded[j].binding_index++;
         if (!use->is_binding) continue;
         if (use->binding_index < n) use->binding_index++;
-        else if (locals->items[use->binding_index].enclosing) {
+        else if (locals->items[use->binding_index].enclosing &&
+                 !locals->items[use->binding_index].captured_field) {
             // An ancestor of a replaced selection is no longer reachable.
             use->is_binding = false;
             use->type = TYPE_UNIT;
@@ -31744,12 +32062,40 @@ static bool emit_parameters(Lowering *lowering) {
 // Only source functions have bindings. Synthesised equality uses the incoming values directly.
 static bool lower_parameters(Lowering *lowering) {
     if (!emit_parameters(lowering)) return false;
+    bool unpack = lowering->function->consumes_environment;
+    size_t incoming = unpack ? lowering->locations[0] : SIZE_MAX;
     for (size_t i = 0; i < lowering->program->parameter_count; i++) {
-        if (!lower_binding(lowering, i, lowering->locations[i])) return false;
+        // Ownership of a consuming environment passes to the fields below.
+        // Registering the whole record as well would release each field twice.
+        if (i == 0 && unpack) {
+            if (!install_storage(lowering, 0, incoming)) return false;
+        } else if (!lower_binding(lowering, i, lowering->locations[i])) return false;
     }
     const Bindings *bindings = &lowering->function->bindings;
     for (size_t i = lowering->program->parameter_count; i < bindings->count; i++) {
         const Binding *b = &bindings->items[i];
+        if (b->captured_field) {
+            size_t field = b->captured_field - 1, value;
+            if (unpack) {
+                if (!emit_projection(lowering->program, incoming, field, b->type, b->name, &value))
+                    return false;
+            } else {
+                IrInstruction loan = {.opcode = IR_LOAD, .type = b->type, .token = b->name};
+                const TypeEntry *ref = ir_ref(lowering->program->owner, bindings->items[0].type);
+                if (!ref) return false;
+                loan.location = (IrLocation){.slot = lowering->locations[0], .through_reference = true,
+                                              .root_type = ref->referent, .depth = 1};
+                loan.location.steps = malloc(sizeof *loan.location.steps);
+                if (!loan.location.steps) return false;
+                loan.location.steps[0] = (IrStep){PATH_FIELD, field};
+                if (selected_type(lowering->program, loan.location, &loan.location.selection) != b->type ||
+                    !emit_result(lowering->program, loan, &value)) {
+                    free(loan.location.steps);
+                    return false;
+                }
+            }
+            if (!lower_binding(lowering, i, value)) return false;
+        }
         if (!b->extent_of) continue;
         size_t length;
         const IrInstruction *input = &lowering->program->instructions[b->extent_of - 1];
@@ -44591,7 +44937,7 @@ static int process_program(Compilation *compilation, ParsedAction action,
         if (!check_drop_requirement(compilation) || !check_equal_requirement(compilation)) return 1;
         if (!collect_signatures(compilation) || !check_external_members(compilation)) return 1;
         if (!generate_equal_methods(compilation)) return 1;
-        if (!check_implementations(compilation)) return 1;
+        if (!check_implementations(compilation) || !register_operations(compilation)) return 1;
         // Concrete derived bodies already exist even when never called.
         for (size_t i = 0; i < program->structure_count; i++) {
             const Structure *decl = &program->structures[i];

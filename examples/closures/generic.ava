@@ -1,0 +1,3 @@
+fn apply[T, U](x: T, operation: CallOnce(T) -> U) -> U { operation(x) }
+fn identity[T](x: T) -> T { x }
+fn main() -> i32 { apply(42, identity) }

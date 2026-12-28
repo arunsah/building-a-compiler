@@ -1,0 +1,10 @@
+fn twice[F: CallMut() -> i32](var f: F) -> i32 {
+    let a = f()
+    let b = f()
+    a + b
+}
+
+fn main() -> i32 {
+    var n = 18
+    twice(fn() { n += 2; n })
+}

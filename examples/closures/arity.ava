@@ -1,0 +1,12 @@
+struct Offset { n: i32 }
+impl Offset {
+    @call fn zero(self: &Self) -> i32 { self.n }
+    @call fn one(self: &Self, x: i32 = 1) -> i32 { self.n + x }
+}
+
+fn evaluate(op: Call(i32) -> i32) -> i32 { op(2) }
+
+fn main() -> i32 {
+    let add = Offset { n = 20 }
+    if add.one() == 21 { add() + evaluate(add) } else { 0 }
+}

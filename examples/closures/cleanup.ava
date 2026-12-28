@@ -1,0 +1,35 @@
+import "std/ptr"
+
+struct Ticket { trace: *mut i32, id: i32 }
+
+impl Drop for Ticket {
+    fn drop(self: &mut Self) -> void {
+        unsafe { *self.trace = *self.trace * 10 + self.id }
+    }
+}
+
+fn deliver(trace: *mut i32, early: bool, skip: bool) -> void {
+    let first = Ticket { trace, id = 1 }
+    let last = Ticket { trace, id = 2 }
+    let send = fn() {
+        if early { return () }
+        drop(first)
+        drop(last)
+    }
+    if skip { return () }
+    send()
+}
+
+fn main() -> i32 {
+    var trace = 0
+    let p = ptr.from_mut(trace)
+    deliver(p, false, false)
+    if trace != 12 { return -1 }
+    trace = 0
+    deliver(p, true, false)
+    if trace != 21 { return -2 }
+    trace = 0
+    deliver(p, false, true)
+    if trace != 21 { return -3 }
+    42
+}
