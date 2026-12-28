@@ -1,0 +1,8 @@
+fn passes(x: i32) -> bool with (cutoff: i32) { x > cutoff }
+fn main() -> i32 {
+    var limit = 18
+    let frozen = fn(x: i32) { x > limit }
+    limit = 19
+    let late = passes(19) with (cutoff = limit)
+    if frozen(19) and not late { 42 } else { 0 }
+}

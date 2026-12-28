@@ -1,0 +1,4 @@
+pub struct Offset { pub n: i32 }
+impl Offset {
+    @call pub fn invoke(self: &Self, x: i32) -> i32 { self.n + x }
+}

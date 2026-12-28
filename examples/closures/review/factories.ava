@@ -1,0 +1,3 @@
+fn build(n: i32) { fn(x: i32) { x + n } }
+pub fn first(n: i32) -> Call(i32) -> i32 { build(n) }
+pub fn second(n: i32) -> Call(i32) -> i32 { build(n) }

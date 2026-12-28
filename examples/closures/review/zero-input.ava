@@ -1,0 +1,9 @@
+struct Offset { n: i32 }
+impl Offset {
+    @call fn zero(self: &Self) -> i32 { self.n }
+    @call fn one(self: &Self, x: void) -> i32 { self.n + 2 }
+}
+fn main() -> i32 {
+    let add = Offset { n = 20 }
+    add() + add(())
+}

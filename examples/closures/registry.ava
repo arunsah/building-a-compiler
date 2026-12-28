@@ -39,9 +39,9 @@ impl Registry {
 fn retry[const N: usize]() -> Result[i32, AllocError] {
     var bytes: [N]u8 = 0
     var small = Arena.new(bytes)
-    var first = Registry.init() with (allocator = small)
     var storage: [512]u8 = 0
     var arena = Arena.new(storage)
+    var first = Registry.init() with (allocator = small)
     var second = Registry.init() with (allocator = arena)
     let n = Box[i32].new(22) with (allocator = arena)?
     first.add_or_return(fn(x: i32) { x + n.value() }) catch failure {
@@ -61,9 +61,9 @@ fn retry[const N: usize]() -> Result[i32, AllocError] {
 fn discard[const N: usize]() -> Result[i32, AllocError] {
     var bytes: [N]u8 = 0
     var small = Arena.new(bytes)
-    var first = Registry.init() with (allocator = small)
     var storage: [128]u8 = 0
     var arena = Arena.new(storage)
+    var first = Registry.init() with (allocator = small)
     let n = Box[i32].new(22) with (allocator = arena)?
     first.add(fn(x: i32) { x + n.value() }) catch e {
         if e != AllocError.Full or first.slots.len() != 0 { return Result.Ok(-2) }

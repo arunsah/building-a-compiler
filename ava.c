@@ -2085,7 +2085,7 @@ typedef struct Function {
     Expressions expressions;
     Bindings bindings;
     // Materialised after the enclosing walk releases its node pointers.
-    bool operation, consumes_environment;
+    bool operation, invocation_only, consumes_environment;
     bool deduce_result, checking_result, checked_result;
     bool abstract_result; // A caller with rigid arguments needs a type, never machine code.
     TypeId promised_result;
@@ -7575,13 +7575,16 @@ static bool parse_impl(Parser *parser, const Function *external) {
             return declaration_error(parser->lexer.source, parser->current,
                                      "expected '}' to close impl");
         Parser look = *parser;
-        bool operation = parser->current.kind == TOKEN_AT && advance_token(&look) &&
-                         spelling_equals(parser->lexer.source, &look.current, "call");
+        bool annotated = parser->current.kind == TOKEN_AT && advance_token(&look);
+        // An interface can expose invocation without adding a named source method.
+        bool invocation_only = annotated && external &&
+                               spelling_equals(parser->lexer.source, &look.current, "call_only");
+        bool operation = invocation_only ||
+                         (annotated && spelling_equals(parser->lexer.source, &look.current, "call"));
         if (operation) {
             Token at = parser->current;
             if (!advance_token(parser)) return false;
-            if (block.trait_path != NO_TYPE_SYNTAX ||
-                !spelling_equals(parser->lexer.source, &parser->current, "call"))
+            if (block.trait_path != NO_TYPE_SYNTAX)
                 return declaration_error(parser->lexer.source, at, "expected @call on an inherent method");
             if (!advance_token(parser)) return false;
         }
@@ -7603,6 +7606,7 @@ static bool parse_impl(Parser *parser, const Function *external) {
         }
         fn.impl_id = parser->impl_id;
         fn.operation = operation;
+        fn.invocation_only = invocation_only;
         fn.is_public = is_public;
         fn.is_unsafe = parser->current.kind == TOKEN_UNSAFE;
         if (fn.is_unsafe && !advance_token(parser)) return false;
@@ -9734,6 +9738,8 @@ static const ModuleName *type_member(const Compilation *c, TypeId type, Token na
     for (size_t i = 0; i < decl->members.count; i++) {
         const ModuleName *member = &decl->members.items[i];
         if (member->exact_owner && member->exact_owner != type) continue;
+        if (member->kind == NAME_FUNCTION && c->program.functions[member->target].invocation_only)
+            continue;
         if (same_spelling(&c->sources, member->name, name)) return member;
     }
     return NULL;
@@ -11429,6 +11435,29 @@ static bool fits_operation(const Compilation *c, const Function *caller, const A
             x = &caller->expressions.nodes[x->tuple.elements[0]];
         }
         if (x->kind == EXPR_UNARY) x = &caller->expressions.nodes[x->operand];
+        // A pending name[...] might select an element rather than name the
+        // whole array. Only use known scalar indices to narrow overloads.
+        // Leave evaluation, bounds and all other selectors to check_indices.
+        if (x->index_form) x = &caller->expressions.nodes[x->index_form - 1];
+        if (x->kind == EXPR_BRACKETS) {
+            const Expression *base = &caller->expressions.nodes[x->base_index];
+            size_t id;
+            if (base->kind != EXPR_LEAF || base->token.kind != TOKEN_IDENTIFIER ||
+                !find_binding(&c->sources.items[base->token.source_id], &caller->bindings,
+                              active, base->token, &id)) continue;
+            TypeId item = bare_input(c, caller->bindings.items[id].type);
+            for (size_t j = 0; j < x->tuple.count; j++) {
+                const Expression *index = &caller->expressions.nodes[x->tuple.elements[j]];
+                const ArrayType *axis = array_for(&c->types, item);
+                if (!axis || index->kind != EXPR_LEAF || index->token.kind != TOKEN_INTEGER) {
+                    item = TYPE_UNKNOWN;
+                    break;
+                }
+                item = axis->element;
+            }
+            if (disjoint_inputs(c, item, input)) return false;
+            continue;
+        }
         if (x->kind != EXPR_LEAF) continue;
         Token t = x->token;
         if ((t.kind == TOKEN_INTEGER || t.floating) && array_for(&c->types, input)) return false;
@@ -42207,8 +42236,14 @@ static bool generated_word(Sources *src, const char *prefix, Token suffix, Token
     return true;
 }
 
+static bool earlier_export(const Sources *src, Token a, Token b) {
+    size_t n = key_length(a), m = key_length(b);
+    int order = memcmp(key_bytes(&src->items[a.source_id], a),
+                       key_bytes(&src->items[b.source_id], b), n < m ? n : m);
+    return order < 0 || (order == 0 && n < m);
+}
+
 static bool publish_environment(Compilation *c, Structure *env, Token owner, Token name) {
-    if (env->interface_name.length) return true;
     Program *p = &c->program;
     size_t index = env->closure_entry - 1;
     Function *body = index < p->count ? &p->functions[index] : p->instances[index - p->count].body;
@@ -42223,9 +42258,15 @@ static bool publish_environment(Compilation *c, Structure *env, Token owner, Tok
         if (!generated_word(&c->sources, prefix, owner, &head)) return false;
         base = (const char *)c->sources.items[head.source_id].bytes;
     } else snprintf(prefix, sizeof prefix, "AvaClosure_v1_%u_result_", env->permission);
-    if (!generated_word(&c->sources, base, name, &env->name) ||
-        !generated_word(&c->sources, "invoke", (Token){0}, &body->invocation_name)) return false;
-    env->interface_name = env->name;
+    // Several factories can return the same concrete environment. Choose the
+    // least normalised export spelling before emitting any signatures or symbols.
+    Token candidate;
+    if (!generated_word(&c->sources, base, name, &candidate)) return false;
+    bool shared = env->interface_name.length != 0;
+    if (!shared || earlier_export(&c->sources, candidate, env->interface_name))
+        env->interface_name = env->name = candidate;
+    if (shared) return true;
+    if (!generated_word(&c->sources, "invoke", (Token){0}, &body->invocation_name)) return false;
     body->exported_environment = env->id;
     body->is_ava_export = true;
     for (size_t i = 0; i < env->field_count; i++) {
@@ -42242,12 +42283,14 @@ static bool include_interface_function(Compilation *c, size_t index) {
     if (returned && returned->closure_entry) {
         Token anchor = decl->name;
         if (!decl->impl_id) {
+            bool found = false;
             const Module *root = &c->modules.items[0];
             for (size_t i = 0; i < root->name_count; i++) {
                 const ModuleName *entry = &root->names[i];
-                if (entry->kind == NAME_FUNCTION && entry->is_public && entry->target == index) {
+                if (entry->kind == NAME_FUNCTION && entry->is_public && entry->target == index &&
+                    (!found || earlier_export(&c->sources, entry->name, anchor))) {
                     anchor = entry->name;
-                    break;
+                    found = true;
                 }
             }
         }
@@ -42716,7 +42759,7 @@ static bool write_interface_member(FILE *out, const Compilation *c,
     const IrFunction *fn = &evaluation->functions[entry->target];
     const Sources *sources = &c->sources;
 
-    if (decl->operation) fputs("        @call\n", out);
+    if (decl->operation) fputs(decl->invocation_only ? "        @call_only\n" : "        @call\n", out);
     if (decl->ownership)
         fprintf(out, "%s    @ownership(\"%s\")\n", decl->impl_id ? "    " : "", decl->ownership);
     if (decl->impl_id) fputs("    ", out);
@@ -42780,7 +42823,7 @@ static bool write_interface_structure(FILE *out, const Compilation *c,
         const Function *body = &c->program.functions[index];
         fputs("    impl ", out);
         write_interface_name(out, src, local);
-        fputs(" {\n        @call\n", out);
+        fputs(" {\n        @call_only\n", out);
         if (body->ownership) fprintf(out, "        @ownership(\"%s\")\n", body->ownership);
         fputs("        pub fn ", out);
         write_interface_name(out, src, body->invocation_name);
@@ -44895,7 +44938,20 @@ static bool check_providers(Compilation *c, const IrProgram *ir) {
         }
         if (receiver && memory_type(&a, receiver->referent, "ReservationSource")) {
             OriginPart provider = s->inputs[0].input.parts[0];
-            add_origins(s->result, provider);
+            if (s->count == 2 && spelling_equals(src, &f->name, "try_keep") &&
+                has_role(type_entry(&c->types, f->result_kind), c->types.result, 2)) {
+                // Ok owns both the reservation and the erased F. Err returns
+                // (AllocError, F) with the original field-by-field provenance.
+                const AggregateType *result = aggregate_for(&c->types, f->result_kind);
+                Origins kept = origin_part(&a, s->result,
+                    result->alternatives->variants[c->types.result.success].first);
+                Origins error = origin_part(&a, s->result,
+                    result->alternatives->variants[c->types.result.failure].first);
+                Origins value = s->inputs[1].input;
+                add_origins(kept, provider);
+                add_origins(kept, combined_origins(value));
+                merge_origins(origin_part(&a, error, 1), value);
+            } else add_origins(s->result, provider);
             s->effects.grows |= provider.roots;
             continue;
         }

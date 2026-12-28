@@ -99,3 +99,5 @@ grep -F '[rsp]' "$tmp/asm"
 grep -F 'lea r10' "$tmp/asm"
 test "$("$ava" run "$dir/library/client.ava")" = 42
 sh "$dir/sensors/check.sh" "$ava"
+sh "$dir/review/control.sh" "$ava"
+sh "$dir/review/review.sh" "$ava"

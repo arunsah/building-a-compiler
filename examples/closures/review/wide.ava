@@ -1,0 +1,8 @@
+@move_only
+struct Ticket { id: i32, x: i32, y: i32 }
+fn main() -> i32 {
+    let ticket = Ticket { id = 10, x = 12, y = 20 }
+    let deliver = fn() { ticket }
+    let t = deliver()
+    t.id + t.x + t.y
+}

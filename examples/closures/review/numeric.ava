@@ -1,0 +1,10 @@
+pub struct Reader { pub bias: i32 = 2 }
+impl Reader {
+    @call fn small(self: &Self, x: u8) -> i32 { x as i32 + self.bias }
+    @call fn large(self: &Self, x: i32) -> i32 { x - self.bias }
+}
+fn main() -> i32 {
+    let f = Reader {}
+    let n: i32 = 44
+    if f(40u8) == 42 { f(n) } else { 0 }
+}

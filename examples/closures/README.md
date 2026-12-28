@@ -52,3 +52,14 @@ The C check needs an x86-64 Linux C compiler or Clang with that target. Both scr
 [Two factories](library/methods.ava) both export `make`. Their environments each contain a single i32. The [client](library/compose.ava) distinguishes them by composing their results in both orders. Expect 41 when scaling first and 42 when shifting first.
 
 Run [sensor controls](sensors/check.sh) for the separate totals, quota, reset, equality and skipped-tail cases. The main check already includes them.
+
+## What the review checks distinguish
+
+The main driver includes [the controls](review/control.sh) and [the regression cases](review/review.sh). Run either script from the checkout root with `./ava` as its argument.
+
+- Keep both arenas alive while a registered action uses a captured box. On refusal only the original operation comes back. The driver uses `ava check` alone for the arena reset cases.
+- Compare an indexed call with the named method. The [counter](review/evaluate.ava) changes once. The [numeric overloads](review/numeric.ava) still require a distinguishable input.
+- Build the [two factories](review/factories.ava) in either order and link the same client object with both. The shared private name stays the same.
+- Check ordinary invocation through a source import, a generated interface and a re-export. A generated invocation entry stays hidden from named lookup. A [public method named invoke](review/named.ava) supports both spellings.
+
+On x86-64 Linux the regression driver also executes the original client, its relinked replacement and the public method client. Each exits with 42.

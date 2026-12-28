@@ -1,0 +1,10 @@
+struct Order { limit: i32 }
+impl Order {
+    @call fn before(self: &Self, a: i32, b: i32 = 20) -> bool {
+        a < b and a < self.limit
+    }
+}
+fn main() -> i32 {
+    let order = Order { limit = 22 }
+    if order.before(19) and order(21, 22) { 42 } else { 0 }
+}

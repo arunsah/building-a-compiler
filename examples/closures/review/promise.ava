@@ -1,0 +1,5 @@
+pub fn plus(n: i32) -> CallOnce(i32) -> i32 { fn(x) { x + n } }
+fn main() -> i32 {
+    let one = plus(1)
+    one(20) + one(20)
+}
