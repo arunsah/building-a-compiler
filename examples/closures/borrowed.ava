@@ -1,0 +1,17 @@
+struct Saved[F] { action: F }
+
+fn counter(n: &mut i32) -> CallMut() -> i32 {
+    fn() { n += 1; n }
+}
+
+fn saved(n: &mut i32) {
+    Saved { action = counter(n) }
+}
+
+fn main() -> i32 {
+    var n = 40
+    var x = saved(n)
+    let a = x.action()
+    let b = x.action()
+    if a == 41 and b == 42 { n } else { 0 }
+}

@@ -47,3 +47,23 @@ reject check 'overlapping callable inputs'
 sed 's/trait Call/trait LocalCall/;s/impl Call/impl LocalCall/;s/F: Call/F: LocalCall/' "$dir/scale.ava" >"$tmp/body"
 { echo 'trait LocalCall[I, O] { fn call(self: &Self, value: I) -> O }'; cat "$tmp/body"; } >"$tmp/probe.ava"
 reject check 'cannot call a value'
+
+"$ava" test "$dir/scores.ava"
+for src in "$dir"/sensors/main.ava "$dir"/sensors/probe.ava; do
+    test "$("$ava" run "$src")" = 42
+done
+"$ava" show ir "$dir/sensors/probe.ava" >"$tmp/ir"
+test "$(grep -c '^fn ' "$tmp/ir")" = 1
+grep -F 'const.i32 42' "$tmp/ir"
+sed '/var x = saved(n)/a\
+    n = 12
+' "$dir/borrowed.ava" >"$tmp/probe.ava"
+reject check 'owner access conflicts with a live borrow'
+bad_result() {
+    printf '%s\nfn main() -> i32 { 42 }\n' "$1" >"$tmp/probe.ava"
+    reject check "$2"
+}
+bad_result 'fn f() { f() }' 'recursive inference needs an explicit result type'
+bad_result 'fn f(x: i32) { if x == 0 { return 7 }; false }' 'cannot supply this result'
+bad_result 'fn f(var x: i32) -> Call() -> i32 { fn() { x += 1; x } }' 'does not satisfy this callable promise'
+bad_result 'fn f() { var g = 10; let n = &mut g; fn() { n += 1; n } }' 'cannot return a loan of local storage'

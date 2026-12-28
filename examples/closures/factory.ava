@@ -1,0 +1,12 @@
+fn greater_than(limit: i32) -> Call(i32) -> bool {
+    fn(x) { x > limit }
+}
+
+fn shift(amount: i32) { fn(x: i32) { x + amount } }
+
+fn main() -> i32 {
+    let low = greater_than(10)
+    let high = greater_than(30)
+    let inc = shift(2)
+    if low(20) and not high(20) { inc(40) } else { 0 }
+}

@@ -2085,6 +2085,8 @@ typedef struct Function {
     Bindings bindings;
     // Materialised after the enclosing walk releases its node pointers.
     bool operation, consumes_environment;
+    bool deduce_result, checking_result, checked_result;
+    TypeId promised_result;
     TypeId call_type;
     unsigned permission;
     Expressions capture_inputs;
@@ -6112,7 +6114,11 @@ static bool parse_function(Parser *parser, Function *function) {
     parser->accepts_pack = false;
     if (parser->type_pack && !parser->pack)
         return declaration_error(source, keyword, "missing trailing value pack");
-    if (function->is_anonymous && parser->current.kind != TOKEN_ARROW) {
+    if (parser->current.kind != TOKEN_ARROW &&
+        (function->is_anonymous || (function->implementation == IMPL_SOURCE &&
+         !function->is_requirement && function->abi == ABI_AVA && !function->requests_c_export &&
+         parser->current.kind == TOKEN_LEFT_BRACE))) {
+        function->deduce_result = !function->is_anonymous;
         function->return_type = NO_TYPE_SYNTAX;
     } else if (!expect_token(parser, TOKEN_ARROW, "expected '->' before return type") ||
                !parse_type(parser, TYPE_AFTER_ARROW, "expected a return type", &function->return_type)) {
@@ -8167,6 +8173,8 @@ static bool place_binding(const Source *source, Function *fn, ActiveBindings *ac
     return true;
 }
 
+static bool check_function(Compilation *, Function *, const ScopeLink *);
+
 static bool resolve_name(const Source *source, Function *scope,
                          const ActiveBindings *active, Expression *node, NameUse use) {
     Token name = node->token;
@@ -8217,7 +8225,9 @@ static bool resolve_name(const Source *source, Function *scope,
                 return false;
         } else {
             if (node->type_argument_count) return reject_type_arguments(source, node);
-            node->type = program->functions[index].signature_id;
+            Function *fn = &program->functions[index];
+            if (fn->deduce_result && !check_function(active->compilation, fn, NULL)) return false;
+            node->type = fn->signature_id;
         }
         node->is_function_ref = true;
         node->function_index = index;
@@ -8523,8 +8533,15 @@ static ValueFlow block_flow(const Function *function, const Block *block) {
     return FLOW_VALUE;
 }
 
+// Captures have reserved indices before we can grow the enclosing array.
+// Both flow and local-address checks inspect the constructor during that walk.
+static const Expression *checked_node(const Function *fn, size_t index) {
+    return index < fn->expressions.count ? &fn->expressions.nodes[index]
+                                        : &fn->capture_inputs.nodes[index - fn->expressions.count];
+}
+
 static ValueFlow expression_flow(const Function *function, size_t index) {
-    const Expression *node = &function->expressions.nodes[index];
+    const Expression *node = checked_node(function, index);
 
     switch (node->kind) {
     case EXPR_BRACKETS: {
@@ -12294,6 +12311,13 @@ static bool prove(Compilation *c, TypeId type, const Trait *trait, bool deriving
             if (block->count) scope.arguments = entry->arguments;
             for (size_t i = 0; i < block->count; i++) {
                 const TypeParameter *p = &block->parameters[i];
+                if (p->call_path) {
+                    TypeId expected;
+                    unsigned mode = 0;
+                    if (!resolve_type(c, block->module_id, scope, p->call_path - 1, &expected) ||
+                        callable_signature(c, scope.arguments[i], &mode) != expected ||
+                        mode > p->permission) return false;
+                }
                 for (size_t j = 0; j < p->bound_count; j++) {
                     const Trait *required = p->bounds[j].trait;
                     if (required && required->arity)
@@ -14560,7 +14584,7 @@ static bool data_pair(const TypeTable *types, TypeId type) {
 // calls. Returning the contents of a slot differs from returning its address.
 static size_t local_address(const Compilation *c, const Function *fn, size_t index) {
     const Expression *nodes = fn->expressions.nodes;
-    const Expression *x = &nodes[index];
+    const Expression *x = checked_node(fn, index);
     if (x->forms_address) {
         const Expression *place = &nodes[x->arguments[0].value_index];
         if (place->kind == EXPR_UNARY && place->token.kind == TOKEN_BIT_AND)
@@ -14577,7 +14601,7 @@ static size_t local_address(const Compilation *c, const Function *fn, size_t ind
     }
     if (x->pointer_offset) return local_address(c, fn, x->base_index);
     if (x->kind == EXPR_PROJECT && x->position == 0 && pointer_for(&c->types, x->type) &&
-        data_pair(&c->types, nodes[x->base_index].type))
+        data_pair(&c->types, checked_node(fn, x->base_index)->type))
         return local_address(c, fn, x->base_index);
     if ((x->kind == EXPR_PROPAGATE || x->kind == EXPR_CATCH) && data_pair(&c->types, x->type))
         return local_address(c, fn, x->left);
@@ -14917,6 +14941,11 @@ static bool collect_result(const Source *source, Function *function, ActiveBindi
         return visit_expression(source, function, active, index, TYPE_UNKNOWN);
     }
 
+    if (node->kind == EXPR_ANONYMOUS_FUNCTION && function->promised_result && position == r->root) {
+        const Signature *expected = signature_for(&active->compilation->types, function->promised_result);
+        return check_anonymous_function(function, active, node, expected) &&
+               observe_type(active, position, node->token, node->type);
+    }
     if (node->kind == EXPR_MATCH) {
         if (!check_match(source, function, active, node, TYPE_UNKNOWN, position)) return false;
     } else if (node->kind == EXPR_BLOCK && !node->block.repeats) {
@@ -17482,8 +17511,9 @@ static bool needs_layout(const TypeTable *types, const TypeEntry *entry) {
                needs_layout(types, child);
     }
     if (entry->kind == KIND_STRUCTURE) {
-        if (!entry->argument_count) return true;
-        const AggregateType *shape = entry->application;
+        // Even a nominal environment can contain rigid template parameters.
+        const AggregateType *shape = entry->argument_count ? entry->application
+                                   : &types->structure_shapes[entry->index];
         return shape && (!shape->count || shape->ranges);
     }
     if (entry->kind != KIND_TUPLE) return false;
@@ -17628,6 +17658,16 @@ static bool check_signature(Compilation *c, Function *function, const Signature 
     if (!resolve_type(c, function->module_id, function->type_scope,
                       function->return_type, &function->result_kind))
         return false;
+    const TypeSyntax *written = ungroup_type(&c->program.types, function->return_type);
+    if (written->permission) {
+        if (function->implementation != IMPL_SOURCE || function->abi != ABI_AVA ||
+            function->is_requirement || function->is_anonymous)
+            return declaration_error(source, written->first, "a callable result requires an Ava definition");
+        function->promised_result = function->result_kind;
+        function->deduce_result = true;
+        function->result_kind = TYPE_UNKNOWN;
+        return true;
+    }
     Token at = type_node(&c->program.types, function->return_type)->first;
     return check_expected_type(c, at, result, function->result_kind, "the result type");
 }
@@ -18213,6 +18253,8 @@ static bool specialise_at(Compilation *c, const Function *caller, Expression *si
             if (prior.count == count &&
                 memcmp(prior.arguments, arguments, count * sizeof *arguments) == 0) {
                 free(arguments);
+                if (item->body->checking_result)
+                    return declaration_error(source, at, "recursive inference needs an explicit result type");
                 *signature = item->body->signature_id;
                 *index = p->count + i;
                 return true;
@@ -18264,7 +18306,12 @@ static bool specialise_at(Compilation *c, const Function *caller, Expression *si
     Function *body = queue_instance(c, declaration, at, substitution, index);
     if (!body) return false;
     p->instances[*index - p->count].dependencies = edge;
-    if (check_signature(c, body, NULL) && lossless_pair(c, body, at) && record_signature(c, body)) {
+    size_t saved = p->checking_instance;
+    p->checking_instance = *index - p->count + 1;
+    bool ok = check_signature(c, body, NULL) && lossless_pair(c, body, at) &&
+              (body->deduce_result ? check_function(c, body, NULL) : record_signature(c, body));
+    p->checking_instance = saved;
+    if (ok) {
         *signature = body->signature_id;
         return true;
     }
@@ -19896,7 +19943,7 @@ static bool collect_signatures(Compilation *compilation) {
             function->intrinsic_kind != INTRINSIC_LINUX_SYSCALL) {
             return declaration_error(source, function->ellipsis, "only linux.syscall accepts '...'");
         }
-        if (function->ellipsis.kind != TOKEN_ELLIPSIS &&
+        if (!function->deduce_result && function->ellipsis.kind != TOKEN_ELLIPSIS &&
             !record_signature(compilation, function)) return false;
     }
     return true;
@@ -20035,7 +20082,7 @@ static bool select_entry(Compilation *compilation) {
     }
 
     if (entry->result_kind != TYPE_I32) {
-        Token result = type_node(&program->types, entry->return_type)->first;
+        Token result = type_location(&program->types, entry->return_type, entry->name);
         fprintf(stderr, "%s:%zu:%zu: error: main must declare 'i32' as its return type\n",
                 entry_source->path, result.line, result.column);
         return false;
@@ -22532,7 +22579,9 @@ static bool check_public_types(const Compilation *c) {
     for (size_t i = 0; i < program->count; i++) {
         const Function *fn = &program->functions[i];
         if (!fn->is_public || !public_owner(c, fn)) continue;
-        if (!public_value_type(c, fn->result_kind, fn->name, message)) return false;
+        const Structure *returned = structure_for(c, fn->result_kind);
+        TypeId exposed = returned && returned->closure_entry ? returned->call_type : fn->result_kind;
+        if (!public_value_type(c, exposed, fn->name, message)) return false;
         for (size_t j = 0; j < fn->parameter_count; j++) {
             const Parameter *p = &fn->parameters[j];
             if (!public_value_type(c, p->type_kind, p->name, message)) return false;
@@ -23043,6 +23092,12 @@ static bool close_function(Compilation *c, Function *fn, const ScopeLink *link, 
 static bool check_function(Compilation *compilation, Function *function,
                            const ScopeLink *outer) {
     const Source *source = &compilation->sources.items[function->name.source_id];
+    if (function->deduce_result) {
+        if (function->checked_result) return true;
+        if (function->checking_result)
+            return declaration_error(source, function->name, "recursive inference needs an explicit result type");
+        function->checking_result = true;
+    }
     bool flow = false;
     ActiveBindings active = {
         .needs_flow = &flow,
@@ -23069,6 +23124,18 @@ static bool check_function(Compilation *compilation, Function *function,
             size_t index;
             ok = append_expression(&function->expressions, function->capture_inputs.nodes[i], &index);
             if (ok) function->capture_inputs.nodes[i].private_indices = false;
+        }
+        if (ok && function->promised_result) {
+            const TypeSyntax *promise = ungroup_type(&compilation->program.types, function->return_type);
+            unsigned mode = 0;
+            TypeId type = callable_signature(compilation, function->result_kind, &mode);
+            if (type != function->promised_result || mode > promise->permission)
+                ok = declaration_error(source, promise->first, "returned operation does not satisfy this callable promise");
+        }
+        if (ok && function->deduce_result) {
+            ok = record_signature(compilation, function);
+            function->checked_result = ok;
+            function->checking_result = false;
         }
         if (ok && outer) ok = close_function(compilation, function, outer, &flow);
         if (ok) ok = check_borrow_flow(compilation, function, SIZE_MAX, flow);
@@ -44943,6 +45010,11 @@ static int process_program(Compilation *compilation, ParsedAction action,
             const Structure *decl = &program->structures[i];
             if (decl->derive_impl && !decl->type_parameter_count &&
                 !prepare_comparisons(compilation, decl->id)) return 1;
+        }
+        // Complete inferred signatures on demand, including forward calls.
+        for (size_t i = 0; i < program->count; i++) {
+            Function *fn = &program->functions[i];
+            if (fn->deduce_result && !check_function(compilation, fn, NULL)) return 1;
         }
         if (!select_entry(compilation)) return 1;
         if (!check_c_symbols(compilation)) return 1;

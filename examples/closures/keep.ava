@@ -1,0 +1,6 @@
+fn keep[T: Copy](x: T) -> Call() -> T { fn() { x } }
+fn main() -> i32 {
+    let f = keep(42)
+    let g = keep(true)
+    if g() { f() } else { 0 }
+}

@@ -1,0 +1,18 @@
+import "./rules.ava" { crossing }
+fn exercise() -> i32 {
+    var limit = 9
+    var a = crossing(limit)
+    limit = 7
+    var b = crossing(limit)
+    if not a(10) { return -1 }
+    if not b(8) { return -2 }
+    if a(12) { return -3 }
+    if a(8) { return -4 }
+    if b(8) { return -5 }
+    if not a(10) { return -6 }
+    42
+}
+fn main() -> i32 {
+    const answer = exercise()
+    answer
+}

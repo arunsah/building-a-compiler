@@ -1,0 +1,18 @@
+import "std/collections/fixed" as fixed
+import "./rules.ava" { crossing }
+
+fn score(samples: [6]i32, limit: i32) -> i32 {
+    let row = fixed.List[i32, 6].from_array(samples) catch _ { return -1 }
+    let events = row.into_iter().filter(crossing(limit)).take(2)
+    events.fold(0, fn(total, sample) { total + sample })
+}
+
+fn main() -> i32 {
+    let readings: [2, 6]i32 = [
+        [10, 12, 9, 14, 0, 99],
+        [ 8, 15, 7, 10, 0, 99],
+    ]
+    let a = score(readings[0], 9)
+    let b = score(readings[1], 7)
+    a + b
+}

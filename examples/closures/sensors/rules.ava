@@ -1,0 +1,10 @@
+pub fn crossing(limit: i32) -> CallMut(&i32) -> bool {
+    var was_high = false
+
+    fn(sample) {
+        let high = sample > limit
+        let entered = high and not was_high
+        was_high = high
+        entered
+    }
+}

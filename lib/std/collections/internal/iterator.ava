@@ -19,14 +19,14 @@ impl[S: Iterator[Item], Item] Iterator[Item] for Iter[S, Item] {
 }
 
 // Each stage owns its upstream cursor. Construction never asks for an item.
-pub struct Filter[S, T] { source: Iter[S, T], keep: fn(&T) -> bool }
-pub struct Transform[S, T, U] { source: Iter[S, T], apply: fn(T) -> U }
-pub struct Select[S, T, U] { source: Iter[S, T], choose: fn(T) -> Option[U] }
+pub struct Filter[S, T, F] { source: Iter[S, T], keep: F }
+pub struct Transform[S, T, U, F] { source: Iter[S, T], apply: F }
+pub struct Select[S, T, U, F] { source: Iter[S, T], choose: F }
 pub struct Take[S, T] { source: Iter[S, T], left: usize }
 pub struct Skip[S, T] { source: Iter[S, T], left: usize }
 pub struct Enumerate[S, T] { source: Iter[S, T], index: usize, done: bool = false }
 
-impl[S: Iterator[T], T] Iterator[T] for Filter[S, T] {
+impl[S: Iterator[T], T, F: CallMut(&T) -> bool] Iterator[T] for Filter[S, T, F] {
     fn next(self: &mut Self) -> Option[T] {
         loop {
             let item = self.source.next()?
@@ -35,14 +35,14 @@ impl[S: Iterator[T], T] Iterator[T] for Filter[S, T] {
     }
 }
 
-impl[S: Iterator[T], T, U: Storable] Iterator[U] for Transform[S, T, U] {
+impl[S: Iterator[T], T, U: Storable, F: CallMut(T) -> U] Iterator[U] for Transform[S, T, U, F] {
     fn next(self: &mut Self) -> Option[U] {
         let item = self.source.next()?
         Option.Some(self.apply(item))
     }
 }
 
-impl[S: Iterator[T], T, U: Storable] Iterator[U] for Select[S, T, U] {
+impl[S: Iterator[T], T, U: Storable, F: CallMut(T) -> Option[U]] Iterator[U] for Select[S, T, U, F] {
     fn next(self: &mut Self) -> Option[U] {
         loop {
             let item = self.source.next()?
@@ -83,14 +83,14 @@ impl[S: Iterator[T], T] Iterator[(usize, T)] for Enumerate[S, T] {
 }
 
 impl[S: Iterator[T], T] Iter[S, T] {
-    pub fn filter(self, keep: fn(&T) -> bool) -> Iter[Filter[S, T], T] {
-        Iter[Filter[S, T], T].new(Filter[S, T] { source = self, keep })
+    pub fn filter[F: CallMut(&T) -> bool](self, keep: F) -> Iter[Filter[S, T, F], T] {
+        Iter[Filter[S, T, F], T].new(Filter[S, T, F] { source = self, keep })
     }
-    pub fn map[U: Storable](self, apply: fn(T) -> U) -> Iter[Transform[S, T, U], U] {
-        Iter[Transform[S, T, U], U].new(Transform[S, T, U] { source = self, apply })
+    pub fn map[U: Storable, F: CallMut(T) -> U](self, apply: F) -> Iter[Transform[S, T, U, F], U] {
+        Iter[Transform[S, T, U, F], U].new(Transform[S, T, U, F] { source = self, apply })
     }
-    pub fn filter_map[U: Storable](self, choose: fn(T) -> Option[U]) -> Iter[Select[S, T, U], U] {
-        Iter[Select[S, T, U], U].new(Select[S, T, U] { source = self, choose })
+    pub fn filter_map[U: Storable, F: CallMut(T) -> Option[U]](self, choose: F) -> Iter[Select[S, T, U, F], U] {
+        Iter[Select[S, T, U, F], U].new(Select[S, T, U, F] { source = self, choose })
     }
     pub fn take(self, count: usize) -> Iter[Take[S, T], T] {
         Iter[Take[S, T], T].new(Take[S, T] { source = self, left = count })
@@ -101,19 +101,19 @@ impl[S: Iterator[T], T] Iter[S, T] {
     pub fn enumerate(self, start: usize = 0) -> Iter[Enumerate[S, T], (usize, T)] {
         Iter[Enumerate[S, T], (usize, T)].new(Enumerate[S, T] { source = self, index = start })
     }
-    pub fn find(self: &mut Self, predicate: fn(&T) -> bool) -> Option[T] {
+    pub fn find(self: &mut Self, var predicate: CallMut(&T) -> bool) -> Option[T] {
         loop {
             let x = self.next()?
             if predicate(x) { return Option.Some(x) }
         }
     }
-    pub fn any(self: &mut Self, predicate: fn(&T) -> bool) -> bool {
+    pub fn any(self: &mut Self, var predicate: CallMut(&T) -> bool) -> bool {
         loop {
             let x = self.next() ?? { return false }
             if predicate(x) { return true }
         }
     }
-    pub fn all(self: &mut Self, predicate: fn(&T) -> bool) -> bool {
+    pub fn all(self: &mut Self, var predicate: CallMut(&T) -> bool) -> bool {
         loop {
             let x = self.next() ?? { return true }
             if not predicate(x) { return false }
@@ -124,11 +124,11 @@ impl[S: Iterator[T], T] Iter[S, T] {
         for _ in self { n += 1 }
         n
     }
-    pub fn fold[A](var self, var seed: A, combine: fn(A, T) -> A) -> A {
+    pub fn fold[A](var self, var seed: A, var combine: CallMut(A, T) -> A) -> A {
         for item in self { seed = combine(seed, item) }
         seed
     }
-    pub fn try_fold[A, E](self: &mut Self, var seed: A, combine: fn(A, T) -> Result[A, E]) -> Result[A, E] {
+    pub fn try_fold[A, E](self: &mut Self, var seed: A, var combine: CallMut(A, T) -> Result[A, E]) -> Result[A, E] {
         loop {
             let item = self.next() ?? { break }
             seed = combine(seed, item)?
@@ -138,7 +138,7 @@ impl[S: Iterator[T], T] Iter[S, T] {
 }
 
 impl[S: Iterator[T], T: Storable] Iter[S, T] {
-    pub fn reduce(var self, combine: fn(T, T) -> T) -> Option[T] {
+    pub fn reduce(var self, var combine: CallMut(T, T) -> T) -> Option[T] {
         let first = self.next()?
         Option.Some(self.fold(first, combine))
     }
@@ -147,7 +147,7 @@ impl[S: Iterator[T], T: Storable] Iter[S, T] {
 fn copy_value[T: Copy](x: &T) -> T { x }
 
 impl[S: Iterator[&T], T: Copy + Storable] Iter[S, &T] {
-    pub fn copied(self) -> Iter[Transform[S, &T, T], T] { self.map(copy_value[T]) }
+    pub fn copied(self) -> Iter[Transform[S, &T, T, fn(&T) -> T], T] { self.map(copy_value[T]) }
 }
 
 // The source decides traversal order. The destination decides what a
