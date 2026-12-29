@@ -1,0 +1,15 @@
+import "avalang.io/raster@1.0.0"
+
+@derive(Equal)
+pub struct WidthError { pub columns: usize, pub samples: usize }
+
+pub fn bars(pixels: &mut [?, ?]u8, heights: &[?]u8) -> Result[void, WidthError] {
+    let columns = pixels.shape()[1]
+    if columns != heights.len() {
+        return Result.Err(WidthError { columns, samples = heights.len() })
+    }
+    for (x, column) in &mut pixels.lines(axis = 0).enumerate() {
+        raster.bar(column, heights[x] as usize)
+    }
+    Result.Ok(())
+}

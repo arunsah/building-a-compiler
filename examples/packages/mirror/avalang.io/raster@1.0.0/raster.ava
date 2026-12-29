@@ -1,0 +1,6 @@
+// Each column runs from top to bottom. Paint the entire column on every call.
+pub fn bar(column: &mut [?]u8, height: usize) -> void {
+    for y in 0usize..column.len() {
+        column[y] = if column.len() - y <= height { 1 } else { 0 }
+    }
+}

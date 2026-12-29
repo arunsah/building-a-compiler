@@ -1,0 +1,13 @@
+import "avalang.io/plot@0.3.2"
+
+fn main() -> i32 {
+    var pixels: [4, 2]u8 = 0
+    let heights: [2]u8 = [4, 2]
+    if plot.bars(pixels, heights).is_err() { return -1 }
+
+    var answer = 0
+    for row in pixels {
+        answer += 10 * (row[0] as i32) + (row[1] as i32)
+    }
+    answer
+}

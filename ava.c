@@ -46,6 +46,7 @@ typedef struct {
     unsigned char *bytes;
     size_t length;
     struct TextIndex *text; // NULL for binary input.
+    char *runtime_path; // Optional logical label for diagnostics in emitted code.
 } Source;
 
 // Start with a zeroed Source and set only its borrowed path. On success the
@@ -401,6 +402,7 @@ static void free_source(Source *file) {
         free(file->text->starts);
         free(file->text);
     }
+    free(file->runtime_path);
     free(file->bytes);
 }
 
@@ -2689,7 +2691,16 @@ typedef struct {
     char *path;
 } LibraryRoot;
 
+typedef struct Package {
+    struct Package *next;
+    char *release;
+    const char *source;
+    size_t line, column;
+} Package;
+
 typedef struct {
+    Package *selected;
+    char *packages; // Canonical store directory, owned by the compilation.
     LibraryRoot *items;
     size_t count;
     size_t capacity;
@@ -3106,6 +3117,7 @@ typedef struct {
     size_t service_module;
     const char *case_filter;
     bool no_prelude;
+    bool reproducible;
     bool omit_contracts;
     bool has_core;
     size_t core_id;
@@ -6874,6 +6886,13 @@ static bool parse_ava_group(Parser *parser, Program *program, const Function *he
 // Module discovery ===========================================================
 
 static void free_libraries(LibraryRoots *roots) {
+    free(roots->packages);
+    while (roots->selected) {
+        Package *p = roots->selected;
+        roots->selected = p->next;
+        free(p->release);
+        free(p);
+    }
     for (size_t i = 0; i < roots->count; i++) {
         free(roots->items[i].name);
         free(roots->items[i].path);
@@ -7233,16 +7252,107 @@ static bool start_module(Compilation *compilation, ModuleIds *stack,
             && push_module_id(stack, id);
     }
     const char *path = root_path ? root_path : canonical_path;
-    return load_source(&compilation->sources, path, &module->source_id)
-        && prepare_text(&compilation->sources.items[module->source_id])
+    if (!load_source(&compilation->sources, path, &module->source_id)) return false;
+    Source *file = &compilation->sources.items[module->source_id];
+    if (compilation->reproducible) {
+        // Discovery IDs also occur in show dependencies. Keep equal basenames distinct.
+        const char *leaf = strrchr(canonical_path, '/') + 1;
+        int n = snprintf(NULL, 0, "module/%zu/%s", id, leaf);
+        if (n < 0) return false;
+        file->runtime_path = malloc((size_t)n + 1);
+        if (!file->runtime_path) {
+            perror("malloc");
+            return false;
+        }
+        snprintf(file->runtime_path, (size_t)n + 1, "module/%zu/%s", id, leaf);
+    }
+    return prepare_text(&compilation->sources.items[module->source_id])
         && check_interface_header(&compilation->sources.items[module->source_id],
                                   compilation->target)
         && read_header(compilation, module)
         && push_module_id(stack, id);
 }
 
-// A quoted path is a slice of source bytes without a terminating NUL.
-static char *resolve_import(const LibraryRoots *roots, const Source *source,
+// Identify a release by the first two complete components under the store.
+// Use canonical paths so a relative ../ inside one release remains legal.
+static size_t release_prefix(const LibraryRoots *roots, const char *path) {
+    if (!roots->packages) return 0;
+    size_t n = strlen(roots->packages);
+    if (n == 1) n = 0; // Store at /.
+    if (strncmp(path, roots->packages, n) || path[n] != '/') return 0;
+    const char *domain = path + n + 1;
+    const char *slash = strchr(domain, '/');
+    if (!slash) return 0;
+    const char *name = slash + 1;
+    size_t length = strcspn(name, "/");
+    if (!memchr(name, '@', length)) return 0;
+    return (size_t)(name - path) + length;
+}
+
+static bool same_release(const LibraryRoots *roots, const char *parent, const char *child) {
+    size_t n = release_prefix(roots, parent);
+    return n == release_prefix(roots, child) && !memcmp(parent, child, n);
+}
+
+// The package store is a local directory. Selecting a release never fetches it.
+static bool package_path(LibraryRoots *roots, const Source *source, Token at,
+                         const char *name, size_t length, size_t domain, size_t *selected) {
+    size_t i = 0;
+    while (i < domain) {
+        char ch = name[i++];
+        if (ch == '.' || ch == '-') {
+            if (i == 1 || i == domain || (ch == '.' && name[i] == '.') ||
+                (ch == '.' && name[i] == '-') || (ch == '-' && name[i] == '.')) goto invalid;
+        } else if (!(ch >= 'a' && ch <= 'z') && !(ch >= '0' && ch <= '9')) goto invalid;
+    }
+    if (domain == length) goto invalid;
+    size_t start = ++i;
+    while (i < length && name[i] != '@') i++;
+    if (i == length || i == start ||
+        !is_identifier((const unsigned char *)name + start, i - start)) goto invalid;
+    size_t key = ++i; // Include @ so that different names cannot share a prefix.
+    for (unsigned part = 0; part < 3; part++) {
+        if (part && (i == length || name[i++] != '.')) goto invalid;
+        size_t first = i;
+        while (i < length && name[i] >= '0' && name[i] <= '9') i++;
+        if (i == first || (i > first + 1 && name[first] == '0')) goto invalid;
+    }
+    size_t release = i;
+    *selected = release;
+    while (i < length) {
+        if (name[i++] != '/') goto invalid;
+        size_t begin = i;
+        while (i < length && name[i] != '/') i++;
+        if (i == begin || (name[begin] == '.' &&
+                (i == begin + 1 || (i == begin + 2 && name[begin + 1] == '.')))) goto invalid;
+    }
+    if (!roots->packages) {
+        fprintf(stderr, "%s:%zu:%zu: package store required for %.*s (use --packages DIR)\n",
+                source->path, at.line, at.column, (int)release, name);
+        return false;
+    }
+    for (Package *p = roots->selected; p; p = p->next) {
+        if (strncmp(p->release, name, key)) continue;
+        if (strlen(p->release) == release && !memcmp(p->release, name, release)) return true;
+        fprintf(stderr, "%s:%zu:%zu: conflicting release %.*s\n",
+                source->path, at.line, at.column, (int)release, name);
+        fprintf(stderr, "%s:%zu:%zu: first requested %s\n",
+                p->source, p->line, p->column, p->release);
+        return false;
+    }
+    Package *item = malloc(sizeof *item);
+    if (!item) { perror("malloc"); return false; }
+    *item = (Package){roots->selected, strndup(name, release), source->path, at.line, at.column};
+    if (!item->release) { free(item); perror("strndup"); return false; }
+    roots->selected = item;
+    return true;
+invalid:
+    fprintf(stderr, "%s:%zu:%zu: expected domain/package@major.minor.patch[/submodule]\n",
+            source->path, at.line, at.column);
+    return false;
+}
+
+static char *resolve_import(LibraryRoots *roots, const Source *source,
                             const char *parent, Token at) {
     const char *name = (const char *)source->bytes + at.start + 1;
     size_t length = at.length - 2;
@@ -7258,9 +7368,15 @@ static char *resolve_import(const LibraryRoots *roots, const Source *source,
     bool local = (first == 1 && name[0] == '.') ||
                  (first == 2 && memcmp(name, "..", 2) == 0);
     const char *base = parent;
-    size_t prefix, skip = 0;
+    size_t prefix, skip = 0, release = 0;
     if (local) {
         prefix = (size_t)(strrchr(parent, '/') - parent);
+    } else if (memchr(name, '.', first) && slash) {
+        if (length > INT_MAX ||
+            !package_path(roots, source, at, name, length, first, &release)) return NULL;
+        base = roots->packages;
+        prefix = strlen(base);
+        if (prefix == 1) prefix = 0;
     } else {
         base = find_library(roots, name, first);
         if (!base) {
@@ -7272,6 +7388,11 @@ static char *resolve_import(const LibraryRoots *roots, const Source *source,
             return NULL;
         }
         if (!slash) {
+            if (release_prefix(roots, base)) {
+                fprintf(stderr, "%s:%zu:%zu: use an exact package import\n",
+                        source->path, at.line, at.column);
+                return NULL;
+            }
             // The loader takes ownership of the returned path.
             char *copy = strdup(base);
             if (!copy) perror("strdup");
@@ -7303,6 +7424,27 @@ static char *resolve_import(const LibraryRoots *roots, const Source *source,
                 at.line, at.column);
         fwrite(name, 1, length, stderr);
         fprintf(stderr, ": %s\n", strerror(error));
+    } else if (release) {
+        size_t expected = prefix + 1 + release;
+        struct stat info;
+        if (release_prefix(roots, canonical) != expected || memcmp(path, canonical, expected)) {
+            fprintf(stderr, "%s:%zu:%zu: import resolves outside the requested release\n",
+                    source->path, at.line, at.column);
+            free(canonical);
+            canonical = NULL;
+        } else if (length == release &&
+                   (stat(canonical, &info) != 0 || !S_ISDIR(info.st_mode))) {
+            fprintf(stderr, "%s:%zu:%zu: expected a package directory for %.*s\n",
+                    source->path, at.line, at.column, (int)release, name);
+            free(canonical);
+            canonical = NULL;
+        }
+    } else if ((local && !same_release(roots, parent, canonical)) ||
+               (!local && release_prefix(roots, canonical))) {
+        fprintf(stderr, "%s:%zu:%zu: use an exact package import across release boundaries\n",
+                source->path, at.line, at.column);
+        free(canonical);
+        canonical = NULL;
     }
     free(path);
     return canonical;
@@ -7347,6 +7489,11 @@ static bool follow_dependency(Compilation *compilation, ModuleIds *stack,
         path = realpath(member->path, NULL);
         if (!path) {
             perror(member->path);
+            return false;
+        }
+        if (!same_release(&compilation->libraries, parent->canonical_path, path)) {
+            fprintf(stderr, "%s: folder member crosses a release boundary\n", member->path);
+            free(path);
             return false;
         }
         destination = &member->module_id;
@@ -22237,6 +22384,14 @@ static bool namespace_name(const Sources *sources, const Import *item, Token *na
     size_t end = path.start + path.length - 1;
     size_t start = end;
     while (start > path.start + 1 && source->bytes[start - 1] != '/') start--;
+    // Infer plot from domain/plot@1.2.3. Leave local filenames alone.
+    size_t first = path.start + 1;
+    if (start > first && source->bytes[first] != '.' &&
+        memchr(source->bytes + first, '.', start - first) &&
+        !memchr(source->bytes + first, '/', start - first - 1)) {
+        const unsigned char *selector = memchr(source->bytes + start, '@', end - start);
+        if (selector) end = (size_t)(selector - source->bytes);
+    }
     if (end - start >= 4 && memcmp(source->bytes + end - 4, ".ava", 4) == 0) {
         end -= 4;
     }
@@ -36541,7 +36696,8 @@ static bool emit_fault_branch(MachineProgram *machine, MachineOpcode jump,
                               RuntimeFault fault, Token token) {
     const char *format = "%s:%zu:%zu: runtime error: %s\n";
     const char *reason = fault_text[fault];
-    const char *path = machine->sources->items[token.source_id].path;
+    const Source *site = &machine->sources->items[token.source_id];
+    const char *path = site->runtime_path ? site->runtime_path : site->path;
     int length = snprintf(NULL, 0, format, path, token.line, token.column, reason);
     if (length < 0) {
         fputs("backend: cannot format diagnostic\n", stderr);
@@ -41787,7 +41943,8 @@ static bool collect_messages(const MachineProgram *program, EncodedProgram *resu
 
 static char *format_call_note(const MachineProgram *program, MachineInstruction call) {
     Token at = call.token;
-    const char *path = program->sources->items[at.source_id].path;
+    const Source *site = &program->sources->items[at.source_id];
+    const char *path = site->runtime_path ? site->runtime_path : site->path;
     const char *format = "%s:%zu:%zu: note: indirect call here\n";
     Token name = {0};
     const char *spelling = "";
@@ -49569,6 +49726,7 @@ static int usage(void) {
           "       ava show {source|tokens|modules|dependencies|syntax|ast|signatures|names|calls|link-names|interface|typed|layout|eval-ir|ir|proof|target-ir|mir|asm|bytes} SOURCE_FILE\n"
           "       ava show {target|config}\n"
           "Options: --target NAME, --arch ARCH, --os OS, --cpu-features LIST\n"
+          "         --packages DIR, --reproducible\n"
           "         --contracts=on|off, --no-prelude, --enable NAME, --lib-root DIR, --library NAME=PATH\n"
           "         --as-library [--module NAME] (check, show and emit obj only)\n",
           stderr);
@@ -50495,6 +50653,23 @@ static bool read_options(Compilation *compilation, int *argc, char **argv) {
             if (!take_option(*argc, argv, &i, &arch)) return false;
         } else if (options && string_equals(argv[i], "--os")) {
             if (!take_option(*argc, argv, &i, &os)) return false;
+        } else if (options && string_equals(argv[i], "--reproducible")) {
+            compilation->reproducible = true;
+        } else if (options && string_equals(argv[i], "--packages")) {
+            if (compilation->libraries.packages || ++i == *argc || !argv[i][0] ||
+                !strncmp(argv[i], "--", 2)) {
+                fputs("expected one --packages DIR\n", stderr);
+                return false;
+            }
+            char *store = realpath(argv[i], NULL);
+            if (!store) { perror(argv[i]); return false; }
+            struct stat info;
+            if (stat(store, &info) != 0 || !S_ISDIR(info.st_mode)) {
+                fprintf(stderr, "%s: expected a package directory\n", store);
+                free(store);
+                return false;
+            }
+            compilation->libraries.packages = store;
         } else if (options && string_equals(argv[i], "--lib-root")) {
             if (compilation->lib_root) {
                 fputs("duplicate --lib-root option\n", stderr);
