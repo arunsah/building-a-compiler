@@ -1,0 +1,57 @@
+import "std/order" { Order, Ordering }
+import "std/testing" { assert_eq }
+
+@derive(Equal, Order)
+struct Version { major: i32, minor: i32 }
+
+@derive(Equal, Order)
+enum Phase: u16 { Parse = 90, Check = 20, Emit = 10 }
+
+@derive(Equal, Order)
+enum Task[T] { Idle, Work(T, i32), Done }
+
+@derive(Equal, Order)
+struct Job[T] { phase: Phase, priority: T }
+
+fn main() -> i32 {
+    let a = Version { major = 1, minor = 9 }
+    let b = Version { major = 2, minor = 0 }
+    if a < b { 42 } else { 0 }
+}
+
+test "first differing field" {
+    const ok = main()
+    assert_eq(ok, 42)
+    assert_eq([2, 0] > [1, 40], true)
+    assert_eq((1, [2, 3]) ≤ (1, [2, 3]), true)
+}
+
+test "declaration order, including a payload" {
+    assert_eq(Phase.Parse < Phase.Check, true)
+    let a = Task.Work(2, 20)
+    let b = Task.Work(2, 30)
+    let c: Task[i32] = Task.Done
+    assert_eq(a < b, true)
+    assert_eq(b < c, true)
+    assert_eq(c ≥ b, true)
+}
+
+test "selected fields, user comparisons and tuples" {
+    let a = Job { phase = Phase.Emit, priority = (10, [4, 7]) }
+    let b = Job { phase = Phase.Emit, priority = (10, [4, 8]) }
+    assert_eq(a >= b, false)
+    assert_eq(a.compare(b), Ordering.Less)
+}
+
+test "structural comparisons use the same method and infer each tuple position" {
+    let a = [1, 2]
+    let b = (1, 2)
+    assert_eq(a.compare(a), Ordering.Equal)
+    assert_eq(b.compare(b), Ordering.Equal)
+    assert_eq(a.compare([1, 3]), Order.compare(a, [1, 3]))
+    assert_eq((1u8, 2) < (3, 5u16), true)
+    assert_eq((1u8, 7) > (1, 5u16), true)
+    let right = (1u8, 3u16)
+    assert_eq((1u8, 2) < right, true)
+    assert_eq(right > (1, 2u16), true)
+}

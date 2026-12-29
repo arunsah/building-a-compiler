@@ -1,0 +1,69 @@
+// Internal access for constant-time random access containers.
+pub trait Runs {
+    fn less(self: &mut Self, i: usize, j: usize) -> bool
+    fn exchange(self: &mut Self, i: usize, j: usize) -> void
+    fn buffered(self: &mut Self, lo: usize, mid: usize, hi: usize) -> bool
+}
+
+fn flip[R: Runs](a: &mut R, var lo: usize, var hi: usize) -> void {
+    while hi - lo > 1 {
+        hi -= 1
+        a.exchange(lo, hi)
+        lo += 1
+    }
+}
+
+fn boundary[R: Runs](a: &mut R, var lo: usize, var hi: usize, pivot: usize, upper: bool) -> usize {
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let advance = if upper { not a.less(pivot, mid) } else { a.less(mid, pivot) }
+        if advance { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+fn merge[R: Runs](a: &mut R, lo: usize, mid: usize, hi: usize) -> void {
+    if lo == mid or mid == hi or not a.less(mid, mid - 1) { return () }
+    if hi - lo == 2 {
+        a.exchange(lo, mid)
+        return ()
+    }
+    if a.buffered(lo, mid, hi) { return () }
+
+    // Split the longer run. Earlier ties go left, later ties go right.
+    var x = lo
+    var y = mid
+    if mid - lo >= hi - mid {
+        x = lo + (mid - lo) / 2
+        y = boundary(a, mid, hi, x, false)
+    } else {
+        y = mid + (hi - mid) / 2
+        x = boundary(a, lo, mid, y, true)
+    }
+    if x < mid and mid < y {
+        flip(a, x, mid)
+        flip(a, mid, y)
+        flip(a, x, y)
+    }
+    let join = x + (y - mid)
+    merge(a, lo, x, join)
+    merge(a, join, y, hi)
+}
+
+pub fn stable[R: Runs](a: &mut R, lo: usize, hi: usize) -> void {
+    if hi - lo < 2 { return () }
+    if hi - lo <= 16 {
+        for i in (lo + 1)..hi {
+            var j = i
+            while j > lo and a.less(j, j - 1) {
+                a.exchange(j, j - 1)
+                j -= 1
+            }
+        }
+        return ()
+    }
+    let mid = lo + (hi - lo) / 2
+    stable(a, lo, mid)
+    stable(a, mid, hi)
+    merge(a, lo, mid, hi)
+}

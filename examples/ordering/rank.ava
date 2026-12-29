@@ -1,0 +1,63 @@
+import "std/order" { descending, reverse }
+import "std/testing" { assert_eq }
+import "std/sort" { argsort, argsort_into, argsort_by, argsort_with }
+
+fn main() -> i32 {
+    let scores = [80, 95, 70, 80]
+    let ids = argsort(scores)
+    if ids != [2, 0, 3, 1] { return -1 }
+    if scores != [80, 95, 70, 80] { return -2 }
+    42
+}
+
+test "stable ties on a fixed input" { assert_eq(main(), 42) }
+
+test "two independent strides" {
+    let m = [[101, 80], [102, 95], [103, 70], [104, 80]]
+    let scores = &m[.., 1].reversed()
+    var storage: [8]usize = 99
+    let ids = &mut storage[..].step_by(2)
+    argsort_into(scores, ids)
+    assert_eq(storage, [1, 99, 0, 99, 3, 99, 2, 99])
+}
+
+fn try_order(a: &[?]i32, dest: &mut [?]usize) -> bool {
+    argsort_into.checked(a, dest).is_ok()
+}
+
+test "bad length leaves all output unchanged" {
+    var ids: [2]usize = 99
+    let a = [4, 5, 6]
+    assert_eq(try_order(a, ids), false)
+    assert_eq(ids, [99, 99])
+}
+
+test "empty view leaves storage unchanged" {
+    let a = [1, 2]
+    var dst: [2]usize = 9
+    argsort_into(&a[1..1], &mut dst[0..0])
+    assert_eq(dst, [9, 9])
+}
+
+test "axis-local positions for each column" {
+    let m = [[5, 1], [2, 9], [5, 4]]
+    var ids: [3, 2]usize = 0
+    for c in m.indices(axis = 1) {
+        argsort_into(&m[.., c], &mut ids[.., c])
+    }
+    assert_eq(ids, [[1, 0], [0, 2], [2, 1]])
+}
+
+test "constant input" {
+    const answer = main()
+    assert_eq(answer, 42)
+}
+
+test "two spellings of a descending ranking" {
+    let scores = [80, 95, 70, 80]
+    let a = scores.argsort_by(fn(x) { reverse(x) })
+    let cmp = descending[i32]
+    let b = argsort_with(scores, cmp)
+    assert_eq(a, [1usize, 0, 3, 2])
+    assert_eq(b, a)
+}

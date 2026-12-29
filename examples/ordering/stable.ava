@@ -1,0 +1,69 @@
+import "std/sort" { sort, sort_with, sort_by, FixedScratch, Scratch, Workspace }
+import "std/order" { Order, descending, reverse }
+import "std/testing" { assert_eq }
+import "std/memory" { Arena }
+fn main() -> i32 {
+    var a = [23, 19]
+    a.sort()
+    if a[0] != 19 { return -1 }
+    var w = FixedScratch[i32, 2].init()
+    let cmp = descending[i32]
+    a.sort_with(cmp, scratch = w)
+    if a[0] != 23 { return -2 }
+    a[0] + a[1]
+}
+
+
+fn group(x: &i32) -> i32 { x / 100 }
+
+test "earlier ties stay first with every budget" {
+    var data: [37]i32 = 0
+    for i in 0usize..data.len() { data[i] = (((i * 17) % 5) * 100 + i) as i32 }
+    var spare = FixedScratch[i32, 3].init()
+    var bytes: [256]u8 = 0
+    var arena = Arena.new(bytes)
+    var work = Scratch[i32].init() with (allocator = arena)
+    assert_eq(work.reserve(18).is_ok(), true)
+    let used = arena.used()
+    var a = data
+    var b = data
+    var c = data
+    sort_by(a, group)
+    sort_by(b, group, scratch = spare)
+    sort_by(c, group, scratch = work)
+    assert_eq(a, b)
+    assert_eq(a, c)
+    assert_eq(work.spare(), 18usize)
+    assert_eq(spare.spare(), 3usize)
+    assert_eq(arena.used(), used)
+    for i in 1usize..a.len() { assert_eq(a[i - 1] < a[i], true) }
+}
+
+fn ordered[T: Copy + Storable + Order](a: &mut [?]T) -> void {
+    a.sort()
+}
+
+test "sort the logical columns and reuse the input binding" {
+    var m = [[7, 30], [1, 50], [4, 20]]
+    for line in &mut m.lines(axis = 0) { ordered(line) }
+    assert_eq(m, [[1, 20], [4, 30], [7, 50]])
+}
+
+test "the callback borrows each element and infers its key" {
+    let low = -2147483648
+    var a = [30, low, 42]
+    a.sort_by(fn(x) { reverse(x) })
+    assert_eq(a, [42, 30, low])
+    a.sort(scratch = Option.None)
+    assert_eq(a, [low, 30, 42])
+}
+
+test "existing workspace contents" {
+    var work = FixedScratch[i32, 9].init()
+    work.stage(42)
+    var a = [1,3,5,7,9,11,13,15,0,2,4,6,8,10,12,14,16]
+    sort(a, scratch = work)
+    assert_eq(work.spare(), 8usize)
+    assert_eq(work.unstage(), Option.Some(42))
+    for i in 0usize..17 { assert_eq(a[i], i as i32) }
+}

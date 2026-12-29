@@ -1,0 +1,54 @@
+import "std/order" { Order, Ordering, ascending }
+
+// probe compares one existing value with the sought key. Searching and
+// sorting must use the same order, including direction and treatment of ties.
+pub fn boundary[F: Call(usize) -> Ordering](n: usize, probe: &F, upper: bool) -> usize {
+    var lo = 0usize
+    var hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let c = probe(mid)
+        if c == Ordering.Less or (upper and c == Ordering.Equal) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+pub fn find_first[F: Call(usize) -> Ordering](n: usize, probe: &F) -> Option[usize] {
+    let i = boundary(n, probe, false)
+    if i < n and probe(i) == Ordering.Equal { return Option.Some(i) }
+    Option.None
+}
+
+pub fn lower_bound[T: Order](a: &[?]T, key: &T) -> usize {
+    let probe = fn(i: usize) { ascending[T](&a[i], &key) }
+    boundary(a.len(), probe, false)
+}
+
+pub fn lower_bound_with[T, F: Call(&T) -> Ordering](a: &[?]T, compare: &F) -> usize {
+    let probe = fn(i: usize) { compare(&a[i]) }
+    boundary(a.len(), probe, false)
+}
+
+pub fn upper_bound[T: Order](a: &[?]T, key: &T) -> usize {
+    let probe = fn(i: usize) { ascending[T](&a[i], &key) }
+    boundary(a.len(), probe, true)
+}
+
+pub fn upper_bound_with[T, F: Call(&T) -> Ordering](a: &[?]T, compare: &F) -> usize {
+    let probe = fn(i: usize) { compare(&a[i]) }
+    boundary(a.len(), probe, true)
+}
+
+pub fn binary_search[T: Order](a: &[?]T, key: &T) -> Option[usize] {
+    let probe = fn(i: usize) { ascending[T](&a[i], &key) }
+    find_first(a.len(), probe)
+}
+
+pub fn binary_search_with[T, F: Call(&T) -> Ordering](a: &[?]T, compare: &F) -> Option[usize] {
+    let probe = fn(i: usize) { compare(&a[i]) }
+    find_first(a.len(), probe)
+}

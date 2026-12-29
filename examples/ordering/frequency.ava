@@ -1,0 +1,24 @@
+import "std/order" { Order, reverse }
+import "std/sort" { sort_by }
+import "std/testing" { assert_eq }
+
+struct Frequency { value: i32, count: usize }
+
+fn main() -> i32 {
+    let input = [9, 4, 2, 4, 4, 2, 9]
+    var table = [
+        Frequency { value = 9, count = 0 },
+        Frequency { value = 4, count = 0 },
+        Frequency { value = 2, count = 0 },
+    ]
+    for x in input {
+        for row in &mut table {
+            if row.value == x { row.count += 1 }
+        }
+    }
+    let key = fn(x: &Frequency) { (reverse(x.count), x.value) }
+    table.sort_by(key)
+    10 * table[0].value + table[1].value
+}
+
+test "descending counts, ascending values" { assert_eq(main(), 42) }

@@ -1,0 +1,4 @@
+import "std/order" { Order }
+
+@derive(Order)
+pub enum Phase: u16 { Parse = 90, Emit = 10 }

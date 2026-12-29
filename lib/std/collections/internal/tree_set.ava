@@ -1,0 +1,66 @@
+import "../traits" as traits
+import "std/memory" { Allocator, AllocError }
+import "std/order" { Order }
+import "./tree_map.ava" { TreeMap, TreeKeys }
+import "./iterator.ava" { Iter, InsertError }
+
+// A set stores only keys. Optional unit still distinguishes replacement.
+pub struct TreeSet[T: Order + Storable] { map: TreeMap[T, void] }
+
+impl[T] TreeSet[T] {
+    pub fn init[A: Allocator]() -> Self with (allocator: &mut A) {
+        Self { map = TreeMap[T, void].init() }
+    }
+    pub fn len(self: &Self) -> usize { self.map.len() }
+    pub fn is_empty(self: &Self) -> bool { self.map.is_empty() }
+    pub fn capacity(self: &Self) -> usize { self.map.capacity() }
+    pub fn insert_or_return(self: &mut Self, item: T) -> Result[bool, (InsertError, T)] {
+        let prior = self.map.put_or_return(item, ()) catch rejected {
+            let (cause, key, _) = rejected
+            return Result.Err((cause, key))
+        }
+        Result.Ok(prior.is_none())
+    }
+    pub fn insert(self: &mut Self, item: T) -> Result[bool, InsertError] {
+        let prior = self.map.put(item, ())?
+        Result.Ok(prior.is_none())
+    }
+    pub fn contains(self: &Self, item: &T) -> bool { self.map.contains_key(item) }
+    pub fn remove(self: &mut Self, item: &T) -> bool { self.map.remove(item).is_some() }
+    pub fn clear(self: &mut Self) -> void { self.map.clear() }
+}
+
+impl[T] TreeSet[T] {
+    pub fn reserve(self: &mut Self, n: usize) -> Result[void, AllocError] { self.map.reserve(n) }
+    pub fn iter(self: &Self) -> Iter[TreeKeys[T, void]] { self.map.keys() }
+    pub fn pop_first(self: &mut Self) -> Option[T] {
+        let (key, _) = self.map.pop_first()?
+        Option.Some(key)
+    }
+}
+
+impl[T] traits.Collection for TreeSet[T] {
+    fn len(self: &Self) -> usize { self.len() }
+    fn is_empty(self: &Self) -> bool { self.is_empty() }
+}
+
+impl[T] traits.Set[T] for TreeSet[T] {
+    fn insert(self: &mut Self, item: T) -> Result[bool, InsertError] { self.insert(item) }
+    fn contains(self: &Self, item: &T) -> bool { self.contains(item) }
+    fn remove(self: &mut Self, item: &T) -> bool { self.remove(item) }
+}
+
+impl[T] TreeSet[T] {
+    pub fn first(self: &Self) -> Option[&T] {
+        let (item, _) = self.map.first() ?? { return Option.None }
+        Option.Some(&item)
+    }
+    pub fn lower_bound(self: &Self, key: &T) -> Option[&T] {
+        let (item, _) = self.map.lower_bound(key) ?? { return Option.None }
+        Option.Some(&item)
+    }
+    pub fn upper_bound(self: &Self, key: &T) -> Option[&T] {
+        let (item, _) = self.map.upper_bound(key) ?? { return Option.None }
+        Option.Some(&item)
+    }
+}

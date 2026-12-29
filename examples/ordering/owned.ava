@@ -1,0 +1,5 @@
+import "std/memory" { Box }
+fn answer(x: Option[Box[i32]] = Option.None) -> i32 {
+    match x { Option.Some(b) -> b.value(), Option.None -> 21 }
+}
+fn main() -> i32 { answer() + answer() }

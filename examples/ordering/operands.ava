@@ -1,0 +1,28 @@
+import "std/order" { Order, Ordering, reverse }
+import "std/testing" { assert_eq }
+
+@derive(Order)
+struct Key { n: i32 }
+
+fn next(n: &mut i32) -> Key {
+    n += 1
+    Key { n = n }
+}
+fn main() -> i32 {
+    var calls = 0
+    let first = next(calls) < next(calls)
+    if first and calls == 2 { 42 } else { 0 }
+}
+test "once, left to right" { assert_eq(main(), 42) }
+test "reverse primary, ascending secondary" {
+    let a = (reverse(10), 3)
+    let b = (reverse(10), 5)
+    let c = (reverse(9), 0)
+    assert_eq(a < b and b < c and c >= a, true)
+}
+test "standard integer widths and flags" {
+    let x: UInt[192] = 1
+    let y: UInt[192] = 2
+    assert_eq(x.compare(y), Ordering.Less)
+    assert_eq(false.compare(true), Ordering.Less)
+}

@@ -1,0 +1,53 @@
+import "std/testing" { assert_eq }
+fn read(x: Option[&i32] = Option.None) -> i32 {
+    match x { Option.Some(v) -> v, Option.None -> 0 }
+}
+fn bump(x: Option[&mut i32] = Option.None) -> void {
+    match x { Option.Some(v) -> { v += 1 }, Option.None -> () }
+}
+fn main() -> i32 {
+    var n = 39
+    bump()
+    bump(n)
+    bump(&mut n)
+    let f: fn(Option[&mut i32]) -> void = bump
+    f(n)
+    read(n) + read()
+}
+test "explicit, implicit, omitted and indirect" { assert_eq(main(), 42) }
+
+fn record() -> void with (log: Option[&mut i32]) { bump(log) }
+fn forward() -> void with (log: &mut i32) { record() }
+test "a provider lends a fresh option at the call" {
+    var n = 40
+    record() with (log = n)
+    forward() with (log = n)
+    assert_eq(n, 42)
+}
+
+fn current() -> Option[&mut i32] with (log: Option[&mut i32]) { log }
+
+fn twice() -> void with (log: &mut i32) {
+    let loan = current()
+    bump(loan)
+    let again = current()
+    bump(again)
+}
+
+fn shared() -> Option[&i32] with (log: Option[&i32]) { log }
+
+fn total() -> i32 with (log: &mut i32) {
+    let first = shared()
+    let second = shared()
+    let sum = read(first) + read(second)
+    log = sum
+    sum
+}
+
+test "a forwarded result keeps the provider until its final use" {
+    var n = 19
+    twice() with (log = n)
+    let result = total() with (log = n)
+    assert_eq(result, 42)
+    assert_eq(n, 42)
+}

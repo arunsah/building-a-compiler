@@ -1,0 +1,6 @@
+import "./first.ava" { Phase as A }
+import "./second.ava" { Phase as B }
+
+fn main() -> i32 {
+    if A.Parse < B.Emit { 42 } else { 0 }
+}

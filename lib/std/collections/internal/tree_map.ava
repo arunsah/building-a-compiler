@@ -1,0 +1,381 @@
+import "../traits" as traits
+import "std/order" { Order, Ordering, ascending }
+import "std/memory" { Arena, Allocator, AllocError, ReservationSource, Slots }
+import "./array_list.ava" { ArrayList }
+import "./iterator.ava" { Iterator, Iter, InsertError }
+
+// Links are one-based. Zero ends a branch or the chain of free slots.
+// Moving a backing allocation never changes the identity of a live link.
+struct Link {
+    parent: usize = 0,
+    left: usize = 0,
+    right: usize = 0,
+    height: usize = 1,
+}
+
+pub struct TreeMap[K: Order + Storable, V: Storable] {
+    source: ReservationSource,
+    slots: Slots[K, V],
+    links: ArrayList[Link],
+    root: usize = 0,
+    free: usize = 0,
+}
+
+impl[K, V] TreeMap[K, V] {
+    pub fn init[A: Allocator]() -> Self with (allocator: &mut A) {
+        let links = ArrayList[Link].init()
+        Self { source = ReservationSource.capture(allocator), slots = Slots[K, V].empty(), links }
+    }
+
+    pub fn len(self: &Self) -> usize { self.slots.len() }
+    pub fn capacity(self: &Self) -> usize { self.slots.capacity() }
+    pub fn is_empty(self: &Self) -> bool { self.root == 0 }
+
+    pub fn reserve(self: &mut Self, total: usize) -> Result[void, AllocError] {
+        if total <= self.capacity() { return Result.Ok(()) }
+        self.links.reserve(total)?
+        var next = Slots[K, V].fresh(self.source, total)?
+        for i in 0usize..self.links.len() {
+            if self.slots.occupied(i) {
+                let (key, value) = self.slots.withdraw(i)
+                next.install(i, 0, key, value)
+            }
+        }
+        self.slots = next
+        Result.Ok(())
+    }
+
+    fn link(self: &Self, id: usize) -> Link { self.links[id - 1] }
+
+    fn save(self: &mut Self, id: usize, item: Link) -> void {
+        let _ = self.links.replace(id - 1, item)
+    }
+
+    fn height(self: &Self, id: usize) -> usize {
+        if id == 0 { return 0 }
+        self.link(id).height
+    }
+
+    fn refresh(self: &mut Self, id: usize) -> void {
+        var a = self.link(id)
+        let l = self.height(a.left)
+        let r = self.height(a.right)
+        a.height = if l > r { l + 1 } else { r + 1 }
+        self.save(id, a)
+    }
+
+    fn reparent(self: &mut Self, id: usize, parent: usize) -> void {
+        if id == 0 { return () }
+        var a = self.link(id)
+        a.parent = parent
+        self.save(id, a)
+    }
+
+    fn attach(self: &mut Self, parent: usize, left: bool, child: usize) -> void {
+        if parent == 0 {
+            self.root = child
+        } else {
+            var p = self.link(parent)
+            if left { p.left = child } else { p.right = child }
+            self.save(parent, p)
+        }
+        self.reparent(child, parent)
+    }
+
+    fn replace_child(self: &mut Self, parent: usize, old: usize, child: usize) -> void {
+        let left = parent != 0 and self.link(parent).left == old
+        self.attach(parent, left, child)
+    }
+
+    // A right rotation promotes the left child. The middle subtree
+    // changes parent twice in a double rotation, never its key order.
+    fn rotate(self: &mut Self, id: usize, right: bool) -> usize {
+        let a = self.link(id)
+        let top = if right { a.left } else { a.right }
+        let b = self.link(top)
+        let middle = if right { b.right } else { b.left }
+        self.replace_child(a.parent, id, top)
+        self.attach(id, right, middle)
+        self.attach(top, not right, id)
+        self.refresh(id)
+        self.refresh(top)
+        top
+    }
+
+    fn repair(self: &mut Self, var id: usize) -> void {
+        while id != 0 {
+            let a = self.link(id)
+            let l = self.height(a.left)
+            let r = self.height(a.right)
+            if l > r + 1 {
+                let b = self.link(a.left)
+                if self.height(b.right) > self.height(b.left) {
+                    let _ = self.rotate(a.left, false)
+                }
+                let _ = self.rotate(id, true)
+            } else if r > l + 1 {
+                let b = self.link(a.right)
+                if self.height(b.left) > self.height(b.right) {
+                    let _ = self.rotate(a.right, true)
+                }
+                let _ = self.rotate(id, false)
+            } else {
+                self.refresh(id)
+            }
+            id = a.parent
+        }
+    }
+
+    // On a hit return the matching node. On a miss return its parent
+    // and which empty child link to fill.
+    fn locate(self: &Self, key: &K) -> (usize, bool, bool) {
+        var parent = 0usize
+        var id = self.root
+        var left = false
+        while id != 0 {
+            let existing = self.slots.first(id - 1)
+            let c = ascending[K](&key, &existing)
+            if c == Ordering.Equal { return (id, true, false) }
+            let a = self.link(id)
+            parent = id
+            left = c == Ordering.Less
+            id = if left { a.left } else { a.right }
+        }
+        (parent, false, left)
+    }
+
+    pub fn contains_key(self: &Self, key: &K) -> bool { self.locate(key).1 }
+    pub fn get_ref(self: &Self, key: &K) -> Option[&V] {
+        let (id, found, _) = self.locate(key)
+        if not found { return Option.None }
+        Option.Some(self.slots.second(id - 1))
+    }
+    pub fn get_mut(self: &mut Self, key: &K) -> Option[&mut V] {
+        let (id, found, _) = self.locate(key)
+        if not found { return Option.None }
+        Option.Some(self.slots.second_mut(id - 1))
+    }
+
+    fn vacant(self: &mut Self) -> Result[usize, InsertError] {
+        if self.free != 0 {
+            let id = self.free
+            self.free = self.link(id).left
+            self.save(id, Link {})
+            return Result.Ok(id)
+        }
+        let n = self.capacity()
+        if self.len() == n {
+            if n > (0usize - 1) / 2 { return Result.Err(InsertError.Allocation(AllocError.Overflow)) }
+            let cap = if n == 0 { 4usize } else { n * 2 }
+            self.reserve(cap).map_err(InsertError.Allocation)?
+        }
+        self.links.append(Link {})?
+        Result.Ok(self.links.len())
+    }
+
+    pub fn put_or_return(self: &mut Self, key: K, value: V)
+        -> Result[Option[V], (InsertError, K, V)]
+    {
+        let (parent, found, left) = self.locate(key)
+        if found { return Result.Ok(Option.Some(self.slots.replace(parent - 1, value))) }
+        let id = self.vacant() catch err { return Result.Err((err, key, value)) }
+        self.slots.install(id - 1, 0, key, value)
+        self.attach(parent, left, id)
+        self.repair(parent)
+        Result.Ok(Option.None)
+    }
+
+    pub fn put(self: &mut Self, key: K, value: V) -> Result[Option[V], InsertError] {
+        let prior = self.put_or_return(key, value) catch rejected {
+            let (cause, _, _) = rejected
+            return Result.Err(cause)
+        }
+        Result.Ok(prior)
+    }
+
+    fn first_id(self: &Self, var id: usize) -> usize {
+        while id != 0 {
+            let left = self.link(id).left
+            if left == 0 { break }
+            id = left
+        }
+        id
+    }
+
+    fn successor(self: &Self, var id: usize) -> usize {
+        let a = self.link(id)
+        if a.right != 0 { return self.first_id(a.right) }
+        var up = a.parent
+        while up != 0 {
+            let p = self.link(up)
+            if p.left == id { break }
+            id = up
+            up = p.parent
+        }
+        up
+    }
+
+    fn erase(self: &mut Self, var id: usize) -> (K, V) {
+        let old = self.slots.withdraw(id - 1)
+        var a = self.link(id)
+        if a.left != 0 and a.right != 0 {
+            let next = self.first_id(a.right)
+            let (k, v) = self.slots.withdraw(next - 1)
+            self.slots.install(id - 1, 0, k, v)
+            id = next
+            a = self.link(id)
+        }
+        let child = if a.left == 0 { a.right } else { a.left }
+        self.replace_child(a.parent, id, child)
+        self.save(id, Link { left = self.free, height = 0 })
+        self.free = id
+        self.repair(a.parent)
+        old
+    }
+
+    pub fn remove(self: &mut Self, key: &K) -> Option[V] {
+        let (id, found, _) = self.locate(key)
+        if not found { return Option.None }
+        let (_, value) = self.erase(id)
+        Option.Some(value)
+    }
+
+    pub fn pop_first(self: &mut Self) -> Option[(K, V)] {
+        let id = self.first_id(self.root)
+        if id == 0 { return Option.None }
+        Option.Some(self.erase(id))
+    }
+
+    pub fn clear(self: &mut Self) -> void {
+        for i in 0usize..self.links.len() {
+            if self.slots.occupied(i) { let _ = self.slots.withdraw(i) }
+        }
+        self.links.clear()
+        self.root = 0
+        self.free = 0
+    }
+}
+
+impl[K, V] TreeMap[K, V] {
+    fn bound(self: &Self, key: &K, upper: bool) -> usize {
+        var id = self.root
+        var next = 0usize
+        while id != 0 {
+            let a = self.link(id)
+            let existing = self.slots.first(id - 1)
+            let c = ascending[K](&existing, &key)
+            if c == Ordering.Less or (upper and c == Ordering.Equal) {
+                id = a.right
+            } else {
+                next = id
+                id = a.left
+            }
+        }
+        next
+    }
+
+    pub fn first(self: &Self) -> Option[(&K, &V)] {
+        let id = self.first_id(self.root)
+        if id == 0 { return Option.None }
+        Option.Some(self.slots.pair(id - 1))
+    }
+    pub fn lower_bound(self: &Self, key: &K) -> Option[(&K, &V)] {
+        let id = self.bound(key, false)
+        if id == 0 { return Option.None }
+        Option.Some(self.slots.pair(id - 1))
+    }
+    pub fn upper_bound(self: &Self, key: &K) -> Option[(&K, &V)] {
+        let id = self.bound(key, true)
+        if id == 0 { return Option.None }
+        Option.Some(self.slots.pair(id - 1))
+    }
+}
+
+pub struct ReadTree[K: Order + Storable, V: Storable] { map: &TreeMap[K, V], pos: usize }
+
+impl[K: Order + Storable, V: Storable] Iterator for ReadTree[K, V] {
+    type Item = (&K, &V)
+    fn next(self: &mut Self) -> Option[(&K, &V)] {
+        let id = self.pos
+        if id == 0 { return Option.None }
+        let map = self.map
+        self.pos = map.successor(id)
+        Option.Some(map.slots.pair(id - 1))
+    }
+}
+
+pub struct TreeKeys[K: Order + Storable, V: Storable] { map: &TreeMap[K, V], pos: usize }
+
+impl[K: Order + Storable, V: Storable] Iterator for TreeKeys[K, V] {
+    type Item = &K
+    fn next(self: &mut Self) -> Option[&K] {
+        let id = self.pos
+        if id == 0 { return Option.None }
+        let map = self.map
+        self.pos = map.successor(id)
+        Option.Some(map.slots.first(id - 1))
+    }
+}
+
+impl[K, V] TreeMap[K, V] {
+    pub fn iter(self: &Self) -> Iter[ReadTree[K, V]] {
+        let pos = self.first_id(self.root)
+        Iter[ReadTree[K, V]].new(ReadTree[K, V] { map = &self, pos })
+    }
+    pub fn keys(self: &Self) -> Iter[TreeKeys[K, V]] {
+        let pos = self.first_id(self.root)
+        Iter[TreeKeys[K, V]].new(TreeKeys[K, V] { map = &self, pos })
+    }
+}
+
+impl[K, V] Index[K, V] for TreeMap[K, V] {
+    fn index(self: &Self, key: &K) -> Option[&V] { self.get_ref(key) }
+}
+impl[K, V] IndexMut[K, V] for TreeMap[K, V] {
+    fn index_mut(self: &mut Self, key: &K) -> Option[&mut V] { self.get_mut(key) }
+}
+impl[K, V] traits.Collection for TreeMap[K, V] {
+    fn len(self: &Self) -> usize { self.len() }
+    fn is_empty(self: &Self) -> bool { self.is_empty() }
+}
+
+impl[K, V] traits.Map[K, V] for TreeMap[K, V] {
+    fn put(self: &mut Self, key: K, value: V) -> Result[Option[V], InsertError] { self.put(key, value) }
+    fn get_ref(self: &Self, key: &K) -> Option[&V] { self.get_ref(key) }
+    fn remove(self: &mut Self, key: &K) -> Option[V] { self.remove(key) }
+}
+
+// Check the representation without publishing links or storage indices.
+test "stored heights, parents and free links survive deletion and reuse" -> Result[void, InsertError] {
+    var bytes: [4096]u8 = 0
+    var arena = Arena.new(bytes)
+    var m = TreeMap[i32, i32].init() with (allocator = arena)
+    m.reserve(31).map_err(InsertError.Allocation)?
+    for t in 0usize..93 {
+        let key = if t < 31 { t } else { (t * 13) % 31 }
+        if t >= 31 and t < 62 { let _ = m.remove(key as i32) }
+        else { let _ = m.put(key as i32, 1)? }
+        var free = m.free
+        var vacant = 0usize
+        while free != 0 {
+            if vacant >= m.links.len() or m.slots.occupied(free - 1) { return Result.Err(InsertError.Full) }
+            free = m.link(free).left
+            vacant += 1
+        }
+        if m.len() + vacant != m.links.len() { return Result.Err(InsertError.Full) }
+        for i in 0usize..m.links.len() {
+            if not m.slots.occupied(i) { continue }
+            let a = m.link(i + 1)
+            if (a.parent == 0) != (i + 1 == m.root) { return Result.Err(InsertError.Full) }
+            if a.left != 0 and m.link(a.left).parent != i + 1 { return Result.Err(InsertError.Full) }
+            if a.right != 0 and m.link(a.right).parent != i + 1 { return Result.Err(InsertError.Full) }
+            let left = m.height(a.left)
+            let right = m.height(a.right)
+            let high = if left > right { left } else { right }
+            if left > right + 1 or right > left + 1 or high + 1 != a.height {
+                return Result.Err(InsertError.Full)
+            }
+        }
+    }
+    Result.Ok(())
+}

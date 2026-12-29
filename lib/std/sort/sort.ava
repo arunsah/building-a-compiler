@@ -1,0 +1,170 @@
+import "std/order" { Order, Ordering, ascending }
+import "./merge.ava" { Runs, stable }
+pub import "./workspace.ava" { Workspace, Scratch, FixedScratch }
+pub import "./search.ava" { lower_bound, lower_bound_with, upper_bound, upper_bound_with, binary_search, binary_search_with }
+pub import "./indexed.ava" { IndexError, gather_into, scatter_into }
+
+struct Empty[T] {}
+
+impl[T] Workspace[T] for Empty[T] {
+    fn spare(self: &Self) -> usize { 0 }
+    fn stage(self: &mut Self, value: T) -> void { () }
+    fn last(self: &Self) -> Option[&T] { Option.None }
+    fn unstage(self: &mut Self) -> Option[T] { Option.None }
+}
+
+struct Line[T: Copy + Storable, F, W] { items: &mut [?]T, cmp: &F, work: &mut W }
+
+impl[T: Copy + Storable, F: Call(&T, &T) -> Ordering, W: Workspace[T]] Runs for Line[T, F, W] {
+    fn less(self: &mut Self, i: usize, j: usize) -> bool {
+        let a = self.items
+        let cmp = self.cmp
+        cmp(a[i], a[j]) == Ordering.Less
+    }
+    fn exchange(self: &mut Self, i: usize, j: usize) -> void {
+        let a = self.items
+        let tmp = a[i]
+        a[i] = a[j]
+        a[j] = tmp
+    }
+    fn buffered(self: &mut Self, lo: usize, mid: usize, hi: usize) -> bool {
+        let work = self.work
+        let spare = work.spare()
+        if spare < mid - lo and spare < hi - mid { return false }
+        // Only untouched runs can use the rotation fallback.
+        let merged = self.merge_staged(lo, mid, hi)
+        require_complete_merge(merged.is_some())
+        true
+    }
+}
+
+builtin "runtime.invariant" fn require_complete_merge(complete: bool) -> void
+
+impl[T: Copy + Storable, F: Call(&T, &T) -> Ordering, W: Workspace[T]] Line[T, F, W] {
+    fn merge_staged(self: &mut Self, lo: usize, mid: usize, hi: usize) -> Option[void] {
+        let a = self.items
+        let work = self.work
+        let cmp = self.cmp
+        let left = mid - lo
+        let right = hi - mid
+        if left <= right {
+            var i = mid
+            while i > lo {
+                i -= 1
+                work.stage(a[i])
+            }
+            var j = mid
+            var k = lo
+            while k < j {
+                let next = work.last()?
+                if j < hi and cmp(a[j], next) == Ordering.Less {
+                    a[k] = a[j]
+                    j += 1
+                } else {
+                    a[k] = work.unstage()?
+                }
+                k += 1
+            }
+        } else {
+            for j in mid..hi { work.stage(a[j]) }
+            var i = mid
+            var k = hi
+            while k > i {
+                let next = work.last()?
+                k -= 1
+                if i > lo and cmp(next, a[i - 1]) == Ordering.Less {
+                    i -= 1
+                    a[k] = a[i]
+                } else {
+                    a[k] = work.unstage()?
+                }
+            }
+        }
+        Option.Some(())
+    }
+}
+
+pub fn sort_with[T: Copy + Storable, F: Call(&T, &T) -> Ordering, W: Workspace[T] = Scratch[T]](
+    items: &mut [?]T, cmp: &F, scratch: Option[&mut W] = Option.None
+) -> void {
+    let n = items.len()
+    match scratch {
+        Option.Some(work) -> {
+            var line = Line[T, F, W] { items = &mut items[..], cmp = &cmp, work = &mut work }
+            stable(line, 0, n)
+        },
+        Option.None -> {
+            var work = Empty[T] {}
+            var line = Line[T, F, Empty[T]] { items = &mut items[..], cmp = &cmp, work = &mut work }
+            stable(line, 0, n)
+        },
+    }
+}
+
+pub fn sort[T: Copy + Storable + Order, W: Workspace[T] = Scratch[T]](
+    items: &mut [?]T, scratch: Option[&mut W] = Option.None
+) -> void {
+    let cmp = ascending[T]
+    sort_with(items, cmp, scratch)
+}
+
+pub fn sort_by[T: Copy + Storable, K: Order, F: Call(&T) -> K, W: Workspace[T] = Scratch[T]](
+    items: &mut [?]T, key: &F, scratch: Option[&mut W] = Option.None
+) -> void {
+    let cmp = fn(a: &T, b: &T) -> Ordering {
+        let x = key(a)
+        let y = key(b)
+        x.compare(y)
+    }
+    sort_with(items, cmp, scratch)
+}
+
+
+
+pub fn argsort_into_with[T, F: Call(&T, &T) -> Ordering, W: Workspace[usize] = Scratch[usize]](
+    keys: &[n?]T, out: &mut [n?]usize, compare: &F, scratch: Option[&mut W] = Option.None
+) -> void {
+    for i in 0usize..n { out[i] = i }
+    let cmp = fn(i: &usize, j: &usize) -> Ordering { compare(&keys[i], &keys[j]) }
+    sort_with(out, cmp, scratch)
+}
+
+pub fn argsort_into[T: Order, W: Workspace[usize] = Scratch[usize]](
+    keys: &[n?]T, out: &mut [n?]usize, scratch: Option[&mut W] = Option.None
+) -> void {
+    let cmp = ascending[T]
+    argsort_into_with(keys, out, cmp, scratch)
+}
+
+pub fn argsort[T: Order, const N: usize](keys: &[N]T) -> [N]usize {
+    var ids: [N]usize = 0
+    argsort_into(keys, ids)
+    ids
+}
+
+pub fn argsort_with[T, const N: usize, F: Call(&T, &T) -> Ordering](
+    keys: &[N]T, compare: &F
+) -> [N]usize {
+    var ids: [N]usize = 0
+    argsort_into_with(keys, ids, compare)
+    ids
+}
+
+pub fn argsort_into_by[T, K: Order, F: Call(&T) -> K, W: Workspace[usize] = Scratch[usize]](
+    keys: &[n?]T, out: &mut [n?]usize, key: &F, scratch: Option[&mut W] = Option.None
+) -> void {
+    let cmp = fn(a: &T, b: &T) -> Ordering {
+        let x = key(&a)
+        let y = key(&b)
+        x.compare(y)
+    }
+    argsort_into_with(keys, out, cmp, scratch)
+}
+
+pub fn argsort_by[T, const N: usize, K: Order, F: Call(&T) -> K](
+    keys: &[N]T, key: &F
+) -> [N]usize {
+    var ids: [N]usize = 0
+    argsort_into_by(keys, ids, key)
+    ids
+}

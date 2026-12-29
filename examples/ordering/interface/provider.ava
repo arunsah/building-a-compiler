@@ -1,0 +1,4 @@
+import "std/order" { Order as Total }
+
+@derive(Equal, Total)
+pub struct Deadline[T: Total] { pub date: T, pub sequence: usize }

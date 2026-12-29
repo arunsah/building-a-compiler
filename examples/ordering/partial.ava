@@ -1,0 +1,28 @@
+import "std/order" { PartialOrder, Ordering }
+import "std/testing" { assert_eq }
+
+fn checked[T: PartialOrder](left: &T, right: &T) -> Option[Ordering] {
+    left.partial_compare(right)
+}
+
+fn main() -> i32 {
+    let x = f32.NAN
+    let low = -0.0
+    let high = 0.0
+    if checked(low, high) != Option.Some(Ordering.Equal) { return -1 }
+    if checked(x, x) != Option[Ordering].None { return -2 }
+    42
+}
+
+test "both zeros tie and NaN is unordered in every format" {
+    assert_eq(checked(-0.0f16, 0.0f16), Option.Some(Ordering.Equal))
+    assert_eq(checked(f16.NAN, f16.NAN), Option[Ordering].None)
+    assert_eq(checked(-0.0bf16, 0.0bf16), Option.Some(Ordering.Equal))
+    assert_eq(checked(bf16.NAN, bf16.NAN), Option[Ordering].None)
+    assert_eq(checked(-0.0f32, 0.0f32), Option.Some(Ordering.Equal))
+    assert_eq(checked(f32.NAN, f32.NAN), Option[Ordering].None)
+    assert_eq(checked(-0.0f64, 0.0f64), Option.Some(Ordering.Equal))
+    assert_eq(checked(f64.NAN, f64.NAN), Option[Ordering].None)
+    assert_eq(checked(-0.0f128, 0.0f128), Option.Some(Ordering.Equal))
+    assert_eq(checked(f128.NAN, f128.NAN), Option[Ordering].None)
+}

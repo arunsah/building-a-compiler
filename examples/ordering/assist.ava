@@ -1,0 +1,77 @@
+import "std/memory" { AllocError, Arena, Buffer, InlineBuffer }
+import "std/testing" { assert_eq }
+
+// One algorithm borrows the unused suffix. Only pop staged items.
+trait Workspace[T] {
+    fn spare(self: &Self) -> usize
+    fn stage(self: &mut Self, value: T) -> void
+    fn last(self: &Self) -> Option[&T]
+    fn unstage(self: &mut Self) -> Option[T]
+}
+
+impl[T] Workspace[T] for Buffer[T] {
+    fn spare(self: &Self) -> usize { self.capacity() - self.len() }
+    fn stage(self: &mut Self, value: T) -> void { self.push(value) }
+    fn last(self: &Self) -> Option[&T] {
+        if self.len() == 0 { return Option.None }
+        self.get_ref(self.len() - 1)
+    }
+    fn unstage(self: &mut Self) -> Option[T] { self.pop() }
+}
+
+impl[T, const N: usize] Workspace[T] for InlineBuffer[T, N] {
+    fn spare(self: &Self) -> usize { N - self.len() }
+    fn stage(self: &mut Self, value: T) -> void { self.push(value) }
+    fn last(self: &Self) -> Option[&T] {
+        if self.len() == 0 { return Option.None }
+        self.get_ref(self.len() - 1)
+    }
+    fn unstage(self: &mut Self) -> Option[T] { self.pop() }
+}
+
+// Once staging begins we cannot retry with the original pairs.
+builtin "runtime.invariant" fn require_complete_merge(complete: bool) -> void
+
+// Both adjacent pairs are sorted. Refuse if the merge cannot fit.
+fn merge[W: Workspace[i32]](a: &mut [4]i32, work: &mut W) -> bool {
+    if work.spare() < 2 { return false }
+    let merged = merge_staged(a, work)
+    require_complete_merge(merged.is_some())
+    true
+}
+
+fn merge_staged[W: Workspace[i32]](a: &mut [4]i32, work: &mut W) -> Option[void] {
+    work.stage(a[1])
+    work.stage(a[0])
+    var left = 2usize
+    var right = 2usize
+    var k = 0usize
+    while left > 0 {
+        let front = work.last()?
+        if right < 4 and a[right] < front {
+            a[k] = a[right]
+            right += 1
+        } else {
+            a[k] = work.unstage()?
+            left -= 1
+        }
+        k += 1
+    }
+    Option.Some(())
+}
+
+fn assisted[W: Workspace[i32] = Buffer[i32]](a: &mut [4]i32, scratch: Option[&mut W] = Option.None) -> bool {
+    match scratch {
+        Option.None -> false,
+        Option.Some(w) -> merge(a, w),
+    }
+}
+fn main() -> i32 {
+    var store = InlineBuffer[i32, 3].init()
+    store.push(42)
+    var v = [2, 9, 1, 5]
+    if assisted(v) { return -1 }
+    if not assisted(v, store) { return -2 }
+    if v != [1, 2, 5, 9] { return -3 }
+    store.pop() ?? -4
+}

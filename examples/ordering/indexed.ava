@@ -1,0 +1,59 @@
+import "std/testing" { assert_eq }
+import "std/sort" { IndexError, gather_into, scatter_into }
+
+fn main() -> i32 {
+    let a = [10, 20, 30, 40]
+    let ids: [3]usize = [2, 0, 2]
+    var out: [3]i32 = 0
+    if gather_into(a, ids, out).is_err() { return -1 }
+    if out != [30, 10, 30] { return -2 }
+    let updates = [5, 7, 9]
+    var dst = a
+    if scatter_into(updates, ids, dst).is_err() { return -3 }
+    if dst != [7, 20, 9, 40] { return -4 }
+    42
+}
+
+test "repeated sources and repeated destinations" { assert_eq(main(), 42) }
+
+test "the final index fails before either operation writes" {
+    let a = [5, 6, 7]
+    let ids: [3]usize = [2, 0, 3]
+    var out: [3]i32 = 99
+    let expected: Result[void, IndexError] = Result.Err(IndexError.Outside(2, 3, 3))
+    assert_eq(gather_into(a, ids, out), expected)
+    assert_eq(out, [99, 99, 99])
+    assert_eq(scatter_into(a, ids, out), expected)
+    assert_eq(out, [99, 99, 99])
+}
+
+test "lengths checked first, empty updates do nothing" {
+    let ids: [2]usize = [0, 9]
+    let a = [7]
+    var b = [2]
+    let expected: Result[void, IndexError] = Result.Err(IndexError.Length(2, 1))
+    assert_eq(gather_into(a, ids, b), expected)
+    assert_eq(scatter_into(a, ids, b), expected)
+    assert_eq(scatter_into(&a[..0], &ids[..0], b).is_ok(), true)
+    assert_eq(gather_into(a, &ids[..0], &mut b[..0]).is_ok(), true)
+    assert_eq(b, [2])
+}
+
+test "a reversed column, a stepped output and a permutation" {
+    var m = [[101, 80], [102, 95], [103, 70], [104, 80]]
+    let ids: [4]usize = [1, 0, 3, 2]
+    var result: [8]i32 = 99
+    let col = &m[.., 1].reversed()
+    assert_eq(gather_into(col, ids, &mut result[..].step_by(2)).is_ok(), true)
+    assert_eq(result, [70, 99, 80, 99, 80, 99, 95, 99])
+    var roundtrip: [4]i32 = 0
+    assert_eq(scatter_into(&result[..].step_by(2), ids, roundtrip).is_ok(), true)
+    assert_eq(roundtrip, [80, 70, 95, 80])
+}
+
+test "two disjoint columns in the same owner" {
+    var data = [[10, 0], [20, 0], [30, 0]]
+    let ids: [3]usize = [1, 2, 0]
+    assert_eq(gather_into(&data[.., 0], ids, &mut data[.., 1]).is_ok(), true)
+    assert_eq(data, [[10, 20], [20, 30], [30, 10]])
+}

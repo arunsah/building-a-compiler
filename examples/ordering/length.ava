@@ -1,0 +1,14 @@
+fn fill(x: &[n?]i32, out: &mut [n?]usize) -> void {
+    for i in 0usize..n { out[i] = i }
+}
+
+fn ids[const N: usize](x: &[N]i32) -> [N]usize {
+    var out: [N]usize = 0
+    fill(x, out)
+    out
+}
+
+fn main() -> i32 {
+    let keys = [42, 21]
+    ids(keys)[1] as i32
+}

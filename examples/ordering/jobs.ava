@@ -1,0 +1,79 @@
+import "std/collections" { ArrayList, FixedList, InsertError }
+import "std/order" { Order, Ordering }
+import "std/memory" { Arena, Box }
+import "std/testing" { assert_eq }
+
+struct Job { deadline: i32, id: Box[i32] }
+
+fn schedule(a: &Job, b: &Job) -> Ordering { a.deadline.compare(b.deadline) }
+
+fn run() -> Result[i32, InsertError] {
+    var pages: [256]u8 = 0
+    var storage: [1024]u8 = 0
+    var owner = Arena.new(pages)
+    var provider = Arena.new(storage)
+    var jobs = ArrayList[Job].init() with (allocator = provider)
+    for (deadline, number) in [(10, 7), (8, 2), (10, 3)] {
+        let id = Box[i32].new(number) with (allocator = owner).map_err(InsertError.Allocation)?
+        jobs.append(Job { deadline, id })?
+    }
+    let used = provider.used()
+    jobs.sort_with(schedule)
+    let due = fn(x: &Job) { x.deadline.compare(10) }
+    if jobs.lower_bound_with(due) != 1 or jobs.upper_bound_with(due) != 3 { return Result.Ok(-4) }
+    if provider.used() != used or owner.retired() != 0 { return Result.Ok(-1) }
+    let digits = jobs[0].id.value() * 100 + jobs[1].id.value() * 10 + jobs[2].id.value()
+    jobs.clear()
+    if owner.retired() != 3 { return Result.Ok(-2) }
+    Result.Ok(digits)
+}
+
+fn main() -> i32 { run() catch _ { -3 } }
+
+test "a tie preserves arrival order and each owner retires once" { assert_eq(main(), 273) }
+
+impl Order for Job {
+    fn compare(self: &Self, other: &Self) -> Ordering { schedule(self, other) }
+}
+
+test "compare without consuming the job" -> Result[void, InsertError] {
+    var bytes: [256]u8 = 0
+    var pool = Arena.new(bytes)
+    let x = Box[i32].new(19) with (allocator = pool).map_err(InsertError.Allocation)?
+    let y = Box[i32].new(23) with (allocator = pool).map_err(InsertError.Allocation)?
+    let a = Job { deadline = 3, id = x }
+    let b = Job { deadline = 5, id = y }
+    assert_eq(a < b, true)
+    assert_eq(a.id.value() + b.id.value(), 42)
+    Result.Ok(())
+}
+test "rotate instead of allocating a temporary list" -> Result[void, InsertError] {
+    var ids = FixedList[i32, 40].init()
+    for i in 0usize..40 { ids.append((39 - i) as i32)? }
+    ids.sort()
+    assert_eq(ids[0], 0)
+    assert_eq(ids.lower_bound(21), 21usize)
+    assert_eq(ids.upper_bound(21), 22usize)
+    assert_eq(ids.binary_search(21), Option.Some(21usize))
+    ids.sort_by(fn(x) { -x })
+    assert_eq(ids[0], 39)
+    Result.Ok(())
+}
+
+@derive(Order)
+enum Pending { Missing, Waiting(Job) }
+
+test "comparing an active payload leaves both owners live" -> Result[void, InsertError] {
+    var bytes: [256]u8 = 0
+    var pool = Arena.new(bytes)
+    let x = Box[i32].new(19) with (allocator = pool).map_err(InsertError.Allocation)?
+    let y = Box[i32].new(23) with (allocator = pool).map_err(InsertError.Allocation)?
+    let a = Pending.Waiting(Job { deadline = 3, id = x })
+    let b = Pending.Waiting(Job { deadline = 5, id = y })
+    assert_eq(a < b, true)
+    assert_eq(pool.retired(), 0usize)
+    drop(a)
+    drop(b)
+    assert_eq(pool.retired(), 2usize)
+    Result.Ok(())
+}

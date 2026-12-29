@@ -1,0 +1,6 @@
+import "./jobs.ava" { Deadline }
+fn main() -> i32 {
+    let a = Deadline { date = 11, sequence = 9 }
+    let b = Deadline { date = 12, sequence = 1 }
+    if a < b { 42 } else { 0 }
+}

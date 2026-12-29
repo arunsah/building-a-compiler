@@ -1,0 +1,48 @@
+import "std/collections/fixed" as fixed
+import "std/order" { Ordering, Order }
+import "std/testing" { assert_eq }
+
+struct Candidate { score: i32, pos: usize }
+
+// The next candidate to evict has the lowest score and then the latest index.
+fn worse(a: &Candidate, b: &Candidate) -> Ordering {
+    if a.score == b.score { return b.pos.compare(a.pos) }
+    a.score.compare(b.score)
+}
+
+fn best_two(scores: &[?]i32) -> Option[[2]usize] {
+    if scores.len() < 2 { return Option.None }
+    var heap = fixed.BinaryHeap[Candidate, 3].by(worse)
+    for i in 0usize..scores.len() {
+        heap.push(Candidate { score = scores[i], pos = i }) catch _ { return Option.None }
+        if heap.len() > 2 {
+            let _ = heap.pop()?
+        }
+    }
+    let second = heap.pop()?
+    let first = heap.pop()?
+    Option.Some([first.pos, second.pos])
+}
+
+fn main() -> i32 {
+    let scores = [80, 95, 70, 80]
+    let order = best_two(scores) ?? { return -1 }
+    if order != [1, 0] { return -2 }
+    42
+}
+
+test "top two preserve the earlier tie" { assert_eq(main(), 42) }
+
+test "ties are relative to the logical source" {
+    let a = [80, 95, 70, 80]
+    let v = &a[..].reversed()
+    let found = best_two(v) ?? [9usize, 9usize]
+    assert_eq(found, [2, 0])
+}
+
+test "too short and all equal" {
+    let a = [8, 8, 8, 8]
+    assert_eq(best_two(&a[..1]).is_none(), true)
+    let found = best_two(a) ?? [9usize, 9usize]
+    assert_eq(found, [0, 1])
+}

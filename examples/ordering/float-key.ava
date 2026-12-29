@@ -1,0 +1,46 @@
+import "std/order" { Order, Ordering }
+import "std/testing" { assert_eq }
+
+struct ScoreKey { value: f32 }
+
+impl Order for ScoreKey {
+    fn compare(self: &Self, other: &Self) -> Ordering {
+        if self.value.is_nan() {
+            if other.value.is_nan() { return Ordering.Equal }
+            return Ordering.Greater
+        }
+        if other.value.is_nan() or self.value < other.value { return Ordering.Less }
+        if self.value > other.value { return Ordering.Greater }
+        Ordering.Equal
+    }
+}
+
+impl Equal for ScoreKey {
+    fn equal(self, other: Self) -> bool { self.compare(other) == Ordering.Equal }
+}
+
+fn check() -> i32 {
+    let samples = [-2.0, -0.0, 0.0, 3.0, f32.NAN, f32.from_bits(0x7fc00042)]
+    // Independent policy check. Both zeroes tie, as do both NaNs.
+    let rank = [0, 1, 1, 2, 3, 3]
+    var n = 0
+    for (i, x) in samples.enumerate() {
+        let a = ScoreKey { value = x }
+        for (j, y) in samples.enumerate() {
+            let b = ScoreKey { value = y }
+            let order = a.compare(b)
+            if order != rank[i].compare(rank[j]) { return -4 }
+            if (a == b) != (order == Ordering.Equal) { return -1 }
+            if (order == Ordering.Less) != (b.compare(a) == Ordering.Greater) { return -2 }
+            for z in samples {
+                let c = ScoreKey { value = z }
+                if order != Ordering.Greater and b.compare(c) != Ordering.Greater and a.compare(c) == Ordering.Greater { return -3 }
+                n += 1
+            }
+        }
+    }
+    n
+}
+fn main() -> i32 { check() }
+
+test "ties, direction, and transitivity" { assert_eq(check(), 216) }

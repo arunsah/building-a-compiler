@@ -87,3 +87,95 @@ impl Order for usize {
 
 pub fn ascending[T: Order](a: &T, b: &T) -> Ordering { a.compare(b) }
 pub fn descending[T: Order](a: &T, b: &T) -> Ordering { b.compare(a) }
+
+
+pub trait PartialOrder {
+    fn partial_compare(self: &Self, other: &Self) -> Option[Ordering]
+}
+
+impl PartialOrder for f16 {
+    fn partial_compare(self: &Self, other: &Self) -> Option[Ordering] {
+        if self < other { return Option.Some(Ordering.Less) }
+        if self > other { return Option.Some(Ordering.Greater) }
+        if self == other { return Option.Some(Ordering.Equal) }
+        Option.None
+    }
+}
+
+impl PartialOrder for bf16 {
+    fn partial_compare(self: &Self, other: &Self) -> Option[Ordering] {
+        if self < other { return Option.Some(Ordering.Less) }
+        if self > other { return Option.Some(Ordering.Greater) }
+        if self == other { return Option.Some(Ordering.Equal) }
+        Option.None
+    }
+}
+
+impl PartialOrder for f32 {
+    fn partial_compare(self: &Self, other: &Self) -> Option[Ordering] {
+        if self < other { return Option.Some(Ordering.Less) }
+        if self > other { return Option.Some(Ordering.Greater) }
+        if self == other { return Option.Some(Ordering.Equal) }
+        Option.None
+    }
+}
+
+impl PartialOrder for f64 {
+    fn partial_compare(self: &Self, other: &Self) -> Option[Ordering] {
+        if self < other { return Option.Some(Ordering.Less) }
+        if self > other { return Option.Some(Ordering.Greater) }
+        if self == other { return Option.Some(Ordering.Equal) }
+        Option.None
+    }
+}
+
+impl PartialOrder for f128 {
+    fn partial_compare(self: &Self, other: &Self) -> Option[Ordering] {
+        if self < other { return Option.Some(Ordering.Less) }
+        if self > other { return Option.Some(Ordering.Greater) }
+        if self == other { return Option.Some(Ordering.Equal) }
+        Option.None
+    }
+}
+
+impl Order for char {
+    fn compare(self: &Self, other: &Self) -> Ordering {
+        if self < other { return Ordering.Less }
+        if self > other { return Ordering.Greater }
+        Ordering.Equal
+    }
+}
+
+impl Order for bool {
+    fn compare(self: &Self, other: &Self) -> Ordering {
+        if self == other { return Ordering.Equal }
+        if self { Ordering.Greater } else { Ordering.Less }
+    }
+}
+
+@derive(Equal)
+pub struct Reverse[T] { pub value: T }
+
+pub fn reverse[T](value: T) -> Reverse[T] { Reverse { value } }
+
+impl[T: Order] Order for Reverse[T] {
+    fn compare(self: &Self, other: &Self) -> Ordering {
+        other.value.compare(self.value)
+    }
+}
+
+impl[const Bits: usize] Order for UInt[Bits] {
+    fn compare(self: &Self, other: &Self) -> Ordering {
+        if self < other { return Ordering.Less }
+        if self > other { return Ordering.Greater }
+        Ordering.Equal
+    }
+}
+
+impl[const Bits: usize] Order for Int[Bits] {
+    fn compare(self: &Self, other: &Self) -> Ordering {
+        if self < other { return Ordering.Less }
+        if self > other { return Ordering.Greater }
+        Ordering.Equal
+    }
+}

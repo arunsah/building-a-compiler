@@ -1,0 +1,31 @@
+import "std/testing" { assert_eq }
+import "std/order" { Order }
+import "std/sort" { lower_bound, upper_bound, binary_search, binary_search_with, sort }
+
+fn main() -> i32 {
+    let a = [2, 4, 4, 4, 7, 9]
+    let lo = lower_bound(a, 4)
+    let hi = upper_bound(a, 4)
+    if binary_search(a, 4) != Option.Some(1usize) { return -1 }
+    if binary_search(a, 5) != Option.None { return -2 }
+    if lower_bound(a, 5) != upper_bound(a, 5) { return -3 }
+    ((hi - lo) * 14) as i32
+}
+
+test "first hit, both bounds, gap" { assert_eq(main(), 42) }
+
+test "descending order and a strided column" {
+    var m = [[8, 1], [8, 9], [8, 4]]
+    sort(&mut m[.., 1].reversed())
+    assert_eq(m, [[8, 9], [8, 4], [8, 1]])
+    let k = 4
+    let probe = fn(x: &i32) { k.compare(x) }
+    assert_eq(binary_search_with(&m[.., 1], probe), Option.Some(1usize))
+    let first = fn(x: &i32) { 9.compare(x) }
+    let last = fn(x: &i32) { 1.compare(x) }
+    assert_eq(binary_search_with(&m[.., 1], first), Option.Some(0usize))
+    assert_eq(binary_search_with(&m[.., 1], last), Option.Some(2usize))
+    let empty: [0]i32 = []
+    assert_eq(lower_bound(empty, 4), 0usize)
+    assert_eq(binary_search(empty, 4), Option[usize].None)
+}

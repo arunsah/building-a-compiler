@@ -1,0 +1,58 @@
+import "std/sort" { sort_by, Workspace, FixedScratch }
+import "std/order" { Order, Ordering }
+import "std/testing" { assert_eq }
+
+@derive(Order)
+enum Stage: u16 { Collect = 90, Emit = 10 }
+
+@derive(Equal, Order)
+enum Key[T] { Empty, Pair(T, T), Last }
+
+fn bucket(x: &i32) -> i32 { x / 100 }
+
+// Encode the original ordinal in the two low decimal places.
+// A stable sort by bucket must produce exactly the same order as
+// an independent scan, one bucket at a time.
+fn check(n: usize, seed: usize) -> bool {
+    var input: [65]i32 = 0
+    var expected: [65]i32 = 0
+    for i in 0usize..n {
+        input[i] = (100 * ((seed + i * 13 + i / 3) % 7) + i) as i32
+    }
+    var pos = 0usize
+    for b in 0usize..7 {
+        for i in 0usize..n {
+            if input[i] / 100 == b as i32 {
+                expected[pos] = input[i]
+                pos += 1
+            }
+        }
+    }
+    var a = input
+    var b = input
+    var c = input
+    var small = FixedScratch[i32, 5].init()
+    var large = FixedScratch[i32, 32].init()
+    sort_by(&mut a[..n], bucket)
+    sort_by(&mut b[..n], bucket, scratch = small)
+    sort_by(&mut c[..n], bucket, scratch = large)
+    a == expected and b == expected and c == expected and
+        small.spare() == 5 and large.spare() == 32
+}
+
+fn main() -> i32 {
+    if Stage.Collect >= Stage.Emit { return -1 }
+    let low = Key.Pair([1, 2], [3, 4])
+    let high = Key.Pair([1, 2], [3, 5])
+    if low.compare(high) != Ordering.Less { return -2 }
+    if not check(65, 4) { return -3 }
+    42
+}
+
+test "native and interpreted example" { assert_eq(main(), 42) }
+
+test "all prefix lengths and three workspace budgets" {
+    for n in 0usize..66 {
+        assert_eq(check(n, n % 7), true)
+    }
+}

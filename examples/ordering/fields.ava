@@ -1,0 +1,3 @@
+import "std/memory" { Box }
+struct Config { x: Option[Box[i32]] = Option.None }
+fn main() -> i32 { let a = Config {}; 42 }

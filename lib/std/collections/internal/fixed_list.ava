@@ -1,3 +1,6 @@
+import "std/order" { Order, Ordering, ascending }
+import "std/sort/merge.ava" { Runs, stable }
+import "std/sort/search.ava" { boundary, find_first }
 import "std/memory" { Slice }
 import "../traits" as traits
 import "./iterator.ava" { Iterator, Iter, InsertError, Sink }
@@ -193,4 +196,67 @@ impl[T, const N: usize] traits.List[T] for FixedList[T, N] {
 
 impl[T, const N: usize] FixedList[T, N] {
     pub fn as_slice(self: &Self) -> Slice[T] { self.buffer.as_slice() }
+}
+
+// Sort through the owner's swap. No vacant or duplicate T is observable.
+struct ListRuns[T: Storable, F, const N: usize] { list: &mut FixedList[T, N], compare: &F }
+
+impl[T: Storable, F: Call(&T, &T) -> Ordering, const N: usize] Runs for ListRuns[T, F, N] {
+    fn less(self: &mut Self, i: usize, j: usize) -> bool {
+        let a = self.list
+        let cmp = self.compare
+        cmp(&a[i], &a[j]) == Ordering.Less
+    }
+    fn exchange(self: &mut Self, i: usize, j: usize) -> void {
+        let a = self.list
+        a.swap(i, j)
+    }
+    fn buffered(self: &mut Self, lo: usize, mid: usize, hi: usize) -> bool { false }
+}
+
+impl[T, const N: usize] FixedList[T, N] {
+    pub fn sort_with[F: Call(&T, &T) -> Ordering](self: &mut Self, compare: &F) -> void {
+        let n = self.len()
+        var runs = ListRuns[T, F, N] { list = &mut self, compare = &compare }
+        stable(runs, 0, n)
+    }
+    pub fn sort_by[K: Order, F: Call(&T) -> K](self: &mut Self, key: &F) -> void {
+        let compare = fn(a: &T, b: &T) -> Ordering {
+            let x = key(&a)
+            let y = key(&b)
+            x.compare(y)
+        }
+        self.sort_with(compare)
+    }
+    pub fn lower_bound_with[F: Call(&T) -> Ordering](self: &Self, compare: &F) -> usize {
+        let probe = fn(i: usize) { compare(&self[i]) }
+        boundary(self.len(), probe, false)
+    }
+    pub fn upper_bound_with[F: Call(&T) -> Ordering](self: &Self, compare: &F) -> usize {
+        let probe = fn(i: usize) { compare(&self[i]) }
+        boundary(self.len(), probe, true)
+    }
+    pub fn binary_search_with[F: Call(&T) -> Ordering](self: &Self, compare: &F) -> Option[usize] {
+        let probe = fn(i: usize) { compare(&self[i]) }
+        find_first(self.len(), probe)
+    }
+}
+
+impl[T: Storable + Order, const N: usize] FixedList[T, N] {
+    pub fn sort(self: &mut Self) -> void {
+        let cmp = ascending[T]
+        self.sort_with(cmp)
+    }
+    pub fn lower_bound(self: &Self, key: &T) -> usize {
+        let probe = fn(i: usize) { ascending[T](&self[i], &key) }
+        boundary(self.len(), probe, false)
+    }
+    pub fn upper_bound(self: &Self, key: &T) -> usize {
+        let probe = fn(i: usize) { ascending[T](&self[i], &key) }
+        boundary(self.len(), probe, true)
+    }
+    pub fn binary_search(self: &Self, key: &T) -> Option[usize] {
+        let probe = fn(i: usize) { ascending[T](&self[i], &key) }
+        find_first(self.len(), probe)
+    }
 }

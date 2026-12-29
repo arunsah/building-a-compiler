@@ -1,0 +1,25 @@
+@derive(Equal)
+pub enum IndexError {
+    Length(usize, usize),
+    Outside(usize, usize, usize),
+}
+
+fn validate(ids: &[?]usize, count: usize, limit: usize) -> Result[void, IndexError] {
+    if ids.len() != count { return Result.Err(IndexError.Length(ids.len(), count)) }
+    for i in 0usize..ids.len() {
+        if ids[i] >= limit { return Result.Err(IndexError.Outside(i, ids[i], limit)) }
+    }
+    Result.Ok(())
+}
+
+pub fn gather_into[T: Copy](source: &[?]T, ids: &[?]usize, out: &mut [?]T) -> Result[void, IndexError] {
+    validate(ids, out.len(), source.len())?
+    for i in 0usize..ids.len() { out[i] = source[ids[i]] }
+    Result.Ok(())
+}
+
+pub fn scatter_into[T: Copy](values: &[?]T, ids: &[?]usize, out: &mut [?]T) -> Result[void, IndexError] {
+    validate(ids, values.len(), out.len())?
+    for i in 0usize..ids.len() { out[ids[i]] = values[i] }
+    Result.Ok(())
+}

@@ -1,0 +1,51 @@
+import "std/memory" { Allocator, AllocError, Buffer, InlineBuffer }
+
+// Pre-reserved space. Stage at most spare() values, then take them
+// in reverse order. While a staged item remains, last must expose
+// it and unstage must return it. A missing item breaks the merge
+// contract. No reservation or release during the merge.
+pub trait Workspace[T] {
+    fn spare(self: &Self) -> usize
+    fn stage(self: &mut Self, value: T) -> void
+    fn last(self: &Self) -> Option[&T]
+    fn unstage(self: &mut Self) -> Option[T]
+}
+
+pub struct Scratch[T: Storable] { slots: Buffer[T] }
+
+impl[T] Scratch[T] {
+    pub fn init[A: Allocator]() -> Self with (allocator: &mut A) {
+        Self { slots = Buffer[T].init(allocator) }
+    }
+    pub fn reserve(self: &mut Self, n: usize) -> Result[void, AllocError] {
+        self.slots.reserve(n)
+    }
+    pub fn capacity(self: &Self) -> usize { self.slots.capacity() }
+}
+
+pub struct FixedScratch[T: Storable, const N: usize] { slots: InlineBuffer[T, N] }
+
+impl[T, const N: usize] FixedScratch[T, N] {
+    pub fn init() -> Self { Self { slots = InlineBuffer[T, N].init() } }
+    pub fn capacity(self: &Self) -> usize { N }
+}
+
+impl[T] Workspace[T] for Scratch[T] {
+    fn spare(self: &Self) -> usize { self.capacity() - self.slots.len() }
+    fn stage(self: &mut Self, value: T) -> void { self.slots.push(value) }
+    fn last(self: &Self) -> Option[&T] {
+        if self.slots.len() == 0 { return Option.None }
+        self.slots.get_ref(self.slots.len() - 1)
+    }
+    fn unstage(self: &mut Self) -> Option[T] { self.slots.pop() }
+}
+
+impl[T, const N: usize] Workspace[T] for FixedScratch[T, N] {
+    fn spare(self: &Self) -> usize { self.capacity() - self.slots.len() }
+    fn stage(self: &mut Self, value: T) -> void { self.slots.push(value) }
+    fn last(self: &Self) -> Option[&T] {
+        if self.slots.len() == 0 { return Option.None }
+        self.slots.get_ref(self.slots.len() - 1)
+    }
+    fn unstage(self: &mut Self) -> Option[T] { self.slots.pop() }
+}

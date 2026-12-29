@@ -1,0 +1,31 @@
+import "std/collections" { TreeMap, InsertError }
+import "std/memory" { Arena }
+import "std/order" { Order }
+import "std/testing" { assert_eq }
+
+@derive(Equal, Order)
+struct Ticket { due: i32, serial: usize }
+
+fn run(deadline: i32) -> Result[i32, InsertError] {
+    var bytes: [1024]u8 = 0
+    var arena = Arena.new(bytes)
+    var jobs = TreeMap[Ticket, i32].init() with (allocator = arena)
+    let job_ids = [1, 2, 4, 8]
+    for (serial, due) in [deadline, 8, deadline, 15].enumerate() {
+        let _ = jobs.put(Ticket { due, serial }, job_ids[serial])?
+    }
+    let start = Ticket { due = 9, serial = 0 }
+    let (first, _) = jobs.lower_bound(start) ?? { return Result.Err(InsertError.Full) }
+    let ticket: Ticket = first
+    if jobs.remove(ticket).is_none() { return Result.Ok(-2) }
+    let (_, replacement) = jobs.lower_bound(start) ?? { return Result.Err(InsertError.Full) }
+    let next: i32 = replacement
+    let (_, earliest) = jobs.pop_first() ?? { return Result.Err(InsertError.Full) }
+    Result.Ok(10 * next + earliest)
+}
+
+fn main() -> i32 { run(10) catch _ { -1 } }
+test "cancel only the earliest matching ticket" {
+    assert_eq(main(), 42)
+    assert_eq(run(11) catch _ { -1 }, 42)
+}
