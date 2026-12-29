@@ -96,7 +96,8 @@ done
 sed 's/var slot: \*mut c.Void/var slot: *mut u8/' "$c/request.ava" > "$work/slot.ava"
 reject "found '*mut u8'" check "$work/slot.ava"
 sed 's/request: \*Request/request: Request/' "$c/request.ava" > "$work/value.ava"
-reject 'unsupported C parameter type' check "$work/value.ava"
+# Lesson 55 accepts Request by value. The old pointer argument still fails.
+reject "found 'Request'" check "$work/value.ava"
 sed '/@repr/d' "$c/request.ava" > "$work/plain.ava"
 reject 'unsupported C parameter type' check "$work/plain.ava"
 

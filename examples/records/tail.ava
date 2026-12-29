@@ -1,0 +1,9 @@
+@repr("c")
+struct Eight { a: u8, b: u8, c: u8, d: u8, e: u8, f: u8, g: u8, h: u8 }
+
+@repr("c")
+struct Seventeen { first: Eight, second: Eight, last: u8 }
+
+export "c" fn rotate_bytes(v: Seventeen, delta: u8) -> Seventeen {
+    Seventeen { first = v.second, second = v.first, last = v.last + delta }
+}

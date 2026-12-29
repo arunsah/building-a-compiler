@@ -1,0 +1,22 @@
+import "std/testing" { assert_eq }
+
+@repr("c")
+struct Point { x: i32, y: i32 }
+
+export "c" fn shift(p: Point, dx: i32) -> Point {
+    Point { x = p.x + dx, y = p.y - dx }
+}
+
+fn main() -> i32 {
+    let p = Point { x = -2, y = 44 }
+    let q = shift(p, 4)
+    q.x + q.y
+}
+
+test "a point fits in one integer register" {
+    assert_eq(size_of[Point](), 8usize)
+    assert_eq(offset_of[Point](.y), 4usize)
+    let q = shift(Point { x = -2, y = 44 }, 4)
+    assert_eq(q.x, 2)
+    assert_eq(q.y, 40)
+}

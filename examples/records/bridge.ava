@@ -1,0 +1,72 @@
+import "std/testing" { assert_eq }
+
+@repr("c")
+struct Stamp { flag: i8, code: u16 }
+
+@repr("c")
+struct Reading { stamp: Stamp, value: f64 }
+
+@repr("c")
+struct Reverse { value: f64, id: i32 }
+
+@repr("c")
+struct PackedPair { x: f32, y: f32 }
+
+@repr("c")
+struct Tagged { scale: f32, tag: u32 }
+
+@repr("c")
+struct Doubles { x: f64, y: f64 }
+
+@repr("c")
+struct Wide { first: f64, second: f64, third: f64 }
+
+@repr("c")
+struct Link { data: *u8, length: usize }
+
+unsafe extern "c" fn calibrate(r: Reading, delta: i32) -> Reading
+unsafe extern "c" fn flip(p: PackedPair, scale: f32) -> PackedPair
+unsafe extern "c" fn rotate(p: Wide, delta: i32) -> Wide
+
+export "c" fn revise(r: Reading) -> Reading {
+    // SAFETY: the C provider reads its private copy and returns a complete record.
+    let s = unsafe { calibrate(r, r.stamp.flag as i32) }
+    Reading { stamp = Stamp { flag = s.stamp.flag, code = s.stamp.code + 1 }, value = s.value }
+}
+
+export "c" fn swap(p: PackedPair) -> PackedPair {
+    unsafe { flip(p, p.x) }
+}
+
+export "c" fn mark(p: Tagged) -> Tagged {
+    Tagged { scale = p.scale, tag = p.tag + 1 }
+}
+
+export "c" fn invoke(p: Reverse, f: abi "c" fn(Reverse) -> Reverse) -> Reverse {
+    let q = f(p)
+    Reverse { value = q.value, id = q.id + 1 }
+}
+
+export "c" fn follow(link: Link) -> Link {
+    Link { data = link.data, length = link.length + 1 }
+}
+
+export "c" fn cycle(p: Wide, delta: i32) -> Wide {
+    let q = unsafe { rotate(p, delta) }
+    Wide { first = q.second, second = q.third, third = q.first }
+}
+
+test "nested fields align independently" {
+    assert_eq(offset_of[Stamp](.code), 2usize)
+    assert_eq(size_of[Stamp](), 4usize)
+    assert_eq(offset_of[Reading](.value), 8usize)
+    assert_eq(align_of[Reading](), 8usize)
+    assert_eq(size_of[Reading](), 16usize)
+    assert_eq(size_of[Wide](), 24usize)
+}
+
+// Keep a live integer in rdi while forwarding a wide Ava input.
+unsafe extern "c" fn check_wide(key: i32, data: Wide) -> i32
+fn relay(data: Wide) -> i32 { unsafe { check_wide(37, data) } }
+export "c" fn forward(data: Wide) -> i32 { relay(data) }
+export "c" fn pass_bits(n: f64) -> f64 { n }

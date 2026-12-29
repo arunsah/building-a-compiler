@@ -1,0 +1,17 @@
+@repr("c")
+struct Doubles { x: f64, y: f64 }
+
+export "c" fn swap_doubles(p: Doubles) -> Doubles {
+    Doubles { x = p.y, y = p.x }
+}
+
+@repr("c")
+struct Pair { x: i32, y: i32 }
+
+unsafe extern "c" fn adjust(p: Pair, dx: i32) -> Pair
+
+export "c" fn return_pair(p: Pair) -> Pair {
+    // SAFETY: extra.c provides adjust with this layout and signature.
+    let q = unsafe { adjust(p, 4) }
+    Pair { x = q.y, y = q.x }
+}

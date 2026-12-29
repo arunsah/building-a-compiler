@@ -1,0 +1,32 @@
+@repr("c")
+struct Words { x: u64, y: u64 }
+
+@repr("c")
+struct Doubles { x: f64, y: f64 }
+
+@repr("c")
+struct Mixed { x: f64, y: u64 }
+
+unsafe extern "c" fn sum_words(
+    a: u64, b: u64, c: u64, d: u64, e: u64, pair: Words, tail: u64, last: i8
+) -> u64
+
+unsafe extern "c" fn sum_doubles(
+    a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64,
+    pair: Doubles, tail: f64, m: Mixed, last: u64
+) -> Doubles
+
+export "c" fn integer_pressure(
+    a: u64, b: u64, c: u64, d: u64, e: u64, pair: Words, tail: u64, last: i8
+) -> u64 {
+    unsafe { sum_words(b, c, d, e, a, Words { x = pair.y, y = pair.x }, tail + 1, last) }
+}
+
+export "c" fn float_pressure(
+    a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64,
+    pair: Doubles, tail: f64, m: Mixed, last: u64
+) -> Doubles {
+    let r = unsafe { sum_doubles(b, c, d, e, f, g, a, Doubles { x = pair.y, y = pair.x },
+                                 tail, m, last + 1) }
+    Doubles { x = r.y, y = r.x }
+}
