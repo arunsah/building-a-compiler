@@ -1,0 +1,171 @@
+import "std/fs"
+import "std/io"
+import "std/strings" { String }
+import "std/memory" { PageAllocator }
+import "std/collections" { ArrayList, HashMap }
+import "std/testing" { assert_eq }
+import "./search.ava" { Use }
+
+pub struct Source { pub path: String, pub text: String }
+pub struct Graph {
+    pub sources: ArrayList[Source],
+    pub uses: ArrayList[Use],
+    pub order: ArrayList[usize],
+    ids: HashMap[fs.PathBuf, usize],
+    active: ArrayList[bool],
+    bytes: usize = 0,
+}
+pub enum Problem { Storage, Limit, Path, Input, Text, Cycle, Unknown, Output, Usage }
+
+pub fn init() -> Graph with (allocator: &mut PageAllocator) {
+    Graph {
+        sources = ArrayList[Source].init(), uses = ArrayList[Use].init(),
+        order = ArrayList[usize].init(), ids = HashMap[fs.PathBuf, usize].init(),
+        active = ArrayList[bool].init(),
+    }
+}
+
+// Read from the same descriptor that supplied the identity. The index is
+// append-only. Any error abandons the whole attempt, including partial inserts.
+fn load(g: &mut Graph, request: &fs.Path) -> Result[(usize, bool), Problem]
+    with (allocator: &mut PageAllocator)
+{
+    var f = fs.File.open_read(request) catch _ { return Result.Err(Problem.Input) }
+    let key = f.resolved_path() catch _ { return Result.Err(Problem.Path) }
+    match g.ids.get(key) {
+        Option.Some(old) -> {
+            f.close() catch _ { return Result.Err(Problem.Input) }
+            return Result.Ok((old, false))
+        },
+        Option.None -> {},
+    }
+    if g.sources.len() == 4096 { return Result.Err(Problem.Limit) }
+    let remaining = 16777216usize - g.bytes
+    let limit = if remaining < 1048576 { remaining } else { 1048576usize }
+    let bytes = fs.read_from(f, limit) catch e {
+        match e.cause {
+            fs.Problem.Limit(_) -> { return Result.Err(Problem.Limit) },
+            _ -> { return Result.Err(Problem.Input) },
+        }
+    }
+    f.close() catch _ { return Result.Err(Problem.Input) }
+    g.bytes += bytes.len()
+    let text = String.from_buffer(bytes) catch _ { return Result.Err(Problem.Text) }
+    let resolved = key.as_path()
+    let label = resolved.text() catch _ { return Result.Err(Problem.Path) }
+    if label.contains('\n') or label.contains('\r') { return Result.Err(Problem.Path) }
+    let path = String.from_str(label) catch _ { return Result.Err(Problem.Storage) }
+    let id = g.sources.len()
+    g.sources.append(Source { path, text }) catch _ { return Result.Err(Problem.Storage) }
+    g.active.append(true) catch _ { return Result.Err(Problem.Storage) }
+    let _ = g.ids.put(key, id) catch _ { return Result.Err(Problem.Storage) }
+    Result.Ok((id, true))
+}
+
+struct Frame { id: usize, at: usize = 0, line: usize = 1 }
+struct Site { start: usize, end: usize, line: usize }
+
+fn next_site(text: str, frame: &mut Frame) -> Option[Site] {
+    let data = text.as_bytes()
+    while frame.at < data.len() {
+        let start = frame.at
+        let line = frame.line
+        var end = start
+        while end < data.len() and data[end] != 10 { end += 1 }
+        frame.at = end
+        if end < data.len() {
+            frame.at += 1
+            if end > start and data[end - 1] == 13 { end -= 1 }
+        }
+        frame.line += 1
+        if start < end { return Option.Some(Site { start, end, line }) }
+    }
+    Option.None
+}
+
+fn child(source: &Source, site: Site) -> Result[fs.PathBuf, Problem]
+    with (allocator: &mut PageAllocator)
+{
+    let line = source.text.as_str().slice_bytes(site.start..site.end) catch _ { return Result.Err(Problem.Text) }
+    let origin = fs.Path.from_str(source.path.as_str()) catch _ { return Result.Err(Problem.Path) }
+    if line.contains('\r') { return Result.Err(Problem.Path) }
+    let parent = origin.parent() ?? { return Result.Err(Problem.Path) }
+    let path = parent.join(line) catch _ { return Result.Err(Problem.Path) }
+    Result.Ok(path)
+}
+
+pub fn name(g: &Graph, id: usize) -> str {
+    let file = g.sources.get_ref(id) ?? { return "<missing>" }
+    file.path.as_str()
+}
+
+pub fn find(g: &Graph, query: str) -> Result[usize, Problem] with (allocator: &mut PageAllocator) {
+    let root = g.sources.get_ref(0) ?? { return Result.Err(Problem.Path) }
+    let origin = fs.Path.from_str(root.path.as_str()) catch _ { return Result.Err(Problem.Path) }
+    let base = origin.parent() ?? { return Result.Err(Problem.Path) }
+    let path = base.join(query) catch _ { return Result.Err(Problem.Path) }
+    let key = fs.canonicalize(path) catch _ { return Result.Err(Problem.Unknown) }
+    let id = g.ids.get(key) ?? { return Result.Err(Problem.Unknown) }
+    Result.Ok(id)
+}
+
+fn cycle(g: &Graph, stack: &ArrayList[Frame], id: usize) -> void {
+    var inside = false
+    for i in 0usize..stack.len() {
+        let node = stack[i].id
+        if node == id { inside = true }
+        if inside { io.eprintln("    ", name(g, node)) }
+    }
+    io.eprintln("    ", name(g, id))
+}
+
+pub fn discover(g: &mut Graph, root: &fs.Path) -> Result[void, Problem] with (allocator: &mut PageAllocator) {
+    var stack = ArrayList[Frame].init()
+    let (id, _) = load(g, root)?
+    stack.append(Frame { id }) catch _ { return Result.Err(Problem.Storage) }
+    while not stack.is_empty() {
+        let top = stack.len() - 1
+        var frame = stack[top]
+        let source = frame.id
+        let site = next_site(g.sources[source].text.as_str(), frame) ?? {
+            g.active[source] = false
+            g.order.append(source) catch _ { return Result.Err(Problem.Storage) }
+            let _ = stack.pop()
+            continue
+        }
+        // Save the next offset and own the name before either table can grow.
+        stack[top] = frame
+        if g.uses.len() == 262144 { return Result.Err(Problem.Limit) }
+        let line = site.line
+        let request = child(g.sources[source], site) catch e {
+            io.eprintln("{name(g, source)}:{line}:1: invalid dependency")
+            return Result.Err(e)
+        }
+        let path = request.as_path()
+        let (target, fresh) = load(g, path) catch e {
+            io.eprintln("{name(g, source)}:{line}:1: cannot load", path.text() catch _ { "?" })
+            return Result.Err(e)
+        }
+        g.uses.append(Use { source, target, line = site.line, start = site.start, end = site.end }) catch _ { return Result.Err(Problem.Storage) }
+        if fresh {
+            stack.append(Frame { id = target }) catch _ { return Result.Err(Problem.Storage) }
+        } else if g.active[target] {
+            io.eprintln("{name(g, source)}:{line}:1: circular dependency")
+            cycle(g, stack, target)
+            return Result.Err(Problem.Cycle)
+        }
+    }
+    Result.Ok(())
+}
+
+test "span after an empty CRLF and before an unterminated tail" {
+    var f = Frame { id = 0 }
+    let data = "\r\na b\r\nc"
+    let a = next_site(data, f) ?? Site { start = 0, end = 0, line = 0 }
+    assert_eq(a.start, 2usize)
+    assert_eq(a.end, 5usize)
+    let b = next_site(data, f) ?? Site { start = 0, end = 0, line = 0 }
+    assert_eq(b.start, 7usize)
+    assert_eq(b.line, 3usize)
+    assert_eq(next_site(data, f).is_none(), true)
+}

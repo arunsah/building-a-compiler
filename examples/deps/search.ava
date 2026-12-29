@@ -1,0 +1,80 @@
+import "std/collections" { ArrayList, InsertError }
+import "std/memory" { Allocator, Arena }
+import "std/testing" { assert_eq }
+
+// A use identifies the line in the source, even if its target repeats.
+pub struct Use {
+    pub source: usize,
+    pub target: usize,
+    pub line: usize,
+    pub start: usize,
+    pub end: usize,
+}
+
+pub struct Search {
+    pub queue: ArrayList[usize],
+    pub parent: ArrayList[usize],
+    pub direct: usize,
+}
+
+// Count is also the sentinel for an unseen vertex. The start is its
+// own parent. The first predecessor therefore supplies a shortest path.
+pub fn search[A: Allocator](uses: &ArrayList[Use], count: usize, start: usize, reverse: bool)
+    -> Result[Search, InsertError] with (allocator: &mut A)
+{
+    var head = ArrayList[usize].init()
+    var links = ArrayList[usize].init()
+    var parent = ArrayList[usize].init()
+    var queue = ArrayList[usize].init()
+    for _ in 0usize..count {
+        head.append(uses.len())?
+        parent.append(count)?
+    }
+    // Prepend in reverse so that the first declared edge wins a tie.
+    var i = uses.len()
+    while i > 0 {
+        i -= 1
+        let edge = uses[i]
+        let from = if reverse { edge.target } else { edge.source }
+        links.append(head[from])?
+        head[from] = i
+    }
+    parent[start] = start
+    queue.append(start)?
+    var direct = 0usize
+    var front = 0usize
+    while front < queue.len() {
+        let node = queue[front]
+        front += 1
+        var slot = head[node]
+        while slot < uses.len() {
+            let edge = uses[slot]
+            slot = links[uses.len() - 1 - slot]
+            let child = if reverse { edge.source } else { edge.target }
+            if parent[child] == count {
+                parent[child] = node
+                queue.append(child)?
+                if node == start { direct += 1 }
+            }
+        }
+    }
+    Result.Ok(Search { queue, parent, direct })
+}
+
+fn diamond(reverse: bool) -> i32 {
+    var storage: [4096]u8 = 0
+    var arena = Arena.new(storage)
+    var uses = ArrayList[Use].init() with (allocator = arena)
+    for (a, b) in [(0, 1), (1, 2), (1, 2), (0, 3), (3, 2)] {
+        uses.append(Use { source = a as usize, target = b as usize, line = 1, start = 0, end = 3 }) catch _ { return -1 }
+    }
+    let start = if reverse { 2usize } else { 0usize }
+    let found = search(uses, 4, start, reverse) with (allocator = arena) catch _ { return -2 }
+    let goal = if reverse { 0usize } else { 2usize }
+    (100 * found.queue.len() + 10 * found.direct + found.parent[goal]) as i32
+}
+
+test "one predecessor per target despite repeated uses" {
+    assert_eq(diamond(false), 421)
+    assert_eq(diamond(true), 421)
+}
