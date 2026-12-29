@@ -1,0 +1,21 @@
+import "std/diff" { Graph, Error }
+import "std/testing" { assert_eq }
+
+fn squares() -> Result[i32, Error] {
+    let weights: [2, 3]f32 = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+    var grad: [2, 3]f32 = 99.0
+    var g = Graph[19].init()
+    var root = g.constant(0.0)?
+    for i in 0usize..weights.element_count() {
+        let x = g.input(i)?
+        let square = g.mul(x, x)?
+        root = g.add(root, square)?
+    }
+    let loss = g.value_and_grad(root, &weights.flat(), &mut grad.flat())?
+    if grad != [[2.0, 4.0, 6.0], [8.0, 10.0, 12.0]] { return Result.Ok(-1) }
+    Result.Ok(loss as i32)
+}
+
+fn main() -> i32 { squares() catch _ { -2 } }
+
+test "six squares in the original two rows" { assert_eq(main(), 91) }

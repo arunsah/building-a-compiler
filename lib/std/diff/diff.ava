@@ -1,0 +1,114 @@
+@derive(Equal)
+pub enum Error { Full, Node, Parameter, Shape }
+
+enum Op {
+    Input(usize),
+    Constant(f32),
+    Add(usize, usize),
+    Sub(usize, usize),
+    Mul(usize, usize),
+}
+
+// Positions name instructions in this graph, never addresses in an array.
+// Every operand precedes its consumer. No evaluation state survives the call.
+pub struct Graph[const N: usize] {
+    ops: [N]Op,
+    count: usize,
+}
+
+impl[const N: usize] Graph[N] {
+    pub fn init() -> Self {
+        let ops: [N]Op = Op.Constant(0.0)
+        Self { ops, count = 0 }
+    }
+    pub fn len(self: &Self) -> usize { self.count }
+
+    fn push(self: &mut Self, op: Op) -> Result[usize, Error] {
+        if self.count == N { return Result.Err(Error.Full) }
+        let i = self.count
+        self.ops[i] = op
+        self.count += 1
+        Result.Ok(i)
+    }
+
+    pub fn input(self: &mut Self, index: usize) -> Result[usize, Error] {
+        self.push(Op.Input(index))
+    }
+    pub fn constant(self: &mut Self, value: f32) -> Result[usize, Error] {
+        self.push(Op.Constant(value))
+    }
+    pub fn add(self: &mut Self, a: usize, b: usize) -> Result[usize, Error] {
+        if a >= self.count or b >= self.count { return Result.Err(Error.Node) }
+        self.push(Op.Add(a, b))
+    }
+    pub fn sub(self: &mut Self, a: usize, b: usize) -> Result[usize, Error] {
+        if a >= self.count or b >= self.count { return Result.Err(Error.Node) }
+        self.push(Op.Sub(a, b))
+    }
+    pub fn mul(self: &mut Self, a: usize, b: usize) -> Result[usize, Error] {
+        if a >= self.count or b >= self.count { return Result.Err(Error.Node) }
+        self.push(Op.Mul(a, b))
+    }
+
+    pub fn value_and_grad(self: &Self, root: usize, params: &[?]f32,
+                          grad: &mut [?]f32) -> Result[f32, Error] {
+        if root >= self.count { return Result.Err(Error.Node) }
+        if grad.len() != params.len() { return Result.Err(Error.Shape) }
+
+        // Mark the ancestors first. An unrelated NaN must not enter a product.
+        var active: [N]bool = false
+        active[root] = true
+        var cursor = root + 1
+        while cursor > 0 {
+            cursor -= 1
+            if not active[cursor] { continue }
+            match self.ops[cursor] {
+                Op.Input(k) -> {
+                    if k >= params.len() { return Result.Err(Error.Parameter) }
+                },
+                Op.Constant(_) -> (),
+                Op.Add(a, b) -> { active[a] = true; active[b] = true },
+                Op.Sub(a, b) -> { active[a] = true; active[b] = true },
+                Op.Mul(a, b) -> { active[a] = true; active[b] = true },
+            }
+        }
+
+        var value: [N]f32 = 0.0
+        for i in 0usize..(root + 1) {
+            if not active[i] { continue }
+            value[i] = match self.ops[i] {
+                Op.Input(k) -> params[k],
+                Op.Constant(x) -> x,
+                Op.Add(a, b) -> value[a] + value[b],
+                Op.Sub(a, b) -> value[a] - value[b],
+                Op.Mul(a, b) -> value[a] * value[b],
+            }
+        }
+
+        // Overwrite the caller's output once. Then accumulate every use.
+        for x in &mut grad { x = 0.0 }
+        var adj: [N]f32 = 0.0
+        adj[root] = 1.0
+        cursor = root + 1
+        while cursor > 0 {
+            cursor -= 1
+            if not active[cursor] { continue }
+            let d = adj[cursor]
+            match self.ops[cursor] {
+                Op.Input(k) -> { grad[k] += d },
+                Op.Constant(_) -> (),
+                Op.Add(a, b) -> { adj[a] += d; adj[b] += d },
+                Op.Sub(a, b) -> { adj[a] += d; adj[b] -= d },
+                Op.Mul(a, b) -> {
+                    adj[a] += d * value[b]
+                    adj[b] += d * value[a]
+                },
+            }
+        }
+        Result.Ok(value[root])
+    }
+}
+
+pub fn step(params: &mut [n?]f32, grad: &[n?]f32, rate: f32) -> void {
+    for i in 0usize..n { params[i] -= rate * grad[i] }
+}

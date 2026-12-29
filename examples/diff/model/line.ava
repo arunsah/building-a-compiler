@@ -1,0 +1,38 @@
+import "std/diff" { Graph, Error, step }
+import "std/numeric"
+import "./schedule.ava" { rate }
+
+pub fn objective(g: &mut Graph[17]) -> Result[usize, Error] {
+    let x = [-1.0, 1.0]
+    let y = [1.0, 5.0]
+    let w = g.input(0)?
+    let b = g.input(1)?
+    var loss = g.constant(0.0)?
+    for i in 0usize..2 {
+        let xi = g.constant(x[i])?
+        let yi = g.constant(y[i])?
+        let scaled = g.mul(w, xi)?
+        let predicted = g.add(scaled, b)?
+        let residual = g.sub(predicted, yi)?
+        let squared = g.mul(residual, residual)?
+        loss = g.add(loss, squared)?
+    }
+    Result.Ok(loss)
+}
+
+pub fn fit() -> Result[[2]f32, Error] {
+    var g = Graph[17].init()
+    let root = objective(g)?
+    var p: [2]f32 = 0.0
+    var grad: [2]f32 = 0.0
+    for epoch in 0usize..5 {
+        let _ = g.value_and_grad(root, p, grad)?
+        step(p, grad, rate(epoch))
+    }
+    Result.Ok(p)
+}
+
+pub fn predict(p: &[2]f32, x: f32) -> f32 {
+    let row = [x, 1.0]
+    numeric.dot(row, p)
+}

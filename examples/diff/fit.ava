@@ -1,0 +1,36 @@
+import "./model/line.ava" { fit, predict, objective }
+import "std/diff" { Graph, Error, step }
+import "std/testing" { assert_eq }
+
+fn main() -> i32 {
+    let parameters = fit() catch _ { return -1 }
+    predict(parameters, 19.5) as i32
+}
+
+test "two measurements fit a line" -> Result[void, Error] {
+    let p = fit()?
+    assert_eq(p, [2.0, 3.0])
+    assert_eq(predict(p, -1.0), 1.0)
+    assert_eq(predict(p, 1.0), 5.0)
+    assert_eq(predict(p, 0.0), 3.0)
+    assert_eq(main(), 42)
+    Result.Ok(())
+}
+
+test "one graph serves repeated updates" -> Result[void, Error] {
+    var g = Graph[17].init()
+    let root = objective(g)?
+    assert_eq(g.len(), 17usize)
+    var p = [0.0, 0.0]
+    var grad = [7.0, 7.0]
+    assert_eq(g.value_and_grad(root, p, grad)?, 26.0)
+    assert_eq(grad, [-8.0, -12.0])
+    step(p, grad, 0.125)
+    assert_eq(p, [1.0, 1.5])
+    assert_eq(g.value_and_grad(root, p, grad)?, 6.5)
+    assert_eq(grad, [-4.0, -6.0])
+    let fitted = fit()?
+    assert_eq(g.value_and_grad(root, fitted, grad)?, 0.0)
+    assert_eq(grad, [0.0, 0.0])
+    Result.Ok(())
+}

@@ -1,0 +1,76 @@
+import "std/diff" { Graph, Error, step }
+import "std/testing" { assert_eq }
+
+// Evaluate x*x + x. Two input instructions read the same parameter slot.
+fn check() -> Result[i32, Error] {
+    var g = Graph[4].init()
+    let x = g.input(0)?
+    let y = g.input(0)?
+    let square = g.mul(x, x)?
+    let root = g.add(square, y)?
+    let p = [6.0, 7.0]
+    var d = [77.0, 77.0, 77.0, 77.0]
+    let answer = g.value_and_grad(root, p, &mut d[..].step_by(2))?
+    if d != [13.0, 77.0, 0.0, 77.0] { return Result.Ok(-1) }
+    Result.Ok(answer as i32)
+}
+
+fn main() -> i32 { check() catch _ { -2 } }
+
+test "two input instructions accumulate into one slot" {
+    const result = main()
+    assert_eq(result, 42)
+    assert_eq(main(), result)
+}
+
+test "invalid positions and exhausted capacity leave the prefix intact" -> Result[void, Error] {
+    var empty = Graph[0].init()
+    assert_eq(empty.constant(1.0), Result[usize, Error].Err(Error.Full))
+    var g = Graph[2].init()
+    let x = g.input(0)?
+    assert_eq(g.add(x, 1), Result[usize, Error].Err(Error.Node))
+    assert_eq(g.mul(1, x), Result[usize, Error].Err(Error.Node))
+    assert_eq(g.sub(x, 1), Result[usize, Error].Err(Error.Node))
+    assert_eq(g.len(), 1usize)
+    let zero = g.sub(x, x)?
+    assert_eq(g.mul(x, x), Result[usize, Error].Err(Error.Full))
+    let p = [7.0]
+    var d = [77.0]
+    assert_eq(g.value_and_grad(zero, p, d)?, 0.0)
+    assert_eq(d[0], 0.0)
+    Result.Ok(())
+}
+
+test "validate the selected root before clearing a caller buffer" -> Result[void, Error] {
+    var g = Graph[4].init()
+    let x = g.input(0)?
+    let y = g.input(2)?
+    let sum = g.add(x, y)?
+    let c = g.constant(42.0)?
+    let p = [1.0, 2.0]
+    var d = [8.0, 9.0]
+    assert_eq(g.value_and_grad(4, p, d), Result[f32, Error].Err(Error.Node))
+    assert_eq(g.value_and_grad(sum, p, d[..1]), Result[f32, Error].Err(Error.Shape))
+    assert_eq(g.value_and_grad(sum, p, d), Result[f32, Error].Err(Error.Parameter))
+    assert_eq(d, [8.0, 9.0])
+    let none: [0]f32 = []
+    var out: [0]f32 = []
+    assert_eq(g.value_and_grad(c, none, out)?, 42.0)
+    assert_eq(g.value_and_grad(x, p, d)?, 1.0)
+    assert_eq(d, [1.0, 0.0])
+    Result.Ok(())
+}
+
+test "subtraction respects parameter order in a reversed view" -> Result[void, Error] {
+    var g = Graph[3].init()
+    let x = g.input(0)?
+    let y = g.input(1)?
+    let z = g.sub(x, y)?
+    var p = [2.0, 5.0]
+    var d = [0.0, 0.0]
+    assert_eq(g.value_and_grad(z, &p[..].reversed(), d)?, 3.0)
+    assert_eq(d, [1.0, -1.0])
+    step(&mut p[..].reversed(), d, 0.5)
+    assert_eq(p, [2.5, 4.5])
+    Result.Ok(())
+}

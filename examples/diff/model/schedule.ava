@@ -1,0 +1,4 @@
+// For these two symmetric samples a quarter step removes the remaining error.
+pub fn rate(epoch: usize) -> f32 {
+    if epoch < 4 { 0.125 } else { 0.25 }
+}

@@ -1,0 +1,18 @@
+import "std/diff" { Graph, Error }
+import "std/testing" { assert_eq }
+
+fn product() -> Result[i32, Error] {
+    var g = Graph[3].init()
+    let a = g.input(0)?
+    let b = g.input(1)?
+    let root = g.mul(a, b)?
+    let p = [3.0, 7.0]
+    var grad = [0.0, 0.0]
+    let value = g.value_and_grad(root, p, grad)?
+    if grad != [7.0, 3.0] { return Result.Ok(-1) }
+    Result.Ok(value as i32)
+}
+
+fn main() -> i32 { product() catch _ { -2 } }
+
+test "the right slope uses the left value" { assert_eq(main(), 21) }

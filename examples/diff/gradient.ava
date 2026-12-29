@@ -1,0 +1,40 @@
+import "./model/line.ava" { objective }
+import "std/diff" { Graph, Error }
+import "std/testing" { assert_eq }
+
+// Independent of the graph, its operators, the training loop and f32 rounding.
+fn loss(w: f64, b: f64) -> f64 {
+    let left = b - w - 1.0
+    let right = b + w - 5.0
+    left * left + right * right
+}
+
+fn agrees(g: &Graph[17], root: usize, p: [2]f32) -> Result[bool, Error] {
+    var grad = [0.0, 0.0]
+    let value = g.value_and_grad(root, p, grad)?
+    let w = p[0] as f64
+    let b = p[1] as f64
+    let h: f64 = 1.0 / 1024.0
+    let dw = (loss(w + h, b) - loss(w - h, b)) / (2.0 * h)
+    let db = (loss(w, b + h) - loss(w, b - h)) / (2.0 * h)
+    let tolerance: f64 = 0.00001
+    Result.Ok(((value as f64) - loss(w, b)).abs() <= tolerance and
+              ((grad[0] as f64) - dw).abs() <= tolerance and
+              ((grad[1] as f64) - db).abs() <= tolerance)
+}
+
+fn check() -> Result[i32, Error] {
+    var graph = Graph[17].init()
+    let root = objective(graph)?
+    let probes = [[0.0, 0.0], [1.25, -0.5], [-0.125, 3.0], [2.0, 3.0]]
+    for p in probes {
+        if not agrees(graph, root, p)? { return Result.Ok(-1) }
+    }
+    Result.Ok(42)
+}
+
+fn main() -> i32 { check() catch _ { -2 } }
+
+test "two derivatives at four points by central differences" {
+    assert_eq(main(), 42)
+}

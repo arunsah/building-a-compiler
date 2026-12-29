@@ -1,0 +1,59 @@
+import "std/diff" { Graph, Error, step }
+import "std/testing" { assert_eq }
+
+fn check() -> Result[i32, Error] {
+    var g = Graph[10].init()
+    var loss = g.constant(0.0)?
+    for i in 0usize..3 {
+        let x = g.input(i)?
+        let square = g.mul(x, x)?
+        loss = g.add(loss, square)?
+    }
+    var p = [1.5, -2.0, 0.5]
+    var grad: [3]f32 = 99.0
+    let before = g.value_and_grad(loss, p, grad)?
+    if before != 6.5 or grad != [3.0, -4.0, 1.0] { return Result.Ok(-1) }
+    step(p, grad, 0.25)
+    let after = g.value_and_grad(loss, p, grad)?
+    if after != 1.625 or grad != [1.5, -2.0, 0.5] { return Result.Ok(-2) }
+    Result.Ok(42)
+}
+
+fn main() -> i32 { check() catch _ { -3 } }
+
+test "each square contributes twice" { assert_eq(main(), 42) }
+
+test "each square also agrees with a separate f64 calculation" -> Result[void, Error] {
+    var g = Graph[2].init()
+    let x = g.input(0)?
+    let y = g.mul(x, x)?
+    let points = [1.5, -2.0, 0.5, 0.0]
+    for point in points {
+        let p = [point]
+        var d = [0.0]
+        let _ = g.value_and_grad(y, p, d)?
+        let v = point as f64
+        let h: f64 = 1.0 / 1024.0
+        let estimate = ((v + h) * (v + h) - (v - h) * (v - h)) / (2.0 * h)
+        assert_eq(d[0] as f64, estimate)
+    }
+    Result.Ok(())
+}
+
+test "an earlier unused branch cannot contaminate a gradient" -> Result[void, Error] {
+    var g = Graph[4].init()
+    let x = g.input(0)?
+    let bad = g.constant(f32.NAN)?
+    let dead = g.mul(x, bad)?
+    let root = g.mul(x, x)?
+    let p = [3.0]
+    var grad = [0.0]
+    assert_eq(g.value_and_grad(root, p, grad)?, 9.0)
+    assert_eq(grad[0], 6.0)
+    let nan = g.value_and_grad(dead, p, grad)?
+    assert_eq(nan.is_nan(), true)
+    assert_eq(grad[0].is_nan(), true)
+    assert_eq(g.value_and_grad(x, p, grad)?, 3.0)
+    assert_eq(grad[0], 1.0)
+    Result.Ok(())
+}
