@@ -7494,6 +7494,115 @@ static bool discover_core(Compilation *compilation) {
     return true;
 }
 
+// Builtin roles depend on the selected provider even for explicit local imports.
+typedef enum {
+    PROVIDER_MEMORY,
+    PROVIDER_STRINGS,
+    PROVIDER_TESTING,
+    PROVIDER_TESTING_CONTEXT,
+    PROVIDER_BENCHMARK,
+    PROVIDER_BENCHMARK_CONTEXT,
+    PROVIDER_PROCESS_LAUNCH,
+    PROVIDER_PTR,
+    PROVIDER_ORDER,
+    PROVIDER_FMT_FORMAT,
+    PROVIDER_COUNT
+} StandardProvider;
+
+static const char *const providers[PROVIDER_COUNT] = {
+    [PROVIDER_MEMORY] = "memory/memory.ava",
+    [PROVIDER_STRINGS] = "strings/strings.ava",
+    [PROVIDER_TESTING] = "testing/testing.ava",
+    [PROVIDER_TESTING_CONTEXT] = "testing/context.ava",
+    [PROVIDER_BENCHMARK] = "benchmark/benchmark.ava",
+    [PROVIDER_BENCHMARK_CONTEXT] = "benchmark/context.ava",
+    [PROVIDER_PROCESS_LAUNCH] = "process/launch/launch.ava",
+    [PROVIDER_PTR] = "ptr/ptr.ava",
+    [PROVIDER_ORDER] = "order/order.ava",
+    [PROVIDER_FMT_FORMAT] = "fmt/format.ava",
+};
+
+static char *standard_path(const Compilation *c, const char *file) {
+    const char *std = find_library(&c->libraries, "std", 3);
+    if (!std) return NULL;
+    char *path = join_path(std, file);
+    if (!path) return NULL;
+    char *canonical = realpath(path, NULL);
+    free(path);
+    return canonical;
+}
+
+static bool standard_file(const Compilation *c, size_t module, StandardProvider provider) {
+    char *path = standard_path(c, providers[provider]);
+    bool ok = path && string_equals(path, c->modules.items[module].canonical_path);
+    free(path);
+    return ok;
+}
+
+// A std/name/name.ava package can also provide a public type identity.
+static const char *package_file(const Compilation *c, size_t index) {
+    const Module *m = &c->modules.items[index];
+    if (!index || m->kind != MODULE_FILE || !m->canonical_path) return NULL;
+    const char *file = strrchr(m->canonical_path, '/');
+    if (!file) return NULL;
+    file++;
+    size_t n = strcspn(file, ".");
+    if (!n || n >= sizeof m->package || strcmp(file + n, ".ava")) return NULL;
+    for (size_t i = 0; i < n; i++)
+        if (!(file[i] >= 'a' && file[i] <= 'z') && file[i] != '_' &&
+            !(i && file[i] >= '0' && file[i] <= '9')) return NULL;
+    char path[2 * sizeof m->package + 6];
+    snprintf(path, sizeof path, "%.*s/%s", (int)n, file, file);
+    char *resolved = standard_path(c, path);
+    bool ok = resolved && string_equals(resolved, m->canonical_path);
+    free(resolved);
+    return ok ? file : NULL;
+}
+
+// Keep the byte spelling of every use, even when two edges have the same endpoints.
+static void dependency_bytes(const unsigned char *bytes, size_t len) {
+    for (size_t i = 0; i < len; i++) printf("%02x", (unsigned)bytes[i]);
+    putchar('\n');
+}
+
+static void dependency_path(const char *kind, const char *name, const char *path) {
+    printf("%s %s ", kind, name);
+    if (path) dependency_bytes((const unsigned char *)path, strlen(path));
+    else puts("-");
+}
+
+static void print_dependencies(const Compilation *c) {
+    printf("ava-deps 2 %zu\n", c->modules.count);
+    dependency_path("root", "core", find_library(&c->libraries, "core", 4));
+    dependency_path("root", "std", find_library(&c->libraries, "std", 3));
+    for (size_t i = 0; i < PROVIDER_COUNT; i++) {
+        char *path = standard_path(c, providers[i]);
+        dependency_path("provider", providers[i], path);
+        free(path);
+    }
+    for (size_t i = 0; i < c->modules.count; i++)
+        if (package_file(c, i)) printf("package %zu\n", i);
+    if (c->has_core) printf("core %zu\n", c->core_id);
+    for (size_t i = 0; i < c->modules.count; i++) {
+        const Module *m = &c->modules.items[i];
+        bool directory = m->kind == MODULE_FOLDER;
+        printf("%s %zu ", directory ? "folder" : "file", i);
+        dependency_bytes((const unsigned char *)m->canonical_path, strlen(m->canonical_path));
+        for (size_t j = 0; j < dependency_count(m); j++) {
+            if (directory) {
+                printf("contains %zu %zu\n", i, m->members.items[j].module_id);
+            } else {
+                const Import *e = &m->imports[j];
+                Token t = e->path;
+                printf("import %zu %zu %zu %zu %zu ", i, e->target_module,
+                       t.line, t.column, t.start);
+                dependency_bytes(c->sources.items[t.source_id].bytes + t.start, t.length);
+            }
+        }
+    }
+    puts("end");
+}
+
 static void print_modules(const Compilation *compilation) {
     if (compilation->has_core) printf("automatic core: module %zu\n", compilation->core_id);
     const Modules *modules = &compilation->modules;
@@ -9823,25 +9932,15 @@ static bool intern_structure(TypeTable *table, size_t declaration,
 static bool duplicate_name(const Source *source, const char *kind,
                            Token name, Token previous);
 
-// A generic declaration has an open application over its own parameters.
-static bool standard_file(const Compilation *, size_t, const char *);
 // A concrete API may reuse public types from a selected source package.
 // Preserve the provider name across build directories. This grants no
 // builtin permissions and does not embed any of its generic method bodies.
 static void identify_package(Compilation *c, size_t index) {
     Module *m = &c->modules.items[index];
-    if (!index || m->kind != MODULE_FILE || !m->canonical_path) return;
-    const char *file = strrchr(m->canonical_path, '/');
-    if (!file || m->package[0]) return;
-    file++;
+    if (m->package[0]) return;
+    const char *file = package_file(c, index);
+    if (!file) return;
     size_t n = strcspn(file, ".");
-    if (!n || n >= sizeof m->package || strcmp(file + n, ".ava")) return;
-    for (size_t i = 0; i < n; i++)
-        if (!(file[i] >= 'a' && file[i] <= 'z') && file[i] != '_' &&
-            !(i && file[i] >= '0' && file[i] <= '9')) return;
-    char path[2 * sizeof m->package + 6];
-    snprintf(path, sizeof path, "%.*s/%s", (int)n, file, file);
-    if (!standard_file(c, index, path)) return;
     memcpy(m->package, file, n);
 
     // Names are bound now. A package may split its implementation among
@@ -9882,7 +9981,7 @@ static bool reserve_structures(Compilation *c) {
             if (!e && decl->field_count == 1 && decl->type_parameter_count == 1 &&
                 spelling_equals(src, &decl->name, "SharedField")) c->types.shared_field_owner = i + 1;
         }
-        if (standard_file(c, decl->module_id, "memory/memory.ava")) {
+        if (standard_file(c, decl->module_id, PROVIDER_MEMORY)) {
             decl->standard_memory = true;
             table->memory_module = decl->module_id + 1;
             if (spelling_equals(src, &decl->name, "Buffer")) table->buffer_owner = i + 1;
@@ -9944,7 +10043,7 @@ static bool reserve_structures(Compilation *c) {
         if (precision && core_type(c, decl) && decl->field_count == 1)
             table->floating[precision] = decl->id;
         if (spelling_equals(src, &decl->name, "String") &&
-            standard_file(c, decl->module_id, "strings/strings.ava"))
+            standard_file(c, decl->module_id, PROVIDER_STRINGS))
             table->owned_text = decl->id;
     }
     return true;
@@ -16984,18 +17083,6 @@ static void identify_intrinsic(const Source *source, Function *function) {
 
 // Restrict a builtin to the selected standard library, including
 // when the same file is imported under a different name in an application.
-static bool standard_file(const Compilation *c, size_t module, const char *file) {
-    const char *std = find_library(&c->libraries, "std", 3);
-    if (!std) return false;
-    char *path = join_path(std, file);
-    if (!path) return false;
-    char *canonical = realpath(path, NULL);
-    free(path);
-    bool ok = canonical && string_equals(canonical, c->modules.items[module].canonical_path);
-    free(canonical);
-    return ok;
-}
-
 // The injected parameter borrows the field's spelling, and the interpreter
 // writes its handle into the only component. Check both assumptions together.
 static bool valid_runner_context(const Source *source, const Structure *decl) {
@@ -17006,7 +17093,7 @@ static bool valid_runner_context(const Source *source, const Structure *decl) {
 }
 
 static bool check_test_failure(const Compilation *c, const Function *fn) {
-    if (!standard_file(c, fn->module_id, "testing/testing.ava") ||
+    if (!standard_file(c, fn->module_id, PROVIDER_TESTING) ||
         fn->is_public || fn->is_unsafe || fn->takes_path || fn->result_kind != TYPE_UNIT ||
         fn->type_parameter_count != 1 || fn->type_parameters[0].bound_count ||
         fn->type_parameters[0].default_type != NO_TYPE_SYNTAX || fn->parameter_count != 3)
@@ -17015,7 +17102,7 @@ static bool check_test_failure(const Compilation *c, const Function *fn) {
     for (size_t i = 0; i < 3; i++)
         if (p[i].has_default || p[i].is_mutable) return false;
     const Structure *context = structure_for(c, p[0].type_kind);
-    if (!context || !standard_file(c, context->module_id, "testing/context.ava")) return false;
+    if (!context || !standard_file(c, context->module_id, PROVIDER_TESTING_CONTEXT)) return false;
     const Source *source = &c->sources.items[context->name.source_id];
     return spelling_equals(source, &context->name, "TestContext") &&
            valid_runner_context(source, context) &&
@@ -17023,7 +17110,7 @@ static bool check_test_failure(const Compilation *c, const Function *fn) {
 }
 
 static bool check_benchmark_service(const Compilation *c, const Function *fn) {
-    if (!standard_file(c, fn->module_id, "benchmark/benchmark.ava") ||
+    if (!standard_file(c, fn->module_id, PROVIDER_BENCHMARK) ||
         fn->is_public || fn->is_unsafe || fn->takes_path || fn->type_parameter_count ||
         fn->abi != ABI_AVA) return false;
     const Parameter *p = fn->parameters;
@@ -17036,7 +17123,7 @@ static bool check_benchmark_service(const Compilation *c, const Function *fn) {
                p[0].type_kind == TYPE_U32 && p[1].type_kind == TYPE_I32;
     if (fn->parameter_count != 3 || fn->result_kind != TYPE_UNIT) return false;
     const Structure *context = structure_for(c, p[0].type_kind);
-    if (!context || !standard_file(c, context->module_id, "benchmark/context.ava")) return false;
+    if (!context || !standard_file(c, context->module_id, PROVIDER_BENCHMARK_CONTEXT)) return false;
     const Source *source = &c->sources.items[context->name.source_id];
     return spelling_equals(source, &context->name, "BenchmarkContext") &&
            valid_runner_context(source, context) &&
@@ -17054,14 +17141,14 @@ static bool check_memory_service(const Compilation *c, const Function *f) {
         TypeId axis = reference_for(c, f->result_kind)->referent;
         return p && !p->writable && p->referent == TYPE_U8 &&
                view_element(&c->types, axis) == TYPE_U8 && !type_entry(&c->types, axis)->index &&
-               (standard_file(c, f->module_id, "process/launch/launch.ava") ||
-                standard_file(c, f->module_id, "memory/memory.ava"));
+               (standard_file(c, f->module_id, PROVIDER_PROCESS_LAUNCH) ||
+                standard_file(c, f->module_id, PROVIDER_MEMORY));
     }
     if (k == MEMORY_LIVE) {
         const TypeEntry *a = f->parameter_count == 1 ? reference_for(c, f->parameters[0].type_kind) : NULL;
         const TypeEntry *r = reference_for(c, f->result_kind);
         TypeId element = a ? buffer_element(&c->types, a->referent) : 0;
-        return standard_file(c, f->module_id, "memory/memory.ava") &&
+        return standard_file(c, f->module_id, PROVIDER_MEMORY) &&
                f->is_method && f->is_public && f->type_parameter_count == 1 &&
                !f->is_unsafe && f->abi == ABI_AVA && element && r &&
                a->exclusive == r->exclusive && view_element(&c->types, r->referent) == element &&
@@ -17069,7 +17156,7 @@ static bool check_memory_service(const Compilation *c, const Function *f) {
     }
     bool typed = k == MEMORY_INIT || k == MEMORY_TAKE;
     if (f->is_public || f->is_unsafe || f->abi != ABI_AVA || f->impl_id || f->takes_path ||
-        !standard_file(c, f->module_id, "memory/memory.ava") ||
+        !standard_file(c, f->module_id, PROVIDER_MEMORY) ||
         f->type_parameter_count != (size_t)typed ||
         (typed && (f->type_parameters[0].bound_count || f->type_parameters[0].value_type ||
                    f->type_parameters[0].default_type != NO_TYPE_SYNTAX)) ||
@@ -17125,7 +17212,7 @@ static bool check_intrinsic(const Source *source, const TypeNodes *types,
                 arg && !function->parameters[0].has_default && !function->parameters[0].is_mutable &&
                 arg->exclusive == writable && element == function->type_scope.first &&
                 ret && ret->kind == KIND_POINTER && ret->writable == writable &&
-                ret->referent == element && standard_file(c, function->module_id, "ptr/ptr.ava")) ||
+                ret->referent == element && standard_file(c, function->module_id, PROVIDER_PTR)) ||
                declaration_error(source, name, data
                    ? "expected public std/ptr data operation returning an address and element count"
                    : writable ? "expected public std/ptr operation [T](&mut T) -> *mut T"
@@ -21778,7 +21865,7 @@ static bool select_launcher(Compilation *c, const Function *entry) {
     const TypeEntry *loan = reference_for(c, entry->parameters[0].type_kind);
     if (!loan || loan->exclusive) return false;
     const Structure *record = structure_for(c, loan->referent);
-    if (!record || !standard_file(c, record->module_id, "process/launch/launch.ava")) return false;
+    if (!record || !standard_file(c, record->module_id, PROVIDER_PROCESS_LAUNCH)) return false;
     const Source *src = &c->sources.items[record->name.source_id];
     bool context = spelling_equals(src, &record->name, "Context");
     if (!context && !spelling_equals(src, &record->name, "Arguments")) return false;
@@ -22354,7 +22441,7 @@ static bool collect_trait_roles(Compilation *c) {
         const Trait *trait = &c->program.traits[i];
         const Source *source = &c->sources.items[trait->name.source_id];
         if (spelling_equals(source, &trait->name, "Order") &&
-            standard_file(c, trait->module_id, "order/order.ava")) {
+            standard_file(c, trait->module_id, PROVIDER_ORDER)) {
             c->types.order_trait = trait;
         }
         if (!trait->role.length) continue;
@@ -22859,7 +22946,7 @@ static bool bind_impls(Compilation *c) {
                                      "impl and structure must have the same external owner");
         // Keep allocating methods out of the automatically imported core.
         // Only the selected formatting library can complete these owners.
-        if (core_type(c, decl) && standard_file(c, block->module_id, "fmt/format.ava")) {
+        if (core_type(c, decl) && standard_file(c, block->module_id, PROVIDER_FMT_FORMAT)) {
             const Source *src = &c->sources.items[decl->name.source_id];
             if (spelling_equals(src, &decl->name, "Format") ||
                 spelling_equals(src, &decl->name, "Dedented")) continue;
@@ -45982,6 +46069,7 @@ done:
 
 typedef enum {
     SHOW_MODULES,
+    SHOW_DEPENDENCIES,
     SHOW_SYNTAX,
     SHOW_AST,
     SHOW_SIGNATURES,
@@ -49071,7 +49159,7 @@ static int usage(void) {
           "       ava emit {bin|obj} SOURCE_FILE OUTPUT_FILE\n"
           "       ava build SOURCE_FILE [OBJECT_FILE ...] OUTPUT_FILE\n"
           "       ava link OBJECT_FILE [OBJECT_FILE ...] OUTPUT_FILE\n"
-          "       ava show {source|tokens|modules|syntax|ast|signatures|names|calls|link-names|interface|typed|layout|eval-ir|ir|proof|target-ir|mir|asm|bytes} SOURCE_FILE\n"
+          "       ava show {source|tokens|modules|dependencies|syntax|ast|signatures|names|calls|link-names|interface|typed|layout|eval-ir|ir|proof|target-ir|mir|asm|bytes} SOURCE_FILE\n"
           "       ava show {target|config}\n"
           "Options: --target NAME, --arch ARCH, --os OS, --cpu-features LIST\n"
           "         --contracts=on|off, --no-prelude, --enable NAME, --lib-root DIR, --library NAME=PATH\n"
@@ -49100,7 +49188,10 @@ static int process_source_file(Compilation *compilation, const char *path,
         if (action == SHOW_SIGNATURES)
             needs_core = find_library(&compilation->libraries, "core", 4) != NULL;
         if (needs_core && !compilation->no_prelude && !discover_core(compilation)) return 1;
-        if (action == SHOW_MODULES) {
+        if (action == SHOW_DEPENDENCIES) {
+            print_dependencies(compilation);
+            status = fflush(stdout) || ferror(stdout);
+        } else if (action == SHOW_MODULES) {
             print_modules(compilation);
             status = 0;
         } else {
@@ -49123,6 +49214,7 @@ static int show_file(Compilation *compilation, const char *view, const char *pat
 
     static const ParsedView views[] = {
         {"modules", SHOW_MODULES},
+        {"dependencies", SHOW_DEPENDENCIES},
         {"syntax", SHOW_SYNTAX},
         {"ast",    SHOW_AST},
         {"signatures", SHOW_SIGNATURES},
