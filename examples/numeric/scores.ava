@@ -1,0 +1,53 @@
+import "std/numeric"
+import "std/testing" { assert_eq }
+
+fn main() -> i32 {
+    let features = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+    let weights = [[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]
+    let bias = [2.0, 4.0]
+    var product: [2, 2]f32 = 0.0
+    var scores: [2, 2]f32 = 0.0
+    var totals: [2]f32 = 0.0
+    numeric.matmul_into(features, weights, product)
+    numeric.add_axis_into(product, bias, axis = 1, out = scores) catch _ { return -1 }
+    numeric.sum_axis_into(scores, axis = 0, out = totals) catch _ { return -2 }
+    if totals != [18.0, 24.0] { return -3 }
+    numeric.sum(totals) as i32
+}
+
+test "each output column receives its own bias" {
+    const result = main()
+    assert_eq(result, 42)
+    assert_eq(main(), result)
+}
+
+test "a square shape cannot tell us which dimension to bias" {
+    let a = [[1.0, 2.0], [3.0, 4.0]]
+    let v = [10.0, 20.0]
+    let one = [7.0]
+    var out: [2, 2]f32 = 0.0
+    assert_eq(numeric.add_axis_into(a, v, 0, out), Result.Ok(()))
+    assert_eq(out, [[11.0, 12.0], [23.0, 24.0]])
+    assert_eq(numeric.add_axis_into(a, v, -1, out), Result.Ok(()))
+    assert_eq(out, [[11.0, 22.0], [13.0, 24.0]])
+    assert_eq(numeric.add_axis_into(a, one, 1, out), Result.Ok(()))
+    assert_eq(out, [[8.0, 9.0], [10.0, 11.0]])
+}
+
+test "validate the axis and shapes before writing" {
+    let a: [2, 3]f32 = 0.0
+    let b = [10.0, 20.0]
+    var out: [2, 3]f32 = 7.0
+    let before = out
+    assert_eq(numeric.add_axis_into(a, b, 1, out), Result.Err(numeric.Error.Shape))
+    assert_eq(numeric.add_axis_into(a, b, 0, out[..1, ..]), Result.Err(numeric.Error.Shape))
+    assert_eq(numeric.add_axis_into(a, b, 2, out), Result.Err(numeric.Error.Axis))
+    assert_eq(numeric.sum_axis_into(a, -3, out[0, ..]), Result.Err(numeric.Error.Axis))
+    assert_eq(numeric.sum_axis_into(a, 1, out[0, ..]), Result.Err(numeric.Error.Shape))
+    assert_eq(out, before)
+    let empty: [0, 3]f32 = 0.0
+    var none: [0, 3]f32 = 0.0
+    let zero: [0]f32 = []
+    assert_eq(numeric.add_axis_into(empty, zero, 0, none), Result.Ok(()))
+    assert_eq(numeric.add_axis_into(empty, b, 1, none), Result.Err(numeric.Error.Shape))
+}

@@ -1,0 +1,73 @@
+import "std/numeric"
+import "std/testing" { assert_eq }
+
+fn main() -> i32 {
+    let x = [[1.0, 99.0, 2.0, 99.0, 3.0], [4.0, 99.0, 5.0, 99.0, 6.0]]
+    let a = &x[.., ..].reversed(axis = 0).step_by(2, axis = 1)
+    let b = [[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]
+    var result: [2, 4]f32 = -1.0
+    numeric.matmul_into(a, b, &mut result[.., ..].step_by(2, axis = 1))
+    if result != [[10.0, -1.0, 11.0, -1.0], [4.0, -1.0, 5.0, -1.0]] { return -1 }
+    var row: [2]f32 = 0.0
+    var col: [3]f32 = 0.0
+    numeric.sum_axis_into(a, -1, row) catch _ { return -2 }
+    numeric.sum_axis_into(a, -2, col) catch _ { return -3 }
+    if row != [15.0, 6.0] or col != [5.0, 7.0, 9.0] { return -4 }
+    (numeric.sum(row) + numeric.sum(col)) as i32
+}
+
+test "strided lines and gaps in the output" { assert_eq(main(), 42) }
+
+test "the same element more than once is legal for shared inputs" {
+    let a = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+    var out: [2, 3]f32 = 0.0
+    numeric.add_into(a, a, out)
+    assert_eq(out, [[2.0, 4.0, 6.0], [8.0, 10.0, 12.0]])
+    numeric.multiply_into(a, &a[.., ..].reversed(axis = 1), out)
+    assert_eq(out, [[3.0, 4.0, 3.0], [24.0, 25.0, 24.0]])
+    assert_eq(numeric.dot(a[1, ..], a[0, ..]), 32.0)
+}
+
+test "zero in a reduced dimension writes zero" {
+    let a: [2, 0]f32 = 0.0
+    let b: [0, 3]f32 = 0.0
+    var product: [2, 3]f32 = 7.0
+    numeric.matmul_into(a, b, product)
+    assert_eq(product, [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+    var totals: [3]f32 = 7.0
+    assert_eq(numeric.sum_axis_into(b, 0, totals), Result.Ok(()))
+    assert_eq(totals, [0.0, 0.0, 0.0])
+    var none: [0]f32 = []
+    assert_eq(numeric.sum_axis_into(b, 1, none), Result.Ok(()))
+}
+
+fn product(a: &[?, ?]f32, b: &[?, ?]f32, out: &mut [?, ?]f32) -> Result[void, PreconditionError] {
+    numeric.matmul_into.checked(a, b, out)
+}
+
+test "a dynamic mismatch never writes a prefix" {
+    let a: [2, 3]f32 = 1.0
+    let b: [3, 2]f32 = 2.0
+    var out: [2, 2]f32 = 7.0
+    assert_eq(product(a, b[..2, ..], out), Result.Err(PreconditionError.Shape(
+        ShapeError { parameter = 1, axis = 0, expected = 3, actual = 2 })))
+    assert_eq(product(a, b, out[..1, ..]).is_err(), true)
+    assert_eq(product(a, b, out[.., ..1]).is_err(), true)
+    assert_eq(out, [[7.0, 7.0], [7.0, 7.0]])
+}
+
+test "f32 accumulation follows logical order" {
+    let x = [16777216.0, 1.0, -16777216.0, 1.0]
+    assert_eq(numeric.sum(x), 1.0)
+    let nan = [f32.NAN, 2.0]
+    assert_eq(numeric.sum(nan).is_nan(), true)
+}
+
+test "rank three supplies ordinary vector arguments" {
+    let cube = [[[1.0, 2.0], [3.0, 4.0]], [[5.0, 6.0], [7.0, 8.0]]]
+    var sums: [4]f32 = 0.0
+    for (i, line) in cube.lines(axis = 1).enumerate() {
+        sums[i] = numeric.sum(line)
+    }
+    assert_eq(sums, [4.0, 6.0, 12.0, 14.0])
+}

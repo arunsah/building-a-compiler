@@ -1,0 +1,53 @@
+import "std/numeric"
+import "std/testing" { assert_eq }
+
+fn main() -> i32 {
+    let a = [[4, 8], [5, 7]]
+    let failure = numeric.reshape(a, [4, 1]).err()
+    if failure != Option.Some(numeric.Error.Shape) { return -1 }
+
+    let cube = [[[4, 8], [5, 7]], [[1, 2], [3, 4]]]
+    var out: [2, 2, 2]i32 = 9
+    let saved = out
+    if numeric.copy_into(cube, out) != Result.Err(numeric.Error.Shape) { return -2 }
+    if out != saved { return -3 }
+
+    numeric.copy_into(cube[0, .., ..], out[1, .., ..]) catch _ { return -4 }
+    if out[0] != saved[0] or out[1] != cube[0] { return -5 }
+    let rows = numeric.reshape(&out.flat(), [4, 2]) catch _ { return -6 }
+    let last = rows.row(3)
+    if last[0] != 5 or last[1] != 7 { return -7 }
+    42
+}
+
+test "reject whole batches and accept explicit planes or flat storage" {
+    const result = main()
+    assert_eq(result, 42)
+    assert_eq(main(), result)
+}
+
+test "rank takes precedence over count, overflow and empty output" {
+    let a = [[4, 8], [5, 7]]
+    let empty: [2, 0]i32 = 0
+    let max = 0usize - 1
+    assert_eq(numeric.reshape(a, [2, 1]).err(), Option.Some(numeric.Error.Shape))
+    assert_eq(numeric.reshape(a, [max, 2]).err(), Option.Some(numeric.Error.Shape))
+    assert_eq(numeric.reshape(empty, [0, 2]).err(), Option.Some(numeric.Error.Shape))
+}
+
+test "an empty trailing axis still counts towards rank" {
+    let empty: [2, 2, 0]i32 = 0
+    var out: [2, 2, 0]i32 = 0
+    assert_eq(numeric.copy_into(empty, out), Result.Err(numeric.Error.Shape))
+}
+
+struct Pair { values: [2]i32 }
+
+test "a record containing an array is one element" -> Result[void, numeric.Error] {
+    let pairs = [Pair { values = [4, 8] }, Pair { values = [5, 7] }]
+    let rows = numeric.reshape(pairs, [2, 1])?
+    let last = rows.row(1)
+    assert_eq(last.len(), 1usize)
+    assert_eq(last[0].values, [5, 7])
+    Result.Ok(())
+}

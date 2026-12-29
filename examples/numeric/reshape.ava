@@ -1,0 +1,47 @@
+import "std/numeric"
+import "std/testing" { assert_eq }
+
+fn main() -> i32 {
+    let a = [[1, 2, 40], [2, 3, 4]]
+    let rows = numeric.reshape(&a.flat(), [3, 2]) catch _ { return -1 }
+    if rows.shape() != [3usize, 2usize] { return -2 }
+    let middle = rows.row(1)
+    middle[0] + middle[1]
+}
+
+test "a row can cross an old row boundary" {
+    const value = main()
+    assert_eq(value, 42)
+    assert_eq(main(), value)
+}
+
+fn validate(a: &[?]i32, dims: [2]usize) -> Result[void, numeric.Error] {
+    let rows = numeric.reshape(a, dims)?
+    if rows.shape()[0] != 0 {
+        let last = rows.row(dims[0] - 1)
+        if last.len() != dims[1] { return Result.Err(numeric.Error.Shape) }
+    }
+    Result.Ok(())
+}
+
+test "zero, overflow, length and pitch" {
+    let a = [1, 2, 3, 4]
+    let empty: [0]i32 = []
+    let max = 0usize - 1
+    assert_eq(validate(empty, [max, 0]), Result.Ok(()))
+    assert_eq(validate(empty, [0, max]), Result.Ok(()))
+    assert_eq(validate(a, [max, 2]), Result.Err(numeric.Error.Overflow))
+    assert_eq(validate(a, [3, 1]), Result.Err(numeric.Error.Count))
+    assert_eq(validate(&a[..].reversed(), [2, 2]), Result.Err(numeric.Error.Layout))
+    assert_eq(validate(&a[..].step_by(2), [1, 2]), Result.Err(numeric.Error.Layout))
+}
+
+test "the source becomes writable after the last use" -> Result[void, numeric.Error] {
+    var a = [1, 2, 3, 4]
+    let rows = numeric.reshape(a, [2, 2])?
+    let last = rows.row(1)
+    let total = last[0] + last[1]
+    a[0] = total
+    assert_eq(a[0], 7)
+    Result.Ok(())
+}

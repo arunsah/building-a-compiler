@@ -1,0 +1,26 @@
+import "std/numeric"
+import "std/testing" { assert_eq }
+
+fn main() -> i32 {
+    let inputs: [4, 3]f32 = [
+        [1.0, 2.0, 3.0],
+        [2.0, 3.0, 4.0],
+        [3.0, 4.0, 5.0],
+        [4.0, 5.0, 6.0],
+    ]
+    let weights: [3, 2]f32 = 0.5
+    var predictions: [4, 2]f32 = 0.0
+    numeric.matmul_into(inputs, weights, predictions)
+    if predictions != [[3.0, 3.0], [4.5, 4.5], [6.0, 6.0], [7.5, 7.5]] { return -1 }
+    numeric.sum(&predictions.flat()) as i32
+}
+
+test "the four rows from Appendix AC" { assert_eq(main(), 42) }
+
+test "two different columns of fractional weights" {
+    let inputs = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+    let weights = [[0.5, -0.5], [0.25, 2.0], [-1.0, 0.0]]
+    var scores: [2, 2]f32 = 0.0
+    numeric.matmul_into(inputs, weights, scores)
+    assert_eq(scores, [[-2.0, 3.5], [-2.75, 8.0]])
+}

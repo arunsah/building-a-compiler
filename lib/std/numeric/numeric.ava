@@ -1,0 +1,116 @@
+@derive(Equal)
+pub enum Error { Overflow, Count, Layout, Axis, Shape }
+
+// Keep the caller’s descriptor alive. Each row borrows the same storage.
+pub struct Rows[T] { items: &[?]T, dims: [2]usize }
+
+impl[T] Rows[T] {
+    pub fn shape(self: &Self) -> [2]usize { self.dims }
+    pub fn row(self: &Self, index: usize) -> &[?]T requires index < self.dims[0] {
+        let data = self.items
+        let first = index * self.dims[1]
+        &data[first..first + self.dims[1]]
+    }
+}
+
+pub fn reshape[T](source: &[?]T, dims: [2]usize) -> Result[Rows[T], Error] {
+    // T can itself be an array. A row must slice in the units we counted.
+    if source.rank() != 1 { return Result.Err(Error.Shape) }
+    // Unsigned subtraction wraps. Check the product before computing it.
+    if dims[1] != 0 and dims[0] > (0usize - 1) / dims[1] { return Result.Err(Error.Overflow) }
+    if dims[0] * dims[1] != source.len() { return Result.Err(Error.Count) }
+    if not source.is_contiguous() { return Result.Err(Error.Layout) }
+    Result.Ok(Rows[T] { items = &source, dims })
+}
+
+// Copy in logical order, including when the caller changes the row width.
+pub fn copy_into[T: Copy](source: &[?, ?]T, out: &mut [?, ?]T) -> Result[void, Error] {
+    if source.rank() != 2 or out.rank() != 2 { return Result.Err(Error.Shape) }
+    if source.element_count() != out.element_count() { return Result.Err(Error.Count) }
+    if out.element_count() == 0 { return Result.Ok(()) }
+    let width = out.shape()[1]
+    var k = 0usize
+    // Both sides select two coordinates. This also type-checks when
+    // T is an array and the rank check above rejects the call.
+    let input = source.shape()
+    for i in 0usize..input[0] {
+        for j in 0usize..input[1] {
+            out[k / width, k % width] = source[i, j]
+            k += 1
+        }
+    }
+    Result.Ok(())
+}
+
+pub fn transpose_into[T: Copy](a: &[m?, n?]T, out: &mut [n?, m?]T) -> void {
+    if out.element_count() == 0 { return () }
+    for i in 0usize..m {
+        for j in 0usize..n { out[j, i] = a[i, j] }
+    }
+}
+
+pub fn sum(values: &[?]f32) -> f32 {
+    var total = 0.0
+    for x in values { total += x }
+    total
+}
+
+pub fn dot(a: &[n?]f32, b: &[n?]f32) -> f32 {
+    var total = 0.0
+    for i in 0usize..n { total += a[i] * b[i] }
+    total
+}
+
+pub fn add_into(a: &[m?, n?]f32, b: &[m?, n?]f32, out: &mut [m?, n?]f32) -> void {
+    if out.element_count() == 0 { return () }
+    for i in 0usize..m {
+        for j in 0usize..n { out[i, j] = a[i, j] + b[i, j] }
+    }
+}
+
+pub fn multiply_into(a: &[m?, n?]f32, b: &[m?, n?]f32, out: &mut [m?, n?]f32) -> void {
+    if out.element_count() == 0 { return () }
+    for i in 0usize..m {
+        for j in 0usize..n { out[i, j] = a[i, j] * b[i, j] }
+    }
+}
+
+pub fn matmul_into(a: &[m?, n?]f32, b: &[n?, p?]f32, out: &mut [m?, p?]f32) -> void {
+    if out.element_count() == 0 { return () }
+    for i in 0usize..m {
+        for j in 0usize..p {
+            out[i, j] = dot(a[i, ..], b[.., j])
+        }
+    }
+}
+
+fn axis_index(axis: isize) -> Result[usize, Error] {
+    if axis < -2 or axis > 1 { return Result.Err(Error.Axis) }
+    Result.Ok(if axis < 0 { (axis + 2) as usize } else { axis as usize })
+}
+
+// Reduce along the selected axis. A line of length zero sums to +0.
+pub fn sum_axis_into(a: &[?, ?]f32, axis: isize, out: &mut [?]f32) -> Result[void, Error] {
+    let d = axis_index(axis)?
+    if out.len() != a.shape()[1 - d] { return Result.Err(Error.Shape) }
+    for (i, line) in a.lines(axis = axis).enumerate() { out[i] = sum(line) }
+    Result.Ok(())
+}
+
+// The vector coordinate follows the selected axis, even for square inputs.
+pub fn add_axis_into(a: &[?, ?]f32, b: &[?]f32, axis: isize,
+                     out: &mut [?, ?]f32) -> Result[void, Error] {
+    let d = axis_index(axis)?
+    let dims = a.shape()
+    if out.shape() != dims or (b.len() != 1 and b.len() != dims[d]) {
+        return Result.Err(Error.Shape)
+    }
+    if out.element_count() == 0 { return Result.Ok(()) }
+    for i in 0usize..dims[0] {
+        for j in 0usize..dims[1] {
+            let k = if b.len() == 1 { 0usize } else if d == 0 { i } else { j }
+            out[i, j] = a[i, j] + b[k]
+        }
+    }
+    Result.Ok(())
+}
