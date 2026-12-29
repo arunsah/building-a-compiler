@@ -1,0 +1,12 @@
+// One weight used on two integer features. Keep both contributions.
+struct Sample { x: i32, y: i32, target: i32 }
+
+fn residual(s: Sample, w: i32) -> i32 {
+    w * s.x + w * s.y - s.target
+}
+
+export "c" fn predict(w: i32) -> i32 {
+    residual(Sample { x = 3, y = 4, target = 7 }, w)
+}
+
+fn main() -> i32 { predict(7) }

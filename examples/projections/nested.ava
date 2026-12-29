@@ -1,0 +1,18 @@
+// A leading unit parameter and a unit field both consume zero slots.
+// Each call needs an independent result even if it uses the same input.
+struct Row { marker: (), cells: (i32, i32, i32) }
+
+fn choose(flag: bool, x: i32, y: i32) -> i32 {
+    if flag { x } else { y }
+}
+
+fn score(marker: (), row: Row, flag: bool) -> i32 {
+    let a = choose(flag, row.cells.2, row.cells.0)
+    let b = choose(flag, row.cells.1, row.cells.2)
+    a + b
+}
+
+fn main() -> i32 {
+    let row = Row { marker = (), cells = (3, 5, 17) }
+    score((), row, true) + score((), row, false)
+}

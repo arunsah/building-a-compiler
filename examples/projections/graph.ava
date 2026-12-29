@@ -1,0 +1,15 @@
+// Count the bytes spanned by the two uses of the shared dependency.
+// Each source span is half-open. The inputs are already validated.
+struct Edge { source: i32, span: (i32, i32), target: i32 }
+
+fn width(edge: Edge) -> i32 {
+    edge.span.1 - edge.span.0
+}
+
+export "c" fn uses(start: i32) -> i32 {
+    let a = Edge { source = 1, span = (start, 27), target = 3 }
+    let b = Edge { source = 2, span = (7, 31), target = 3 }
+    width(a) + width(b)
+}
+
+fn main() -> i32 { uses(9) }

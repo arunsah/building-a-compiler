@@ -1,0 +1,12 @@
+// Same calculation with an array. The input has a compact byte home.
+struct Sample { xy: [2]i32, target: i32 }
+
+fn residual(s: Sample, w: i32) -> i32 {
+    w * s.xy[0] + w * s.xy[1] - s.target
+}
+
+export "c" fn packed(w: i32) -> i32 {
+    residual(Sample { xy = [3, 4], target = 7 }, w)
+}
+
+fn main() -> i32 { packed(7) }

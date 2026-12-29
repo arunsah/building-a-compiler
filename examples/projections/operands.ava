@@ -1,0 +1,10 @@
+// Two different projections can legitimately name the same incoming slot.
+struct Pair { left: i32, right: i32 }
+
+fn twice(p: Pair) -> i32 { p.left + p.left }
+fn negate(p: Pair) -> i32 { -p.right }
+
+fn main() -> i32 {
+    let p = Pair { left = 20, right = -2 }
+    twice(p) + negate(p)
+}

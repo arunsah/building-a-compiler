@@ -36378,7 +36378,24 @@ static bool compact_regions(const IrFunction *ir, const MachineFunction *fn, Sta
     return ok;
 }
 
-// Give every definition its own range, then place the mutable locals.
+// Incoming parameters occupy a fixed prefix. Only a direct projection
+// from that prefix may reuse it. A nested projection inherits the proof.
+// An assignment to a var parameter writes a distinct mutable local.
+static bool parameter_field(const TypeTable *types, const MachineFunction *fn,
+                            const IrInstruction *op, size_t prefix, ComponentRange *out) {
+    if (op->opcode != IR_PROJECT || op->location.depth) return false;
+    TypeId parent = fn->value_types[op->operand];
+    ComponentRange base = fn->values[op->operand];
+    if (base.first >= prefix || stores_array(types, parent)) return false;
+    const AggregateType *shape = aggregate_for(types, parent);
+    if (!shape || shape->alternatives || op->position >= shape->count) return false;
+    ComponentRange field = shape->ranges[op->position];
+    if (!field.count) return false;
+    *out = (ComponentRange){.first = base.first + field.first, .count = field.count};
+    return true;
+}
+
+// Assign each other definition its own range, then place mutable locals.
 // An empty range records a position without reserving a word there.
 static bool plan_frame(const IrFunction *ir, MachineFunction *fn) {
     if (ir->value_count) {
@@ -36395,12 +36412,16 @@ static bool plan_frame(const IrFunction *ir, MachineFunction *fn) {
         return false;
     }
 
+    size_t parameters = 0;
     for (size_t pc = 0; pc < ir->count; pc++) {
         const IrInstruction *op = &ir->instructions[pc];
         TypeId type = ir_result_type(op);
         if (type == TYPE_UNKNOWN) continue;
         fn->value_types[op->result] = type;
+        if (parameter_field(ir->owner->types, fn, op, parameters, &fn->values[op->result]))
+            continue;
         if (!place_slots(fn, &fn->values[op->result], definition_slots(ir, op, type))) return false;
+        if (op->opcode == IR_PARAM) parameters = fn->slot_count;
     }
     for (size_t i = 0; i < ir->local_count; i++) {
         size_t count = fn->byte_locals[i] ? 0 : component_slots(ir, ir->local_types[i]);
@@ -36770,8 +36791,8 @@ static ComponentRange field_slots(const MachineProgram *machine, size_t value, s
     return range;
 }
 
-// Distinct IR values and locals have disjoint ranges. A field occupies a
-// subrange of its parent. Each component already holds a normalised word.
+// Parameter projections can share a read-only source. Every destination
+// written by this helper has a distinct range of normalised words.
 static bool move_components(MachineProgram *machine, ComponentRange to, ComponentRange from) {
     if (to.count != from.count) {
         fputs("backend: incompatible component ranges\n", stderr);
@@ -38458,8 +38479,10 @@ static bool select_function(const IrFunction *ir, MachineProgram *machine) {
             }
             ComponentRange from = field_slots(machine, instruction.operand, field);
             // A unit projection has no result number.
-            if (from.count && !move_components(machine, function->values[instruction.result], from))
-                return false;
+            if (from.count) {
+                ComponentRange to = function->values[instruction.result];
+                if (to.first != from.first && !move_components(machine, to, from)) return false;
+            }
             continue;
         }
 
@@ -39402,7 +39425,7 @@ static bool verify_frame(const MachineFunction *fn, const IrFunction *body, size
         free(expected);
         if (!match) return false;
     }
-    size_t next = 0;
+    size_t next = 0, parameters = 0;
     for (size_t pc = 0; pc < body->count; pc++) {
         const IrInstruction *op = &body->instructions[pc];
         TypeId type = ir_result_type(op);
@@ -39410,9 +39433,31 @@ static bool verify_frame(const MachineFunction *fn, const IrFunction *body, size
         if (fn->value_types[op->result] != type ||
             (stores_array(body->owner->types, type) && !fn->regions)) return false;
         ComponentRange range = fn->values[op->result];
+        if (range.first < next && range.count) {
+            // Reconstruct the start from the previous sibling's end.
+            // A shifted field, local or extra instruction must fail.
+            if (op->opcode != IR_PROJECT || op->location.depth || op->operand >= op->result ||
+                !fn->starts || fn->starts[pc] != fn->starts[pc + 1]) return false;
+            ComponentRange base = fn->values[op->operand];
+            TypeId parent = fn->value_types[op->operand];
+            const AggregateType *shape = ir_aggregate(body->owner, parent);
+            if (!shape || shape->alternatives || stores_array(body->owner->types, parent) ||
+                op->position >= shape->count || base.first >= parameters ||
+                base.count > parameters - base.first) return false;
+            size_t offset = 0;
+            if (op->position) {
+                ComponentRange prior = shape->ranges[op->position - 1];
+                offset = prior.first + prior.count;
+            }
+            if (offset >= base.count || range.first != base.first + offset ||
+                range.count != component_slots(body, type) ||
+                range.count > base.count - offset) return false;
+            continue;
+        }
         if (range.first != next || range.count != definition_slots(body, op, type) ||
             range.count > fn->slot_count - next) return false;
         next += range.count;
+        if (op->opcode == IR_PARAM) parameters = next;
     }
     for (size_t i = 0; i < body->local_count; i++) {
         ComponentRange range = fn->locals[i];
@@ -40515,20 +40560,53 @@ static bool verify_native_view(const MachineProgram *p, const MachineFunction *f
     return ok;
 }
 
+// A valid frame does not prove that a consumer read the intended field.
+// Check slot traffic against the IR, including when both operands share a slot.
+static bool verify_scalar_slots(const MachineInstruction *code, const MachineFunction *fn,
+                                const IrInstruction *op, size_t start, size_t end) {
+    size_t i = start;
+    switch (op->opcode) {
+    case IR_NEG: case IR_NOT: case IR_BIT_NOT: case IR_CAST: case IR_POP_COUNT:
+        if (end - i < 2 || !moves_slot(fn, code[i], X64_RAX, op->operand, true))
+            return false;
+        ++i;
+        break;
+    case IR_ADD: case IR_SUB: case IR_MUL: case IR_DIV: case IR_REM:
+    case IR_BIT_AND: case IR_BIT_OR: case IR_BIT_XOR: case IR_SHL: case IR_SHR:
+    case IR_EQ: case IR_NE: case IR_LT: case IR_LE: case IR_GT: case IR_GE:
+        if (end - i < 4 || !moves_slot(fn, code[i], X64_RAX, op->left, true) ||
+            !moves_slot(fn, code[i + 1], X64_RCX, op->right, true)) return false;
+        i += 2;
+        break;
+    default:
+        return true;
+    }
+    // The calculation and any narrowing use registers until the result store.
+    for (; i < end - 1; ++i)
+        if (code[i].first.kind == OPERAND_STACK || code[i].second.kind == OPERAND_STACK)
+            return false;
+    return moves_slot(fn, code[end - 1], X64_RAX, op->result, false);
+}
+
 static bool verify_memory_accesses(const MachineProgram *p, const MachineFunction *fn,
                             const IrFunction *body) {
-    if (!fn->starts || fn->starts[body->count] != fn->end) return false;
+    if (!fn->starts || fn->starts[body->count] != fn->end) goto invalid;
     size_t next_label = body->count;
     for (size_t pc = 0; pc < body->count; pc++) {
         const IrInstruction *op = &body->instructions[pc];
         size_t i = fn->starts[pc], end = fn->starts[pc + 1];
-        if (i < fn->begin || end < i || end > fn->end) return false;
-        if (op->opcode == IR_RETIRE && i != end) return false;
+        if (i < fn->begin || end < i || end > fn->end) goto invalid;
+        if (!verify_scalar_slots(p->instructions, fn, op, i, end)) {
+            fprintf(stderr, "backend: invalid scalar slot transfer in %s at IR instruction %zu\n",
+                    fn->symbol, pc);
+            return false;
+        }
+        if (op->opcode == IR_RETIRE && i != end) goto invalid;
         if (op->opcode >= IR_PTR_BASE && op->opcode <= IR_PTR_OFFSET &&
-            !verify_pointer_op(p, fn, op, i, end)) return false;
+            !verify_pointer_op(p, fn, op, i, end)) goto invalid;
         if (native_view_op(op) || view_access(p->types, op)) {
-            if (!verify_native_view(p, fn, op, i, end, next_label)) return false;
-        } else if (op->opcode == IR_CHECK_INDEX && !verify_index(p, fn, op, i, end)) return false;
+            if (!verify_native_view(p, fn, op, i, end, next_label)) goto invalid;
+        } else if (op->opcode == IR_CHECK_INDEX && !verify_index(p, fn, op, i, end)) goto invalid;
         for (size_t j = i; j < end; j++) {
             MachineInstruction ins = p->instructions[j];
             if (ins.opcode == MACHINE_LABEL && ins.first.kind == OPERAND_BLOCK_LABEL &&
@@ -40536,9 +40614,12 @@ static bool verify_memory_accesses(const MachineProgram *p, const MachineFunctio
         }
         if (!view_access(p->types, op) && (op->opcode == IR_LOAD || op->opcode == IR_STORE || op->opcode == IR_BORROW ||
              (op->opcode == IR_PROJECT && op->location.depth)) &&
-            !verify_access(p, fn, body, op, i, end)) return false;
+            !verify_access(p, fn, body, op, i, end)) goto invalid;
     }
     return true;
+invalid:
+    fprintf(stderr, "backend: invalid index check, pointer operation or memory transfer in %s\n", fn->symbol);
+    return false;
 }
 
 static bool verify_body(const MachineProgram *program, size_t index,
@@ -40564,10 +40645,7 @@ static bool verify_body(const MachineProgram *program, size_t index,
         return false;
     }
 
-    if (!verify_memory_accesses(program, function, body)) {
-        fprintf(stderr, "backend: invalid index check, pointer operation or memory transfer in %s\n", function->symbol);
-        return false;
-    }
+    if (!verify_memory_accesses(program, function, body)) return false;
 
     // The entry label, push rbp and mov rbp, rsp precede the reservation.
     if (end - begin < 4) {
