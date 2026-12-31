@@ -37,14 +37,15 @@ pub unsafe fn mode(fd: i32, executable: bool) -> i64 {
 pub struct Stat { pub device: u64, pub inode: u64, pub mode: u32, pub size: u64 }
 pub unsafe fn stat(base: i32, path: *u8, follow: bool) -> Result[Stat, i32] {
     var data: [18]u64 = 0
-    let flags = if follow { 0usize } else { 256usize }
-    let r = unsafe { raw.syscall(n.NEWFSTATAT, base, path, ptr.from_mut(data[0]), flags) }
+    let (p, _) = ptr.data_mut(data[..]) catch _ { return Result.Err(14) }
+    let r = unsafe { stat_once(base, path, follow, p) }
     if r < 0 { return Result.Err((-r) as i32) }
     Result.Ok(Stat { device = data[0], inode = data[1], mode = data[3] as u32, size = data[6] })
 }
 pub unsafe fn fstat(fd: i32) -> Result[Stat, i32] {
     var data: [18]u64 = 0
-    let r = unsafe { raw.syscall(n.FSTAT, fd, ptr.from_mut(data[0])) }
+    let (p, _) = ptr.data_mut(data[..]) catch _ { return Result.Err(14) }
+    let r = unsafe { fstat_once(fd, p) }
     if r < 0 { return Result.Err((-r) as i32) }
     Result.Ok(Stat { device = data[0], inode = data[1], mode = data[3] as u32, size = data[6] })
 }
@@ -75,3 +76,15 @@ pub fn record(bytes: &[?]u8, start: usize) -> Option[Record] {
     if end == start + 19 or end == start + n { return Option.None }
     Option.Some(Record { next = start + n, end, hint = bytes[start + 18] })
 }
+
+unsafe fn stat_once(base: i32, path: *u8, follow: bool, out: *mut u64) -> i64 {
+    let flags = if follow { 0usize } else { 256usize }
+    unsafe { raw.syscall(n.NEWFSTATAT, base, path, out, flags) }
+}
+unsafe fn fstat_once(fd: i32, out: *mut u64) -> i64 {
+    unsafe { raw.syscall(n.FSTAT, fd, out) }
+}
+pub unsafe fn resolve(fd: i32, out: *mut u8, count: usize, link: *u8) -> i64 {
+    unsafe { readlink(link, out, count) }
+}
+pub unsafe fn process_id(reserved: usize) -> i64 { unsafe { raw.syscall(n.GETPID) } }

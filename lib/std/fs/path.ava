@@ -342,7 +342,8 @@ impl Path {
         if self.count >= 4096 { return Result.Err(PathError.TooLong) }
         for i in 0usize..self.count { scratch[i] = unsafe { self.data[i] } }
         scratch[self.count] = 0
-        Result.Ok(ptr.from(scratch[0]))
+        let (p, _) = ptr.data(scratch[..]) catch _ { return Result.Err(PathError.NotContiguous) }
+        Result.Ok(p)
     }
 }
 

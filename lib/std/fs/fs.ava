@@ -1,5 +1,4 @@
 pub import "std/io" { Source }
-import "std/os/linux" { raw, numbers }
 pub import "std/fs/path.ava" { Path, PathBuf, PathError, JoinError, PathInput, Component, Components }
 import "std/testing" { assert }
 import "std/io" { Handle, Error, ErrorKind, ByteSink }
@@ -467,7 +466,7 @@ pub fn absolute[P: PathInput, A: Allocator](name: &P) -> Result[PathBuf, FileErr
     let path = name.try_path().map_err(path_error)?
     if path.is_absolute() { return path.to_owned[A]().map_err(storage) }
     var buf: [4096]u8 = 0
-    let n = unsafe { os.cwd(ptr.from_mut(buf[0]), 4096) }
+    let n = unsafe { os.cwd(output_data(buf), 4096) }
     if n < 0 { return Result.Err(failure(Operation.Resolve, n)) }
     if n <= 1 or buf[0] != 47 { return Result.Err(issue(Problem.InvalidRecord)) }
     let base = Path.from_bytes(buf[..(n as usize - 1)]).map_err(path_error)?
@@ -497,7 +496,7 @@ impl File {
             i += 1
         }
         var buf: [4096]u8 = 0
-        let count = unsafe { os.readlink(ptr.from(link[0]), ptr.from_mut(buf[0]), 4096) }
+        let count = unsafe { os.resolve(self.fd, output_data(buf), 4096, name_data(link)) }
         if count < 0 { return Result.Err(failure(Operation.Resolve, count)) }
         if count == 4096 { return Result.Err(issue(Problem.PathTooLong)) }
         let path = Path.from_bytes(buf[..count as usize]).map_err(path_error)?
@@ -600,7 +599,7 @@ fn stage[P: PathInput](base: i32, name: &P, replace: bool, mode: FileMode, durab
         Option.None -> open_at(base, ".", os.DIRECTORY)?,
         Option.Some(dir) -> open_at(base, dir, os.DIRECTORY)?,
     }
-    let pid = unsafe { raw.syscall(numbers.GETPID) }
+    let pid = unsafe { os.process_id(0) }
     for i in 0usize..256 {
         let temp = candidate((pid as usize) * 256 + i)
         var same = true
@@ -609,7 +608,7 @@ fn stage[P: PathInput](base: i32, name: &P, replace: bool, mode: FileMode, durab
                 break }
         }
         if same { continue }
-        let fd = unsafe { os.open(parent.fd, ptr.from(temp[0]), os.CREATE_NEW) }
+        let fd = unsafe { os.open(parent.fd, name_data(temp), os.CREATE_NEW) }
         if fd == -17 { continue }
         if fd < 0 { return Result.Err(failure(Operation.Create, fd)) }
         return Result.Ok(Staged { parent, file = File { fd = fd as i32 }, leaf, temp,
@@ -633,7 +632,7 @@ impl Staged {
     fn discard(self: &mut Self) -> i64 {
         if not self.pending { return 0 }
         self.pending = false
-        unsafe { os.unlink(self.parent.fd, ptr.from(self.temp[0]), false) }
+        unsafe { os.unlink(self.parent.fd, name_data(self.temp), false) }
     }
     fn cancel(self: &mut Self, var error: FileError) -> FileError {
         if self.file.fd >= 0 {
@@ -663,7 +662,7 @@ impl Staged {
         self.file.shut() catch code { return Result.Err(self.cancel(issue(Problem.Close(code)))) }
         let base = self.parent.fd
         let result = unsafe {
-            os.rename(base, ptr.from(self.temp[0]), base, ptr.from(self.leaf[0]), self.replace)
+            os.rename(base, name_data(self.temp), base, name_data(self.leaf), self.replace)
         }
         if result < 0 {
             var error = failure(Operation.Install, result)
@@ -813,4 +812,14 @@ test "a missing descriptor link is a resolution failure" {
     let err = issue(Problem.System(Operation.Resolve, 2))
     assert(err.kind() == Kind.Unsupported)
     assert(err.cause == Problem.System(Operation.Resolve, 2))
+}
+
+// Expose the whole bounded selection, including the terminator.
+fn name_data(bytes: &[?]u8) -> *u8 {
+    let (p, _) = ptr.data(bytes) catch _ { return null }
+    p
+}
+fn output_data(bytes: &mut [?]u8) -> *mut u8 {
+    let (p, _) = ptr.data_mut(bytes) catch _ { return null }
+    p
 }

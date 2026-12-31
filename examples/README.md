@@ -984,3 +984,5 @@ On Linux x86-64, [inspect a directory](filesystem/README.md) and [publish its so
 ```
 
 [Compare memory, files and standard input](input/README.md). On Linux x86-64, [select lines by prefix](input/lines.ava) and try creating the same report twice.
+
+[Application memory and files](host-files/README.md) · [Word counter](host-files/words.ava)

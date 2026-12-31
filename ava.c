@@ -13,7 +13,11 @@
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE
 #endif
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #define _XOPEN_SOURCE 700
+#include <fcntl.h>
 #include <dirent.h>
 #include <errno.h>
 #include <inttypes.h>
@@ -1843,7 +1847,8 @@ typedef enum {
 // The native body remains ordinary, checked Ava. Only the interpreter
 // substitutes these operations, at a call with the same verified signature.
 typedef enum {
-    HOST_NONE, HOST_READ, HOST_WRITE, HOST_STOP
+    HOST_NONE, HOST_READ, HOST_WRITE, HOST_STOP, HOST_APP,
+    HOST_OPEN, HOST_MKDIR, HOST_UNLINK, HOST_RENAME, HOST_SYNC, HOST_MODE, HOST_ENTRIES, HOST_CWD, HOST_STAT, HOST_FSTAT, HOST_RESOLVE, HOST_CLOSE, HOST_PID
 } HostOperation;
 
 // Keep the original coordinates even when a scalar removes an axis.
@@ -3104,7 +3109,7 @@ typedef struct {
     size_t application_count;
     char **environment;
     size_t environment_count, launch_bytes;
-    TypeId launch_storage, launch_loan;
+    TypeId launch_storage, launch_loan, app_storage, app_loan;
     EarlyJob *early;
     struct NumberBytes *numbers;
     char **queries;
@@ -7666,7 +7671,7 @@ typedef enum {
     PROVIDER_PROCESS_LAUNCH,
     PROVIDER_PTR,
     PROVIDER_ORDER,
-    PROVIDER_IO_HANDLE, PROVIDER_IO,
+    PROVIDER_IO_HANDLE, PROVIDER_IO, PROVIDER_FILES, PROVIDER_OS_IO,
     PROVIDER_FMT_FORMAT,
     PROVIDER_COUNT
 } StandardProvider;
@@ -7681,6 +7686,8 @@ static const char *const providers[PROVIDER_COUNT] = {
     [PROVIDER_PROCESS_LAUNCH] = "process/launch/launch.ava",
     [PROVIDER_PTR] = "ptr/ptr.ava",
     [PROVIDER_ORDER] = "order/order.ava",
+    [PROVIDER_FILES] = "os/linux/x86_64/files.ava",
+    [PROVIDER_OS_IO] = "os/linux/x86_64/io.ava",
     [PROVIDER_IO_HANDLE] = "io/handle.ava",
     [PROVIDER_IO] = "io/io.ava",
     [PROVIDER_FMT_FORMAT] = "fmt/format.ava",
@@ -21918,6 +21925,20 @@ static HostOperation host_operation(const Compilation *c, const Function *fn) {
         {"read_once", PROVIDER_IO_HANDLE, HOST_READ},
         {"write_once", PROVIDER_IO_HANDLE, HOST_WRITE},
         {"stop_program", PROVIDER_IO, HOST_STOP},
+        {"open", PROVIDER_FILES, HOST_OPEN},
+        {"mkdir", PROVIDER_FILES, HOST_MKDIR},
+        {"unlink", PROVIDER_FILES, HOST_UNLINK},
+        {"rename", PROVIDER_FILES, HOST_RENAME},
+        {"sync", PROVIDER_FILES, HOST_SYNC},
+        {"mode", PROVIDER_FILES, HOST_MODE},
+        {"entries", PROVIDER_FILES, HOST_ENTRIES},
+        {"cwd", PROVIDER_FILES, HOST_CWD},
+        {"stat_once", PROVIDER_FILES, HOST_STAT},
+        {"fstat_once", PROVIDER_FILES, HOST_FSTAT},
+        {"resolve", PROVIDER_FILES, HOST_RESOLVE},
+        {"close", PROVIDER_OS_IO, HOST_CLOSE},
+        {"process_id", PROVIDER_FILES, HOST_PID},
+        {"application_buffer", PROVIDER_MEMORY, HOST_APP},
     };
     for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
         if (spelling_equals(src, &fn->name, names[i].name) &&
@@ -21925,9 +21946,51 @@ static HostOperation host_operation(const Compilation *c, const Function *fn) {
     return HOST_NONE;
 }
 
+// i32, usize, bool, readable byte pointer, writable byte or stat pointer.
+static const char *file_parameters(HostOperation op) {
+    switch (op) {
+    case HOST_OPEN: return "ipn";
+    case HOST_MKDIR: return "ip";
+    case HOST_UNLINK: return "ipb";
+    case HOST_RENAME: return "ipipb";
+    case HOST_SYNC: return "i";
+    case HOST_MODE: return "ib";
+    case HOST_ENTRIES: return "iwn";
+    case HOST_CWD: return "wn";
+    case HOST_STAT: return "ipbs";
+    case HOST_FSTAT: return "is";
+    case HOST_RESOLVE: return "iwnp";
+    case HOST_CLOSE: return "i";
+    case HOST_PID: return "n";
+    default: return NULL;
+    }
+}
+
 static bool host_signature(const TypeTable *t, HostOperation op, const Signature *sig) {
-    if (!sig || sig->abi != ABI_AVA || sig->is_unsafe || sig->clause_count ||
-        sig->count != sig->ordinary_count || !sig->count || sig->parameters[0] != TYPE_I32)
+    if (!sig || sig->abi != ABI_AVA || sig->clause_count || sig->count != sig->ordinary_count)
+        return false;
+    const char *params = file_parameters(op);
+    if (params) {
+        if (!sig->is_unsafe || sig->result != TYPE_I64 || sig->count != strlen(params)) return false;
+        for (size_t i = 0; i < sig->count; i++) {
+            char ch = params[i];
+            TypeId t0 = sig->parameters[i];
+            if (ch == 'i' || ch == 'n' || ch == 'b') {
+                if (t0 != (ch == 'i' ? TYPE_I32 : ch == 'n' ? TYPE_USIZE : TYPE_BOOL)) return false;
+            } else {
+                const TypeEntry *ptr = pointer_for(t, t0);
+                if (!ptr || ptr->writable != (ch != 'p') ||
+                    ptr->referent != (ch == 's' ? TYPE_U64 : TYPE_U8)) return false;
+            }
+        }
+        return true;
+    }
+    if (op == HOST_APP) {
+        const TypeEntry *ret = pointer_for(t, sig->result);
+        return sig->is_unsafe && sig->count == 1 && sig->parameters[0] == TYPE_USIZE &&
+               ret && ret->referent == TYPE_U8 && ret->writable;
+    }
+    if (sig->is_unsafe || !sig->count || sig->parameters[0] != TYPE_I32)
         return false;
     if (op == HOST_STOP) return sig->count == 1 && sig->result == TYPE_UNIT;
     if ((op != HOST_READ && op != HOST_WRITE) || sig->count != 2 ||
@@ -21979,7 +22042,7 @@ static bool collect_signatures(Compilation *compilation) {
         if (!function->deduce_result && function->ellipsis.kind != TOKEN_ELLIPSIS &&
             !record_signature(compilation, function)) return false;
         function->service = host_operation(compilation, function);
-        if (function->service && (function->is_public || function->type_parameter_count ||
+        if (function->service && ((function->is_public && !file_parameters(function->service)) || function->type_parameter_count ||
             !host_signature(&compilation->types, function->service,
                             signature_for(&compilation->types, function->signature_id))))
             return declaration_error(source, name, "invalid interpreter service declaration");
@@ -22081,18 +22144,42 @@ static bool check_external_members(Compilation *c) {
 // Validate the actual declaration, including its private launcher. Aliases
 // resolve to the same declaration. Merely reusing a name grants no privileges.
 static bool select_launcher(Compilation *c, const Function *entry) {
-    if (entry->parameter_count != 1 || entry->ordinary_parameter_count != 1 ||
+    size_t args = entry->ordinary_parameter_count;
+    if (args > 1 || entry->parameter_count > args + 1 ||
         entry->abi != ABI_AVA || entry->implementation != IMPL_SOURCE) return false;
-    const TypeEntry *loan = reference_for(c, entry->parameters[0].type_kind);
-    if (!loan || loan->exclusive) return false;
-    const Structure *record = structure_for(c, loan->referent);
-    if (!record || !standard_file(c, record->module_id, PROVIDER_PROCESS_LAUNCH)) return false;
+    bool app = entry->parameter_count > args;
+    const Structure *record = NULL;
+    const char *name = entry->result_kind == TYPE_UNIT ? "launch_app_unit" : "launch_app";
+    if (app) {
+        const Parameter *param = &entry->parameters[args];
+        const TypeEntry *loan = reference_for(c, param->type_kind);
+        if (!loan || !loan->exclusive ||
+            !spelling_equals(&c->sources.items[param->name.source_id], &param->name, "allocator"))
+            return false;
+        record = structure_for(c, loan->referent);
+        if (!record || !standard_file(c, record->module_id, PROVIDER_MEMORY) ||
+            !spelling_equals(&c->sources.items[record->name.source_id], &record->name, "AppAllocator"))
+            return false;
+    }
+    if (args) {
+        const TypeEntry *loan = reference_for(c, entry->parameters[0].type_kind);
+        if (!loan || loan->exclusive) return false;
+        record = structure_for(c, loan->referent);
+        if (!record || !standard_file(c, record->module_id, PROVIDER_PROCESS_LAUNCH)) return false;
+        const Source *src = &c->sources.items[record->name.source_id];
+        bool context = spelling_equals(src, &record->name, "Context");
+        if (!context && !spelling_equals(src, &record->name, "Arguments")) return false;
+        name = context ? "launch_context" : "launch_arguments";
+        if (entry->result_kind == TYPE_UNIT)
+            name = context ? "launch_context_unit" : "launch_arguments_unit";
+        if (app) {
+            name = context ? "launch_context_app" : "launch_arguments_app";
+            if (entry->result_kind == TYPE_UNIT)
+                name = context ? "launch_context_app_unit" : "launch_arguments_app_unit";
+        }
+    }
+    if (!record) return false;
     const Source *src = &c->sources.items[record->name.source_id];
-    bool context = spelling_equals(src, &record->name, "Context");
-    if (!context && !spelling_equals(src, &record->name, "Arguments")) return false;
-    const char *name = context ? "launch_context" : "launch_arguments";
-    if (entry->result_kind == TYPE_UNIT)
-        name = context ? "launch_context_unit" : "launch_arguments_unit";
     for (size_t i = 0; i < c->program.count; i++) {
         const Function *launch = &c->program.functions[i];
         if (launch->module_id != record->module_id || launch->impl_id || launch->is_anonymous ||
@@ -22114,10 +22201,14 @@ extern char **environ;
 
 static bool plan_invocation(Compilation *c, const Function *entry) {
     const char *file = c->sources.items[entry->name.source_id].path;
+    if (entry->parameter_count > entry->ordinary_parameter_count &&
+        (!intern_array(c, TYPE_U8, 8388608, entry->name, &c->app_storage) ||
+         !intern_reference(&c->types, c->app_storage, true, &c->app_loan))) return false;
     // select_launcher has already validated the shared input and its provider.
     const TypeEntry *loan = reference_for(c, entry->parameters[0].type_kind);
     const Structure *record = structure_for(c, loan->referent);
-    if (spelling_equals(&c->sources.items[record->name.source_id], &record->name, "Context")) {
+    if (entry->ordinary_parameter_count &&
+        spelling_equals(&c->sources.items[record->name.source_id], &record->name, "Context")) {
         c->environment = environ;
         while (c->environment && c->environment[c->environment_count]) c->environment_count++;
     }
@@ -22183,7 +22274,7 @@ static bool select_entry(Compilation *compilation) {
     if (entry->parameter_count) {
         if (!select_launcher(compilation, entry))
             return declaration_error(entry_source, entry->name,
-                "main takes no parameters or one shared process.Arguments or process.Context");
+                "main takes no parameters or one shared process.Arguments or process.Context, optionally with (allocator: &mut AppAllocator)");
         if (compilation->interpreting && !plan_invocation(compilation, entry))
             return declaration_error(entry_source, entry->name, "cannot prepare process input");
     }
@@ -29158,6 +29249,7 @@ typedef struct {
 
 typedef struct {
     struct ProgramHost *host;
+    TypeId app_loan;
     BodyCounts *profile; // NULL for ordinary runs, tests and all compile-time calls.
     const Compilation *test_compilation; // Borrowed while running this test.
     uint32_t test_handle; // Zero for applications and all compile-time evaluation.
@@ -30500,9 +30592,156 @@ static bool check_size_operation(const Source *source, Token site, IrOpcode op,
     return !overflow || declaration_error(source, site, "size calculation overflows usize");
 }
 
+static int64_t transfer_error(int code);
+
+// File numbers in a program are tickets. An OS descriptor may be reused
+// immediately, but a closed ticket must never refer to the next open file.
+typedef struct {
+    int fd;
+    int32_t ticket;
+    DIR *stream;
+    struct dirent *pending;
+} GuestFile;
+
+typedef struct {
+    GuestFile *files;
+    size_t count;
+    int32_t issued;
+} FileTable;
+
+static GuestFile *guest_file(FileTable *table, int32_t ticket) {
+    if (ticket >= 3)
+        for (size_t i = 0; i < table->count; i++)
+            if (table->files[i].ticket == ticket) return &table->files[i];
+    return NULL;
+}
+
+static int64_t close_guest_file(GuestFile *file) {
+    if (!file || !file->ticket) return -9;
+    file->ticket = 0;
+    if (file->stream) closedir(file->stream);
+    return close(file->fd) == 0 ? 0 : transfer_error(errno);
+}
+
+static void finish_files(FileTable *table) {
+    for (size_t i = 0; i < table->count; i++) close_guest_file(&table->files[i]);
+    free(table->files);
+    *table = (FileTable){0};
+}
+
+// Repack one host record. Ava decodes the bounded target record as before.
+// Keep an unconsumed entry if a caller retries with a larger buffer.
+static int64_t next_entry(GuestFile *file, unsigned char *out, size_t count) {
+    if (!file->stream) {
+        int fd = fcntl(file->fd, F_DUPFD_CLOEXEC, 3);
+        if (fd < 0) return transfer_error(errno);
+        file->stream = fdopendir(fd);
+        if (!file->stream) {
+            int code = errno;
+            close(fd);
+            return transfer_error(code);
+        }
+    }
+    if (!file->pending) {
+        errno = 0;
+        file->pending = readdir(file->stream);
+        if (!file->pending) return errno ? transfer_error(errno) : 0;
+    }
+    const char *name = file->pending->d_name;
+    size_t n = strlen(name);
+    size_t size = (20 + n + 7) & ~(size_t)7;
+    if (size > count || size > UINT16_MAX) return -22;
+    memset(out, 0, size);
+    write_bits(out + 16, 2, size);
+    switch (file->pending->d_type) {
+        case DT_REG: out[18] = 8; break;
+        case DT_DIR: out[18] = 4; break;
+        case DT_LNK: out[18] = 10; break;
+        default: break;
+    }
+    memcpy(out + 19, name, n);
+    file->pending = NULL;
+    return (int64_t)size;
+}
+
+static int guest_base(FileTable *table, int32_t ticket) {
+    if (ticket == -100) return AT_FDCWD;
+    GuestFile *file = guest_file(table, ticket);
+    return file ? file->fd : -1;
+}
+
+static int64_t host_open(FileTable *table, int base, const char *path, uint64_t flags) {
+    int mode;
+    switch (flags) {
+    case 0: mode = O_RDONLY; break;
+    case 193: mode = O_WRONLY | O_CREAT | O_EXCL; break;
+    case 577: mode = O_WRONLY | O_CREAT | O_TRUNC; break;
+    case 1089: mode = O_WRONLY | O_CREAT | O_APPEND; break;
+    case 2048: mode = O_RDONLY | O_NONBLOCK; break;
+    case 65536: mode = O_RDONLY | O_DIRECTORY; break;
+    case 2097152:
+#ifdef O_PATH
+        mode = O_PATH;
+#else
+        mode = O_RDONLY | O_NONBLOCK;
+#endif
+        break;
+    default: return -22;
+    }
+    // A failed open must not truncate an existing file or leave a new
+    // name because the interpreter itself cannot issue another ticket.
+    size_t i = 0;
+    while (i < table->count && table->files[i].ticket) i++;
+    if (table->issued >= INT32_MAX - 3 || i >= 4096) return -24;
+    if (i == table->count) {
+        GuestFile *next = realloc(table->files, (i + 1) * sizeof *next);
+        if (!next) return -12;
+        table->files = next;
+        table->files[table->count++] = (GuestFile){0};
+    }
+    // Reserve closed standard descriptors before opening an owned file.
+    int guards[3], count = 0;
+    for (int d = 0; d < 3; d++) {
+        if (fcntl(d, F_GETFD) == -1 && errno == EBADF) {
+            int g = open("/dev/null", O_RDONLY | O_CLOEXEC);
+            if (g < 0) {
+                int code = errno;
+                while (count) close(guards[--count]);
+                return transfer_error(code);
+            }
+            guards[count++] = g;
+        }
+    }
+    int fd = openat(base, path, mode | O_CLOEXEC, 0600);
+    int code = errno;
+    while (count) close(guards[--count]);
+    if (fd < 0) return transfer_error(code);
+    int32_t ticket = 3 + table->issued++;
+    table->files[i] = (GuestFile){.fd = fd, .ticket = ticket};
+    return ticket;
+}
+
+static int64_t resolved_file(int fd, unsigned char *out, size_t count) {
+#if defined(__APPLE__)
+    char name[PATH_MAX];
+    if (fcntl(fd, F_GETPATH, name) < 0) return transfer_error(errno);
+    size_t n = strlen(name);
+    if (n >= count) return -36;
+    memcpy(out, name, n);
+    return (int64_t)n;
+#else
+    char name[64];
+    snprintf(name, sizeof name, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(name, (char *)out, count);
+    return n < 0 ? transfer_error(errno) : n;
+#endif
+}
+
 // Console handles are borrowed. The receiver owns the backing bytes and
 // permits access only during this call. A negative reply uses Ava's errno ABI.
 typedef struct ProgramHost {
+    bool filesystem;
+    FileTable files;
     void *context;
     int64_t (*transfer)(void *, bool, int32_t, unsigned char *, size_t);
     bool stopped;
@@ -30510,7 +30749,30 @@ typedef struct ProgramHost {
 } ProgramHost;
 
 static int64_t transfer_error(int code) {
+    if (code == EPERM) return -1;
+    if (code == ENOENT) return -2;
     if (code == EINTR) return -4;
+    if (code == EIO) return -5;
+    if (code == ENOMEM) return -12;
+    if (code == EACCES) return -13;
+    if (code == EFAULT) return -14;
+    if (code == EBUSY) return -16;
+    if (code == EEXIST) return -17;
+    if (code == EXDEV) return -18;
+    if (code == ENOTDIR) return -20;
+    if (code == EISDIR) return -21;
+    if (code == EINVAL) return -22;
+    if (code == ENFILE) return -23;
+    if (code == EMFILE) return -24;
+    if (code == EFBIG) return -27;
+    if (code == ESPIPE) return -29;
+    if (code == EROFS) return -30;
+    if (code == ERANGE) return -34;
+    if (code == ENAMETOOLONG) return -36;
+    if (code == ENOSYS) return -38;
+    if (code == ENOTEMPTY) return -39;
+    if (code == ELOOP) return -40;
+    if (code == ENOTSUP) return -95;
     if (code == EAGAIN || code == EWOULDBLOCK) return -11;
     if (code == EBADF) return -9;
     if (code == EPIPE) return -32;
@@ -30558,6 +30820,104 @@ static bool host_bytes(Interpreter *vm, Value handle, bool input, unsigned char 
     return true;
 }
 
+// Resolve only the bytes of a live region. In particular a pointer
+// to one element cannot stand for a terminated array of unspecified length.
+static unsigned char *guest_span(Interpreter *vm, uint64_t word, bool writing, size_t *room) {
+    const PointerRegion *r = live_region(vm, word);
+    if (!r || (uint32_t)word >= r->extent) return NULL;
+    const TypeTable *types = current_frame(vm)->function->owner->types;
+    size_t offset = (uint32_t)word;
+    *room = r->extent - offset;
+    if (word & TEXT_BIT)
+        return writing ? NULL : types->strings[r->path.ref.slot].text->bytes + offset;
+    const TypeEntry *loan = type_entry(types, r->path.type);
+    if (!loan || (writing && !loan->exclusive) || r->path.owner >= vm->count) return NULL;
+    Frame *f = &vm->frames[r->path.owner];
+    if (r->path.ref.slot >= f->function->local_count) return NULL;
+    Value slot = f->locals[r->path.ref.slot];
+    size_t n = byte_size(types, slot.type);
+    offset += r->path.ref.offset;
+    if (!stores_array(types, slot.type) || offset > n || *room > n - offset ||
+        slot.first > f->byte_count || n > f->byte_count - slot.first) return NULL;
+    return f->bytes + slot.first + offset;
+}
+
+static int64_t file_service(Interpreter *vm, HostOperation op, const IrInstruction *call) {
+    FileTable *table = &vm->host->files;
+    Value *values = current_frame(vm)->values;
+    uint64_t a[5] = {0};
+    char *paths[5] = {0};
+    unsigned char *out = NULL;
+    size_t available = 0;
+    const char *params = file_parameters(op);
+    for (size_t i = 0; params[i]; i++) {
+        a[i] = values[call->arguments[i].index].bits;
+        if (params[i] == 'p') {
+            size_t n;
+            paths[i] = (char *)guest_span(vm, a[i], false, &n);
+            if (!paths[i] || !memchr(paths[i], 0, n)) return -14;
+        } else if (params[i] == 'w' || params[i] == 's') {
+            out = guest_span(vm, a[i], true, &available);
+            if (!out || (params[i] == 's' && available < 144)) return -14;
+        }
+    }
+    int32_t ticket = (int32_t)a[0];
+    GuestFile *file = guest_file(table, ticket);
+    int base = guest_base(table, ticket);
+    if (op == HOST_PID) return getpid();
+    if (op == HOST_CWD) {
+        if (!a[1] || a[1] > available) return -14;
+        if (!getcwd((char *)out, a[1])) return transfer_error(errno);
+        return (int64_t)strlen((char *)out) + 1;
+    }
+    if (base == -1) return -9;
+    int result;
+    switch (op) {
+    case HOST_OPEN: return host_open(table, base, paths[1], a[2]);
+    case HOST_MKDIR: result = mkdirat(base, paths[1], 0700); break;
+    case HOST_UNLINK: result = unlinkat(base, paths[1], a[2] ? AT_REMOVEDIR : 0); break;
+    case HOST_RENAME: {
+        int dest = guest_base(table, (int32_t)a[2]);
+        if (dest == -1) return -9;
+        if (a[4]) result = renameat(base, paths[1], dest, paths[3]);
+#if defined(__APPLE__)
+        else result = renameatx_np(base, paths[1], dest, paths[3], RENAME_EXCL);
+#elif defined(__linux__) && defined(RENAME_NOREPLACE)
+        else result = renameat2(base, paths[1], dest, paths[3], RENAME_NOREPLACE);
+#else
+        else return -95;
+#endif
+        break;
+    }
+    case HOST_FSTAT:
+    case HOST_STAT: {
+        if (op == HOST_FSTAT && !file) return -9;
+        struct stat st;
+        result = op == HOST_FSTAT ? fstat(base, &st)
+                 : fstatat(base, paths[1], &st, a[2] ? 0 : AT_SYMLINK_NOFOLLOW);
+        if (!result) {
+            memset(out, 0, 144);
+            write_bits(out, 8, st.st_dev);
+            write_bits(out + 8, 8, st.st_ino);
+            write_bits(out + 24, 4, st.st_mode);
+            write_bits(out + 48, 8, st.st_size);
+        }
+        break;
+    }
+    default:
+        if (!file) return -9;
+        if (op == HOST_CLOSE) return close_guest_file(file);
+        if (op == HOST_SYNC) result = fsync(base);
+        else if (op == HOST_MODE) result = fchmod(base, a[1] ? 0700 : 0600);
+        else if (op == HOST_ENTRIES || op == HOST_RESOLVE) {
+            if (a[2] > available) return -14;
+            return op == HOST_ENTRIES ? next_entry(file, out, a[2])
+                                      : resolved_file(base, out, a[2]);
+        } else return -38;
+    }
+    return result < 0 ? transfer_error(errno) : 0;
+}
+
 static bool serve_guest(Interpreter *vm, const Source *src, const IrInstruction *call,
                         const IrFunction *fn, uint64_t *bits) {
     ProgramHost *host = vm->host;
@@ -30570,6 +30930,23 @@ static bool serve_guest(Interpreter *vm, const Source *src, const IrInstruction 
                 vm->mode == EXEC_RUNTIME ? "runtime" : "compile-time");
         return false;
     }
+    if (file_parameters(fn->service)) {
+        if (!host->filesystem)
+            return declaration_error(src, call->token, "file service unavailable");
+        *bits = (uint64_t)file_service(vm, fn->service, call);
+        return true;
+    }
+    if (fn->service == HOST_APP) {
+        Frame *f = &vm->frames[0];
+        size_t slot = f->function->local_count - 2;
+        size_t n = values[call->arguments[0].index].bits;
+        Value root = {.type = vm->app_loan, .owner = 0, .ref = {.slot = slot}};
+        if (!vm->app_loan || byte_size(f->function->owner->types, f->locals[slot].type) != n ||
+            !expose_region(vm, root, n, bits))
+            return declaration_error(src, call->token, "unavailable application storage");
+        vm->app_loan = 0;
+        return true;
+    }
     int32_t fd = (int32_t)values[call->arguments[0].index].bits;
     if (fn->service == HOST_STOP) {
         host->stopped = true;
@@ -30579,9 +30956,18 @@ static bool serve_guest(Interpreter *vm, const Source *src, const IrInstruction 
     bool input = fn->service == HOST_READ;
     unsigned char *data;
     size_t n;
-    if (!host->transfer || !host_bytes(vm, values[call->arguments[1].index], input, &data, &n))
+    if ((!host->transfer && !(fd >= 3 && host->filesystem)) ||
+        !host_bytes(vm, values[call->arguments[1].index], input, &data, &n))
         return declaration_error(src, call->token, "invalid or unavailable byte transfer");
-    int64_t reply = n ? host->transfer(host->context, input, fd, data, n) : 0;
+    int64_t reply = 0;
+    if (n && fd >= 3 && host->filesystem) {
+        GuestFile *file = guest_file(&host->files, fd);
+        if (!file) reply = -9;
+        else {
+            ssize_t done = input ? read(file->fd, data, n) : write(file->fd, data, n);
+            reply = done < 0 ? transfer_error(errno) : done;
+        }
+    } else if (n) reply = host->transfer(host->context, input, fd, data, n);
     if (reply < -4095 || (reply >= 0 && (uint64_t)reply > n))
         return declaration_error(src, call->token, "invalid transfer count from host");
     *bits = (uint64_t)reply;
@@ -31041,6 +31427,10 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
             if (callee->service) {
                 if (!serve_guest(vm, source, &instruction, callee, &bits)) return false;
                 if (vm->host->stopped) return true;
+                if (callee->service == HOST_APP) {
+                    values[instruction.result] = (Value){.type = type, .bits = bits};
+                    continue;
+                }
                 break;
             }
             if (callee->implementation == IMPL_EXTERNAL) {
@@ -31133,6 +31523,7 @@ static bool enter_process(Interpreter *vm, const Compilation *c) {
     Frame *f = current_frame(vm);
     const IrFunction *launch = f->function;
     const IrFunction *main = &launch->owner->functions[launch->owner->main_index];
+    vm->app_loan = c->app_loan;
     size_t slot = launch->local_count - 1, n = c->application_count;
     if (!c->launch_bytes || launch->parameter_count != 2 || launch->count < 2 ||
         launch->parameters[1].type_kind != main->signature_id) return false;
@@ -31188,6 +31579,7 @@ static bool execute_with_input(const Sources *sources, const IrFunction *program
         }
     }
     if (!ok) print_call_trace(sources, &vm);
+    if (host) finish_files(&host->files);
     while (vm.count > 0) pop_frame(&vm);
     free(vm.regions);
     free(vm.frames);
@@ -31200,16 +31592,18 @@ static bool run_process(const Compilation *c, const IrProgram *ir, SavedValue *o
                         BodyCounts *profile) {
     IrFunction launch = ir->functions[ir->launcher - 1];
     size_t n = launch.local_count;
-    TypeId *types = calloc(n + 1, sizeof *types);
-    bool *readonly = calloc(n + 1, sizeof *readonly);
+    size_t count = n + 1 + (c->app_loan != 0);
+    TypeId *types = calloc(count, sizeof *types);
+    bool *readonly = calloc(count, sizeof *readonly);
     if (!types || !readonly) { free(types); free(readonly); return false; }
     for (size_t i = 0; i < n; i++) {
         types[i] = launch.local_types[i];
         readonly[i] = launch.local_readonly[i];
     }
+    if (c->app_loan) types[n++] = c->app_storage;
     types[n] = c->launch_storage;
     readonly[n] = true;
-    launch.local_count++;
+    launch.local_count = count;
     launch.local_types = types;
     launch.local_readonly = readonly;
     bool ok = execute_with_input(&c->sources, &launch, out, c, profile, c->host);
@@ -51093,7 +51487,7 @@ int main(int argc, char *argv[]) {
     if (argc < 2) return usage();
     if (string_equals(argv[1], "verify")) return run_verifier(argc, argv);
 
-    ProgramHost host = {.transfer = console_transfer};
+    ProgramHost host = {.transfer = console_transfer, .filesystem = true};
     Compilation compilation = {.host = &host, .bench_batch = -1, .bench_warmup = -1, .bench_samples = -1};
     int status = (string_equals(argv[1], "test") || string_equals(argv[1], "bench")) ? 2 : 1;
     if (read_options(&compilation, &argc, argv)) {

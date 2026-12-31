@@ -104,6 +104,21 @@ fn main() -> i32 {
 }
 AVA
 bad 'compile-time error'
-if "$ava" run "$dir/files.ava" > "$d/error" 2>&1; then exit 1; fi
-grep -q 'requires native execution' "$d/error"
+case "$ava" in /*) ;; *) ava="$PWD/$ava";; esac
+dir="$PWD/$dir"
+mkdir "$d/guest"
+(
+    cd "$d/guest"
+    printf 'caf\303\251' > café.txt
+    printf 'A\000BCDEF\303' > binary
+    "$ava" run "$dir/files.ava"
+    cmp binary copy
+    code=0
+    "$ava" run "$dir/files.ava" || code=$?
+    test "$code" = 11
+    "$ava" run "$d/observe.ava" >out 2>err
+    test ! -s out
+    printf '....' >marks
+    cmp marks err
+)
 echo "ok — delivery, close, short reads and file boundaries (native $native)"

@@ -1,6 +1,6 @@
 # From a path to a complete report
 
-Run `sh examples/filesystem/check.sh` from the repository root. The script creates its own tree. The path and record tests run on the host. Execution of file operations uses Linux x86-64.
+Run `sh examples/filesystem/check.sh` from the repository root. The script creates its own tree. The interpreter runs the workspace tests on macOS and Linux. Linux x86-64 also runs the generated executables in a second directory.
 
 * [Components](components.ava) counts names separately from special components. [Paths](paths.ava) keeps invalid UTF-8 and normalises a relative spelling explicitly.
 * [Lookup](lookup.ava) compares two spellings of the same file. [Held](held.ava) renames a directory and reads through the original handle.

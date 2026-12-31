@@ -1712,3 +1712,52 @@ unsafe builtin "memory.bytes" fn borrow_bytes(data: *u8, count: usize) -> &[?]u8
 pub unsafe fn shared_bytes(anchor: &usize, data: *u8, count: usize) -> &[?]u8 {
     unsafe { borrow_bytes(data, count) }
 }
+
+// The application owns one provider. The native implementation delegates
+// to pages. During interpretation the launcher supplies a bounded arena.
+@move_only
+pub struct AppAllocator { workspace: Arena, pages: PageAllocator }
+
+unsafe fn application_buffer(size: usize) -> *mut u8 { null }
+
+impl AppAllocator {
+    // Only the launcher owns the backing store until the last dependent drop.
+    pub unsafe fn start() -> Self {
+        let capacity = 8388608usize
+        let data = unsafe { application_buffer(capacity) }
+        let workspace = Arena {
+            data, capacity, used = 0, contiguous = true, policy = Policy { release = retain },
+        }
+        Self { workspace, pages = PageAllocator.new() }
+    }
+}
+impl Allocator for AppAllocator {
+    fn reserve(self: &mut Self, layout: Layout) -> Result[MemoryBlock, AllocError] {
+        if self.workspace.data == null { return self.pages.reserve(layout) }
+        self.workspace.reserve(layout)
+    }
+}
+impl Deallocator for AppAllocator {
+    fn deallocate(self: &mut Self, block: MemoryBlock) -> Result[void, ReleaseError] {
+        block.release()
+    }
+}
+impl Inspect for AppAllocator {
+    fn stats(self: &Self) -> Stats {
+        if self.workspace.data == null { return self.pages.stats() }
+        self.workspace.stats()
+    }
+    fn print(self: &Self, writer: io.Handle) -> Result[void, io.Error] {
+        self.stats().print(writer)
+    }
+}
+
+unsafe fn launch_app(stack: *usize, entry: fn() -> i32 with (allocator: &mut AppAllocator)) -> i32 {
+    var provider = unsafe { AppAllocator.start() }
+    entry() with (allocator = provider)
+}
+
+unsafe fn launch_app_unit(stack: *usize, entry: fn() -> void with (allocator: &mut AppAllocator)) -> void {
+    var provider = unsafe { AppAllocator.start() }
+    entry() with (allocator = provider)
+}

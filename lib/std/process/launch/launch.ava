@@ -1,5 +1,5 @@
 import "std/strings" { TextError, from_utf8 }
-import "std/memory" { borrow_slot }
+import "std/memory" { borrow_slot, AppAllocator }
 
 // Private bridge for read-only launch storage. Both hosts keep it live
 // through the last call to main. A pointer alone cannot establish this.
@@ -165,4 +165,28 @@ unsafe fn launch_context(stack: *usize, entry: fn(&Context) -> i32) -> i32 {
 unsafe fn launch_context_unit(stack: *usize, entry: fn(&Context) -> void) -> void {
     let ctx = unsafe { read_context(stack) }
     entry(ctx)
+}
+
+unsafe fn launch_arguments_app(stack: *usize, entry: fn(&Arguments) -> i32 with (allocator: &mut AppAllocator)) -> i32 {
+    let value = unsafe { arguments(stack) }
+    var provider = unsafe { AppAllocator.start() }
+    entry(value) with (allocator = provider)
+}
+
+unsafe fn launch_arguments_app_unit(stack: *usize, entry: fn(&Arguments) -> void with (allocator: &mut AppAllocator)) -> void {
+    let value = unsafe { arguments(stack) }
+    var provider = unsafe { AppAllocator.start() }
+    entry(value) with (allocator = provider)
+}
+
+unsafe fn launch_context_app(stack: *usize, entry: fn(&Context) -> i32 with (allocator: &mut AppAllocator)) -> i32 {
+    let value = unsafe { read_context(stack) }
+    var provider = unsafe { AppAllocator.start() }
+    entry(value) with (allocator = provider)
+}
+
+unsafe fn launch_context_app_unit(stack: *usize, entry: fn(&Context) -> void with (allocator: &mut AppAllocator)) -> void {
+    let value = unsafe { read_context(stack) }
+    var provider = unsafe { AppAllocator.start() }
+    entry(value) with (allocator = provider)
 }

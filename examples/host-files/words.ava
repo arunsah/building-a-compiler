@@ -1,0 +1,65 @@
+import "std/fs"
+import "std/io"
+import "std/process" { Arguments }
+import "std/memory" { AppAllocator, Allocator }
+import "std/collections" { HashMap, List }
+import "std/strings" { String }
+import "std/order" { Order, Ordering }
+
+struct Row { start: usize, end: usize, count: usize }
+
+fn space(b: u8) -> bool { b == 32 or (b >= 9 and b <= 13) }
+
+fn report[A: Allocator](text: str) -> i32 with (allocator: &mut A) {
+    let bytes = text.as_bytes()
+    var positions = HashMap[String, usize].init()
+    var rows = List[Row].init()
+    var i = 0usize
+    while i < bytes.len() {
+        if space(bytes[i]) { i += 1; continue }
+        let start = i
+        while i < bytes.len() and not space(bytes[i]) { i += 1 }
+        let word = text.slice_bytes(start..i) catch _ { return 3 }
+        match positions.get_by(word) {
+            Option.Some(k) -> { rows[k].count += 1 },
+            Option.None -> {
+                let key = String.from_str(word) catch _ { return 4 }
+                let _ = positions.put(key, rows.len()) catch _ { return 4 }
+                rows.append(Row { start, end = i, count = 1 }) catch _ { return 4 }
+            },
+        }
+    }
+    // Once sorting begins, the positions in the table are no longer useful.
+    drop(positions)
+    let compare = fn(a: &Row, b: &Row) -> Ordering {
+        if a.count != b.count { return b.count.compare(a.count) }
+        let data = text.as_bytes()
+        var p = a.start
+        var q = b.start
+        while p < a.end and q < b.end {
+            if data[p] != data[q] { return data[p].compare(data[q]) }
+            p += 1
+            q += 1
+        }
+        (a.end - p).compare(b.end - q)
+    }
+    rows.sort_with(compare)
+    for row in rows {
+        let word = text.slice_bytes(row.start..row.end) catch _ { return 3 }
+        io.println(word, row.count)
+    }
+    0
+}
+
+fn main(args: &Arguments) -> i32 with (allocator: &mut AppAllocator) {
+    if args.len() != 1 { return 1 }
+    let path = fs.Path.from_bytes(args[0].bytes()) catch _ { return 1 }
+    let content = fs.read_text(path, limit = 65536) catch err {
+        match err.cause {
+            fs.Problem.Text(_) -> { io.eprintln("invalid text"); return 3 },
+            fs.Problem.Limit(_) -> { io.eprintln("input too long"); return 5 },
+            _ -> { io.eprintln("cannot read file"); return 2 },
+        }
+    }
+    report(content.as_str())
+}

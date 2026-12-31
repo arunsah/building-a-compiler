@@ -26,12 +26,23 @@ sed 's/self.file.write_all(bytes) catch/fail_write(self.file, bytes) catch/;s/os
 cat "$dir/faults.ava.inc" >>"$t/faults.ava"
 "$ava" build "$t/faults.ava" "$t/faults"
 chmod +x "$t/faults"
-if [ "$(uname -sm)" != 'Linux x86_64' ]; then echo 'Built Linux applications'; exit 0; fi
-cd "$t"
+case "$ava" in /*) ;; *) ava="$PWD/$ava";; esac
+dir="$PWD/$dir"
+run_workspace() (
+mode=$1
+mkdir "$t/$mode"
+cd "$t/$mode"
+invoke() {
+    app=${1#./}
+    shift
+    if test "$mode" = native; then "$t/$app" "$@"
+    elif test "$app" = faults; then "$ava" run "$t/faults.ava" -- "$@"
+    else "$ava" run "$dir/$app.ava" -- "$@"; fi
+}
 expect() {
     want=$1; shift
     actual=0
-    "$@" || actual=$?
+    invoke "$@" || actual=$?
     if test "$actual" != "$want"; then echo "$* returned $actual, expected $want" >&2; exit 1; fi
     echo "PASS $*"
 }
@@ -42,7 +53,12 @@ printf test > src/note
 ln -s a.ava src/link.ava
 printf 42 > regular
 raw=$(printf 'caf\377')
-ln regular "$raw"
+if ! ln regular "$raw" 2>/dev/null; then
+    # Some file systems cannot represent a name with an invalid UTF-8 byte.
+    raw='with spaces'
+    ln regular "$raw"
+    skip_invalid=true
+fi
 ln -s absent dangling
 ln -s loop loop
 expect 42 ./components
@@ -68,7 +84,7 @@ test "$(cat reports/race)" = 7
 test "$(cat reports/renamed)" = 7
 test ! -e reports/aborted
 test ! -e reports/unused
-test "$(./inventory src reports)" = '2 1'
+test "$(invoke ./inventory src reports)" = '2 1'
 printf 'a.ava\nb.ava\n' >wanted
 cmp wanted reports/inventory.txt
 dd if=/dev/zero of=src/a.ava bs=1025 count=1 2>/dev/null
@@ -76,12 +92,17 @@ expect 11 ./inventory src reports
 cmp wanted reports/inventory.txt
 printf 42 >src/a.ava
 printf 4 >src/c.ava
+if [ "${skip_invalid:-false}" = false ]; then
 printf x >"src/$raw.ava"
 expect 13 ./inventory src reports
 cmp wanted reports/inventory.txt
 rm "src/$raw.ava"
-test "$(./inventory src reports)" = '3 1'
+fi
+test "$(invoke ./inventory src reports)" = '3 1'
 printf 'c.ava\n' >>wanted
 cmp wanted reports/inventory.txt
 test -z "$(find . -name '.ava-output-*' -print)"
 echo 'PASS inventory and staged outputs'
+)
+run_workspace interpreter
+if [ "$(uname -sm)" = 'Linux x86_64' ]; then run_workspace native; fi
