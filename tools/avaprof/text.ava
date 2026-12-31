@@ -1,0 +1,68 @@
+import "./profile.ava" { Profile, Body, Block, Exit, name }
+import "std/io"
+
+pub fn summary(text: str, p: &Profile) -> void {
+    io.println("Result {p.result}   IR dispatches {p.steps}   Branch outcomes {p.covered}/{p.branches * 2}")
+    for i in 0usize..p.bodies.len() {
+        let f = p.bodies[i]
+        io.println("f{f.id} {name(text, f)}   calls {f.calls}   self {f.steps}   source {f.source} line {f.line}")
+        for j in f.first..f.end {
+            let b = p.blocks[j]
+            if b.kind == Exit.Branch {
+                io.print("  block {b.pc}   visits {b.visits}   true {b.yes}   false {b.no}")
+                if b.line == 0 { io.println("   generated") }
+                else { io.println("   source {b.source} at {b.line}:{b.column}") }
+            }
+        }
+    }
+}
+
+// Equal layouts let us put the two sets of counts next to each other.
+// They do not establish that the source or the instructions were identical.
+fn same_site(a: Block, b: Block) -> bool {
+    a.pc == b.pc and a.width == b.width and a.kind == b.kind and
+    a.source == b.source and a.line == b.line and a.column == b.column and
+    a.left == b.left and a.right == b.right
+}
+
+pub fn aligned(x: str, a: &Profile, y: str, b: &Profile) -> bool {
+    if a.bodies.len() != b.bodies.len() or a.blocks.len() != b.blocks.len() { return false }
+    for i in 0usize..a.bodies.len() {
+        let f = a.bodies[i]
+        let g = b.bodies[i]
+        if f.id != g.id or f.source != g.source or f.line != g.line or f.end != g.end { return false }
+        if name(x, f) != name(y, g) { return false }
+    }
+    for i in 0usize..a.blocks.len() {
+        if not same_site(a.blocks[i], b.blocks[i]) { return false }
+    }
+    true
+}
+
+pub fn compare(x: str, a: &Profile, y: str, b: &Profile) -> bool {
+    if not aligned(x, a, y, b) {
+        io.eprintln("Cannot pair different profile layouts. Use summary on each file.")
+        return false
+    }
+    io.println("Result {a.result} -> {b.result}   IR dispatches {a.steps} -> {b.steps}")
+    for i in 0usize..a.bodies.len() {
+        let f = a.bodies[i]
+        let g = b.bodies[i]
+        var header = false
+        for j in f.first..f.end {
+            let old = a.blocks[j]
+            let new = b.blocks[j]
+            if old.visits == new.visits and old.yes == new.yes { continue }
+            if not header {
+                io.println("f{f.id} {name(x, f)}   calls {f.calls} -> {g.calls}   self {f.steps} -> {g.steps}")
+                header = true
+            }
+            io.print("  block {old.pc}   visits {old.visits} -> {new.visits}")
+            if old.kind == Exit.Branch {
+                io.print("   true {old.yes} -> {new.yes}   false {old.no} -> {new.no}")
+            }
+            io.println("")
+        }
+    }
+    true
+}

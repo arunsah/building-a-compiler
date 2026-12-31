@@ -1,0 +1,282 @@
+// The reader keeps offsets into the original UTF-8 input. A row never
+// borrows a temporary line or an element of a growing list.
+import "std/collections" { ArrayList }
+import "std/memory" { Allocator }
+import "std/unicode"
+
+@derive(Equal)
+pub enum Problem { Version, Record, Number, Overflow, Order, Target, Counts, Incomplete, Storage }
+
+@derive(Equal)
+pub enum Exit { Branch, Jump, Return, Fail }
+
+pub struct Block {
+    pub pc: usize, pub visits: usize, pub width: usize, pub kind: Exit,
+    pub source: usize = 0, pub line: usize = 0, pub column: usize = 0,
+    pub left: usize = 0, pub right: usize = 0,
+    pub yes: usize = 0, pub no: usize = 0,
+    incoming: usize = 0,
+    seen: bool = false, next: usize = 0,
+}
+
+pub struct Body {
+    pub id: usize, pub source: usize, pub line: usize,
+    pub calls: usize, pub steps: usize,
+    first_byte: usize, end_byte: usize,
+    pub first: usize, pub end: usize = 0,
+}
+
+pub fn name(text: str, body: Body) -> str {
+    text.slice_bytes(body.first_byte..body.end_byte) catch _ { "?" }
+}
+
+pub struct Profile {
+    pub result: i32 = 0,
+    pub row: usize = 0,
+    pub bodies: ArrayList[Body],
+    pub blocks: ArrayList[Block],
+    pub steps: usize = 0,
+    pub branches: usize = 0,
+    pub covered: usize = 0,
+}
+
+impl Profile {
+    pub fn init[A: Allocator]() -> Self with (allocator: &mut A) {
+        Self { bodies = ArrayList[Body].init(), blocks = ArrayList[Block].init() }
+    }
+}
+
+struct Words { start: [13]usize = 0, count: usize = 0 }
+
+fn fields(line: str) -> Result[Words, Problem] {
+    var words = Words {}
+    for part in line.split(' ') {
+        if part.is_empty() or words.count == 12 { return Result.Err(Problem.Record) }
+        let next = words.start[words.count] + part.byte_len() + 1
+        words.count += 1
+        words.start[words.count] = next
+    }
+    Result.Ok(words)
+}
+
+// Positions are byte boundaries just after and just before ASCII spaces.
+fn word(line: str, words: &Words, i: usize) -> str {
+    let lo = words.start[i]
+    let hi = words.start[i + 1] - 1
+    line.slice_bytes(lo..hi) catch _ { "" }
+}
+
+fn decimal(text: str) -> Result[usize, Problem] {
+    if text.is_empty() { return Result.Err(Problem.Number) }
+    var n = 0usize
+    let bytes = text.as_bytes()
+    for k in 0usize..bytes.len() {
+        let b = bytes[k]
+        if b < 48 or b > 57 { return Result.Err(Problem.Number) }
+        let digit = (b - 48) as usize
+        if n > ((0usize - 1) - digit) / 10 { return Result.Err(Problem.Overflow) }
+        n = 10 * n + digit
+    }
+    Result.Ok(n)
+}
+
+fn number(line: str, words: &Words, i: usize) -> Result[usize, Problem] {
+    decimal(word(line, words, i))
+}
+
+fn sum(x: usize, y: usize) -> Result[usize, Problem] {
+    if x > (0usize - 1) - y { return Result.Err(Problem.Overflow) }
+    Result.Ok(x + y)
+}
+
+fn read_block(line: str, w: &Words) -> Result[Block, Problem] {
+    if w.count < 5 { return Result.Err(Problem.Record) }
+    let op = word(line, w, 4)
+    var b = Block {
+        pc = number(line, w, 1)?, visits = number(line, w, 2)?,
+        width = number(line, w, 3)?, kind = Exit.Return,
+    }
+    // A labelled block must contain both its marker and a terminator.
+    if b.width == 0 or (b.pc != 0 and b.width < 2) { return Result.Err(Problem.Counts) }
+    if op == "branch" and w.count == 12 {
+        b.kind = Exit.Branch
+        b.source = number(line, w, 5)?
+        b.line = number(line, w, 6)?
+        b.column = number(line, w, 7)?
+        if (b.line == 0) != (b.column == 0) { return Result.Err(Problem.Record) }
+        b.left = number(line, w, 8)?
+        b.right = number(line, w, 9)?
+        b.yes = number(line, w, 10)?
+        b.no = number(line, w, 11)?
+        if sum(b.yes, b.no)? != b.visits { return Result.Err(Problem.Counts) }
+    } else if op == "jump" and w.count == 6 {
+        b.kind = Exit.Jump
+        b.left = number(line, w, 5)?
+    } else if op == "fail" and w.count == 5 {
+        b.kind = Exit.Fail
+        if b.visits != 0 { return Result.Err(Problem.Counts) }
+    } else if op != "return" or w.count != 5 {
+        return Result.Err(Problem.Record)
+    }
+    Result.Ok(b)
+}
+
+// Even an edge with zero visits must name a label in this function.
+// The entry block is never a jump destination.
+fn target(p: &Profile, f: Body, pc: usize) -> Result[usize, Problem] {
+    var low = f.first + 1
+    var high = f.end
+    while low < high {
+        let mid = low + (high - low) / 2
+        if p.blocks[mid].pc < pc { low = mid + 1 } else { high = mid }
+    }
+    if low == f.end or p.blocks[low].pc != pc { return Result.Err(Problem.Target) }
+    Result.Ok(low)
+}
+
+fn credit(p: &mut Profile, f: Body, pc: usize, n: usize) -> Result[void, Problem] {
+    let low = target(p, f, pc)?
+    let incoming = sum(p.blocks[low].incoming, n)?
+    p.blocks[low].incoming = incoming
+    Result.Ok(())
+}
+
+// Flow alone also balances on an isolated cycle. Follow positive edges
+// from the entry. Each row supplies its own link in the pending stack.
+fn push(p: &mut Profile, i: usize, head: usize) -> usize {
+    if p.blocks[i].seen { return head }
+    p.blocks[i].seen = true
+    p.blocks[i].next = head
+    i
+}
+
+fn connected(p: &mut Profile, f: Body) -> Result[void, Problem] {
+    var head = f.end
+    if f.calls != 0 { head = push(p, f.first, head) }
+    while head != f.end {
+        let b = p.blocks[head]
+        head = b.next
+        if b.kind == Exit.Jump or b.yes != 0 {
+            let left = target(p, f, b.left)?
+            head = push(p, left, head)
+        }
+        if b.no != 0 {
+            let right = target(p, f, b.right)?
+            head = push(p, right, head)
+        }
+    }
+    for i in f.first..f.end {
+        if p.blocks[i].visits > 0 and not p.blocks[i].seen { return Result.Err(Problem.Counts) }
+    }
+    Result.Ok(())
+}
+
+// A backward edge may arrive after its target. Check the totals only
+// after every terminator in this body has paid its destinations.
+fn finish(p: &mut Profile) -> Result[void, Problem] {
+    if p.bodies.is_empty() { return Result.Err(Problem.Order) }
+    let i = p.bodies.len() - 1
+    let end = p.blocks.len()
+    p.bodies[i].end = end
+    let f = p.bodies[i]
+    if f.first == end or p.blocks[f.first].pc != 0 { return Result.Err(Problem.Order) }
+    p.blocks[f.first].incoming = f.calls
+    var steps = 0usize
+    var returns = 0usize
+    for j in f.first..end {
+        let b = p.blocks[j]
+        let next = sum(b.pc, b.width)?
+        if j + 1 < end {
+            let pc = p.blocks[j+1].pc
+            if pc < next or (j != f.first and pc != next) { return Result.Err(Problem.Order) }
+        }
+        let cost = b.width.checked_mul(b.visits) catch _ { return Result.Err(Problem.Overflow) }
+        steps = sum(steps, cost)?
+        match b.kind {
+            Exit.Return -> { returns = sum(returns, b.visits)? },
+            Exit.Jump -> { credit(p, f, b.left, b.visits)? },
+            Exit.Branch -> {
+                credit(p, f, b.left, b.yes)?
+                credit(p, f, b.right, b.no)?
+                p.branches += 1
+                if b.yes > 0 { p.covered += 1 }
+                if b.no > 0 { p.covered += 1 }
+            },
+            Exit.Fail -> {},
+        }
+    }
+    for j in f.first..end {
+        if p.blocks[j].incoming != p.blocks[j].visits { return Result.Err(Problem.Counts) }
+    }
+    if returns != f.calls or steps != f.steps { return Result.Err(Problem.Counts) }
+    connected(p, f)?
+    p.steps = sum(p.steps, steps)?
+    Result.Ok(())
+}
+
+pub fn read(text: str, p: &mut Profile) -> Result[void, Problem] {
+    if p.row != 0 { return Result.Err(Problem.Order) }
+    if not text.ends_with('\n') { return Result.Err(Problem.Incomplete) }
+    if text.find('\r').is_some() { return Result.Err(Problem.Record) }
+    var done = false
+    var offset = 0usize
+    for line in text.lines() {
+        p.row += 1
+        if line.is_empty() { return Result.Err(Problem.Record) }
+        if done { return Result.Err(Problem.Order) }
+        if p.row == 1 {
+            if line != "ava-profile 1" { return Result.Err(Problem.Version) }
+        } else {
+            let w = fields(line)?
+            let tag = word(line, w, 0)
+            if p.row == 2 {
+                if tag != "result" or w.count != 2 { return Result.Err(Problem.Record) }
+                let value = word(line, w, 1)
+                let digits = value.strip_prefix('-') ?? value
+                let _ = decimal(digits)?
+                p.result = i32.parse(value) catch _ { return Result.Err(Problem.Number) }
+            } else if tag == "function" and w.count == 7 {
+                let id = number(line, w, 1)?
+                if not p.bodies.is_empty() {
+                    finish(p)?
+                    if id <= p.bodies[p.bodies.len()-1].id { return Result.Err(Problem.Order) }
+                }
+                if not unicode.is_identifier(word(line, w, 6)) { return Result.Err(Problem.Record) }
+                let f = Body {
+                    id, source = number(line, w, 2)?, line = number(line, w, 3)?,
+                    calls = number(line, w, 4)?, steps = number(line, w, 5)?,
+                    first_byte = offset + w.start[6], end_byte = offset + line.byte_len(),
+                    first = p.blocks.len(),
+                }
+                p.bodies.append(f) catch _ { return Result.Err(Problem.Storage) }
+            } else if tag == "block" and not p.bodies.is_empty() {
+                let b = read_block(line, w)?
+                p.blocks.append(b) catch _ { return Result.Err(Problem.Storage) }
+            } else if tag == "end" and w.count == 3 {
+                finish(p)?
+                if number(line, w, 1)? != p.bodies.len() or number(line, w, 2)? != p.blocks.len() {
+                    return Result.Err(Problem.Counts)
+                }
+                done = true
+            } else { return Result.Err(Problem.Record) }
+        }
+        offset += line.byte_len() + 1
+    }
+    if not done { return Result.Err(Problem.Incomplete) }
+    if p.steps == 0 { return Result.Err(Problem.Counts) }
+    Result.Ok(())
+}
+
+pub fn message(problem: Problem) -> str {
+    match problem {
+        Problem.Version -> "expected ava-profile 1",
+        Problem.Record -> "unexpected record or field",
+        Problem.Number -> "invalid decimal field",
+        Problem.Overflow -> "counter overflow",
+        Problem.Order -> "invalid function or block order",
+        Problem.Target -> "edge does not name a block in this body",
+        Problem.Counts -> "inconsistent counts",
+        Problem.Incomplete -> "incomplete profile",
+        Problem.Storage -> "insufficient storage",
+    }
+}

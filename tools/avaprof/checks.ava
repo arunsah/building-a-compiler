@@ -1,0 +1,104 @@
+import "./profile.ava" { Profile, read, name, Problem }
+import "./text.ava" { aligned }
+import "std/memory" { Arena }
+import "std/testing" { assert_eq }
+
+fn scan(data: str) -> Result[usize, Problem] {
+    var bytes: [8192]u8 = 0
+    var pool = Arena.new(bytes)
+    var p = Profile.init() with (allocator = pool)
+    read(data, p)?
+    Result.Ok(p.steps)
+}
+
+fn main() -> i32 {
+    let data = "ava-profile 1\nresult 42\nfunction 3 0 1 1 2 जोड़\nblock 0 1 2 return\nend 1 1\n"
+    let steps = scan(data) catch _ { return -1 }
+    steps as i32
+}
+
+test "names are byte spans, even after a multibyte spelling" -> Result[void, Problem] {
+    let data = "ava-profile 1\nresult -3\nfunction 3 0 1 1 2 जोड़\nblock 0 1 2 return\nfunction 7 2 3 1 3 café\nblock 0 1 3 return\nend 2 2\n"
+    var bytes: [8192]u8 = 0
+    var pool = Arena.new(bytes)
+    var p = Profile.init() with (allocator = pool)
+    read(data, p)?
+    assert_eq(p.result, -3)
+    assert_eq(name(data, p.bodies[0]), "जोड़")
+    assert_eq(name(data, p.bodies[1]), "café")
+    assert_eq(p.steps, 5usize)
+    Result.Ok(())
+}
+
+test "one missing target breaks the entire profile, even with zero traffic" {
+    let data = "ava-profile 1\nresult 42\nfunction 0 0 1 1 5 main\nblock 0 1 3 branch 0 1 2 3 9 1 0\nblock 3 1 2 return\nend 1 2\n"
+    assert_eq(scan(data).err(), Option.Some(Problem.Target))
+}
+
+test "back edges contribute to an earlier label" {
+    let data = "ava-profile 1\nresult 42\nfunction 0 0 1 1 10 main\nblock 0 1 1 jump 1\nblock 1 3 2 branch 0 2 1 1 3 2 1\nblock 3 1 3 return\nend 1 3\n"
+    assert_eq(scan(data), Result.Ok(10usize))
+}
+
+test "the totals agree but the edges lead to the wrong blocks" {
+    let data = "ava-profile 1\nresult 42\nfunction 0 0 1 1 5 main\nblock 0 1 3 branch 0 1 2 5 3 1 0\nblock 3 1 2 return\nblock 5 0 2 fail\nend 1 3\n"
+    assert_eq(scan(data).err(), Option.Some(Problem.Counts))
+}
+
+test "decline a partial, unsupported or trailing record" {
+    assert_eq(scan("ava-profile 1\nresult 42\n").err(), Option.Some(Problem.Incomplete))
+    assert_eq(scan("ava-profile 2\n").err(), Option.Some(Problem.Version))
+    assert_eq(scan("ava-profile 1\nresult 42\nfunction 1 0 1 1 1 f\nblock 0 1 1 return\nend 1 1\nmore\n").err(), Option.Some(Problem.Order))
+    assert_eq(scan("ava-profile 1\nresult 42\nfunction 1 0 1 1 1 f\nblock 0 1 1 return\nend 1 1").err(), Option.Some(Problem.Incomplete))
+}
+
+test "refuse overflow before using counts or positions" {
+    assert_eq(scan("ava-profile 1\nresult 2147483648\n").err(), Option.Some(Problem.Number))
+    assert_eq(scan("ava-profile 1\nresult 1\nfunction 1 0 1 1 18446744073709551616 f\n").err(), Option.Some(Problem.Overflow))
+    let data = "ava-profile 1\nresult 1\nfunction 1 0 1 2 0 f\nblock 0 2 9223372036854775808 return\nend 1 1\n"
+    assert_eq(scan(data).err(), Option.Some(Problem.Overflow))
+}
+
+test "function IDs are local, and counts do not determine alignment" -> Result[void, Problem] {
+    let x = "ava-profile 1\nresult 0\nfunction 0 0 1 1 2 x\nblock 0 1 2 return\nend 1 1\n"
+    let y = "ava-profile 1\nresult 0\nfunction 0 0 1 1 2 y\nblock 0 1 2 return\nend 1 1\n"
+    var bytes: [8192]u8 = 0
+    var pool = Arena.new(bytes)
+    var a = Profile.init() with (allocator = pool)
+    var b = Profile.init() with (allocator = pool)
+    read(x, a)?
+    read(y, b)?
+    assert_eq(aligned(x, a, y, b), false)
+    Result.Ok(())
+}
+
+test "no space for records is distinct from no records" {
+    var bytes: [1]u8 = 0
+    var pool = Arena.new(bytes)
+    var p = Profile.init() with (allocator = pool)
+    let data = "ava-profile 1\nresult 42\nfunction 0 0 1 1 2 main\nblock 0 1 2 return\nend 1 1\n"
+    assert_eq(read(data, p).err(), Option.Some(Problem.Storage))
+}
+
+test "a disconnected loop balances but nobody entered it" {
+    let data = "ava-profile 1\nresult 42\nfunction 0 0 1 1 12 main\nblock 0 1 2 return\nblock 2 5 2 jump 2\nend 1 2\n"
+    assert_eq(scan(data).err(), Option.Some(Problem.Counts))
+}
+
+test "reject blank lines, punctuation in names and an entirely idle run" {
+    assert_eq(scan("ava-profile 1\n\n").err(), Option.Some(Problem.Record))
+    assert_eq(scan("ava-profile 1\nresult 42\nfunction 0 0 1 1 3 <bad>\n").err(), Option.Some(Problem.Record))
+    assert_eq(scan("ava-profile 1\nresult 42\nfunction 0 0 1 0 0 main\nblock 0 0 3 return\nend 1 1\n").err(), Option.Some(Problem.Counts))
+}
+
+test "a label occupies one instruction before its exit" {
+    let data = "ava-profile 1\nresult 42\nfunction 0 0 1 1 2 main\nblock 0 1 1 jump 1\nblock 1 1 1 return\nend 1 2\n"
+    assert_eq(scan(data).err(), Option.Some(Problem.Counts))
+}
+
+test "the two coordinates of an unmapped site are both zero" {
+    let data = "ava-profile 1\nresult 42\nfunction 0 0 1 1 5 main\nblock 0 1 3 branch 0 2 0 3 3 1 0\nblock 3 1 2 return\nend 1 2\n"
+    assert_eq(scan(data).err(), Option.Some(Problem.Record))
+    let generated = "ava-profile 1\nresult 42\nfunction 0 0 1 1 5 main\nblock 0 1 3 branch 0 0 0 3 3 1 0\nblock 3 1 2 return\nend 1 2\n"
+    assert_eq(scan(generated), Result.Ok(5usize))
+}

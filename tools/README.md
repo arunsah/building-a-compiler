@@ -60,3 +60,7 @@ Run a generator only when changing its template or reproducing the generated cod
 | 42 | `python3 -B tools/generate_floats.py` | Floating-point methods in `lib/core/floats.ava` and formatting in `lib/std/fmt/format.ava` |
 
 Both Unicode generators require Python's Unicode **16.0.0** database. Check it with `python3 -c 'import unicodedata; print(unicodedata.unidata_version)'`. If the version differs, keep the checked-in tables. The other generators use only the Python standard library.
+
+## Read an interpreter profile
+
+[avaprof](avaprof/README.md) is written in Ava. Use it to check the file produced by `ava run` with `--profile`, count branch outcomes and compare runs.
