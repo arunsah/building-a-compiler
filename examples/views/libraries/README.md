@@ -58,8 +58,8 @@ On Linux x86-64, give both files execute permission. Expect exit status 3 from `
 ## Which calls can the interpreter execute?
 
 ```sh
-./ava run "$out/rejected.ava"
-./ava run "$out/main.ava"
+./ava eval "$out/rejected.ava"
+./ava eval "$out/main.ava"
 ```
 
 The [short frame](client/rejected.ava) returns 42. Shape validation rejects the call before it reaches the external function. The second program also tries a valid frame, so the interpreter reports that the external call requires native execution.

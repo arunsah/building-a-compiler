@@ -4,14 +4,14 @@ d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
 tool=tools/avaprof
 ./ava test "$tool/checks.ava"
-./ava run examples/sum-even.ava --profile "$d/small" > "$d/out"
+./ava eval examples/sum-even.ava --profile "$d/small" > "$d/out"
 sed 's/<= 12/<= 13/' examples/sum-even.ava > "$d/edit.ava"
-./ava run "$d/edit.ava" --profile "$d/long" > "$d/out"
-./ava run examples/profiles/calls.ava --profile "$d/calls" > "$d/out"
+./ava eval "$d/edit.ava" --profile "$d/long" > "$d/out"
+./ava eval examples/profiles/calls.ava --profile "$d/calls" > "$d/out"
 # The shell removes trailing line feeds. The sentinel protects the last one.
 read_small() {
     data=$(cat "$1"; printf .)
-    ./ava run "$tool/count.ava" -- "${data%.}"
+    ./ava eval "$tool/count.ava" -- "${data%.}"
 }
 test "$(read_small "$d/small")" = 265
 test "$(read_small "$d/long")" = 283
@@ -30,7 +30,7 @@ if [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ]; then
     if "$d/prof" summary "$d/broken" > "$d/out" 2>"$d/error"; then exit 1; fi
     grep -F 'inconsistent counts' "$d/error"
     test ! -s "$d/out"
-    ./ava run examples/diff/fit.ava --profile "$d/fit" > "$d/out"
+    ./ava eval examples/diff/fit.ava --profile "$d/fit" > "$d/out"
     "$d/prof" summary "$d/fit" > "$d/large"
     head -1 "$d/large"
     echo 'PASS native summary and comparison'

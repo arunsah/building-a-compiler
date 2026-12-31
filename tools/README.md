@@ -32,7 +32,7 @@ Expect a `miss` followed by a `hit`. The script can overwrite both files. Use a 
 To run the chart directly from the local mirror, use the compiler alone.
 
 ```sh
-./ava run examples/packages/chart.ava --packages examples/packages/mirror
+./ava eval examples/packages/chart.ava --packages examples/packages/mirror
 ```
 
 To save the exact files the chart uses and check them against a receipt, use [packages.py](packages.py) with Python 3.9 or later. It imports helpers from [reuse.py](reuse.py).
@@ -42,7 +42,7 @@ t=$(mktemp -d)
 cp examples/packages/chart.ava "$t/chart.ava"
 python3 -B tools/packages.py fetch "$t/chart.ava" examples/packages/mirror "$t/edition"
 python3 -B tools/packages.py verify "$t/edition"
-python3 -B tools/packages.py offline "$t/edition" run "$t/chart.ava"
+python3 -B tools/packages.py offline "$t/edition" eval "$t/chart.ava"
 ```
 
 Both runs print `42`. Here `fetch` copies from a local directory and makes no network requests. Use a new directory for each [snapshot](../examples/packages/README.md).

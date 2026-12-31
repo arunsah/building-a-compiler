@@ -1,0 +1,3 @@
+struct Arguments { count: usize }
+
+fn main(args: &Arguments) { return }

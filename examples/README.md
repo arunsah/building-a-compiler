@@ -5,10 +5,12 @@ Each listed entry point is a complete programme. Some programmes import helper f
 ```sh
 cc -std=c17 -Wall -Wextra ava.c -o ava
 ./ava check examples/arithmetic.ava
-./ava run examples/arithmetic.ava
+./ava eval examples/arithmetic.ava
 ```
 
-The last command prints `42`. The interpreter displays the whole result. A Linux executable exposes only the low eight bits through `echo $?`, which matters for [power.ava](functions/power.ava).
+The last command prints `42`. From Lesson 61, use [`eval` to display a result and `run` to observe the process status](execution/README.md). The shell sees only the low eight bits of an integer result, which matters for [power.ava](functions/power.ava). At earlier checkpoints, `run` displays the result.
+
+Use [the console examples](console/README.md) to print a greeting, double a number and read one line.
 
 To see how often a branch runs, try the [interpreter profiles](profiles/README.md).
 
@@ -59,7 +61,7 @@ Find `tile_side` in the signatures and evaluation IR. It disappears from runtime
 
 ## One program, several files
 
-Start with [modules/main.ava](modules/main.ava) and [modules/math.ava](modules/math.ava). Run `./ava run examples/modules/main.ava` from the repository root. The result is `42`. Which file supplies the default value of `factor`?
+Start with [modules/main.ava](modules/main.ava) and [modules/math.ava](modules/math.ava). Run `./ava eval examples/modules/main.ava` from the repository root. The result is `42`. Which file supplies the default value of `factor`?
 
 The [module examples](modules/README.md) cover imports, aliases, visibility, shared dependencies, compile-time calls and stack traces.
 
@@ -91,7 +93,7 @@ Use the inspection commands to follow a declaration from its source file to a ca
 ./ava show signatures examples/intrinsics/distance.ava
 ./ava show ast examples/intrinsics/distance.ava
 ./ava show calls examples/intrinsics/alias.ava
-./ava run examples/intrinsics/ordinary.ava
+./ava eval examples/intrinsics/ordinary.ava
 ```
 
 In [distance.ava](intrinsics/distance.ava), look for the operation that counts the differing bits after XOR. In [alias.ava](intrinsics/alias.ava), follow `ones(value = ...)` back to the public declaration in [bits.ava](intrinsics/bits.ava). The parameter name survives the import. [ordinary.ava](intrinsics/ordinary.ava) returns `42` because both functions have ordinary Ava bodies.
@@ -113,8 +115,8 @@ Try these commands from the repository root. In the last two runs, any result fr
 ```sh
 ./ava show eval-ir examples/intrinsics/timing.ava
 ./ava show ir examples/intrinsics/timing.ava
-./ava run examples/intrinsics/compare.ava
-./ava run examples/intrinsics/compare.ava --enable sparse
+./ava eval examples/intrinsics/compare.ava
+./ava eval examples/intrinsics/compare.ava --enable sparse
 ```
 
 In `timing.ava`, the default for `base` supplies eight even though the contextual parameter `bonus` that follows it has no default. Of the three calls to `count`, only the one that computes the bonus remains in the runtime IR. In a copy, change `score()` to `score(4u8)`. The result falls from 13 to 9.
@@ -148,7 +150,7 @@ Try [once.ava](intrinsics/once.ava) with the first two commands. The increment h
 
 ```sh
 src=examples/intrinsics/hamming.ava
-./ava run "$src"
+./ava eval "$src"
 ./ava show asm "$src"
 ./ava show bytes "$src" --cpu-features +popcnt
 ./ava show bytes "$src" --cpu-features +popcnt --enable sparse
@@ -164,8 +166,8 @@ Start with the two clients of [flags.ava](constants/flags.ava). The first reads 
 
 ```sh
 ./ava check examples/constants/main.ava --no-prelude
-./ava run examples/constants/main.ava --no-prelude
-./ava run examples/constants/second.ava --no-prelude
+./ava eval examples/constants/main.ava --no-prelude
+./ava eval examples/constants/second.ava --no-prelude
 ```
 
 Expect `check ok`, `2` and `42`. Follow the calculation through the compiler.
@@ -236,7 +238,7 @@ The examples deliberately mark [identity](safety/operations.ava) as unsafe so we
 
 ```sh
 ./ava show ast examples/safety/scope.ava
-./ava run examples/safety/wrapper.ava
+./ava eval examples/safety/wrapper.ava
 ./ava show ir examples/safety/default.ava
 ```
 
@@ -248,7 +250,7 @@ Start with [std/process](../lib/std/process/process.ava). It selects the [Linux 
 
 All eleven examples pass `ava check`. The interpreter stops only if execution reaches a request. Use `ava build` for those examples and run the resulting executables on Linux x86-64.
 
-| Try this file | What to look for in `show ir` | `ava run` |
+| Try this file | What to look for in `show ir` | `ava eval` |
 |---|---|---|
 | [pid.ava](syscalls/pid.ava) | A safe call to `id` reaches request 39 | Requires native execution |
 | [parent-id.ava](syscalls/parent-id.ava) | Only `parent_id` remains alongside `main`. A zero parent ID is valid. | Requires native execution |
@@ -267,10 +269,10 @@ All eleven examples pass `ava check`. The interpreter stops only if execution re
 ./ava show eval-ir examples/syscalls/constant.ava
 ./ava show ir examples/syscalls/constant.ava
 ./ava show ir examples/syscalls/guard.ava
-./ava run examples/syscalls/guard.ava
+./ava eval examples/syscalls/guard.ava
 ```
 
-In a copy of `constant.ava`, change `const` to `let`. Find the call to `choose` in the runtime IR. Then change `false` to `true` and compare `ava check` with `ava run`.
+In a copy of `constant.ava`, change `const` to `let`. Find the call to `choose` in the runtime IR. Then change `false` to `true` and compare `ava check` with `ava eval`.
 
 On Linux x86-64, build and run the invalid descriptor example. A status of 42 means the program received the expected raw value of −9.
 
@@ -304,7 +306,7 @@ Keep the compiler beside its matching `lib` directory. Even the examples with no
 [providers.ava](intrinsics/providers.ava) uses `builtin` twice in different roles. The compiler supplies the operation named `"bits.pop_count"`. An ordinary Ava function called `builtin` adds 40. The earlier spelling `intrinsic` still works.
 
 ```sh
-./ava run examples/intrinsics/providers.ava
+./ava eval examples/intrinsics/providers.ava
 ./ava show target-ir examples/intrinsics/providers.ava --cpu-features +popcnt
 ```
 
@@ -339,8 +341,8 @@ Try changing the result type in a copy of the `aliases` directory. Change only `
 Compare [choose.ava](ffi/choose.ava) and [skip.ava](ffi/skip.ava). Both call `choose(false)`. Only the first requires the compiler to calculate the answer.
 
 ```sh
-./ava run examples/ffi/choose.ava
-./ava run examples/ffi/skip.ava
+./ava eval examples/ffi/choose.ava
+./ava eval examples/ffi/skip.ava
 ./ava show ir examples/ffi/choose.ava
 ./ava show ir examples/ffi/skip.ava
 ```
@@ -958,7 +960,7 @@ Start with the [guide to all three parts](views/README.md) for commands, expecte
 [Follow arguments from the shell to main](process/README.md). In [score.ava](process/score.ava) the empty argument occupies a slot. Keeping it gives 42. Removing it gives -4.
 
 ```sh
-./ava run examples/process/score.ava -- source.ava 'two words' '' λ
+./ava eval examples/process/score.ava -- source.ava 'two words' '' λ
 ```
 
 [Return two borrowed views through a callback](process/views/indirect.ava) and check that the second call leaves the first result intact.
@@ -968,7 +970,7 @@ Start with the [guide to all three parts](views/README.md) for commands, expecte
 [Walk a path](filesystem/components.ava) without opening a file. Count the bytes in each name and give the root, current and parent components different weights. The result is 42.
 
 ```sh
-./ava run examples/filesystem/components.ava
+./ava eval examples/filesystem/components.ava
 ```
 
 On Linux x86-64, [inspect a directory](filesystem/README.md) and [publish its sorted inventory](filesystem/inventory.ava). Try a failed update and compare the previous report.
@@ -978,7 +980,7 @@ On Linux x86-64, [inspect a directory](filesystem/README.md) and [publish its so
 [Read tokens through a one-byte window](input/reader.ava). After a malformed number and an out-of-range percentage, the next valid value is 42.
 
 ```sh
-./ava run examples/input/reader.ava
+./ava eval examples/input/reader.ava
 ```
 
 [Compare memory, files and standard input](input/README.md). On Linux x86-64, [select lines by prefix](input/lines.ava) and try creating the same report twice.

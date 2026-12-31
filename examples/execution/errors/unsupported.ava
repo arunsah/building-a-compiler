@@ -1,0 +1,1 @@
+fn main() -> Result[void, i32] { Result.Ok(()) }

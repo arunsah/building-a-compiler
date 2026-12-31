@@ -1,7 +1,7 @@
 # Owning UTF-8
 
 Build as in [Text in Ava](../text/README.md) and run `sh examples/strings/check.sh`.
-Try `./ava run examples/strings/growth.ava` first. A return of 42 checks an
+Try `./ava eval examples/strings/growth.ava` first. A return of 42 checks an
 unsuccessful replacement and a successful one. [Clone](clone.ava) exercises a
 separate owner. [Borrow](borrow.ava) follows a view through a named argument,
 a function value, a generic and a contextual parameter. [Collection](collection.ava)

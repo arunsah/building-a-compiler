@@ -4,7 +4,7 @@ Build the compiler beside `lib/` and run these commands from the repository root
 
 ```sh
 cc -std=c17 -Wall -Wextra -Werror -pedantic ava.c -o ava
-./ava run examples/benchmarks/digits.ava
+./ava eval examples/benchmarks/digits.ava
 ./ava test examples/benchmarks/digits.ava
 ./ava bench examples/benchmarks --list
 ./ava bench examples/benchmarks --check
@@ -65,7 +65,7 @@ Run the [client](library/client.ava) with the source decoder. Then put the same 
 
 ```sh
 src=examples/benchmarks
-./ava run "$src/library/client.ava"
+./ava eval "$src/library/client.ava"
 out=$(mktemp -d)
 mkdir "$out/library"
 cp "$src/library/client.ava" "$out/library/"

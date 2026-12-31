@@ -15,7 +15,7 @@ run_native() {
     fi
 }
 for name in widths arithmetic boundary policies mask fields conversions text; do
-    test "$("$ava" run "$src/$name.ava")" = 42
+    test "$("$ava" eval "$src/$name.ava")" = 42
     "$ava" build "$src/$name.ava" "$work/$name"
     run_native "$name"
 done

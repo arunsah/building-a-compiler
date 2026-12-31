@@ -70,5 +70,5 @@ chmod +x "$out/replaced"
 # Same method name, same input and result types, different implementations.
 provider "$d/methods.ava" methods methods
 test "$(grep -c 'struct AvaClosure_' "$tmp/methods.ava")" = 2
-test "$("$ava" run "$d/compose.ava")" = 42
+test "$("$ava" eval "$d/compose.ava")" = 42
 client "$d/compose.ava" compose methods

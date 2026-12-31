@@ -40,7 +40,7 @@ proof() {
 # Ordinary examples, including the generated native program on Linux.
 for name in advance arithmetic bounded branches callback cursor digits division guards pair replacement signed total; do
     f=$d/$name.ava
-    test "$("$ava" run "$f")" = 42
+    test "$("$ava" eval "$f")" = 42
     "$ava" build "$f" "$t/$name"
     if "$native"; then
         chmod +x "$t/$name"
@@ -49,9 +49,9 @@ for name in advance arithmetic bounded branches callback cursor digits division 
         test "$rc" = 42
     fi
 done
-test "$("$ava" run "$d/experiments/exhaust.ava")" = 65280
+test "$("$ava" eval "$d/experiments/exhaust.ava")" = 65280
 for case in report witness; do
-    expect 1 'postcondition failed' "$ava" run "$d/experiments/$case.ava"
+    expect 1 'postcondition failed' "$ava" eval "$d/experiments/$case.ava"
     if "$native"; then
         "$ava" build "$d/experiments/$case.ava" "$t/native-$case"
         chmod +x "$t/native-$case"
@@ -75,7 +75,7 @@ proof scope/same-length scale
 check scope/different-lengths scale 1 'postcondition failed'
 expect 1 'incompatible dimension' "$ava" check "$d/scope/mismatch.ava"
 check scope/start skip_first 2 'insufficient loop invariant for initialisation' --induct
-test "$("$ava" run "$d/scope/start.ava")" = 0
+test "$("$ava" eval "$d/scope/start.ava")" = 0
 proof division divide --smt-dir "$t/smt"
 python3 - "$t/smt" <<'PY'
 from pathlib import Path
@@ -90,7 +90,7 @@ for path in files:
 PY
 proof total जोड़
 sed 's/(self as u16) + (rhs as u16)/(self + rhs) as u16/' "$d/total.ava" > "$t/late.ava"
-test "$("$ava" run "$t/late.ava")" = 42
+test "$("$ava" eval "$t/late.ava")" = 42
 expect 1 'counterexample: postcondition failed' "$ava" verify "$t/late.ava" जोड़
 grep -q 'Δinput=' "$t/report"
 grep -q 'café=' "$t/report"
@@ -99,12 +99,12 @@ expect 0 'proved: decode,' "$ava" verify examples/contracts/outcome.ava decode
 sed -e 's/let tens = read(a, 0)/let tmp = read(b, 1)/' \
     -e 's/let ones = read(b, 1)/let tens = read(a, 0)/' \
     -e 's/let tmp =/let ones =/' "$d/digits.ava" > "$t/reversed.ava"
-test "$("$ava" run "$t/reversed.ava")" = 42
+test "$("$ava" eval "$t/reversed.ava")" = 42
 expect 1 'counterexample: postcondition failed' "$ava" verify "$t/reversed.ava" decode
 proof callback process
 check callback visit 2 'indirect call'
 sed 's/n + 2/n - 1/' "$d/callback.ava" > "$t/slower.ava"
-test "$("$ava" run "$t/slower.ava")" = 42
+test "$("$ava" eval "$t/slower.ava")" = 42
 expect 1 'counterexample: postcondition failed' "$ava" verify "$t/slower.ava" process
 grep -q 'fast=true' "$t/report"
 proof branches distance

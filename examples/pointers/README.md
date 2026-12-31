@@ -6,8 +6,8 @@ Run these commands from the repository root.
 
 ```sh
 ./ava test examples/pointers
-./ava run examples/pointers/prefix.ava
-./ava run examples/pointers/selected.ava
+./ava eval examples/pointers/prefix.ava
+./ava eval examples/pointers/selected.ava
 ./ava show ir examples/pointers/selected.ava
 ./ava show layout examples/pointers/layout.ava
 ```
@@ -26,7 +26,7 @@ Run these commands from the repository root.
 ./ava show typed examples/pointers/raw/slot.ava
 ./ava show calls examples/pointers/raw/aliases.ava
 ./ava show ir examples/pointers/raw/increment.ava
-./ava run examples/pointers/raw/increment.ava
+./ava eval examples/pointers/raw/increment.ava
 ```
 
 | Example | What to inspect |
@@ -54,7 +54,7 @@ Run these commands from the repository root.
 ```sh
 ./ava show eval-ir examples/pointers/raw/calculate.ava
 ./ava show ir examples/pointers/raw/calculate.ava
-./ava run examples/pointers/raw/calculate.ava
+./ava eval examples/pointers/raw/calculate.ava
 ```
 
 In [calculate](raw/calculate.ava), replace `let answer` with `const answer` in a copy. Both versions give 42. Only `main` survives in the second runtime IR. Compare the saved [null field](raw/null.ava), [active enum payload](raw/tagged.ava) and [function value](raw/report.ava) with [a leaked address in an array](errors/saved-array.ava).
@@ -104,7 +104,7 @@ For an uncertain layout, bind the selection once and establish contiguity on eve
 Compare [the Ava filter](regions/digits.ava) with [the C-backed filter](c/filter.ava). Both keep the same Ava wrapper. Only the implementation of `compact` changes.
 
 ```sh
-./ava run examples/pointers/regions/digits.ava
+./ava eval examples/pointers/regions/digits.ava
 ./ava show ir examples/pointers/c/filter.ava
 ./ava show asm examples/pointers/c/filter.ava
 ```
@@ -144,7 +144,7 @@ Keep `client.o` while changing the permission on `request`, swapping the two `us
 [The raw request](linux/request.ava) accepts the address of the first selected byte. [The echo program](linux/echo.ava) reads once into four bytes and writes the occupied prefix once. Compare the count passed to each adapter. [The fourth argument](linux/fourth.ava) is an assembly exercise with deliberately unresolved C declarations. [The unused branch](linux/choose.ava) explains why evaluation can still produce 42.
 
 ```sh
-./ava run examples/pointers/linux/choose.ava
+./ava eval examples/pointers/linux/choose.ava
 ./ava show ir examples/pointers/linux/echo.ava
 ./ava show asm examples/pointers/linux/fourth.ava
 ./ava build examples/pointers/linux/echo.ava "$work/echo"
@@ -194,11 +194,11 @@ Expect status 13, then the bytes `34 2b 00 32`. A failed completion call reports
 
 ## Section 17 · How did three input bytes become two output bytes?
 
-Compare [checked indexing](io/checked.ava), [a local pointer loop](io/digits.ava) and [an external call](io/foreign.ava) to [the C implementation](c/compact.c). All three require consecutive bytes. The first two calculations can run in the interpreter. The commands perform real I/O in Linux x86-64 executables.
+Compare [checked indexing](io/checked.ava), [a local pointer loop](io/digits.ava) and [an external call](io/foreign.ava) to [the C implementation](c/compact.c). All three require consecutive bytes. The first two calculations can run in the interpreter. The first two can use standard streams under `ava run`. The external C call requires a linked Linux x86-64 executable.
 
 ```sh
 ./ava test examples/pointers/io
-./ava run examples/pointers/io/scanner.ava
+./ava eval examples/pointers/io/scanner.ava
 work=$(mktemp -d)
 ./ava build examples/pointers/io/digits.ava "$work/digits"
 chmod +x "$work/digits"

@@ -31,7 +31,7 @@ for path in "$dir"/*.ava; do
         reservation-cost) expected=124 ;;
         *) expected=42 ;;
     esac
-    actual=$("$ava" run "$path")
+    actual=$("$ava" eval "$path")
     if [ "$actual" != "$expected" ]; then
         echo "$path returned $actual, expected $expected" >&2
         exit 1

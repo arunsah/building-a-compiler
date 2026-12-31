@@ -1,6 +1,6 @@
 # Ordinary and contextual arguments
 
-Build with `cc ava.c -o ava` in the repository root. Run each client with `./ava run examples/contexts/main.ava`, substituting the path below.
+Build with `cc ava.c -o ava` in the repository root. Run each client with `./ava eval examples/contexts/main.ava`, substituting the path below.
 
 From Lesson 14 onward, write `scale: i32` to declare a parameter and `scale = 8` to supply a named argument in either list. Earlier lesson tags use `scale: 8` at call sites.
 

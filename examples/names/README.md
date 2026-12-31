@@ -5,8 +5,8 @@ input files preserve their UTF-8 bytes exactly. The decomposed accent on line
 one of right.names is intentional.
 
 ```sh
-./ava run examples/names/pool.ava
-./ava run examples/names/positions.ava
+./ava eval examples/names/pool.ava
+./ava eval examples/names/positions.ava
 work=$(mktemp -d)
 ./ava build examples/names/repeat.ava "$work/repeat"
 # Linux x86-64

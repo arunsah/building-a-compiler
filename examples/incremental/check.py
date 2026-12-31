@@ -69,7 +69,7 @@ def diamond():
     os.utime(shared, ns=(before.st_atime_ns, before.st_mtime_ns))
     assert (before.st_size, before.st_mtime_ns) == (shared.stat().st_size, shared.stat().st_mtime_ns)
     assert command(AVA, "show", "dependencies", *flags) == edges
-    assert command(AVA, "run", *flags).strip() == b"48"
+    assert command(AVA, "eval", *flags).strip() == b"48"
     check("app", "miss", "build", *flags, value=48)
     valid = shared.read_bytes()
     for bad in (b'import "./left.ava"\n', b"pub fn unit() -> i32 { missing() }\n"):

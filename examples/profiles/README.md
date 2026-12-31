@@ -4,19 +4,19 @@ Start at the repository root with a [built compiler](../../README.md#run-a-progr
 
 ```sh
 d=$(mktemp -d)
-./ava run examples/sum-even.ava --profile "$d/even.avp"
+./ava eval examples/sum-even.ava --profile "$d/even.avp"
 cat "$d/even.avp"
 ./ava show ir examples/sum-even.ava
 ```
 
-The interpreter still prints 42. In the file, block 5 takes the true arm 12 times, then the false arm once. Block 10 splits its 12 visits evenly. Follow the block numbers in the IR. Change `<= 12` to `<= 13` in a copy and try again with a new output path.
+The evaluator prints 42. Switching to `run` with a fresh profile path gives status 42 and leaves stdout empty. Both profiles contain the same result and counts. In the file, block 5 takes the true arm 12 times, then the false arm once. Block 10 splits its 12 visits evenly. Follow the block numbers in the IR. Change `<= 12` to `<= 13` in a copy and try again with a new output path.
 
 | Experiment | How to run it | What to check |
 |---|---|---|
-| [Indirect calls and recursion](calls.ava) | `./ava run examples/profiles/calls.ava --profile "$d/calls"` | Six calls of `twice`. The call in the constant adds none. |
+| [Indirect calls and recursion](calls.ava) | `./ava eval examples/profiles/calls.ava --profile "$d/calls"` | Six calls of `twice`. The call in the constant adds none. |
 | [A failed run](fault.ava) | `./ava run examples/profiles/fault.ava --profile "$d/fault"` | Expect a zero divisor diagnostic and no file. |
-| [A duplicate at the end](pairs.ava) | `./ava run examples/profiles/pairs.ava --profile "$d/end" -- pairs 64 last` | Result 1. The comparison at block 20 runs 2,016 times. |
-| [A table of seen bytes](pairs.ava) | `./ava run examples/profiles/pairs.ava --profile "$d/table" -- index 64 last` | Result 1. Block 11 of `indexed` tests 64 bytes. |
+| [A duplicate at the end](pairs.ava) | `./ava eval examples/profiles/pairs.ava --profile "$d/end" -- pairs 64 last` | Result 1. The comparison at block 20 runs 2,016 times. |
+| [A table of seen bytes](pairs.ava) | `./ava eval examples/profiles/pairs.ava --profile "$d/table" -- index 64 last` | Result 1. Block 11 of `indexed` tests 64 bytes. |
 
 The last program accepts `pairs` or `index`, a length from 2 through 256, and `first`, `last` or `none`. It returns 0 for distinct bytes and −1 for invalid arguments. Everything after `--` belongs to the Ava program.
 

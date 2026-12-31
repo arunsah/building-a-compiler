@@ -6,7 +6,7 @@ dir=examples/closures
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 for src in "$dir"/*.ava; do
-    actual=$("$ava" run "$src")
+    actual=$("$ava" eval "$src")
     printf '%s -> %s\n' "$src" "$actual"
     test "$actual" = 42
 done
@@ -50,7 +50,7 @@ reject check 'cannot call a value'
 
 "$ava" test "$dir/scores.ava"
 for src in "$dir"/sensors/main.ava "$dir"/sensors/probe.ava; do
-    test "$("$ava" run "$src")" = 42
+    test "$("$ava" eval "$src")" = 42
 done
 "$ava" show ir "$dir/sensors/probe.ava" >"$tmp/ir"
 test "$(grep -c '^fn ' "$tmp/ir")" = 1
@@ -97,7 +97,7 @@ bad_result 'fn f(flag: bool) { let n = 2; if flag { fn() { n } } else { fn() { n
 grep -F '[rbp + 16]' "$tmp/asm"
 grep -F '[rsp]' "$tmp/asm"
 grep -F 'lea r10' "$tmp/asm"
-test "$("$ava" run "$dir/library/client.ava")" = 42
+test "$("$ava" eval "$dir/library/client.ava")" = 42
 sh "$dir/sensors/check.sh" "$ava"
 sh "$dir/review/control.sh" "$ava"
 sh "$dir/review/review.sh" "$ava"

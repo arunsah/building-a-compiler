@@ -35,7 +35,11 @@ impl TextSink[Error] for Console {
 
 fn failed() -> void {
     // Even stderr may be unavailable. Never recurse into the same formatter.
-    let _ = unsafe { raw.syscall(numbers.EXIT_GROUP, 1) }
+    stop_program(1)
+}
+
+fn stop_program(status: i32) -> void {
+    let _ = unsafe { raw.syscall(numbers.EXIT_GROUP, status) }
 }
 
 fn emit[T: Display...](handle: Handle, line: bool, values: &T...) -> void {

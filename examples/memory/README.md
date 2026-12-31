@@ -4,7 +4,7 @@ Lesson 37, Sections 7–9. Build the compiler in the companion root with its mat
 
 ```sh
 cc -std=c17 -Wall -Wextra -Werror -pedantic ava.c -o ava
-./ava run examples/memory/boxes.ava
+./ava eval examples/memory/boxes.ava
 ./ava show ir examples/memory/boxes.ava
 ./ava test examples/memory
 sh examples/memory/check.sh

@@ -10,11 +10,11 @@ You can check, interpret and compile calls through function values. The native e
 cc -std=c17 -Wall -Wextra ava.c -o ava
 dir=examples/function-types
 ./ava show signatures "$dir/signatures.ava" --no-prelude
-./ava run "$dir/signatures.ava" --no-prelude
+./ava eval "$dir/signatures.ava" --no-prelude
 ./ava show ast "$dir/apply.ava" --no-prelude
 ./ava show calls "$dir/apply.ava" --no-prelude
 ./ava show ir "$dir/apply.ava" --no-prelude
-./ava run "$dir/apply.ava" --no-prelude
+./ava eval "$dir/apply.ava" --no-prelude
 ```
 
 In [signatures.ava](signatures.ava), `double` and `add_ten` both have type `fn(i32) -> i32`. Each direct call uses its own default, so the program prints `57`. The Boolean result of `is_even` gives it a different type.
@@ -126,8 +126,8 @@ This last command should fail at `f` in `support.accept(f)`. The diagnostic show
 
 ```sh
 ./ava show eval-ir "$dir/order/saved.ava" --no-prelude
-./ava run "$dir/order/saved.ava" --no-prelude
-./ava run "$dir/order/inside.ava" --no-prelude
+./ava eval "$dir/order/saved.ava" --no-prelude
+./ava eval "$dir/order/inside.ava" --no-prelude
 ```
 
 In [saved.ava](order/saved.ava), the first load saves `double` in `%1`. Evaluating the argument overwrites `local.0` with `add_ten`. The first call still uses `%1` and returns 42. The next load reads `add_ten`, giving 31 and a total of 73. In [inside.ava](order/inside.ava), the inner call returns 21 before the outer call doubles it.
@@ -144,10 +144,10 @@ In [saved.ava](order/saved.ava), the first load saves `double` in `%1`. Evaluati
 
 ```sh
 ./ava show ir "$dir/frames/twice.ava" --no-prelude
-./ava run "$dir/frames/twice.ava" --no-prelude
-./ava run "$dir/frames/repeat.ava" --no-prelude
-./ava run "$dir/frames/recursive.ava" --no-prelude
-./ava run "$dir/frames/relay.ava" --no-prelude
+./ava eval "$dir/frames/twice.ava" --no-prelude
+./ava eval "$dir/frames/repeat.ava" --no-prelude
+./ava eval "$dir/frames/recursive.ava" --no-prelude
+./ava eval "$dir/frames/relay.ava" --no-prelude
 ```
 
 [Two invocations of apply](frames/twice.ava) use the same indirect call instruction. The first returns 42 to `main`'s `%2`, the second returns 31 to `%5`. The sum is 73. In [repeat.ava](frames/repeat.ava), the first `add_ten` returns 32 before the next invocation starts. Compare that with [recursion](frames/recursive.ava), where each caller waits for the next one to return. Both programs print 42.
@@ -266,7 +266,7 @@ cmp "$out/trace.ava" "$dir/trace/trace.ava"
 ./ava build "$dir/trace/external.ava" "$out/trace.o" "$out/external" --no-prelude
 ```
 
-Run these executables on Linux x86-64. Each exits with status 1. Compare the first trace with `./ava run "$dir/trace/local.ava" --no-prelude`. The interpreter can identify `divide` at the indirect call site.
+Run these executables on Linux x86-64. Each exits with status 1. Compare the first trace with `./ava eval "$dir/trace/local.ava" --no-prelude`. The interpreter can identify `divide` at the indirect call site.
 
 ```sh
 chmod +x "$out/local" "$out/external"

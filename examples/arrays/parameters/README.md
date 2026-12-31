@@ -3,7 +3,7 @@
 Run each file separately from the repository root. The test runner also accepts the folder. Only the tests in this folder are selected.
 
 ```sh
-./ava run examples/arrays/parameters/repeat.ava
+./ava eval examples/arrays/parameters/repeat.ava
 ./ava show ir examples/arrays/parameters/repeat.ava
 ./ava test examples/arrays/parameters
 ```

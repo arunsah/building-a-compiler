@@ -24,7 +24,7 @@ The call to `answer` supplies three arguments. Its middle argument is the result
 |---|---|
 | [calls.ava](calls.ava) | Compare the argument lists of `mark()`, `accept(())` and `accept((()))`. |
 | [blocks.ava](blocks.ava) | Remove the semicolon after the division. The body of `validate` now produces an integer. |
-| [paths.ava](paths.ava) | Run this integer example with `./ava run examples/unit/paths.ava` to see 42. Add a semicolon after `40` and check the addition with `show calls`. |
+| [paths.ava](paths.ava) | Run this integer example with `./ava eval examples/unit/paths.ava` to see 42. Add a semicolon after `40` and check the addition with `show calls`. |
 | [bindings.ava](bindings.ava) | Change `var current` to `let current` and try assigning to it again. |
 | [comparison.ava](comparison.ava) | Both sides of `==` produce unit. Follow the change to `n` while evaluating the right operand. |
 | [parameters.ava](parameters.ava) | Compare an explicit contextual argument with a forwarded one. The innermost provider shadows an integer named `audit`. |
@@ -72,7 +72,7 @@ Try the named arguments in [difference.ava](difference.ava). Which value does `%
 
 ```sh
 ./ava show ir examples/unit/difference.ava --no-prelude
-./ava run examples/unit/difference.ava
+./ava eval examples/unit/difference.ava
 ```
 
 In `main`, `%0` holds 8. The call passes `((), %1, (), %0)`. Inside `difference`, `%0` holds 50. The interpreter prints 42.
@@ -82,7 +82,7 @@ Now compare the two views of [ready.ava](ready.ava).
 ```sh
 ./ava show eval-ir examples/unit/ready.ava --no-prelude
 ./ava show ir examples/unit/ready.ava --no-prelude
-./ava run examples/unit/ready.ava
+./ava eval examples/unit/ready.ava
 ```
 
 In `main`, the compiler removes two completed unit requests and replaces the integer default with `const.i32 42`. The branch destinations move from blocks 3 and 8 to blocks 2 and 6. Both jumps now lead to block 9. The call still supplies two arguments and the program returns 42.
@@ -103,7 +103,7 @@ With the Section 19 compiler, compare the argument list in the IR with the trans
 ```sh
 ./ava show ir examples/unit/pick.ava --no-prelude
 ./ava show asm examples/unit/pick.ava --no-prelude
-./ava run examples/unit/pick.ava
+./ava eval examples/unit/pick.ava
 ```
 
 The interpreter prints 67. The caller evaluates `g` first, calls `mark` third and passes `f` in `r9`. Look for the store of `g` at `[rsp]` and the corresponding load at `[rbp + 16]` inside `pick`.

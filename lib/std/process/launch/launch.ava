@@ -58,6 +58,11 @@ unsafe fn launch_arguments(stack: *usize, entry: fn(&Arguments) -> i32) -> i32 {
     entry(args)
 }
 
+unsafe fn launch_arguments_unit(stack: *usize, entry: fn(&Arguments) -> void) -> void {
+    let args = unsafe { arguments(stack) }
+    entry(args)
+}
+
 pub struct Entry { data: *u8 }
 pub struct Environment { slots: *Entry, count: usize }
 pub enum EnvError { InvalidName, Encoding(TextError) }
@@ -131,7 +136,7 @@ pub struct Context {
     pub program_name: Option[Argument],
 }
 
-unsafe fn launch_context(stack: *usize, entry: fn(&Context) -> i32) -> i32 {
+unsafe fn read_context(stack: *usize) -> Context {
     unsafe {
         let args = arguments(stack)
         let n = *stack
@@ -148,7 +153,16 @@ unsafe fn launch_context(stack: *usize, entry: fn(&Context) -> i32) -> i32 {
             count += 1
         }
         let env = Environment { slots, count }
-        let ctx = Context { args, env, program_name }
-        entry(ctx)
+        Context { args, env, program_name }
     }
+}
+
+unsafe fn launch_context(stack: *usize, entry: fn(&Context) -> i32) -> i32 {
+    let ctx = unsafe { read_context(stack) }
+    entry(ctx)
+}
+
+unsafe fn launch_context_unit(stack: *usize, entry: fn(&Context) -> void) -> void {
+    let ctx = unsafe { read_context(stack) }
+    entry(ctx)
 }

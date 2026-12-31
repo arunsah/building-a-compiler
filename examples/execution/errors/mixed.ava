@@ -1,0 +1,5 @@
+fn choose(b: bool) {
+    if b { return }
+    42
+}
+fn main() -> i32 { 0 }

@@ -4,7 +4,7 @@ Lesson 37, Sections 13–17. Run from the companion root using the compiler and 
 
 ```sh
 cc -std=c17 -Wall -Wextra -Werror -pedantic ava.c -o ava
-./ava run examples/providers/scratch.ava
+./ava eval examples/providers/scratch.ava
 ./ava show ir examples/providers/trace.ava
 ./ava test examples/providers
 sh examples/providers/check.sh
@@ -16,7 +16,7 @@ The driver also checks the eight rejected programs, the interpreter boundary, fo
 
 [pages.ava](pages.ava) keeps two independent mappings live. The first grant needs 40 bytes at alignment 8,192. The private prefix and worst-case gap bring the upper bound to 8,247. The provider requests 12,288 bytes. The grant starts 4,096 or 8,192 bytes into that mapping. The two words immediately before it hold the original base and extent. Explicit release consumes the first block. A box in the other mapping still reads 42. Its destructor makes the second terminal attempt.
 
-[Linux mapping operations](../../lib/std/os/linux/x86_64/mapping.ava) use private anonymous mappings on the Linux x86-64 target. Empty grants and layout failures need no OS call. `ava run` stops at a real mapping request. The test driver uses a temporary library copy for [scripted failures](script.inc). One byte of actual caller storage stands in for a successful mapping. The other request returns −12. The release operation returns −22. No failing kernel request is needed. An error consumes the ticket, increases attempts once and leaves confirmed reclamations unchanged. A failed automatic release preserves the saved result. Inspect `last_error()` on the original provider.
+[Linux mapping operations](../../lib/std/os/linux/x86_64/mapping.ava) use private anonymous mappings on the Linux x86-64 target. Empty grants and layout failures need no OS call. `ava eval` stops at a real mapping request. The test driver uses a temporary library copy for [scripted failures](script.inc). One byte of actual caller storage stands in for a successful mapping. The other request returns −12. The release operation returns −22. No failing kernel request is needed. An error consumes the ticket, increases attempts once and leaves confirmed reclamations unchanged. A failed automatic release preserves the saved result. Inspect `last_error()` on the original provider.
 
 ## 14. Which cursor advances?
 

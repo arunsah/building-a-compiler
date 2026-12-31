@@ -16,7 +16,7 @@ for file in "$dir"/*.ava; do
         instances) expected=84 ;;
         *) expected=42 ;;
     esac
-    actual=$("$ava" run "$file")
+    actual=$("$ava" eval "$file")
     if [ "$actual" != "$expected" ]; then
         echo "$name returned $actual, expected $expected" >&2
         exit 1

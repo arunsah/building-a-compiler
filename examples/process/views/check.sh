@@ -20,7 +20,7 @@ native() {
 }
 for src in "$d"/*.ava examples/sharing/returned-view.ava; do
     if [ "$src" = "$d/provider.ava" ]; then continue; fi
-    test "$("$ava" run "$src")" = 42
+    test "$("$ava" eval "$src")" = 42
     "$ava" build "$src" "$t/${src##*/}.out"
     native "$t/${src##*/}.out"
 done

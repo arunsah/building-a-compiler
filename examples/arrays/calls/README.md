@@ -4,7 +4,7 @@ Run these commands from the repository root. The interpreter shows the answer. T
 
 ```sh
 ./ava test examples/arrays/calls
-./ava run examples/arrays/calls/split.ava
+./ava eval examples/arrays/calls/split.ava
 ./ava show ir examples/arrays/calls/split.ava
 ./ava show asm examples/arrays/calls/split.ava
 ./ava build examples/arrays/calls/split.ava split

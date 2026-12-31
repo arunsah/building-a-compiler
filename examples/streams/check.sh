@@ -9,7 +9,7 @@ if [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ]; then native=true; fi
 for test in progress quota refusal short
 do
     file="$dir/$test.ava"
-    answer=$("$ava" run "$file")
+    answer=$("$ava" eval "$file")
     if [ "$answer" != 42 ]; then echo "wrong answer $answer in $test"; exit 1; fi
     "$ava" build "$file" "$d/$test"
     if "$native"; then

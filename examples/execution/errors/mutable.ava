@@ -1,0 +1,3 @@
+import "std/process" { Context }
+
+fn main(ctx: &mut Context) { return }

@@ -21,7 +21,7 @@ for n in 8 16 32 64; do
             answer=1
             if [ "$where" = none ]; then answer=0; fi
             file="$out/$method-$where-$n.avp"
-            value=$(./ava run examples/profiles/pairs.ava --profile "$file" -- "$method" "$n" "$where")
+            value=$(./ava eval examples/profiles/pairs.ava --profile "$file" -- "$method" "$n" "$where")
             test "$value" = "$answer"
             awk -v n="$n" -v mode="$where" -v m="$method" -v f="$id" -v pc="$pc" -v count="$expected" -v r="$answer" '
                 $1=="result" {reported=$2; results++}

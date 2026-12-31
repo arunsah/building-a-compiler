@@ -1,0 +1,13 @@
+import "std/process" { Context as Start }
+
+fn require(ok: bool) -> void {
+    if ok { return }
+    let zero = 0
+    let _ = 1 / zero
+}
+
+fn main(ctx: &Start) {
+    let word = ctx.args.text(0) catch _ { "" }
+    let expected = (ctx.env.text("AVA_EXPECT") catch _ { return require(false) }) ?? ""
+    require(ctx.args.len() == 1 and word == expected)
+}

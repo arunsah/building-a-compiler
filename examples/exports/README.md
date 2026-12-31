@@ -24,8 +24,8 @@ On macOS, use `clang --target=x86_64-linux-gnu -ffreestanding -c "$dir/caller.c"
 
 ```sh
 ./ava check "$dir/provider.ava" --as-library --no-prelude
-./ava run "$dir/contextual.ava" --no-prelude
-./ava run "$dir/square.ava" --no-prelude
+./ava eval "$dir/contextual.ava" --no-prelude
+./ava eval "$dir/square.ava" --no-prelude
 ```
 
 ```text
@@ -110,7 +110,7 @@ Compare [eight C parameters](parameters/probe.ava) with [nine Ava parameters](pa
 ```sh
 ./ava show asm "$p/probe.ava" --as-library --no-prelude
 ./ava show asm "$p/pick.ava" --no-prelude
-./ava run "$p/pick.ava" --no-prelude
+./ava eval "$p/pick.ava" --no-prelude
 ```
 
 The last command prints `42`.

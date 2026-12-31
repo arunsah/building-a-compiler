@@ -1,0 +1,8 @@
+import "std/io"
+
+fn main() -> i32 {
+    var input = io.stdin()
+    let n = input.read_value[i32]() catch _ { return 1 }
+    io.println(n * 2)
+    0
+}

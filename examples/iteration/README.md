@@ -9,7 +9,7 @@ Build the compiler, then run these commands from the checkout.
 ```sh
 cc -std=c17 -Wall -Wextra -pedantic -Werror ava.c -o ava
 ./ava test examples/iteration
-./ava run examples/iteration/labels.ava
+./ava eval examples/iteration/labels.ava
 ./ava show ir examples/iteration/doubling.ava
 ./ava show ir examples/iteration/search.ava
 ```
@@ -30,7 +30,7 @@ cc -std=c17 -Wall -Wextra -pedantic -Werror ava.c -o ava
 
 Declare a loop label with `outer:`. Both `continue :outer` and `break :outer` name that loop. A plain `break value` supplies a result to the nearest loop, which must be a `loop` expression. In the last test in [control.ava](control.ava), replace `continue :outer` with `break` and watch where the extra 7 appears.
 
-Use `ava run` to inspect a full integer result. A Linux process exit status preserves only the low eight bits. The limits example checks the full sum inside Ava.
+Use `ava eval` to inspect a full integer result. A Linux process exit status preserves only the low eight bits. The limits example checks the full sum inside Ava.
 
 ### Failures to try
 
@@ -40,8 +40,8 @@ The tests above leave the [errors](errors) folder out of discovery. Check indivi
 ./ava check examples/iteration/errors/mismatch.ava
 ./ava check examples/iteration/errors/boundary.ava
 ./ava check examples/iteration/errors/update-borrow.ava
-./ava run examples/iteration/errors/open.ava
-./ava run examples/iteration/errors/zero-step.ava
+./ava eval examples/iteration/errors/open.ava
+./ava eval examples/iteration/errors/zero-step.ava
 ```
 
 The first three reject incompatible break values, a label outside an anonymous function and a write while the update still needs a shared borrow. The last two pass checking. Execution discovers a missing endpoint in a returned range and an invalid step on an empty range.
@@ -54,7 +54,7 @@ Run the examples from the checkout. The two IR listings show where each subscrip
 
 ```sh
 ./ava test examples/iteration
-./ava run examples/iteration/coordinates.ava
+./ava eval examples/iteration/coordinates.ava
 ./ava show ir examples/iteration/coordinate-once.ava
 ./ava show ir examples/iteration/coordinate-write.ava
 ```
@@ -83,7 +83,7 @@ Run the examples from the checkout. The two IR listings show where each subscrip
 ./ava check examples/iteration/errors/shared-item.ava
 ./ava check examples/iteration/errors/overlap.ava
 ./ava check examples/iteration/errors/mixed.ava
-./ava run examples/iteration/errors/axis.ava
+./ava eval examples/iteration/errors/axis.ava
 ```
 
 The checker rejects a write through a shared item, an overlapping owner access and a coordinate mixed with another selector. In the last example the runtime axis is outside the rank-three interval `-3..=2`. Validation must run even when the array has no scalar elements.
@@ -118,7 +118,7 @@ A proof for a view requires the same index, descriptor and logical axis on the s
 ./ava check examples/iteration/errors/ordinal.ava
 ./ava check examples/iteration/errors/refutable.ava
 ./ava check examples/iteration/errors/terminal.ava
-./ava run examples/iteration/errors/shifted.ava
+./ava eval examples/iteration/errors/shifted.ava
 ```
 
 The first three attempt to write an ordinal, bind only one enum variant and reverse an already enumerated sequence. The final program passes checking. Its last access tries to read index 3 of a three-element view.
@@ -129,7 +129,7 @@ The first three attempt to write an ordinal, bind only one enum variant and reve
 ./ava test examples/iteration
 ./ava show ir examples/iteration/cursor.ava
 ./ava show ir examples/iteration/factory.ava
-./ava run examples/iteration/scanner.ava
+./ava eval examples/iteration/scanner.ava
 ./ava show asm examples/iteration/scanner.ava
 ```
 

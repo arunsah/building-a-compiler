@@ -1,0 +1,11 @@
+fn add(n: &mut i32, skip: bool) -> void {
+    if skip { return }
+    n += 1
+}
+
+fn main() -> i32 {
+    var n = 41
+    add(n, true)
+    add(n, false)
+    n
+}

@@ -15,7 +15,7 @@ run_native() {
     fi
 }
 for name in literals comparison arithmetic conversions constant kernel text roundtrip rounding inference; do
-    test "$("$ava" run "$src/$name.ava")" = 42
+    test "$("$ava" eval "$src/$name.ava")" = 42
     "$ava" build "$src/$name.ava" "$work/$name"
     run_native "$name"
 done

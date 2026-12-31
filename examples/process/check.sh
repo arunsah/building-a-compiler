@@ -17,7 +17,7 @@ for file in "$dir"/*.ava; do
 done
 expect() {
     stem=$1; want=$2; shift 2
-    got=$("$ava" run "$dir/$stem.ava" -- "$@")
+    got=$("$ava" eval "$dir/$stem.ava" -- "$@")
     if [ "$got" != "$want" ]; then echo "$stem returned $got, expected $want" >&2; exit 1; fi
     if "$native"; then
         for exe in "$t/$stem" "$t/$stem-linked"; do
@@ -68,5 +68,5 @@ fn main(ctx: &Context) -> i32 { ctx.x }'
 reject 'one shared' 'fn main() -> i32 with (ctx: &process.Context) { 0 }'
 reject 'main must be safe' 'unsafe fn main(args: &process.Arguments) -> i32 { 0 }'
 reject 'main cannot be generic' 'fn main[T](args: &T) -> i32 { 0 }'
-reject "main must declare" 'fn main(ctx: &process.Context) -> usize { 0 }'
+reject "main must return" 'fn main(ctx: &process.Context) -> usize { 0 }'
 echo "Launch checks passed (Linux executables $native)"

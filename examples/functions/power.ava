@@ -14,6 +14,6 @@ fn power(base: i32, exponent: u32) -> i32 {
 }
 
 fn main() -> i32 {
-    // ava run prints 8192. The Linux exit status keeps only its low byte.
+    // ava eval prints 8192. The Linux exit status keeps only its low byte.
     return power(2, 13)
 }

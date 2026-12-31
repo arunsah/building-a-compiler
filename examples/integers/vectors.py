@@ -46,7 +46,7 @@ if __name__ == '__main__':
             for sign in [False, True]:
                 program = Path(tmp) / f'n{bits}_{int(sign)}.ava'
                 program.write_text('\n'.join(cases(bits, sign, rng)) + '\n')
-                answer = subprocess.check_output([ava, 'run', program], text=True).strip()
+                answer = subprocess.check_output([ava, 'eval', program], text=True).strip()
                 if answer != '42':
                     raise SystemExit(f'{program.name} check {answer} failed')
                 output = program.with_suffix('')

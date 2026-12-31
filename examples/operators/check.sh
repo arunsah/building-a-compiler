@@ -19,7 +19,7 @@ execute() {
 count=0
 for f in "$t"/*.ava "$d"/*.ava "$d"/geometry/main.ava "$d"/library/main.ava examples/text/names.ava examples/pointers/raw/indirect.ava; do
     count=$((count + 1))
-    result=$("$ava" run "$f")
+    result=$("$ava" eval "$f")
     printf '%s -> %s\n' "$f" "$result"
     test "$result" = 42
     "$ava" build "$f" "$tmp/app-$count"
@@ -35,7 +35,7 @@ reject() {
 reject "$t/errors/ambiguous.ava" 'ambiguous associated type'
 reject "$t/errors/qualified.ava" 'bound does not establish'
 sed 's/Out = bool/Out = i32/; s/{ 42 }/{ choose(42) }/' "$t/errors/qualified.ava" > "$tmp/qualified.ava"
-test "$("$ava" run "$tmp/qualified.ava")" = 42
+test "$("$ava" eval "$tmp/qualified.ava")" = 42
 reject "$t/errors/missing.ava" 'missing associated type'
 reject "$t/errors/cycle.ava" 'cyclic or too deeply nested'
 reject "$t/errors/conflict.ava" 'duplicate implementation'

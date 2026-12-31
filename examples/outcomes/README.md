@@ -3,9 +3,9 @@
 Run from the repository root. Start with the same two digits in three decoders.
 
 ```sh
-./ava run examples/outcomes/local.ava --no-prelude
-./ava run examples/outcomes/match.ava
-./ava run examples/outcomes/decoder.ava
+./ava eval examples/outcomes/local.ava --no-prelude
+./ava eval examples/outcomes/match.ava
+./ava eval examples/outcomes/decoder.ava
 ```
 
 Each prints `42`. In [local.ava](local.ava) change the arguments to `observe` in `main`. In [match.ava](match.ava) and [decoder.ava](decoder.ava) change the arguments to `decode`.
@@ -24,7 +24,7 @@ Each prints `42`. In [local.ava](local.ava) change the arguments to `observe` in
 ```sh
 ./ava show names examples/outcomes/client.ava
 ./ava show names examples/outcomes/shadow.ava --no-prelude
-./ava run examples/outcomes/shadow.ava --no-prelude
+./ava eval examples/outcomes/shadow.ava --no-prelude
 ```
 
 Compare `ops.option` with the entry for `Maybe` in each listing. [client.ava](client.ava) uses the automatic core import. [shadow.ava](shadow.ava) imports core explicitly and also declares its own `Option`. Change the type of `answer` to the local `Option[i32]` to see why matching names and fields are insufficient. The diagnostic points to both declarations. Restore the annotation before continuing.
@@ -100,7 +100,7 @@ The two exercises have the totals shown above. The other examples print `42`.
 [A partial write](recovery/partial-write.ava) models the results of two operations. Both can report `IoError.Denied`. A failed read returns through `map_err(CopyFailure.Read)?`. Only the write failure needs a count, so the `catch` block in `finish` combines the cause with the local `sent` value.
 
 ```sh
-./ava run examples/outcomes/recovery/partial-write.ava
+./ava eval examples/outcomes/recovery/partial-write.ava
 ```
 
 The programme checks a failed read and a successful write before reporting 42 bytes sent. Change the count in `let failed = copy(Result.Ok(42), denied)` to 17 and run again. The output follows the count even though the cause stays the same.
@@ -110,7 +110,7 @@ The programme checks a failed read and a successful write before reporting 42 by
 A postfix `?` extracts the successful payload or returns the failure from the nearest function, including an anonymous function. An `Option` requires an `Option` result. A `Result` requires a `Result` with the same error type. The successful type can change. An incompatible callback result is a type error, even when the enclosing function could return that failure.
 
 ```sh
-./ava run examples/outcomes/propagation/decoder.ava
+./ava eval examples/outcomes/propagation/decoder.ava
 ./ava show typed examples/outcomes/propagation/decoder.ava
 ./ava show ir examples/outcomes/decoder.ava
 ./ava show ir examples/outcomes/propagation/decoder.ava
@@ -161,8 +161,8 @@ All the examples below print `42` as supplied.
 
 ```sh
 src=examples/outcomes/libraries
-./ava run "$src/main.ava"
-./ava run "$src/error.ava"
+./ava eval "$src/main.ava"
+./ava eval "$src/error.ava"
 
 out=$(mktemp -d)
 ./ava emit obj "$src/digits.ava" "$out/digits.o" --as-library --module acme.digits
@@ -177,7 +177,7 @@ cat "$out/digits.ava" "$out/points.ava"
 ./ava build "$out/error.ava" "$out/digits.o" "$out/error"
 ```
 
-Both interfaces import core. Find `Result[i32, BadDigit].ok` in the client IR and `ava.core.Result` in the link name of `decode`. The client specialises the method. Running `./ava run "$out/main.ava"` stops at the external call to `decode`.
+Both interfaces import core. Find `Result[i32, BadDigit].ok` in the client IR and `ava.core.Result` in the link name of `decode`. The client specialises the method. Running `./ava eval "$out/main.ava"` stops at the external call to `decode`.
 
 On x86-64 Linux, check the two exit statuses in the same shell.
 
@@ -195,9 +195,9 @@ The [scoring library](libraries/points.ava) can publish a parameter of type `Opt
 
 ```sh
 ./ava show interface "$src/keys.ava" --as-library --module acme.keys
-./ava run "$src/aliases.ava" --no-prelude
+./ava eval "$src/aliases.ava" --no-prelude
 ./ava show interface "$src/box.ava" --as-library --module acme.box
-./ava run "$src/layout.ava"
+./ava eval "$src/layout.ava"
 ```
 
 * [keys.ava](libraries/keys.ava) exports `core0` and re-exports `Option` as `Maybe`. The writer picks `core1` for its own import. [aliases.ava](libraries/aliases.ava) passes a `Maybe` to `keep` and uses its result as an `Option`. It prints `42`.
@@ -206,9 +206,9 @@ The [scoring library](libraries/points.ava) can publish a parameter of type `Opt
 ## When should we read the second digit?
 
 ```sh
-./ava run examples/outcomes/records/matches.ava
-./ava run examples/outcomes/records/record.ava
-./ava run examples/outcomes/records/reader.ava
+./ava eval examples/outcomes/records/matches.ava
+./ava eval examples/outcomes/records/record.ava
+./ava eval examples/outcomes/records/reader.ava
 ./ava show ir examples/outcomes/records/reader.ava
 ```
 

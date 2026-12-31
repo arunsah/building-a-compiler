@@ -3,10 +3,10 @@
 Run these commands from the repository root. See [Native array storage and indexing](native/README.md) to compare the interpreter and Linux x86-64 backend. See [Passing and returning arrays](calls/README.md) for direct and indirect calls, snapshots and result storage.
 
 ```sh
-./ava run examples/arrays/shapes.ava
+./ava eval examples/arrays/shapes.ava
 ./ava show layout examples/arrays/image.ava
 ./ava show eval-ir examples/arrays/initialisers.ava
-./ava run examples/arrays/median.ava
+./ava eval examples/arrays/median.ava
 ./ava show ir examples/arrays/update.ava
 ./ava test examples/arrays
 ```
@@ -27,7 +27,7 @@ do
 done
 ```
 
-Compare [append](append.ava) with [scanner](scanner.ava). Running `./ava run examples/arrays/append.ava` returns `-3`. The helper advances the count to one but writes the digit into its own copy of the buffer. The caller still sees `Token.Empty` at position zero.
+Compare [append](append.ava) with [scanner](scanner.ava). Running `./ava eval examples/arrays/append.ava` returns `-3`. The helper advances the count to one but writes the digit into its own copy of the buffer. The caller still sees `Token.Empty` at position zero.
 
 ## What does the shape tell us?
 
@@ -98,9 +98,9 @@ Compare the same invalid column during [required evaluation](errors/required.ava
 ```sh
 ./ava check examples/arrays/errors/required.ava
 ./ava check examples/arrays/errors/runtime.ava
-./ava run examples/arrays/errors/runtime.ava
-./ava run examples/arrays/errors/first-index.ava
-./ava run examples/arrays/errors/markers.ava
+./ava eval examples/arrays/errors/runtime.ava
+./ava eval examples/arrays/errors/first-index.ava
+./ava eval examples/arrays/errors/markers.ava
 ```
 
 In [first-index](errors/first-index.ava) the invalid row prevents both `column()` and `value()` from running. Change `write(2)` to `write(1)` to reach the first zero divisor. Then make `column()` return 2 to reach the second. Even [unit elements](errors/markers.ava) require an in-bounds index.

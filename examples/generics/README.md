@@ -3,7 +3,7 @@
 Run these commands from the repository root. Use `--no-prelude` to reproduce the function indices in the lesson.
 
 ```sh
-./ava run examples/generics/choose.ava --no-prelude
+./ava eval examples/generics/choose.ava --no-prelude
 ./ava show calls examples/generics/ordered.ava --no-prelude
 ./ava show ir examples/generics/ordered.ava --no-prelude
 ```
@@ -35,7 +35,7 @@ In [unused.ava](unused.ava), nobody calls `apply[T, U]`. Try replacing `op(x)` w
 ## How often does a recursive function run?
 
 ```sh
-./ava run examples/generics/phases.ava --no-prelude
+./ava eval examples/generics/phases.ava --no-prelude
 ./ava show eval-ir examples/generics/phases.ava --no-prelude
 ./ava show ir examples/generics/phases.ava --no-prelude
 ```
@@ -64,7 +64,7 @@ Start with [widths.ava](inference/widths.ava). Both callbacks add 10 to 250. The
 ```sh
 ./ava show calls examples/generics/inference/widths.ava --no-prelude
 ./ava show ir examples/generics/inference/order.ava --no-prelude
-./ava run examples/generics/inference/context.ava --no-prelude
+./ava eval examples/generics/inference/context.ava --no-prelude
 ```
 
 | Program | What to follow | Result |
@@ -85,14 +85,14 @@ In [transform](references/transform.ava), each occurrence of `identity` can sele
 - [Return an anonymous function](references/relay.ava). Follow the enclosing type through `make`, `relay` and `transform`.
 - [Compare two identical references](references/share.ava). Run `./ava show ir examples/generics/references/share.ava --no-prelude`. Change both `let` bindings to `const` and repeat. Only `main` remains, including the addition.
 
-Each of these four programs prints 42. Use `ava run` for full results. Linux exit statuses retain only the low byte.
+Each of these four programs prints 42. Use `ava eval` for full results. Linux exit statuses retain only the low byte.
 
 In [order.ava](references/order.ava), can we select `identity` before we know what value the second argument will produce?
 
 ```sh
 ./ava show calls examples/generics/references/order.ava --no-prelude
 ./ava show ir examples/generics/references/order.ava --no-prelude
-./ava run examples/generics/references/order.ava --no-prelude
+./ava eval examples/generics/references/order.ava --no-prelude
 ```
 
 The block ends in `x`, so its type is `u16`. That is enough to select `identity[u16]`. In the IR, find the function address before the increment. The increment executes once, both calls return 21 and the sum is 42.
@@ -106,9 +106,9 @@ Compare [two calls with the same spelling](traits/scale.ava) and [two traits tha
 Build the compiler beside `lib/` and leave automatic core lookup enabled for the following examples unless a command disables it.
 
 ```sh
-./ava run examples/generics/equality/span.ava
+./ava eval examples/generics/equality/span.ava
 ./ava show calls examples/generics/equality/span.ava
-./ava run examples/generics/equality/aliases/main.ava --no-prelude
+./ava eval examples/generics/equality/aliases/main.ava --no-prelude
 ```
 
 In [span.ava](equality/span.ava), both spans have length 18. The inherent method `a.equal(b)` returns true. Follow `==` and `!=` in the call listing. Both select the implementation of `Equal`, which compares the endpoints. The generic `same` uses that rule for spans and integer equality for their lengths. Both programs above return 42.
@@ -125,7 +125,7 @@ In [span.ava](equality/span.ava), both spans have length 18. The inherent method
 Compare the [handwritten implementation](equality/span.ava) with [the derived one](derive/span.ava). Both return 42. The compiler generates one trait method that compares fields in declaration order. In [nested.ava](derive/nested.ava), the generated method calls the handwritten comparison for `Key`. Two entries can be equal even when their keys were last used at different times.
 
 ```sh
-./ava run examples/generics/derive/score.ava
+./ava eval examples/generics/derive/score.ava
 ./ava show ir examples/generics/derive/paths.ava --no-prelude
 ```
 
@@ -141,7 +141,7 @@ Compare the [handwritten implementation](equality/span.ava) with [the derived on
 ```sh
 ./ava show layout examples/generics/layout/packet.ava
 ./ava show ir examples/generics/layout/packet.ava
-./ava run examples/generics/layout/packet.ava
+./ava eval examples/generics/layout/packet.ava
 ```
 
 In [packet.ava](layout/packet.ava), `header` starts at byte 4 and `count` starts four bytes into the header. The path `.header.count` therefore gives 8. The target lays out the packet in 16 bytes with alignment 4. The program returns `16 + 8 + 4 = 28`. Move `active` just after `tag` so it fits in the padding. The header stays put and the result falls to 24.
@@ -164,7 +164,7 @@ The `const` call to `stride[Packet]` disappears from runtime IR. In [stride.ava]
 src=examples/generics/distribution/source
 ./ava show names "$src/main.ava" --no-prelude
 ./ava show calls "$src/main.ava" --no-prelude
-./ava run "$src/main.ava" --no-prelude
+./ava eval "$src/main.ava" --no-prelude
 ```
 
 Both calls select function 5, `score[Ticket]`. The client's `Ticket.points` supplies 18 and 22. The [private helper](distribution/source/ops/score.ava) adds one to each value, giving 42. The client's own `adjust` would have given 240.
@@ -174,7 +174,7 @@ Now run [client.ava](distribution/library/client.ava) beside the [source impleme
 ```sh
 src=examples/generics/distribution/library
 out=$(mktemp -d)
-./ava run "$src/client.ava" --no-prelude
+./ava eval "$src/client.ava" --no-prelude
 cp "$src/client.ava" "$out/"
 for name in wrapper imported extended; do
     ./ava emit obj "$src/$name.ava" "$out/$name.o" --as-library --module acme.wrapper --no-prelude
@@ -205,7 +205,7 @@ Try `./ava run "$out/client.ava" --no-prelude`. The interpreter reaches an exter
 [Two spans](scores.ava) have different endpoints but equal lengths. Leave automatic lookup enabled so `@derive(Equal)` can find the core trait.
 
 ```sh
-./ava run examples/generics/scores.ava
+./ava eval examples/generics/scores.ava
 ./ava show calls examples/generics/scores.ava
 ./ava show eval-ir examples/generics/scores.ava
 ./ava show ir examples/generics/scores.ava

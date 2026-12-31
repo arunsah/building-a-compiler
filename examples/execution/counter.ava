@@ -1,0 +1,10 @@
+fn bump(n: &mut i32) -> void { n += 1 }
+fn f(n: &mut i32) -> void {
+    return
+        bump(n)
+}
+fn main() -> i32 {
+    var n = 41
+    f(n)
+    n
+}

@@ -4,7 +4,7 @@ From the companion root, run `sh examples/contracts/check.sh`. It checks each to
 
 ## Try these in order
 
-1. Start with `./ava run examples/contracts/orders.ava`. Exchange the two initialisers. Separate the order in which they produce effects from the order in which the candidate is checked.
+1. Start with `./ava eval examples/contracts/orders.ava`. Exchange the two initialisers. Separate the order in which they produce effects from the order in which the candidate is checked.
 2. Read `span.ava`, `nested.ava` and `region.ava`. Check `errors/field-path.ava` to see why reaching a field through an array still protects the rule. Compare `identity.ava` for the identities of two failures.
 3. Compare `checked.ava` with `faults/entry.ava`. Use `method.ava` to combine a receiver, a default and an explicit context. `guards.ava` establishes the facts needed by a predicate on the path that reaches it.
 4. Try `./ava show ir examples/contracts/swap.ava`. Follow the two saved entry values and the returned triple. Compare `fields.ava`, `count.ava` and `deferred.ava`. Look at the error path of `outcome.ava`.

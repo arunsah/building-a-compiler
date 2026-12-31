@@ -19,7 +19,7 @@ count=0
 for f in "$d"/*.ava; do
     count=$((count+1))
     echo "Checking $f"
-    test "$("$ava" run "$f")" = 42
+    test "$("$ava" eval "$f")" = 42
     "$ava" build "$f" "$tmp/demo$count"
     execute "$tmp/demo$count"
 done
@@ -43,7 +43,7 @@ reject iteration 'field participates in a constraint'
 sed 's/row.a {/row.a[..] {/' "$d/errors/iteration.ava" > "$tmp/view.ava"
 expect_error 'field participates in a constraint' "$ava" check "$tmp/view.ava"
 sed 's/for v in \&mut row.a { v = 3 }/for v in row.a { let copy = v }/' "$d/errors/iteration.ava" > "$tmp/read.ava"
-test "$("$ava" run "$tmp/read.ava")" = 12
+test "$("$ava" eval "$tmp/read.ava")" = 12
 reject helpers/main 'callback contracts differ'
 reject existing 'callback contracts differ'
 reject hidden 'hidden closure state'
@@ -68,9 +68,9 @@ for name in entry exit inherited; do
 done
 expect_error 'postcondition failed' "$ava" check "$d/errors/constant.ava" --contracts=off
 expect_error 'requires enabled contracts' "$ava" check "$d/callback.ava" --contracts=off
-test "$("$ava" run "$d/faults/entry.ava" --contracts=off)" = 16
+test "$("$ava" eval "$d/faults/entry.ava" --contracts=off)" = 16
 for name in checked span; do
-    test "$("$ava" run "$d/$name.ava" --contracts=off)" = 42
+    test "$("$ava" eval "$d/$name.ava" --contracts=off)" = 42
 done
 echo 'Checking separate compilation and folded dependencies'
 library() { "$ava" emit obj "$1" "$tmp/$2.o" --module acme.units --as-library "$3"; }

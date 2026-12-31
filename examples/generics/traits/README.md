@@ -3,7 +3,7 @@
 Run these commands from the repository root.
 
 ```sh
-./ava run examples/generics/traits/scale.ava --no-prelude
+./ava eval examples/generics/traits/scale.ava --no-prelude
 ./ava show calls examples/generics/traits/scale.ava --no-prelude
 ./ava show ir examples/generics/traits/scale.ava --no-prelude
 ```
@@ -21,7 +21,7 @@ The program checks all three results and returns `a + b`, or 65. Look for `@f1.V
 ## What if two traits offer the same method?
 
 ```sh
-./ava run examples/generics/traits/bounds.ava --no-prelude
+./ava eval examples/generics/traits/bounds.ava --no-prelude
 ```
 
 [Shift](ops/add.ava) adds and [Scale](ops/multiply.ava) multiplies. In [bounds.ava](bounds.ava), `left` uses `T: Shift` and `right` uses `where T: Scale`. The three terms are 12, 20 and 10. Try replacing `right(10)` with `10.scale(2)`. The checker points to both candidates. Use `Shift.scale(10, 2)` to choose addition and get 34.
@@ -31,7 +31,7 @@ The program checks all three results and returns `a + b`, or 65. Look for `@f1.V
 In [combined.ava](combined.ava), `T: Scale + Shift` requires both implementations. The two calls inside `both` name their traits explicitly.
 
 ```sh
-./ava run examples/generics/traits/combined.ava --no-prelude
+./ava eval examples/generics/traits/combined.ava --no-prelude
 ./ava show calls examples/generics/traits/combined.ava --no-prelude
 ```
 

@@ -6,7 +6,7 @@ cc=cc
 src=examples/records
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-test "$("$ava" run "$src/point.ava")" = 42
+test "$("$ava" eval "$src/point.ava")" = 42
 "$ava" test "$src/point.ava"
 "$ava" test "$src/bridge.ava"
 for example in point bridge pressure tail extra; do

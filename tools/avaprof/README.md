@@ -6,9 +6,9 @@ Read a [version 1 interpreter profile](../../examples/profiles/README.md#reading
 
 ```sh
 d=$(mktemp -d)
-./ava run examples/sum-even.ava --profile "$d/even"
+./ava eval examples/sum-even.ava --profile "$d/even"
 data=$(cat "$d/even"; printf .)
-./ava run tools/avaprof/count.ava -- "${data%.}"
+./ava eval tools/avaprof/count.ava -- "${data%.}"
 ./ava test tools/avaprof/checks.ava
 ```
 
@@ -25,7 +25,7 @@ Both hosts can build the executable. Run the following commands on x86-64 Linux.
 
 ```sh
 sed 's/<= 12/<= 13/' examples/sum-even.ava > "$d/edit.ava"
-./ava run "$d/edit.ava" --profile "$d/long"
+./ava eval "$d/edit.ava" --profile "$d/long"
 "$d/avaprof" summary "$d/even"
 "$d/avaprof" compare "$d/even" "$d/long"
 ```

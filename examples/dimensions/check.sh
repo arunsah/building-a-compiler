@@ -5,7 +5,7 @@ src=examples/dimensions
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 test_case() {
-    test "$("$ava" run "$src/$1.ava")" = "$2"
+    test "$("$ava" eval "$src/$1.ava")" = "$2"
     "$ava" build "$src/$1.ava" "$work/$1"
     if [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ]; then
         chmod +x "$work/$1"
@@ -51,7 +51,7 @@ reject_size 'two() + TOP - 1' COUNT
 reject_size 'TOP + two()' 'COUNT + two()'
 
 sed 's/choose\[128\]/choose[0]/' "$src/width.ava" >"$work/error.ava"
-reject 'requires native execution'
+reject 'compile-time error: host operation requires a running application'
 sed 's/\[10\]u8/[9]u8/' "$src/direct.ava" >"$work/error.ava"
 reject '[10]u8'
 cat >"$work/error.ava" <<'AVA'

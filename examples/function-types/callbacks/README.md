@@ -29,7 +29,7 @@ In [main.ava](pass/main.ava), `abi "c"` tells Ava how C will call `twice`. The c
 ./ava link "$out/main.o" "$out/apply.o" "$out/other.o" "$out/address"
 ./ava link "$out/main.o" "$out/named.o" "$out/other.o" "$out/name"
 ./ava show ir "$dir/pass/dispatch.ava" --no-prelude
-./ava run "$dir/pass/local.ava" --no-prelude
+./ava eval "$dir/pass/local.ava" --no-prelude
 for name in dispatch public adapt
 do
     ./ava build "$dir/pass/$name.ava" "$out/apply.o" "$out/$name" --no-prelude
@@ -130,7 +130,7 @@ cmp "$dir/../libraries/apply/math.ava" "$out/math.ava"
 ./ava build "$dir/compare/library.ava" "$out/math.o" "$out/library" --no-prelude
 ./ava build "$dir/compare/c.ava" "$out/apply.o" "$out/c" --no-prelude
 ./ava build "$dir/compare/source.ava" "$out/source" --no-prelude
-./ava run "$dir/compare/source.ava" --no-prelude
+./ava eval "$dir/compare/source.ava" --no-prelude
 ```
 
 All four executables return 42. Why can the interpreter run [source.ava](compare/source.ava) without `math.o`? Follow the implementation of `apply` into the runtime IR, then check the undefined symbols of each client. On macOS substitute `llvm-nm` for `nm`.
@@ -158,7 +158,7 @@ changed="$out/callbacks/compare"
 ./ava build "$changed/library.ava" "$out/math.o" "$out/library-add" --no-prelude
 ./ava build "$changed/c.ava" "$out/apply.o" "$out/c-add" --no-prelude
 ./ava build "$changed/source.ava" "$out/source-add" --no-prelude
-./ava run "$changed/source.ava" --no-prelude
+./ava eval "$changed/source.ava" --no-prelude
 ```
 
 Each new client returns 31. We reused both provider objects.

@@ -4,7 +4,7 @@ Lesson 37, Sections 10–12. Build the compiler with its matching `lib` director
 
 ```sh
 cc -std=c17 -Wall -Wextra -Werror -pedantic ava.c -o ava
-./ava run examples/allocated/scanner.ava
+./ava eval examples/allocated/scanner.ava
 ./ava show ir examples/allocated/scanner.ava
 sh examples/allocated/check.sh
 ```

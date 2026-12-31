@@ -34,7 +34,7 @@ execute() {
     rm "$tmp/program"
 }
 
-test "$(./ava run examples/pointers/raw/increment.ava --no-prelude)" = 42
+test "$(./ava eval examples/pointers/raw/increment.ava --no-prelude)" = 42
 ./ava check "$foreign/first.ava" --no-prelude
 ./ava test "$regions"
 ./ava test "$flat"
@@ -48,7 +48,7 @@ for pair in regions/sequences:24 regions/layout:42 regions/digits:42 regions/edg
         flat/*) file=examples/views/$name.ava ;;
         *) file=examples/pointers/$name.ava ;;
     esac
-    actual=$(./ava run "$file")
+    actual=$(./ava eval "$file")
     if [ "$actual" != "$expected" ]; then echo "$file gave $actual" >&2; exit 1; fi
     ./ava build "$file" "$tmp/program"
     execute "$expected"
@@ -76,8 +76,8 @@ sed 's/fn main()/fn filter()/' "$foreign/filter.ava" > "$tmp/fold.ava"
 echo 'fn main() -> i32 { const answer = filter()
     answer }' >> "$tmp/fold.ava"
 reject "compile-time error: external call requires native execution" check "$tmp/fold.ava"
-test "$(./ava run "$foreign/gap.ava")" = 42
-test "$(./ava run "$foreign/skip.ava")" = 42
+test "$(./ava eval "$foreign/gap.ava")" = 42
+test "$(./ava eval "$foreign/skip.ava")" = 42
 
 cc -std=c17 -Wall -Wextra -Werror -pedantic -DCHECK_COMPACT "$foreign/compact.c" -o "$tmp/control"
 "$tmp/control"

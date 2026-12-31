@@ -1,0 +1,17 @@
+import "std/collections" { List, InsertError }
+import "std/memory" { Allocator, Arena }
+
+fn total[A: Allocator]() -> Result[i32, InsertError]
+    with (allocator: &mut A)
+{
+    var numbers = List[i32].init()
+    numbers.append(19)?
+    numbers.append(23)?
+    Result.Ok(numbers[0] + numbers[1])
+}
+
+fn main() -> i32 {
+    var bytes: [64]u8 = 0
+    var arena = Arena.new(bytes)
+    total() with (allocator = arena) catch _ { -1 }
+}

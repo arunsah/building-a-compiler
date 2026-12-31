@@ -43,7 +43,7 @@ run_target() {
 }
 run_example() {
     path="$dir/$1.ava"
-    expect 42 "$ava" run "$path"
+    expect 42 "$ava" eval "$path"
     "$ava" build "$path" "$work/$1"
     run_target "$work/$1" 42
 }

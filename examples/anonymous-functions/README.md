@@ -9,7 +9,7 @@ cc -std=c17 -Wall -Wextra ava.c -o ava
 dir=examples/anonymous-functions
 ./ava show ir examples/function-types/apply.ava --no-prelude
 ./ava show ir "$dir/literal.ava" --no-prelude
-./ava run "$dir/literal.ava" --no-prelude
+./ava eval "$dir/literal.ava" --no-prelude
 ```
 
 Compare [the named version](../function-types/apply.ava) with [the literal](literal.ava). In `main`, `function @double` becomes `function @lambda.1`. The instructions inside `apply` stay the same. Its indirect call passes 21 to the function and receives 42.
@@ -17,7 +17,7 @@ Compare [the named version](../function-types/apply.ava) with [the literal](lite
 ```sh
 ./ava show ast "$dir/two.ava" --no-prelude
 ./ava show names "$dir/two.ava" --no-prelude
-./ava run "$dir/two.ava" --no-prelude
+./ava eval "$dir/two.ava" --no-prelude
 ```
 
 In [two.ava](two.ava) the parser finishes both literals before it finishes `main`. Look for indices 1 and 2 in the tree. The module lists only `apply` at 0 and `main` at 3. Both operations have type `fn(i32) -> i32`. The first returns 42 and the second returns 31, giving 73.
@@ -26,9 +26,9 @@ In [two.ava](two.ava) the parser finishes both literals before it finishes `main
 
 ```sh
 ./ava show typed "$dir/later.ava" --no-prelude
-./ava run "$dir/later.ava" --no-prelude
-./ava run "$dir/explicit.ava" --no-prelude
-./ava run "$dir/default-scope.ava" --no-prelude
+./ava eval "$dir/later.ava" --no-prelude
+./ava eval "$dir/explicit.ava" --no-prelude
+./ava eval "$dir/default-scope.ava" --no-prelude
 ```
 
 In [later.ava](later.ava) the body refers to the module constant `scale`, so the result is 42. Try moving `let scale = 3` above the literal. The nearer declaration now hides the constant and the Lesson 24 checker reports a capture. From [Lesson 43](../closures/README.md) the literal saves 3 and the program returns 63. [explicit.ava](explicit.ava) passes 3 as an argument instead. The result is 63.
@@ -48,7 +48,7 @@ In [default-scope.ava](default-scope.ava), `apply(3)` still returns 42. The para
 ```sh
 ./ava show calls "$dir/nested.ava" --no-prelude
 ./ava show ir "$dir/destination.ava" --no-prelude
-./ava run "$dir/destination.ava" --no-prelude
+./ava eval "$dir/destination.ava" --no-prelude
 ```
 
 Follow the two loads from `local.0`. The first occurs before the store of the second function. The first call therefore doubles 15, and the second adds 10 to 2.
@@ -60,7 +60,7 @@ Compare [literal.ava](literal.ava) with [inferred.ava](inferred.ava). The first 
 ```sh
 ./ava show typed "$dir/inferred.ava" --no-prelude
 ./ava show ir "$dir/inferred.ava" --no-prelude
-./ava run "$dir/inferred.ava" --no-prelude
+./ava eval "$dir/inferred.ava" --no-prelude
 ```
 
 Try moving the literal into `let double = fn(x) { x * 2 }`. The binding supplies no signature. A later call cannot fill in the missing type. Write either `let double: fn(i32) -> i32 = fn(x) { x * 2 }` or `let double = fn(x: i32) { x * 2 }`.
@@ -79,9 +79,9 @@ In [order.ava](order.ava), each function returns a byte on one path and `250 + 1
 
 ```sh
 ./ava show ir "$dir/order.ava" --no-prelude
-./ava run "$dir/order.ava" --no-prelude
+./ava eval "$dir/order.ava" --no-prelude
 ./ava show ir "$dir/independent.ava" --no-prelude
-./ava run "$dir/adjust.ava" --no-prelude
+./ava eval "$dir/adjust.ava" --no-prelude
 ```
 
 | Program | What to try | Result |
@@ -103,7 +103,7 @@ In [select.ava](select.ava) only `choose` reads the local constant. It selects o
 ```sh
 ./ava show eval-ir "$dir/select.ava" --no-prelude
 ./ava show ir "$dir/select.ava" --no-prelude
-./ava run "$dir/select.ava" --no-prelude
+./ava eval "$dir/select.ava" --no-prelude
 ```
 
 ## Who supplies the argument?
@@ -119,7 +119,7 @@ In [select.ava](select.ava) only `choose` reads the local constant. It selects o
 
 ```sh
 ./ava show typed "$dir/scale.ava" --no-prelude
-./ava run "$dir/grouped.ava" --no-prelude
+./ava eval "$dir/grouped.ava" --no-prelude
 ./ava show ir "$dir/forwarding.ava" --no-prelude
 ```
 
@@ -140,7 +140,7 @@ for name in runtime operation answer
 do
     ./ava show eval-ir "$dir/$name.ava" --no-prelude
     ./ava show ir "$dir/$name.ava" --no-prelude
-    ./ava run "$dir/$name.ava" --no-prelude
+    ./ava eval "$dir/$name.ava" --no-prelude
 done
 ```
 
@@ -156,7 +156,7 @@ Compare [operation.ava](operation.ava) with [runtime.ava](runtime.ava). In the f
 ./ava show asm "$dir/operation.ava" --no-prelude
 ./ava show asm "$dir/runtime.ava" --no-prelude
 ./ava show asm "$dir/compose.ava" --no-prelude
-./ava run "$dir/compose.ava" --no-prelude
+./ava eval "$dir/compose.ava" --no-prelude
 ```
 
 In [compose.ava](compose.ava), find the calls through `[rbp - 8]` and `[rbp - 16]`. The first doubles 16. The second adds ten to 32 and returns 42.
@@ -171,7 +171,7 @@ Start at the repository root with a freshly built `./ava`. Keep the same shell f
 dir=examples/anonymous-functions
 out=$(mktemp -d)
 mkdir "$out/library"
-./ava run "$dir/library/source.ava" --no-prelude
+./ava eval "$dir/library/source.ava" --no-prelude
 ./ava emit obj "$dir/library/provider.ava" "$out/library/math.o" \
     --as-library --module acme.math --no-prelude
 cp "$dir/library/main.ava" "$out/library/"
@@ -266,7 +266,7 @@ do
     ./ava show asm "$dir/$name.ava" --no-prelude
 done
 ./ava show ir "$dir/shared.ava" --no-prelude
-./ava run "$dir/effect.ava" --no-prelude
+./ava eval "$dir/effect.ava" --no-prelude
 ```
 
 The named call goes straight to `double`. Both literal versions save the address and call through it. In [shared.ava](shared.ava), find both uses of `%0` in `main`. Even if we called the first operation directly, we would still need its address to pass to `apply`.
@@ -278,5 +278,5 @@ The named call goes straight to `double`. Both literal versions save the address
 [decimal.ava](decimal.ava) applies division and remainder to 43, then reconstructs the original number from 4 and 3. Try changing both inputs to 57. Which two results would you keep together?
 
 ```sh
-./ava run "$dir/decimal.ava" --no-prelude
+./ava eval "$dir/decimal.ava" --no-prelude
 ```

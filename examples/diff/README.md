@@ -4,8 +4,8 @@ From the companion root run
 
 ```sh
 cc -std=c17 -Wall -Wextra -Werror -pedantic ava.c -o ava
-./ava run examples/diff/fit.ava
-./ava run examples/diff/gradient.ava
+./ava eval examples/diff/fit.ava
+./ava eval examples/diff/gradient.ava
 sh examples/diff/check.sh
 ```
 

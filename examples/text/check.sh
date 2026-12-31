@@ -30,8 +30,8 @@ reject() {
 
 # Keep the spellings exact even in editors that normalise pasted source.
 probe="$work/input.ava"
-expect 169 "$ava" run "$dir/bytes.ava"
-expect 42 "$ava" run "$dir/names.ava"
+expect 169 "$ava" eval "$dir/bytes.ava"
+expect 42 "$ava" eval "$dir/names.ava"
 printf 'fn main() -> i32 {\n    let caf\303\251 = 1\n    let cafe\314\201 = 2\n    0\n}\n' > "$probe"
 reject '3:9: error:' "$ava" check "$probe"
 grep -Fq '2:9: note:' "$work/log"
@@ -103,7 +103,7 @@ run_target() {
 for name in characters literals scalars report; do
     path="$dir/$name.ava"
     "$ava" test "$path"
-    expect 42 "$ava" run "$path"
+    expect 42 "$ava" eval "$path"
     "$ava" build "$path" "$work/$name"
     run_target "$work/$name" 42
 done

@@ -10,8 +10,8 @@ From the companion root, with the matching `lib` directory beside the compiler, 
 
 ```sh
 cc -std=c17 -Wall -Wextra -Werror -pedantic ava.c -o ava
-./ava run examples/sharing/values.ava
-./ava run examples/sharing/ancestor.ava
+./ava eval examples/sharing/values.ava
+./ava eval examples/sharing/ancestor.ava
 ./ava test examples/sharing
 sh examples/sharing/check.sh
 ```

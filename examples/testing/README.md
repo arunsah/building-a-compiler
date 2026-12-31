@@ -14,7 +14,7 @@ The first suite runs three passing tests in the immediate files. Subdirectories 
 ## Can the sum hide a mistake?
 
 ```sh
-./ava run examples/testing/decimal.ava
+./ava eval examples/testing/decimal.ava
 ```
 
 [decimal.ava](decimal.ava) reuses [Lesson 30's decoder](../outcomes/libraries/digits.ava). Swap the arguments in `example`. The sum stays 4950 because reversing digits rearranges the same 100 answers. Run `./ava test examples/testing/decimal.ava` again. With the arguments exchanged, the first assertion reports 1 where it expected -1. The application still returns 4950.
@@ -30,7 +30,7 @@ For another example compare [adding three observations](../outcomes/constructors
 
 ```sh
 ./ava test examples/testing/decimal.ava --list
-./ava run examples/testing/names.ava
+./ava eval examples/testing/names.ava
 ./ava show ir examples/testing/names.ava
 ./ava test examples/testing/names.ava --list
 ./ava bench examples/testing/names.ava --list
@@ -61,7 +61,7 @@ Both arithmetic and extra import [helpers](math/internal/helpers.ava). The direc
 ./ava test examples/testing/math --list --filter answer
 ./ava test examples/testing/math/geometry.ava --list --exact answer
 ./ava test examples/testing/tests --list
-./ava run examples/testing/tests/client.ava
+./ava eval examples/testing/tests/client.ava
 ```
 
 The first command finds the helper's own test. The substring filter finds four tests. The single-file exact match finds one. Filters are case-sensitive and mutually exclusive. An empty selection exits with status 2.

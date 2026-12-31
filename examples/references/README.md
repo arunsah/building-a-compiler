@@ -5,8 +5,8 @@ Compare `advance(index)` and `advance(&mut index)` when the parameter is `index:
 The compiler can interpret these examples or generate Linux x86-64 code. From the repository root, compare a writable copy with a loan of the caller's integer.
 
 ```sh
-./ava run examples/references/cursor.ava
-./ava run examples/references/borrow.ava
+./ava eval examples/references/cursor.ava
+./ava eval examples/references/borrow.ava
 ./ava show typed examples/references/value-type.ava
 ./ava show ir examples/references/borrow.ava
 ./ava test examples/references
@@ -92,11 +92,11 @@ The [errors](errors) directory also demonstrates overlapping writes, implicit pr
 
 Compare [same.ava](errors/same.ava), [prefix.ava](errors/prefix.ava) and [unknown.ava](errors/unknown.ava). The first selects one cell twice. The second borrows both a row and a cell inside it. The third leaves the checker unable to prove separation. An explicit shared borrow of a [projected element](errors/shared-element.ava) cannot grant write permission. In [generic-order.ava](errors/generic-order.ava), moving the nested read before the exclusive grant fixes the conflict.
 
-Run `./ava run examples/references/errors/bounds.ava` to see the row check fail before evaluation of the column. This example passes static checking.
+Run `./ava eval examples/references/errors/bounds.ava` to see the row check fail before evaluation of the column. This example passes static checking.
 
 ## How long does a borrow last?
 
-Run these examples with `./ava run examples/references/FILE.ava`. Use `./ava show ir` to see when each call borrows its arguments.
+Run these examples with `./ava eval examples/references/FILE.ava`. Use `./ava show ir` to see when each call borrows its arguments.
 
 | File | Result | What to look for |
 |---|---:|---|
@@ -142,7 +142,7 @@ Run `./ava check examples/references/errors/implicit.ava` to see which implicit 
 ```sh
 ./ava test examples/references/scanner.ava
 ./ava test examples/references/retry.ava
-./ava run examples/references/retry.ava
+./ava eval examples/references/retry.ava
 ./ava show ir examples/references/contextual.ava
 ```
 
@@ -162,7 +162,7 @@ d=examples/references
 ./ava test "$d/verify"
 ```
 
-| Example | Result from `ava run` | What to inspect |
+| Example | Result from `ava eval` | What to inspect |
 |---|---:|---|
 | [Pair](native/pair.ava) | 2242 | One contiguous home for a writable parameter whose field is borrowed |
 | [Roots](native/roots.ava) | 251 | Parameters, tuples, receivers, enums and array elements |
@@ -187,7 +187,7 @@ status=0
 echo "$status"
 ```
 
-The exit status is 99. A process status only preserves the low eight bits. Use `ava run` to read larger answers, or compare the full value inside Ava before returning.
+The exit status is 99. A process status only preserves the low eight bits. Use `ava eval` to read larger answers, or compare the full value inside Ava before returning.
 
 ## Can two empty rows overlap?
 

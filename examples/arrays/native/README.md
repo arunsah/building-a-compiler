@@ -4,7 +4,7 @@ Run from the repository root. The test runner uses the interpreter. The assembly
 
 ```sh
 ./ava test examples/arrays/native
-./ava run examples/arrays/native/saved.ava
+./ava eval examples/arrays/native/saved.ava
 ./ava show ir examples/arrays/native/saved.ava
 ./ava show asm examples/arrays/native/saved.ava
 ./ava build examples/arrays/native/saved.ava saved

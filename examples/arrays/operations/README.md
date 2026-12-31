@@ -4,7 +4,7 @@ From the repository root, run the tests in this directory or inspect a single pr
 
 ```sh
 ./ava test examples/arrays/operations
-./ava run examples/arrays/operations/matmul.ava
+./ava eval examples/arrays/operations/matmul.ava
 ./ava show eval-ir examples/arrays/operations/folded.ava
 ./ava show ir examples/arrays/operations/folded.ava
 ```

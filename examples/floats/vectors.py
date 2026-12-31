@@ -73,7 +73,7 @@ if __name__ == '__main__':
                 src.write_text('fn main() -> i32 {\n' + ''.join(
                     f'    if {expr}.to_bits() != {want:#x} {{ return {j+1} }}\n'
                     for j, (expr, want) in enumerate(part)) + '    42\n}\n')
-                result = int(subprocess.check_output([ava, 'run', src]))
+                result = int(subprocess.check_output([ava, 'eval', src]))
                 if result != 42:
                     raise SystemExit(f'{src.name} interpreter {result}: {part[result-1]}')
                 exe = src.with_suffix('')

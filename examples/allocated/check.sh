@@ -12,7 +12,7 @@ check_program() {
     src=$1
     expected=$2
     output="$work/$(basename "$src" .ava)"
-    actual=$("$ava" run "$src")
+    actual=$("$ava" eval "$src")
     if [ "$actual" != "$expected" ]; then
         echo "$src returned $actual, expected $expected" >&2
         exit 1

@@ -5,7 +5,7 @@ d=examples/input
 t=$(mktemp -d)
 trap 'rm -rf "$t"' EXIT
 "$ava" test "$d/reader.ava"
-test "$("$ava" run "$d/reader.ava")" = 42
+test "$("$ava" eval "$d/reader.ava")" = 42
 for f in stale value error; do
     status=0
     "$ava" check "$d/errors/$f.ava" >"$t/out" 2>&1 || status=$?

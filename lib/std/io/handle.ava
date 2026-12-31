@@ -26,12 +26,9 @@ impl Handle {
     /// Retry interruption. A zero count means EOF only for a nonempty byte-stream request.
     pub fn read(self, buffer: &mut [?]u8) -> Result[usize, Error] {
         if buffer.len() == 0 { return Result.Ok(0) }
-        let (p, count) = ptr.data_mut(buffer) catch _ {
-            return failure(ErrorKind.NotContiguous)
-        }
+        if not buffer.is_contiguous() { return failure(ErrorKind.NotContiguous) }
         loop {
-            // SAFETY: the exclusive view keeps all count bytes writable.
-            let n = unsafe { linux.read(self.fd, p, count) }
+            let n = read_once(self.fd, buffer)
             match linux.decode(n) {
                 linux.Transfer.Interrupted -> { continue },
                 linux.Transfer.WouldBlock -> { return failure(ErrorKind.WouldBlock) },
@@ -44,12 +41,9 @@ impl Handle {
     /// A nonempty write must advance. A short write is a successful transfer.
     pub fn write(self, data: &[?]u8) -> Result[usize, Error] {
         if data.len() == 0 { return Result.Ok(0) }
-        let (p, count) = ptr.data(data) catch _ {
-            return failure(ErrorKind.NotContiguous)
-        }
+        if not data.is_contiguous() { return failure(ErrorKind.NotContiguous) }
         loop {
-            // SAFETY: the shared view keeps all count bytes readable.
-            let n = unsafe { linux.write(self.fd, p, count) }
+            let n = write_once(self.fd, data)
             match linux.decode(n) {
                 linux.Transfer.Interrupted -> { continue },
                 linux.Transfer.WouldBlock -> { return failure(ErrorKind.WouldBlock) },
@@ -97,4 +91,18 @@ impl Handle {
     /// The caller must restrict all uses to the lifetime and permissions
     /// of the underlying descriptor. This value never closes it.
     pub unsafe fn from_fd(fd: i32) -> Self { Self { fd } }
+}
+
+// Private interpreter service. Native code uses this body. The caller
+// keeps the dense byte view alive for the entire transfer.
+fn read_once(fd: i32, buffer: &mut [?]u8) -> i64 {
+    let (p, count) = ptr.data_mut(buffer) catch _ { return -22 }
+    unsafe { linux.read(fd, p, count) }
+}
+
+// Private interpreter service. Native code uses this body. The caller
+// keeps the dense byte view alive for the entire transfer.
+fn write_once(fd: i32, data: & [?]u8) -> i64 {
+    let (p, count) = ptr.data(data) catch _ { return -22 }
+    unsafe { linux.write(fd, p, count) }
 }

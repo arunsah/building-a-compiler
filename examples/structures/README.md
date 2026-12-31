@@ -3,9 +3,9 @@
 Run these commands from the repository root after building the compiler.
 
 ```sh
-./ava run examples/structures/meaning.ava --no-prelude
+./ava eval examples/structures/meaning.ava --no-prelude
 ./ava check examples/structures/span.ava --no-prelude
-./ava run examples/structures/span.ava --no-prelude
+./ava eval examples/structures/span.ava --no-prelude
 ```
 
 [meaning.ava](meaning.ava) prints 42. Look at the argument of `byte_count`. Why did the compiler let us count the bytes in a time interval?
@@ -19,7 +19,7 @@ Both original programs print 42. A successful `check` includes required evaluati
 ```sh
 ./ava show typed examples/structures/fields.ava --no-prelude
 ./ava show eval-ir examples/structures/order.ava --no-prelude
-./ava run examples/structures/order.ava --no-prelude
+./ava eval examples/structures/order.ava --no-prelude
 ```
 
 In [fields.ava](fields.ava), find `field end [field 1]`. Its child reads `name end [binding 0]`. The first supplied expression reads the first local and supplies the second field.
@@ -30,7 +30,7 @@ In [order.ava](order.ava), `end` increments `start` before the shorthand reads i
 
 ```sh
 ./ava show layout examples/structures/layout.ava --no-prelude
-./ava run examples/structures/layout.ava --no-prelude
+./ava eval examples/structures/layout.ava --no-prelude
 ```
 
 In [layout.ava](layout.ava), `Token` occupies 16 bytes and `Reordered` occupies 12. Both contain the same field types. Find `entry.token.span.end` by adding 4, 4 and 4. The endpoint begins at byte 12 of the first entry and byte 36 of the second because each `Entry` occupies 24 bytes.
@@ -51,7 +51,7 @@ cmp "$out/tuple.o" "$out/span.o"
 cmp "$out/tuple" "$out/span"
 ```
 
-Both comparisons succeed silently. Comparing the object files first checks information the linker might discard. To execute the generated file on Linux x86-64, run `chmod +x "$out/span"` and then `"$out/span"`. Inspect `echo $?` immediately afterwards for exit status 42. On either host, `./ava run examples/structures/ir/span.ava --no-prelude` prints 42.
+Both comparisons succeed silently. Comparing the object files first checks information the linker might discard. To execute the generated file on Linux x86-64, run `chmod +x "$out/span"` and then `"$out/span"`. Inspect `echo $?` immediately afterwards for exit status 42. On either host, `./ava eval examples/structures/ir/span.ava --no-prelude` prints 42.
 
 Try `show eval-ir` on these variations.
 
@@ -66,7 +66,7 @@ Try `show eval-ir` on these variations.
 ## What crosses a call?
 
 ```sh
-./ava run examples/structures/calls/two.ava --no-prelude
+./ava eval examples/structures/calls/two.ava --no-prelude
 ./ava show eval-ir examples/structures/calls/job.ava --no-prelude
 ./ava show ir examples/structures/calls/job.ava --no-prelude
 ./ava show asm examples/structures/calls/token.ava --no-prelude
@@ -87,10 +87,10 @@ Each example in `calls/` prints 42. In the two listings for `job.ava`, count cal
 ## Which endpoint receives the sum?
 
 ```sh
-./ava run examples/structures/updates/copy.ava --no-prelude
-./ava run examples/structures/updates/nested.ava --no-prelude
+./ava eval examples/structures/updates/copy.ava --no-prelude
+./ava eval examples/structures/updates/nested.ava --no-prelude
 ./ava show ir examples/structures/updates/nested.ava --no-prelude
-./ava run examples/structures/updates/siblings.ava --no-prelude
+./ava eval examples/structures/updates/siblings.ava --no-prelude
 ```
 
 [Copy a span](updates/copy.ava) before changing its endpoint. The saved endpoint stays 20. In [nested.ava](updates/nested.ava), find the `load.i32 local.0.span.end` before the second `store.Row`. One branch returns 100 immediately. The other adds 22 to the saved 20 and writes 42 into the **current** row, preserving the new start and tag.
@@ -107,11 +107,11 @@ The first two runs print 42. [siblings.ava](updates/siblings.ava) prints 433. Ch
 ## When is a field default evaluated?
 
 ```sh
-./ava run examples/structures/defaults.ava --no-prelude
+./ava eval examples/structures/defaults.ava --no-prelude
 ./ava show typed examples/structures/defaults/price/main.ava --no-prelude
 ./ava show eval-ir examples/structures/defaults/price/main.ava --no-prelude
 ./ava show ir examples/structures/defaults/price/main.ava --no-prelude
-./ava run examples/structures/defaults/price/main.ava --no-prelude
+./ava eval examples/structures/defaults/price/main.ava --no-prelude
 ```
 
 Start with [the origin and two points](defaults.ava). In [the order example](defaults/price/main.ava), `STANDARD` is 99 in the caller and 6 in [prices.ava](defaults/price/prices.ava). Find `default = 6` in the checked tree. Compare `field_default.i32 @s0.Price.delivery` with `const.i32 6` in the two IR listings. The explicit zero for pickup stays zero. Both programs print 42.
@@ -153,13 +153,13 @@ Use the compiler built beside `lib/` in the repository root. In a [factory](meth
 
 ```sh
 methods=examples/structures/methods
-./ava run "$methods/associated/main.ava"
-./ava run "$methods/receiver/chain.ava"
+./ava eval "$methods/associated/main.ava"
+./ava eval "$methods/receiver/chain.ava"
 ./ava show ir "$methods/receiver/chain.ava"
 ./ava show ir "$methods/receiver/qualified.ava"
 ```
 
-Both runs print 42. The two listings agree. The call to `advanced` receives the span first, then the default distance of one. Now try the following variations with `./ava run`.
+Both runs print 42. The two listings agree. The call to `advanced` receives the span first, then the default distance of one. Now try the following variations with `./ava eval`.
 
 | Example | What to follow | Result |
 | --- | --- | ---: |
@@ -177,13 +177,13 @@ Open [integers.ava](../../lib/core/integers.ava). The selected core library supp
 
 ```sh
 numbers=examples/structures/methods/primitive
-./ava run "$numbers/main.ava"
-./ava run "$numbers/receivers.ava"
-./ava run "$numbers/receiver-expressions.ava"
-./ava run "$numbers/alias-receiver.ava"
-./ava run "$numbers/stored.ava"
-./ava run "$numbers/application.ava" --lib-root "$numbers/add"
-./ava run "$numbers/application.ava" --lib-root "$numbers/mul"
+./ava eval "$numbers/main.ava"
+./ava eval "$numbers/receivers.ava"
+./ava eval "$numbers/receiver-expressions.ava"
+./ava eval "$numbers/alias-receiver.ava"
+./ava eval "$numbers/stored.ava"
+./ava eval "$numbers/application.ava" --lib-root "$numbers/add"
+./ava eval "$numbers/application.ava" --lib-root "$numbers/mul"
 ```
 
 The first five runs print 42. Try a literal, a parameter and a mutable variable in [receivers.ava](methods/primitive/receivers.ava). In [alias-receiver.ava](methods/primitive/alias-receiver.ava), why does `i32.max(ten, 32)` give 42 while `ten.max(32)` gives 32? Follow the import to [numbers.ava](methods/primitive/numbers.ava).
@@ -197,8 +197,8 @@ Start with [the source client](libraries/ranges/main.ava) and [the library](libr
 ```sh
 src=examples/structures/libraries/ranges
 out=$(mktemp -d)
-./ava run "$src/main.ava"
-./ava run "$src/required.ava"
+./ava eval "$src/main.ava"
+./ava eval "$src/required.ava"
 ./ava emit obj "$src/ranges.ava" "$out/ranges.o" --as-library --module acme.ranges
 cp "$src/main.ava" "$out/main.ava"
 ./ava check "$out/main.ava"
@@ -209,7 +209,7 @@ cp "$src/main.ava" "$out/main.ava"
 
 Both source runs print 42. Open `"$out/ranges.ava"` and compare the value of `Span.EMPTY` with the declaration of `between`. In the client IR, count one call to `between`, one to `advanced` and three to `len`. To run the linked program on Linux x86-64, use `chmod +x "$out/app"`, then `"$out/app"` and immediately `echo $?`. Expect 42.
 
-Try `./ava run "$out/main.ava"` separately. The interpreter stops at the external call to `between`. If you copy [required.ava](libraries/ranges/required.ava) beside the generated interface, even `check` needs that body. Compare with the [private bounds example](libraries/privacy/main.ava) where `Window {}` can use a published constant at compile time.
+Try `./ava eval "$out/main.ava"` separately. The interpreter stops at the external call to `between`. If you copy [required.ava](libraries/ranges/required.ava) beside the generated interface, even `check` needs that body. Compare with the [private bounds example](libraries/privacy/main.ava) where `Window {}` can use a published constant at compile time.
 
 [Check a prefix](libraries/ranges/prefix.ava) by its length and beginning. [Compare two slices of the span](libraries/ranges/question.ava) and try [empty and oversized requests](libraries/ranges/limits.ava). These source programs return 30, 2 and 42 respectively.
 
@@ -281,8 +281,8 @@ cp "$src/reversed.ava" "$out/ranges.ava"
 for name in length-only prefix question limits
 do
     cp "$src/$name.ava" "$out/"
-    ./ava run "$src/$name.ava"
-    ./ava run "$out/$name.ava"
+    ./ava eval "$src/$name.ava"
+    ./ava eval "$out/$name.ava"
 done
 ```
 

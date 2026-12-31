@@ -8,7 +8,7 @@ Run these commands from the repository root with the compiler built from this ch
 ./ava show ast examples/tuples/parts.ava
 ./ava show ast examples/tuples/select.ava
 ./ava show calls examples/tuples/nested.ava
-./ava run examples/tuples/parts.ava
+./ava eval examples/tuples/parts.ava
 ```
 
 The last command prints `43`. In [select.ava](select.ava), read the tree for `parts.1.0` from the name outwards. The first selection gives us `(10,)`. The second gives us `10`. Try removing the comma after `10` and use `show calls` to check the programme. Which selection fails?
@@ -35,7 +35,7 @@ In a copy of `nested.ava`, replace `job.0(job.1.0)` with `job.0(job.1.1)` and re
 
 ```sh
 ./ava show eval-ir examples/tuples/effect.ava --no-prelude
-./ava run examples/tuples/effect.ava
+./ava eval examples/tuples/effect.ava
 ./ava show ir examples/tuples/skip.ava --no-prelude
 ```
 
@@ -53,7 +53,7 @@ In [effect.ava](effect.ava), locate both additions before the constructor and th
 ```sh
 ./ava show ir examples/tuples/digits.ava --no-prelude
 ./ava show ir examples/tuples/crossed.ava --no-prelude
-./ava run examples/tuples/crossed.ava
+./ava eval examples/tuples/crossed.ava
 ```
 
 In [digits.ava](digits.ava) both jumps supply one pair to the same block. In [crossed.ava](crossed.ava) each branch fixes the width of a different field. Find `add.u8` and `add.u16`, then work out why the pairs are `(4, 7)` and `(1, 0)`.
@@ -94,9 +94,9 @@ Try `show asm` on the last two examples. In `runtime-job.ava`, find the indirect
 Run [update.ava](update.ava) and read the answer as two pairs of digits. The saved pair is 43. The new pair is 98. What would the last digit be if we took both fields from the earlier copy?
 
 ```sh
-./ava run examples/tuples/update.ava
+./ava eval examples/tuples/update.ava
 ./ava show ir examples/tuples/compound.ava --no-prelude
-./ava run examples/tuples/compound.ava
+./ava eval examples/tuples/compound.ava
 ```
 
 | Try this file | What to follow | Result |
@@ -118,7 +118,7 @@ let (_, y) = ({ n += 1; n }, x + n)
 Now `x + n` reads the inner 1. The result changes from 1541 to 1241.
 
 ```sh
-./ava run examples/tuples/scope.ava
+./ava eval examples/tuples/scope.ava
 ./ava show ir examples/tuples/constant-pattern.ava --no-prelude
 ```
 
@@ -134,8 +134,8 @@ Now `x + n` reads the inner 1. The result changes from 1541 to 1241.
 In [fibonacci.ava](fibonacci.ava), replace `(a, b) = (b, a + b)` with `a = b` followed by `b = a + b` on the next line. Which value of `a` reaches the addition? The modified loop gives 512.
 
 ```sh
-./ava run examples/tuples/fibonacci.ava
-./ava run examples/tuples/interrupted.ava
+./ava eval examples/tuples/fibonacci.ava
+./ava eval examples/tuples/interrupted.ava
 ./ava show ir examples/tuples/destinations.ava --no-prelude
 ```
 
@@ -154,7 +154,7 @@ In [order.ava](order.ava), find both stores to `n` after its initialisation. The
 ./ava show ir examples/tuples/order.ava --no-prelude
 ./ava show ir examples/tuples/required-comparison.ava --no-prelude
 ./ava show ir examples/tuples/compare.ava --no-prelude
-./ava run examples/tuples/different.ava
+./ava eval examples/tuples/different.ava
 ```
 
 | Try this file | What to follow | Result |
@@ -171,7 +171,7 @@ In [order.ava](order.ava), find both stores to `n` after its initialisation. The
 ./ava show ir examples/tuples/score.ava --no-prelude
 ./ava show mir examples/tuples/score.ava --no-prelude
 ./ava show asm examples/tuples/score.ava --no-prelude
-./ava run examples/tuples/nested-swap.ava
+./ava eval examples/tuples/nested-swap.ava
 ```
 
 In `frame.ava`, find `sub rsp, 112` in the prologue of `main`. The last two occupied slots hold the mutable pair. Change `var` to `let` and look for `sub rsp, 80`. The local and the load that copied it each accounted for two eight-byte slots.
@@ -187,8 +187,8 @@ In `score.ava`, follow the two jumps to `block12`. Both paths write to the same 
 ## Is getting 43 enough?
 
 ```sh
-./ava run examples/tuples/decimal.ava
-./ava run examples/tuples/remainder.ava
+./ava eval examples/tuples/decimal.ava
+./ava eval examples/tuples/remainder.ava
 ```
 
 | Try this file | Change one thing | Original result |
@@ -201,7 +201,7 @@ In a fresh copy of `decimal.ava`, replace the exchange with `parts = (2, 14)`. T
 In [count.ava](count.ava), we try 65,280 combinations of dividend and divisor. Whenever the quotient is positive, we move one group from the quotient into the remainder. The wrong pair `(q - 1, r + d)` still reconstructs the dividend, but its remainder is at least `d`.
 
 ```sh
-./ava run examples/tuples/count.ava --no-prelude
+./ava eval examples/tuples/count.ava --no-prelude
 ```
 
 For each dividend `n`, the divisors 1 through `n` give a positive quotient. Adding those counts gives `1 + 2 + … + 255 = 32640`. The interpreter prints the full count.

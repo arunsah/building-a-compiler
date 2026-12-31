@@ -28,7 +28,7 @@ expect() {
 }
 for name in pool positions
 do
-    test "$("$ava" run "$dir/$name.ava")" = 42
+    test "$("$ava" eval "$dir/$name.ava")" = 42
     "$ava" build "$dir/$name.ava" "$d/$name"
     if "$native"; then run "$name" 42; expect '' ''; fi
 done

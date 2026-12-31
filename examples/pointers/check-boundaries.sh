@@ -236,7 +236,7 @@ grep -Fq 'mov r10, QWORD PTR [rbp - 104]' "$work/fourth.s"
 reject 'pointer representation requires native execution' run "$io/echo.ava"
 for binding in const let; do
     sed "s/const answer/$binding answer/" "$io/choose.ava" > "$work/skipped.ava"
-    test "$(./ava run "$work/skipped.ava")" = 42
+    test "$(./ava eval "$work/skipped.ava")" = 42
     sed 's/choose(false)/choose(true)/' "$work/skipped.ava" > "$work/taken.ava"
     if [ "$binding" = const ]; then
         reject 'compile-time error: pointer representation requires native execution' check "$work/taken.ava"

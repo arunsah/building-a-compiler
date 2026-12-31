@@ -30,10 +30,12 @@ for file in "$dir"/errors/*.ava; do
 done
 
 for name in forward scratch trace scanner; do
-    test "$("$ava" run "$dir/$name.ava")" = 42
+    test "$("$ava" eval "$dir/$name.ava")" = 42
 done
 reject 'Linux system calls require native execution' run "$dir/pages.ava"
-reject 'requires native execution' run "$dir/report.ava"
+code=0
+"$ava" run "$dir/report.ava" > "$work/guest.out" 2> "$work/guest.err" || code=$?
+test "$code" = 42
 
 # Reuse the exact scanner with two page-backed entry paths.
 sed '/^fn main()/,$d' "$dir/scanner.ava" > "$work/linux.ava"
@@ -54,6 +56,8 @@ for name in forward scratch trace scanner report pages linux; do
     fi
 done
 if "$native"; then
+    cmp "$work/guest.out" "$work/report.out"
+    cmp "$work/guest.err" "$work/report.err"
     printf '\064\053\062\000\001\000\000\000\052' > "$work/image"
     printf '\000%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 >> "$work/image"
     cmp "$work/image" "$work/report.out"
@@ -92,6 +96,9 @@ sed -e 's/let reply = unsafe { mapping.acquire(extent) }/let reply = -12i64/' \
     -e 's/let status = unsafe { mapping.release(r.base, r.extent) }/let status = -22i64/' \
     lib/std/memory/memory.ava > "$work/lib/std/memory/memory.ava"
 
+# Exercise the Ava body with the scripted provider on both hosts.
+# A local name prevents substitution at the real service boundary.
+sed 's/write_once/scripted_once/g' lib/std/io/handle.ava > "$work/lib/std/io/handle.ava"
 # Keep the real write_all loop. Check the precise prefix and suffix passed
 # to the scripted OS boundary. The two handles select the two quotas.
 sed 's/unsafe { raw.syscall(numbers.WRITE, fd, p, count) }/unsafe { scripted_write(fd, p, count) }/' \
@@ -110,6 +117,6 @@ unsafe fn scripted_write(fd: i32, p: *u8, count: usize) -> i64 {
 }
 AVA
 "$work/ava" test "$work/script.ava"
-test "$("$work/ava" run "$work/script.ava")" = 42
+test "$("$work/ava" eval "$work/script.ava")" = 42
 echo "Provider checks passed. Native execution on this host = $native."
 sh "$dir/check-boundary.sh"

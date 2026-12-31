@@ -4,7 +4,7 @@ From the companion root, build the compiler and run the checks.
 
 ```sh
 cc -std=c17 -Wall -Wextra -Werror -pedantic ava.c -o ava
-./ava run examples/records/point.ava
+./ava eval examples/records/point.ava
 ./ava show asm examples/records/point.ava --as-library
 sh examples/records/check.sh
 ```

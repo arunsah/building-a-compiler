@@ -9,7 +9,7 @@ Run the commands in order from the repository root. You can generate and inspect
 ```sh
 cc -std=c17 -Wall -Wextra ava.c -o ava
 dir=examples/ava-libraries
-./ava run "$dir/distinct.ava" --no-prelude
+./ava eval "$dir/distinct.ava" --no-prelude
 ```
 
 Expect `42`. The caller supplies `10`, uses the default offset of `2` and passes a scale of `4`.
@@ -66,7 +66,7 @@ In a scratch copy, try replacing `math.score(10)` with `math.score(offset = 2, v
 ## Can we avoid executing the external call?
 
 ```sh
-./ava run "$client/choose.ava" --no-prelude
+./ava eval "$client/choose.ava" --no-prelude
 ./ava show ir "$client/choose.ava" --no-prelude
 ```
 

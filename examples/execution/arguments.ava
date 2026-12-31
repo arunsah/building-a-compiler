@@ -1,0 +1,5 @@
+import "std/process" { Arguments as Inputs }
+
+fn main(args: &Inputs) {
+    args.len() as i32
+}

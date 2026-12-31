@@ -8,7 +8,7 @@ trap 'rm -rf "$tmp"' EXIT
 for path in "$dir"/*.ava; do
     name=$(basename "$path" .ava)
     "$ava" test "$path"
-    result=$("$ava" run "$path")
+    result=$("$ava" eval "$path")
     if [ "$result" != 42 ]; then echo "$path returned $result" >&2; exit 1; fi
     "$ava" build "$path" "$tmp/$name"
     if [ "$(uname -sm)" = 'Linux x86_64' ]; then

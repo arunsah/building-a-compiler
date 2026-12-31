@@ -1,0 +1,1 @@
+unsafe extern "c" fn main() -> i32

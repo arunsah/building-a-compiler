@@ -15,7 +15,7 @@ reject repeat 'used after being moved'
 reject growth 'conflicts with a live borrow'
 reject stale 'conflicts with a live borrow'
 for name in paths components; do
-    test "$("$ava" run "$dir/$name.ava")" = 42
+    test "$("$ava" eval "$dir/$name.ava")" = 42
 done
 for file in "$dir"/*.ava; do
     name=$(basename "$file" .ava)

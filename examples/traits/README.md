@@ -1,6 +1,6 @@
 # Who chooses the type?
 
-Run these from the root with ./ava run examples/traits/meter.ava or run sh examples/operators/check.sh. Each valid main returns 42.
+Run these from the root with ./ava eval examples/traits/meter.ava or run sh examples/operators/check.sh. Each valid main returns 42.
 
 * meter.ava gives one instrument two reading modes and a distinct cursor type for each mode. Compare borrowed.ava, which recovers T from an item of type &T.
 * convert.ava, choices.ava and products.ava progress from one output to identically named outputs and finally two applications of one trait.

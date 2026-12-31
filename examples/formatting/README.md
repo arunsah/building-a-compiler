@@ -1,9 +1,7 @@
 # Formatting and console output
 
 From the repository root, build the compiler as in [Text in Ava](../text/README.md).
-Run `sh examples/formatting/check.sh`. On a Linux x86-64 host this also compares
-stdout, stderr and process status. On other hosts the compiler emits the same
-Linux executables. The pure examples run in the interpreter on either host.
+Run `sh examples/formatting/check.sh`. Both hosts check the interpreted output, error stream and status. Linux x86-64 also runs each generated executable and checks it against the same expectations.
 
 | Question | Try | Observe |
 | --- | --- | --- |
@@ -16,7 +14,7 @@ Linux executables. The pure examples run in the interpreter on either host.
 | What is safe to show? | [debug](debug.ava) | Inspect a nested record and redact its password. |
 
 ```sh
-./ava run examples/formatting/packs.ava
+./ava eval examples/formatting/packs.ava
 ./ava show ir examples/formatting/order.ava
 ./ava build examples/formatting/debug.ava /tmp/ava-debug
 # Linux x86-64

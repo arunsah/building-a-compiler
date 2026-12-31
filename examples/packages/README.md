@@ -8,7 +8,7 @@ t=$(mktemp -d)
 cp examples/packages/chart.ava "$t/chart.ava"
 python3 -B tools/packages.py fetch "$t/chart.ava" examples/packages/mirror "$t/edition"
 python3 -B tools/packages.py verify "$t/edition"
-python3 -B tools/packages.py offline "$t/edition" run "$t/chart.ava"
+python3 -B tools/packages.py offline "$t/edition" eval "$t/chart.ava"
 python3 -B tools/packages.py offline "$t/edition" build "$t/chart.ava" "$t/chart" --reproducible
 ```
 
@@ -27,7 +27,7 @@ The release numbers and names in this exercise are fixtures.
   Use stable trusted trees without links and one writer. Keep the mirror,
   store and client separate. Use only local files within a package, exact
   imports for other packages, and the bundled standard library.
-* Direct `./ava run examples/packages/chart.ava --packages examples/packages/mirror`
+* Direct `./ava eval examples/packages/chart.ava --packages examples/packages/mirror`
   selects a working tree without receipt checks. The offline driver adds
   verification. Both modes only read local inputs. The receipt covers
   the selected package files. Ship the client and toolchain separately.

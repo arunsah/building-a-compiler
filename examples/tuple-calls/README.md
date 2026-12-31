@@ -4,7 +4,7 @@ Run these commands from the repository root after building the compiler. The sin
 
 ```sh
 ./ava check examples/tuple-calls/decimal.ava
-./ava run examples/tuple-calls/decimal.ava
+./ava eval examples/tuple-calls/decimal.ava
 ```
 
 The result is 43. Try [join.ava](join.ava) to isolate the argument transfer and [div-rem.ava](div-rem.ava) to isolate the return. Both should also print 43.
@@ -14,10 +14,10 @@ The result is 43. Try [join.ava](join.ava) to isolate the argument transfer and 
 Start with four examples that keep the tuple inside one function.
 
 ```sh
-./ava run examples/tuple-calls/scalar.ava
-./ava run examples/tuple-calls/named.ava
-./ava run examples/tuple-calls/saved.ava
-./ava run examples/tuple-calls/local-job.ava
+./ava eval examples/tuple-calls/scalar.ava
+./ava eval examples/tuple-calls/named.ava
+./ava eval examples/tuple-calls/saved.ava
+./ava eval examples/tuple-calls/local-job.ava
 ```
 
 | Example | What to follow | Result |
@@ -32,8 +32,8 @@ Compare [pair.ava](pair.ava) with [pair-named.ava](pair-named.ava). Both pass on
 ```sh
 ./ava show eval-ir examples/tuple-calls/pair.ava --no-prelude
 ./ava show eval-ir examples/tuple-calls/pair-named.ava --no-prelude
-./ava run examples/tuple-calls/pair.ava
-./ava run examples/tuple-calls/pair-named.ava
+./ava eval examples/tuple-calls/pair.ava
+./ava eval examples/tuple-calls/pair-named.ava
 ```
 
 The first call receives (4, 3) and 9 and returns 439. In the second, assigning 9 happens before reading the pair. The result is 939.
@@ -62,9 +62,9 @@ The single unit uses no number. The pair of units has a number but holds no inte
 
 ```sh
 ./ava show ir examples/tuple-calls/increment.ava --no-prelude
-./ava run examples/tuple-calls/increment.ava
-./ava run examples/tuple-calls/flip.ava
-./ava run examples/tuple-calls/recursive.ava
+./ava eval examples/tuple-calls/increment.ava
+./ava eval examples/tuple-calls/flip.ava
+./ava eval examples/tuple-calls/recursive.ava
 ```
 
 | Example | Follow the result | Result |
@@ -98,7 +98,7 @@ The single unit uses no number. The pair of units has a number but holds no inte
 ```sh
 ./ava show eval-ir examples/tuple-calls/three-calls.ava --no-prelude
 ./ava show ir examples/tuple-calls/three-calls.ava --no-prelude
-./ava run examples/tuple-calls/three-calls.ava
+./ava eval examples/tuple-calls/three-calls.ava
 ```
 
 In [three-calls.ava](three-calls.ava) the initialiser of `earlier` contains two calls. Find them in the first listing. In the second, `main` still contains two direct and two indirect calls. All three calculations agree on 43.
@@ -126,8 +126,8 @@ In both versions, follow the requests from `TOTAL` to `PARTS` and then to the de
 
 ```sh
 ./ava show eval-ir examples/tuple-calls/with.ava --no-prelude
-./ava run examples/tuple-calls/with.ava
-./ava run examples/tuple-calls/through-value.ava
+./ava eval examples/tuple-calls/with.ava
+./ava eval examples/tuple-calls/through-value.ava
 ```
 
 In [with.ava](with.ava), the three calls use a default, an explicit offset and a lexical provider. They return 42, 45 and 45, giving 132. Count the requests for the two defaults. Which default is requested only once?
@@ -141,7 +141,7 @@ In [with.ava](with.ava), the three calls use a default, an explicit offset and a
 ```sh
 ./ava show asm examples/tuple-calls/div-rem.ava --no-prelude
 ./ava show asm examples/tuple-calls/decimal.ava --no-prelude
-./ava run examples/tuple-calls/saved-results.ava
+./ava eval examples/tuple-calls/saved-results.ava
 ```
 
 In `div_rem`, find the last two loads before the function restores `rsp`. Follow `rax` and `rdx` into the caller’s slots. In `decimal.ava`, find the loads into `rdi` and `rsi` before the call to `join`. In [saved-results.ava](saved-results.ava), the second call replaces both return registers. Which saved word supplies the 4 in 42?
@@ -158,7 +158,7 @@ In `div_rem`, find the last two loads before the function restores `rsp`. Follow
 ## Where does the pair cross the register boundary?
 
 ```sh
-./ava run examples/tuple-calls/digits.ava
+./ava eval examples/tuple-calls/digits.ava
 ./ava show target-ir examples/tuple-calls/digits.ava --no-prelude
 ./ava show asm examples/tuple-calls/digits.ava --no-prelude
 ```
@@ -187,9 +187,9 @@ Compare [split-indirect.ava](split-indirect.ava) with the direct call. Find the 
 ## Does an empty argument change the next location?
 
 ```sh
-./ava run examples/tuple-calls/skip-empty.ava
-./ava run examples/tuple-calls/split-context.ava
-./ava run examples/tuple-calls/mark.ava
+./ava eval examples/tuple-calls/skip-empty.ava
+./ava eval examples/tuple-calls/split-context.ava
+./ava eval examples/tuple-calls/mark.ava
 ./ava show asm examples/tuple-calls/mark.ava --no-prelude
 ```
 
@@ -200,7 +200,7 @@ In [mark.ava](mark.ava), constructing the pair of units increments `n` without u
 ## Who provides space for a third result word?
 
 ```sh
-./ava run examples/tuple-calls/wide.ava
+./ava eval examples/tuple-calls/wide.ava
 ./ava show mir examples/tuple-calls/wide.ava --no-prelude
 ./ava show bytes examples/tuple-calls/wide.ava --no-prelude
 ```
@@ -229,7 +229,7 @@ In [boundary.ava](boundary.ava), compare `[r10 - 128]` with `[r10 - 136]`. The f
 ## Which version of the argument arrives?
 
 ```sh
-./ava run examples/tuple-calls/snapshot.ava
+./ava eval examples/tuple-calls/snapshot.ava
 ./ava show ir examples/tuple-calls/snapshot.ava --no-prelude
 ./ava show asm examples/tuple-calls/snapshot.ava --no-prelude
 ```
@@ -252,7 +252,7 @@ Expect 42. In [same-input.ava](same-input.ava), both parameters start with the s
 ```sh
 ./ava show asm examples/tuple-calls/wide-stack.ava --no-prelude
 ./ava show asm examples/tuple-calls/relay.ava --no-prelude
-./ava run examples/tuple-calls/combine.ava
+./ava eval examples/tuple-calls/combine.ava
 ```
 
 In [wide-stack.ava](wide-stack.ava), six scalars fill the argument registers. After establishing its frame, `finish` saves the output address from `r10` before reusing that register to fetch the input address. Find both loads of `r10`. Which one reads a positive offset from `rbp`?
@@ -278,7 +278,7 @@ Finally, link `div_rem`, `join` and `main` from three objects. Both paths throug
 Both (4, 3) and (3, 13) give 43 when we multiply the first field by 10 and add the second. [verify.ava](verify.ava) also checks the remainder bounds. It widens the operands before multiplying so the calculation cannot wrap back to 43 in `i32`.
 
 ```sh
-./ava run examples/tuple-calls/verify.ava --no-prelude
+./ava eval examples/tuple-calls/verify.ava --no-prelude
 ```
 
 Expect 0. In a scratch copy replace the last `if` expression in `main` with `tested`, then with `missed`. The interpreter prints 65280 and 32640 respectively. The second number counts the deliberately altered pairs that still reconstruct the input. Keep the full comparisons in Ava when running natively. The exit status holds only the low byte.

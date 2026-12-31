@@ -10,7 +10,7 @@ reject() {
     test "$r" = 1 && grep -F "$1" "$tmp/log" || { cat "$tmp/log"; exit 1; }
 }
 for file in expression zero-input compare numeric wide promise; do
-    result=$("$ava" run "$here/$file.ava")
+    result=$("$ava" eval "$here/$file.ava")
     printf '%s -> %s\n' "$file" "$result"
     test "$result" = 42
 done

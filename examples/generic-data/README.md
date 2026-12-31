@@ -6,7 +6,7 @@ Run these commands from the repository root after building the compiler. The int
 ./ava show calls examples/generic-data/entries.ava --no-prelude
 ./ava show layout examples/generic-data/layout/entries.ava --no-prelude
 ./ava show typed examples/generic-data/inference/widths.ava
-./ava run examples/generic-data/defaults/exercise.ava
+./ava eval examples/generic-data/defaults/exercise.ava
 ```
 
 ## Which values share a type?
@@ -76,8 +76,8 @@ The evaluation IR contains two calculations of `Round.entry_bytes`. Look for the
 ```sh
 ./ava show ir examples/generic-data/conditional/equality.ava
 ./ava show calls examples/generic-data/conditional/nested.ava
-./ava run examples/generic-data/conditional/callback.ava
-./ava run examples/generic-data/conditional/checkpoint.ava
+./ava eval examples/generic-data/conditional/callback.ava
+./ava eval examples/generic-data/conditional/checkpoint.ava
 ```
 
 | Programme | Result | Experiment |
@@ -98,7 +98,7 @@ The evaluation IR contains two calculations of `Round.entry_bytes`. Look for the
 Start with [the competition](contest/main.ava) and [its rules](contest/rules.ava). The first round ends in a tie. The second produces a winner with 42 points. The examples below isolate each step.
 
 ```sh
-./ava run examples/generic-data/contest/main.ava
+./ava eval examples/generic-data/contest/main.ava
 ./ava show layout examples/generic-data/alternatives/layout.ava
 ./ava show eval-ir examples/generic-data/calculations/masks.ava
 ./ava show ir examples/generic-data/evidence/exercise.ava
@@ -239,7 +239,7 @@ out=$(mktemp -d)
 ./ava emit obj "$src/types.ava" "$out/types.o" --as-library --module acme.types
 cat "$out/types.ava"
 cp "$src/client.ava" "$out/"
-./ava run "$out/client.ava"
+./ava eval "$out/client.ava"
 ./ava emit obj "$out/client.ava" "$out/client.o"
 ./ava link "$out/client.o" "$out/pixels"
 ```
@@ -262,7 +262,7 @@ cp "$src/use-callback.ava" "$out/"
 The executable returns 42 on x86-64 Linux. Now try a comparison with a dependency two fields deep.
 
 ```sh
-./ava run "$src/use-boxed.ava"
+./ava eval "$src/use-boxed.ava"
 ./ava emit obj "$src/boxed.ava" "$out/boxed.o" --as-library --module acme.boxed
 ```
 
@@ -283,7 +283,7 @@ cat "$out/plan.ava"
 cp "$src/client.ava" "$out/"
 ./ava show eval-ir "$out/client.ava"
 ./ava show ir "$out/client.ava"
-./ava run "$out/client.ava"
+./ava eval "$out/client.ava"
 ```
 
 Find `32usize` in the interface. The client supplies the missing sizes, 3 and 8. Look for the two divisions in evaluation IR and the saved counts, 10 and 4, in runtime IR. As a separate error experiment, add `let empty = Plan[()] { item = (), count = 7 }` inside main. Unit has size zero. Even an explicit override requires a valid default for that application.
@@ -328,7 +328,7 @@ Use [the same client](contest/main.ava) with the [source rules](contest/rules.av
 ```sh
 src=examples/generic-data/contest
 out=$(mktemp -d)
-./ava run "$src/main.ava"
+./ava eval "$src/main.ava"
 ./ava build "$src/main.ava" "$out/whole"
 ./ava emit obj "$src/rules.ava" "$out/rules.o" --as-library --module acme.rules
 cp "$src/main.ava" "$out/"

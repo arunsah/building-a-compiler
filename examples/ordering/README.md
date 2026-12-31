@@ -4,8 +4,8 @@ From the companion root build the compiler, run two applications and then check 
 
 ```sh
 cc -std=c17 -Wall -Wextra -Werror -pedantic -O1 ava.c -o ava
-./ava run examples/ordering/frequency.ava
-./ava run examples/ordering/schedule.ava
+./ava eval examples/ordering/frequency.ava
+./ava eval examples/ordering/schedule.ava
 sh examples/ordering/check.sh
 ```
 

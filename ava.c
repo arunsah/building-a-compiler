@@ -1840,6 +1840,12 @@ typedef enum {
     INTRINSIC_EQUAL // Internal callable form of an existing comparison.
 } IntrinsicKind;
 
+// The native body remains ordinary, checked Ava. Only the interpreter
+// substitutes these operations, at a call with the same verified signature.
+typedef enum {
+    HOST_NONE, HOST_READ, HOST_WRITE, HOST_STOP
+} HostOperation;
+
 // Keep the original coordinates even when a scalar removes an axis.
 typedef struct {
     bool known, dropped, reversed, stride_known, unknown_direction;
@@ -2141,6 +2147,7 @@ typedef struct Function {
     bool destruction_entry; // Compiler-only routine consuming one complete value.
     Token ownership_text;    // Source of an imported ownership contract.
     char *ownership;         // Canonical, checked ABI suffix, owned by this declaration.
+    HostOperation service;
     IntrinsicKind intrinsic_kind;
     bool takes_path; // The .path operand in a builtin declaration.
     Token intrinsic_name;
@@ -3091,7 +3098,7 @@ typedef enum {
 typedef struct {
     Sources sources;
     Modules modules;
-    // Only ava run constructs an interpreted launch image.
+    // Both run and eval use the same interpreted launch image.
     bool interpreting;
     char **application_args;
     size_t application_count;
@@ -3110,6 +3117,7 @@ typedef struct {
     int timeout_ms;
     int bench_batch, bench_warmup, bench_samples; // -1 means inherit from the source.
     bool bench_raw;
+    struct ProgramHost *host;
     const char *profile_path; // Borrowed from argv for one run.
     size_t *schedule; // Indices in Program.cases, in command-line selection order.
     size_t schedule_count, filtered;
@@ -6050,9 +6058,13 @@ static bool parse_statement(Parser *parser, Statement *statement) {
         statement->kind = STMT_RETURN;
         statement->keyword = token;
 
-        return advance_token(parser)
-            && parse_expression(parser, PREC_LOWEST,
-                                &statement->value_index,
+        if (!advance_token(parser)) return false;
+        if (parser->current.kind == TOKEN_SEMICOLON ||
+            parser->current.kind == TOKEN_RIGHT_BRACE) {
+            Expression unit = {.kind = EXPR_UNIT, .token = token};
+            return append_expression(parser->expressions, unit, &statement->value_index);
+        }
+        return parse_expression(parser, PREC_LOWEST, &statement->value_index,
                                 "expected an expression after 'return'");
 
     default:
@@ -7654,6 +7666,7 @@ typedef enum {
     PROVIDER_PROCESS_LAUNCH,
     PROVIDER_PTR,
     PROVIDER_ORDER,
+    PROVIDER_IO_HANDLE, PROVIDER_IO,
     PROVIDER_FMT_FORMAT,
     PROVIDER_COUNT
 } StandardProvider;
@@ -7668,6 +7681,8 @@ static const char *const providers[PROVIDER_COUNT] = {
     [PROVIDER_PROCESS_LAUNCH] = "process/launch/launch.ava",
     [PROVIDER_PTR] = "ptr/ptr.ava",
     [PROVIDER_ORDER] = "order/order.ava",
+    [PROVIDER_IO_HANDLE] = "io/handle.ava",
+    [PROVIDER_IO] = "io/io.ava",
     [PROVIDER_FMT_FORMAT] = "fmt/format.ava",
 };
 
@@ -21896,6 +21911,33 @@ static bool case_signature(Compilation *c, Function *fn, const Structure *servic
     return append_parameter(fn, runner) && record_signature(c, fn);
 }
 
+static HostOperation host_operation(const Compilation *c, const Function *fn) {
+    if (fn->impl_id || fn->implementation != IMPL_SOURCE) return HOST_NONE;
+    const Source *src = &c->sources.items[fn->name.source_id];
+    static const struct { const char *name; StandardProvider provider; HostOperation op; } names[] = {
+        {"read_once", PROVIDER_IO_HANDLE, HOST_READ},
+        {"write_once", PROVIDER_IO_HANDLE, HOST_WRITE},
+        {"stop_program", PROVIDER_IO, HOST_STOP},
+    };
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
+        if (spelling_equals(src, &fn->name, names[i].name) &&
+            standard_file(c, fn->module_id, names[i].provider)) return names[i].op;
+    return HOST_NONE;
+}
+
+static bool host_signature(const TypeTable *t, HostOperation op, const Signature *sig) {
+    if (!sig || sig->abi != ABI_AVA || sig->is_unsafe || sig->clause_count ||
+        sig->count != sig->ordinary_count || !sig->count || sig->parameters[0] != TYPE_I32)
+        return false;
+    if (op == HOST_STOP) return sig->count == 1 && sig->result == TYPE_UNIT;
+    if ((op != HOST_READ && op != HOST_WRITE) || sig->count != 2 ||
+        sig->result != TYPE_I64 || !view_reference(t, sig->parameters[1])) return false;
+    const TypeEntry *ref = type_entry(t, sig->parameters[1]);
+    uint64_t extent;
+    return ref->exclusive == (op == HOST_READ) && view_element(t, ref->referent) == TYPE_U8 &&
+           !fixed_extent(t, ref->referent, &extent);
+}
+
 static bool collect_signatures(Compilation *compilation) {
     const Structure *service = NULL;
     if (compilation->case_check || compilation->case_run) {
@@ -21936,6 +21978,11 @@ static bool collect_signatures(Compilation *compilation) {
         }
         if (!function->deduce_result && function->ellipsis.kind != TOKEN_ELLIPSIS &&
             !record_signature(compilation, function)) return false;
+        function->service = host_operation(compilation, function);
+        if (function->service && (function->is_public || function->type_parameter_count ||
+            !host_signature(&compilation->types, function->service,
+                            signature_for(&compilation->types, function->signature_id))))
+            return declaration_error(source, name, "invalid interpreter service declaration");
     }
     return true;
 }
@@ -22044,6 +22091,8 @@ static bool select_launcher(Compilation *c, const Function *entry) {
     bool context = spelling_equals(src, &record->name, "Context");
     if (!context && !spelling_equals(src, &record->name, "Arguments")) return false;
     const char *name = context ? "launch_context" : "launch_arguments";
+    if (entry->result_kind == TYPE_UNIT)
+        name = context ? "launch_context_unit" : "launch_arguments_unit";
     for (size_t i = 0; i < c->program.count; i++) {
         const Function *launch = &c->program.functions[i];
         if (launch->module_id != record->module_id || launch->impl_id || launch->is_anonymous ||
@@ -22052,7 +22101,7 @@ static bool select_launcher(Compilation *c, const Function *entry) {
             launch->implementation != IMPL_SOURCE || launch->abi != ABI_AVA ||
             !launch->is_unsafe || launch->is_public || launch->type_parameter_count ||
             launch->parameters[1].type_kind != entry->signature_id ||
-            launch->result_kind != TYPE_I32) return false;
+            launch->result_kind != entry->result_kind) return false;
         const TypeEntry *p = pointer_for(&c->types, launch->parameters[0].type_kind);
         if (!p || p->writable || p->referent != TYPE_USIZE) return false;
         c->program.launcher = i + 1;
@@ -22065,8 +22114,10 @@ extern char **environ;
 
 static bool plan_invocation(Compilation *c, const Function *entry) {
     const char *file = c->sources.items[entry->name.source_id].path;
-    const Function *launch = &c->program.functions[c->program.launcher - 1];
-    if (spelling_equals(&c->sources.items[launch->name.source_id], &launch->name, "launch_context")) {
+    // select_launcher has already validated the shared input and its provider.
+    const TypeEntry *loan = reference_for(c, entry->parameters[0].type_kind);
+    const Structure *record = structure_for(c, loan->referent);
+    if (spelling_equals(&c->sources.items[record->name.source_id], &record->name, "Context")) {
         c->environment = environ;
         while (c->environment && c->environment[c->environment_count]) c->environment_count++;
     }
@@ -22112,7 +22163,7 @@ static bool select_entry(Compilation *compilation) {
     const Function *entry = &program->functions[program->main_index];
     if (entry->type_parameter_count)
         return declaration_error(entry_source, entry->name, "main cannot be generic");
-    if (is_external_ava(entry))
+    if (entry->implementation != IMPL_SOURCE || entry->abi != ABI_AVA)
         return declaration_error(entry_source, entry->name, "main needs an Ava body");
     if (entry->is_unsafe) {
         Token name = entry->name;
@@ -22121,10 +22172,12 @@ static bool select_entry(Compilation *compilation) {
         return false;
     }
 
-    if (entry->result_kind != TYPE_I32) {
+    if (entry->result_kind != TYPE_I32 && entry->result_kind != TYPE_UNIT) {
         Token result = type_location(&program->types, entry->return_type, entry->name);
-        fprintf(stderr, "%s:%zu:%zu: error: main must declare 'i32' as its return type\n",
+        fprintf(stderr, "%s:%zu:%zu: error: main must return 'i32' or unit, found '",
                 entry_source->path, result.line, result.column);
+        write_checked_type(stderr, compilation, entry->result_kind);
+        fputs("'\n", stderr);
         return false;
     }
     if (entry->parameter_count) {
@@ -26832,6 +26885,7 @@ typedef struct {
     bool case_root; // Selected for execution after filtering.
     bool is_c_export; // Selected by the root module for this compilation.
     bool is_ava_export; // Several public names can share this body.
+    HostOperation service;
     IntrinsicKind intrinsic_kind;
     const Parameter *parameters;
     size_t parameter_count;
@@ -28918,6 +28972,12 @@ static bool verify_instructions(const IrFunction *program, const ControlFlow *fl
 // Build the control-flow graph before checking operands. A smaller instruction
 // index alone cannot prove that a definition ran on the path to a use.
 static bool verify_ir(const IrFunction *program, IrStage stage) {
+    if (program->service && (!program->definition || program->definition->service != program->service ||
+        !host_signature(program->owner->types, program->service,
+                        ir_signature(program->owner, program->signature_id)))) {
+        fputs("IR error: invalid host operation signature\\n", stderr);
+        return false;
+    }
     if (program->count == 0) {
         fputs("IR error: missing return instruction\n", stderr);
         return false;
@@ -29097,6 +29157,7 @@ typedef struct {
 } BodyCounts;
 
 typedef struct {
+    struct ProgramHost *host;
     BodyCounts *profile; // NULL for ordinary runs, tests and all compile-time calls.
     const Compilation *test_compilation; // Borrowed while running this test.
     uint32_t test_handle; // Zero for applications and all compile-time evaluation.
@@ -30439,6 +30500,94 @@ static bool check_size_operation(const Source *source, Token site, IrOpcode op,
     return !overflow || declaration_error(source, site, "size calculation overflows usize");
 }
 
+// Console handles are borrowed. The receiver owns the backing bytes and
+// permits access only during this call. A negative reply uses Ava's errno ABI.
+typedef struct ProgramHost {
+    void *context;
+    int64_t (*transfer)(void *, bool, int32_t, unsigned char *, size_t);
+    bool stopped;
+    unsigned status;
+} ProgramHost;
+
+static int64_t transfer_error(int code) {
+    if (code == EINTR) return -4;
+    if (code == EAGAIN || code == EWOULDBLOCK) return -11;
+    if (code == EBADF) return -9;
+    if (code == EPIPE) return -32;
+    if (code == ENOSPC) return -28;
+    return -5; // EIO
+}
+
+static int64_t console_transfer(void *context, bool input, int32_t fd,
+                                unsigned char *bytes, size_t count) {
+    (void)context;
+    if (input ? fd != 0 : (fd != 1 && fd != 2)) return -9;
+    ssize_t n = input ? read(fd, bytes, count) : write(fd, bytes, count);
+    return n < 0 ? transfer_error(errno) : n;
+}
+
+// Resolve a dense byte view after all argument effects. The host never
+// receives a VM word, and no native address becomes an Ava integer.
+static bool host_bytes(Interpreter *vm, Value handle, bool input, unsigned char **data, size_t *len) {
+    const IrProgram *ir = current_frame(vm)->function->owner;
+    const TypeTable *types = ir->types;
+    const TypeEntry *ref = ir_ref(ir, handle.type);
+    const View *v = read_view(vm, handle);
+    if (!ref || ref->exclusive != input || view_element(types, ref->referent) != TYPE_U8 ||
+        !v || (v->length > 1 && v->stride != 1) || v->length > SIZE_MAX) return false;
+    *len = (size_t)v->length;
+    *data = NULL;
+    if (!*len) return true;
+    Value base = v->base;
+    size_t slot = base.ref.slot, offset = base.ref.offset;
+    if (base.owner == UINT32_MAX) {
+        if (input || slot >= types->string_count) return false;
+        const Literal *s = types->strings[slot].text;
+        if (offset > s->length || *len > s->length - offset) return false;
+        *data = s->bytes + offset;
+        return true;
+    }
+    if (base.owner >= vm->count) return false;
+    Frame *home = &vm->frames[base.owner];
+    if (slot >= home->function->local_count) return false;
+    Value root = home->locals[slot];
+    size_t capacity = byte_size(types, root.type);
+    if (!stores_array(types, root.type) || offset > capacity || *len > capacity - offset ||
+        root.first > home->byte_count || capacity > home->byte_count - root.first) return false;
+    *data = home->bytes + root.first + offset;
+    return true;
+}
+
+static bool serve_guest(Interpreter *vm, const Source *src, const IrInstruction *call,
+                        const IrFunction *fn, uint64_t *bits) {
+    ProgramHost *host = vm->host;
+    Value *values = current_frame(vm)->values;
+    if (vm->mode == EXEC_PROBE) return false;
+    if (vm->mode != EXEC_RUNTIME || !host) {
+        vm->stop = TEST_UNSUPPORTED;
+        fprintf(stderr, "%s:%zu:%zu: %s error: host operation requires a running application\n",
+                src->path, call->token.line, call->token.column,
+                vm->mode == EXEC_RUNTIME ? "runtime" : "compile-time");
+        return false;
+    }
+    int32_t fd = (int32_t)values[call->arguments[0].index].bits;
+    if (fn->service == HOST_STOP) {
+        host->stopped = true;
+        host->status = (unsigned)fd & 255;
+        return true;
+    }
+    bool input = fn->service == HOST_READ;
+    unsigned char *data;
+    size_t n;
+    if (!host->transfer || !host_bytes(vm, values[call->arguments[1].index], input, &data, &n))
+        return declaration_error(src, call->token, "invalid or unavailable byte transfer");
+    int64_t reply = n ? host->transfer(host->context, input, fd, data, n) : 0;
+    if (reply < -4095 || (reply >= 0 && (uint64_t)reply > n))
+        return declaration_error(src, call->token, "invalid transfer count from host");
+    *bits = (uint64_t)reply;
+    return true;
+}
+
 // Each iteration fetches from the current frame. Calls can move the array.
 static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *result) {
     const char *phase = vm->mode == EXEC_RUNTIME ? "runtime" : "compile-time";
@@ -30889,6 +31038,11 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
             }
 
             const IrFunction *callee = &owner->functions[index];
+            if (callee->service) {
+                if (!serve_guest(vm, source, &instruction, callee, &bits)) return false;
+                if (vm->host->stopped) return true;
+                break;
+            }
             if (callee->implementation == IMPL_EXTERNAL) {
                 vm->stop = TEST_UNSUPPORTED;
                 if (!phase) return false;
@@ -31012,9 +31166,11 @@ static bool enter_process(Interpreter *vm, const Compilation *c) {
 
 static bool execute_with_input(const Sources *sources, const IrFunction *program,
                                SavedValue *result, const Compilation *invocation,
-                               BodyCounts *profile) {
+                               BodyCounts *profile, ProgramHost *host) {
+    // The embedding host can supervise more than one invocation.
+    if (host) { host->stopped = false; host->status = 0; }
     Interpreter vm = {.mode = EXEC_RUNTIME, .remaining = CONST_INSTRUCTION_LIMIT,
-                      .profile = profile};
+                      .profile = profile, .host = host};
     if (program->initialiser) {
         vm.mode = probing_let(program) ? EXEC_PROBE : EXEC_REQUIRED;
     }
@@ -31056,7 +31212,7 @@ static bool run_process(const Compilation *c, const IrProgram *ir, SavedValue *o
     launch.local_count++;
     launch.local_types = types;
     launch.local_readonly = readonly;
-    bool ok = execute_with_input(&c->sources, &launch, out, c, profile);
+    bool ok = execute_with_input(&c->sources, &launch, out, c, profile, c->host);
     free(types);
     free(readonly);
     return ok;
@@ -31064,7 +31220,7 @@ static bool run_process(const Compilation *c, const IrProgram *ir, SavedValue *o
 
 static bool execute_program(const Sources *sources, const IrFunction *program,
                             SavedValue *result) {
-    return execute_with_input(sources, program, result, NULL, NULL);
+    return execute_with_input(sources, program, result, NULL, NULL, NULL);
 }
 
 // The parameter is an aggregate with one u32 component. No Ava caller exists
@@ -36078,7 +36234,7 @@ enum {
     LINUX_X64_EXIT_GROUP = 231
 };
 
-// Save main's result in edi before loading the Linux exit number into eax.
+// A unit call promises nothing in eax. Supply status zero explicitly.
 static bool emit_start(MachineProgram *program, const IrProgram *ir) {
     MachineOperand eax = reg(X64_RAX, WIDTH_32);
     MachineOperand edi = reg(X64_RDI, WIDTH_32);
@@ -36094,8 +36250,9 @@ static bool emit_start(MachineProgram *program, const IrProgram *ir) {
                 .function_index = ir->main_index})) return false;
         entry = program->functions[ir->launcher - 1].symbol;
     }
+    MachineOperand status = ir->functions[ir->main_index].result_kind == TYPE_UNIT ? imm(0) : eax;
     return emit1(program, X64_CALL, label(entry))
-        && emit2(program, X64_MOV, edi, eax)
+        && emit2(program, X64_MOV, edi, status)
         && emit2(program, X64_MOV, eax, imm(LINUX_X64_EXIT))
         && emit0(program, X64_SYSCALL);
 }
@@ -41216,6 +41373,23 @@ static bool verify_machine(const Compilation *compilation,
         if (!main_symbol || start.opcode != X64_CALL ||
             !string_equals(start.first.label, main_symbol)) {
             fputs("backend: startup must call main\n", stderr);
+            return false;
+        }
+        // Verify the last three startup instructions independently of emit_start.
+        TypeId result = ir->functions[ir->main_index].result_kind;
+        const MachineInstruction *exit_code = &program->instructions[program->startup_end - 3];
+        MachineOperand status = exit_code[0].second;
+        bool valid_status = result == TYPE_UNIT
+            ? status.kind == OPERAND_IMMEDIATE && status.immediate == 0
+            : result == TYPE_I32 && status.kind == OPERAND_REGISTER &&
+              status.reg == X64_RAX && status.width == WIDTH_32;
+        if (!valid_status || exit_code[0].opcode != X64_MOV ||
+            exit_code[0].first.kind != OPERAND_REGISTER || exit_code[0].first.reg != X64_RDI ||
+            exit_code[0].first.width != WIDTH_32 || exit_code[1].opcode != X64_MOV ||
+            exit_code[1].first.kind != OPERAND_REGISTER || exit_code[1].first.reg != X64_RAX ||
+            exit_code[1].first.width != WIDTH_32 || exit_code[1].second.kind != OPERAND_IMMEDIATE ||
+            exit_code[1].second.immediate != LINUX_X64_EXIT || exit_code[2].opcode != X64_SYSCALL) {
+            fputs("backend: invalid startup exit sequence\n", stderr);
             return false;
         }
     }
@@ -46688,7 +46862,8 @@ typedef enum {
     EMIT_BIN,
     EMIT_OBJ,
     BUILD_PROGRAM,
-    RUN_PROGRAM
+    RUN_PROGRAM,
+    EVAL_PROGRAM
 } ParsedAction;
 
 static bool needs_bytes(ParsedAction action) {
@@ -46781,6 +46956,7 @@ static bool prepare_signatures(const Program *program, IrProgram *ir) {
         target->is_c_export = function->is_c_export;
         target->is_ava_export = function->is_ava_export;
         target->intrinsic_kind = function->intrinsic_kind;
+        target->service = function->service;
         target->parameters = call_header(function)->parameters;
         target->parameter_count = function->parameter_count;
         target->result_kind = function->result_kind;
@@ -47562,8 +47738,13 @@ static bool run_with_profile(const Compilation *c, const IrProgram *ir, SavedVal
     }
     ok = ir->launcher ? run_process(c, ir, result, counts)
                       : execute_with_input(&c->sources, &ir->functions[ir->main_index],
-                                           result, NULL, counts);
-    if (ok && path) ok = publish_profile(path, ir, counts, result->value);
+                                           result, NULL, counts, c->host);
+    // Version 1 has an integer result. Keep all 32 bits, including the sign.
+    if (ok && path && (!c->host || !c->host->stopped)) {
+        Value value = result->value;
+        if (value.type == TYPE_UNIT) value = make_value(TYPE_I32, 0);
+        ok = publish_profile(path, ir, counts, value);
+    }
 done:
     if (counts) {
         for (size_t i = 0; i < ir->function_count; i++) free(counts[i].sites);
@@ -47574,7 +47755,7 @@ done:
 
 static bool process_ir(const Compilation *compilation, const IrProgram *ir,
                        const IrProgram *evaluation,
-                       ParsedAction action, const char *output_path) {
+                       ParsedAction action, const char *output_path, Value *returned) {
     const Sources *sources = &compilation->sources;
     if (action == SHOW_PROOF) return proof_ir(compilation, ir);
     if (action == SHOW_IR || action == SHOW_EVAL_IR || action == SHOW_TARGET_IR) {
@@ -47614,22 +47795,13 @@ static bool process_ir(const Compilation *compilation, const IrProgram *ir,
         return true;
     }
 
-    if (action == RUN_PROGRAM) {
+    if (action == RUN_PROGRAM || action == EVAL_PROGRAM) {
         SavedValue result = {0};
-        if (!run_with_profile(compilation, ir, &result)) {
-            free(result.components);
-            return false;
-        }
-        print_value(result.value);
+        bool ok = run_with_profile(compilation, ir, &result);
+        // Entry results are scalar or unit, so no component storage escapes.
+        if (ok) *returned = result.value;
         free(result.components);
-        putchar('\n');
-        // The file and stdout are independent destinations. A complete
-        // profile remains useful even if the caller cannot read the answer.
-        if (fflush(stdout) != 0 || ferror(stdout)) {
-            fputs("ava: could not write the program result\n", stderr);
-            return false;
-        }
-        return true;
+        return ok;
     }
 
     if (needs_machine(action)) {
@@ -48895,14 +49067,14 @@ static bool check_providers(Compilation *c, const IrProgram *ir) {
 }
 
 static bool process_bodies(Compilation *compilation, ParsedAction action,
-                           const char *output_path) {
+                           const char *output_path, Value *returned) {
     const Sources *sources = &compilation->sources;
     Program *program = &compilation->program;
     IrProgram evaluation = {.sources = sources, .types = &compilation->types};
     IrProgram runtime = {.sources = sources, .types = &compilation->types};
     bool ok = prepare_evaluation(sources, program, &evaluation) && check_providers(compilation, &evaluation);
     if (ok && action == SHOW_EVAL_IR) {
-        ok = process_ir(compilation, &evaluation, NULL, action, output_path);
+        ok = process_ir(compilation, &evaluation, NULL, action, output_path, returned);
     } else if (ok) {
         bool specialise = action == SHOW_TARGET_IR || needs_machine(action);
         ok = evaluate_required(sources, &evaluation) && unique_tags(compilation, &evaluation)
@@ -48943,7 +49115,7 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
             }
             print_function_trees(compilation, true, &evaluation, &runtime);
         } else if (ok) {
-            ok = process_ir(compilation, &runtime, &evaluation, action, output_path);
+            ok = process_ir(compilation, &runtime, &evaluation, action, output_path, returned);
         }
     }
     free_ir_program(&runtime);
@@ -49619,7 +49791,20 @@ static int process_program(Compilation *compilation, ParsedAction action,
         if (action == SHOW_CALLS) {
             print_calls(compilation);
         } else {
-            ok = process_bodies(compilation, action, output_path);
+            Value returned = {0};
+            ok = process_bodies(compilation, action, output_path, &returned);
+            if (ok && compilation->host && compilation->host->stopped) return (int)compilation->host->status;
+            if (ok && action == RUN_PROGRAM)
+                return returned.type == TYPE_UNIT ? 0 : (int)(returned.bits & 255);
+            if (ok && action == EVAL_PROGRAM) {
+                print_value(returned);
+                putchar('\n');
+                // A completed profile survives a later failure writing the answer.
+                if (fflush(stdout) != 0 || ferror(stdout)) {
+                    fputs("ava: could not write the program result\n", stderr);
+                    return 1;
+                }
+            }
         }
     }
 
@@ -49849,6 +50034,7 @@ static int show_source(const Source *file) {
 static int usage(void) {
     fputs("Usage: ava check SOURCE_FILE\n"
           "       ava run SOURCE_FILE [--profile FILE] [-- ARG...]\n"
+          "       ava eval SOURCE_FILE [--profile FILE] [-- ARG...]\n"
           "       ava test PATH [--fail-fast] [--steps N] [--filter TEXT | --exact LABEL]\n"
           "       ava verify SOURCE_FILE FUNCTION [--induct | --unroll N] [--smt-dir DIR]\n"
           "       ava bench PATH [--fail-fast] [--timeout-ms N] [--filter TEXT | --exact LABEL]\n"
@@ -49859,6 +50045,7 @@ static int usage(void) {
           "       ava link OBJECT_FILE [OBJECT_FILE ...] OUTPUT_FILE\n"
           "       ava show {source|tokens|modules|dependencies|syntax|ast|signatures|names|calls|link-names|interface|typed|layout|eval-ir|ir|proof|target-ir|mir|asm|bytes} SOURCE_FILE\n"
           "       ava show {target|config}\n"
+          "run uses the application exit status. eval prints the full return value.\n"
           "Options: --target NAME, --arch ARCH, --os OS, --cpu-features LIST\n"
           "         --packages DIR, --reproducible\n"
           "         --contracts=on|off, --no-prelude, --enable NAME, --lib-root DIR, --library NAME=PATH\n"
@@ -50626,8 +50813,9 @@ static int dispatch(Compilation *compilation, int argc, char *argv[]) {
     if (argc == 3 && string_equals(command, "check")) {
         return process_source_file(compilation, argv[2], CHECK_PROGRAM, NULL);
     }
-    if (argc == 3 && string_equals(command, "run")) {
-        return process_source_file(compilation, argv[2], RUN_PROGRAM, NULL);
+    if (argc == 3 && compilation->interpreting) {
+        ParsedAction action = string_equals(command, "run") ? RUN_PROGRAM : EVAL_PROGRAM;
+        return process_source_file(compilation, argv[2], action, NULL);
     }
     if (argc == 4 && string_equals(command, "show")) {
         return show_file(compilation, argv[2], argv[3]);
@@ -50677,7 +50865,7 @@ static bool read_options(Compilation *compilation, int *argc, char **argv) {
     int count = 2;
     bool suite = string_equals(argv[1], "test") || string_equals(argv[1], "bench");
     bool options = true;
-    compilation->interpreting = string_equals(argv[1], "run");
+    compilation->interpreting = string_equals(argv[1], "run") || string_equals(argv[1], "eval");
     for (int i = 2; i < *argc; i++) {
         if (options && string_equals(argv[i], "--")) {
             if (compilation->interpreting && count == 3) {
@@ -50905,10 +51093,15 @@ int main(int argc, char *argv[]) {
     if (argc < 2) return usage();
     if (string_equals(argv[1], "verify")) return run_verifier(argc, argv);
 
-    Compilation compilation = {.bench_batch = -1, .bench_warmup = -1, .bench_samples = -1};
+    ProgramHost host = {.transfer = console_transfer};
+    Compilation compilation = {.host = &host, .bench_batch = -1, .bench_warmup = -1, .bench_samples = -1};
     int status = (string_equals(argv[1], "test") || string_equals(argv[1], "bench")) ? 2 : 1;
     if (read_options(&compilation, &argc, argv)) {
+        // Let the library handle a broken pipe like any other failed write.
+        bool guest = argc > 1 && (!strcmp(argv[1], "run") || !strcmp(argv[1], "eval"));
+        void (*previous)(int) = guest ? signal(SIGPIPE, SIG_IGN) : SIG_ERR;
         status = dispatch(&compilation, argc, argv);
+        if (previous != SIG_ERR) signal(SIGPIPE, previous);
     }
     free_compilation(&compilation);
     return status;

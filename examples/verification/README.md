@@ -22,7 +22,7 @@ sh "$d/check.sh"
 Choose a single retained concrete function. A proof applies to its checked runtime IR under the stated entry requirements, the modelled arithmetic and the supported control flow. An unmodelled operation on a reachable path, arbitrary input callback, unavailable implementation, exhausted budget or inconclusive solver response leaves the request open. Use `--budget` for instruction and query limits and `--timeout-ms` for individual solver requests.
 
 * Status 0 denotes a proof within that model. Read whether the function has a postcondition.
-* Status 1 denotes a counterexample. Try `./ava verify "$d/counterexamples/wrap.ava" next`, then `./ava run "$d/experiments/report.ava"` to replay the failure.
+* Status 1 denotes a counterexample. Try `./ava verify "$d/counterexamples/wrap.ava" next`, then `./ava eval "$d/experiments/report.ava"` to replay the failure.
 * Status 2 denotes an unresolved request. Compare `repeat --unroll 14` with the bound above. Try `./ava verify "$d/limits/stalled.ava" count --induct` for a safe cursor whose progress remains unproved.
 
 Induction here is restricted to one shared byte view, a single mutable usize and one simple loop header. Contents are modelled at logical indices under the assumption of a valid view. The tool does not establish memory ownership, external implementations, correctness of the translation or machine code. It never suppresses executable checks.

@@ -4,7 +4,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 for source in examples/projections/*.ava; do
     name=$(basename "$source" .ava)
-    test "$(./ava run "$source")" = 42
+    test "$(./ava eval "$source")" = 42
     ./ava build "$source" "$tmp/$name"
     if [ "$(uname -sm)" = 'Linux x86_64' ]; then
         chmod +x "$tmp/$name"

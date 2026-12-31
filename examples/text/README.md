@@ -5,8 +5,8 @@ Build from the companion root. Keep the generated `unicode_data.h` next to
 
 ```sh
 cc -std=c17 -Wall -Wextra -Werror -pedantic ava.c -o ava
-./ava run examples/text/bytes.ava
-./ava run examples/text/names.ava
+./ava eval examples/text/bytes.ava
+./ava eval examples/text/names.ava
 ./ava show tokens examples/text/names.ava
 ./ava show ast examples/text/delimiters.inc
 sh examples/text/check.sh
@@ -38,7 +38,7 @@ Run each example with the compiler from the same checkout.
 ./ava show ir examples/text/literals.ava
 ./ava show asm examples/text/literals.ava
 ./ava test examples/text/scalars.ava
-./ava run examples/text/report.ava
+./ava eval examples/text/report.ava
 ./ava test examples/text/report.ava
 ```
 

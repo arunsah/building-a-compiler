@@ -7,7 +7,7 @@ A parameter of type `&mut [?]u8` can borrow a whole writable array with `fill(bu
 A scanner has four slots. Three contain the tokens for `4+2`. The fourth still holds a digit from an earlier scan. Run these commands from the checkout after rebuilding the compiler.
 
 ```sh
-./ava run examples/views/scanner.ava
+./ava eval examples/views/scanner.ava
 ./ava show ir examples/views/frames.ava
 ./ava test examples/views
 ```
@@ -25,8 +25,8 @@ The scanner prints 6. In [scanner.ava](scanner.ava), change `scan(3)` in `main` 
 ### What remains after the last token?
 
 ```sh
-./ava run examples/views/native/remaining.ava
-./ava run examples/views/native/prefix-check.ava
+./ava eval examples/views/native/remaining.ava
+./ava eval examples/views/native/prefix-check.ava
 ```
 
 Both programs print 42. In [remaining.ava](native/remaining.ava), the scanner joins the digits in `4+2`. At cursor 3, `&occupied[cursor..]` has length zero. Replace it with `&tokens[cursor..]` and the first check returns −1 because the spare 9 is visible.
@@ -38,9 +38,9 @@ In [prefix-check.ava](native/prefix-check.ava), a request for four elements succ
 In [logical-bound.ava](errors/logical-bound.ava), the view starts at index 2 and has length 3. Reading its index 3 would reach a real element of the original array. Run the example to see why that read still fails.
 
 ```sh
-./ava run examples/views/errors/logical-bound.ava
-./ava run examples/views/errors/inclusive.ava
-./ava run examples/views/errors/empty.ava
+./ava eval examples/views/errors/logical-bound.ava
+./ava eval examples/views/errors/inclusive.ava
+./ava eval examples/views/errors/empty.ava
 ```
 
 An [inclusive endpoint at the length](errors/inclusive.ava) fails during selection. An [empty suffix](errors/empty.ava) succeeds until the reader attempts to read its last element. Check the length before subtracting one.
@@ -56,7 +56,7 @@ Try checking the other rejected examples. [A local selection](errors/bare.ava) n
 [Pixels](pixels.ava) reads alternate columns from the bottom row upwards and writes the last two columns of the same frame. The input and output share rows. Their column selections prove they can be used together.
 
 ```sh
-./ava run examples/views/pixels.ava
+./ava eval examples/views/pixels.ava
 ./ava show ir examples/views/axes.ava
 ./ava test examples/views
 ```
@@ -83,7 +83,7 @@ Run `./ava check` on [overlapping walks](errors/overlap.ava), [a continuing fail
 In [image.ava](image.ava), both parameters of `brighten` use `[rows?, cols?]`. Repeating a name requires equal lengths on the corresponding axes. The two views can still have different strides. Run the example and inspect the branch before the call.
 
 ```sh
-./ava run examples/views/image.ava
+./ava eval examples/views/image.ava
 ./ava show ir examples/views/image.ava
 ./ava test examples/views
 ```
@@ -99,7 +99,7 @@ The second call supplies three rows and returns 42. Remove `.reversed(axis = 0)`
 | [checked.ava](checked.ava) | 42 | Count argument evaluations and body entries. Distinguish a rejected call from a domain error returned by the body. |
 | [product.ava](product.ava) | 154 | Multiply two matrices and try a zero inner dimension. Check all four output cells. |
 
-Use `./ava check` on [unequal fixed lengths](errors/unequal.ava), [unproved equality](errors/unproved.ava), [an erased constraint](errors/erased.ava) and [an indirect checked invocation](errors/indirect.ava). A known mismatch fails even with `.checked()`. Run `./ava run examples/views/errors/height.ava` to see why selecting four rows from a three-row frame fails before the shape check.
+Use `./ava check` on [unequal fixed lengths](errors/unequal.ava), [unproved equality](errors/unproved.ava), [an erased constraint](errors/erased.ava) and [an indirect checked invocation](errors/indirect.ava). A known mismatch fails even with `.checked()`. Run `./ava eval examples/views/errors/height.ava` to see why selecting four rows from a three-row frame fails before the shape check.
 
 ## Part C · Follow the address across a call
 
@@ -107,7 +107,7 @@ Run these commands from the checkout. The compiler emits Linux x86-64 code on bo
 
 ```sh
 ./ava show asm examples/views/native/wide.ava
-./ava run examples/views/image.ava
+./ava eval examples/views/image.ava
 out=$(mktemp -d)
 ./ava build examples/views/image.ava "$out/image"
 ```
@@ -123,7 +123,7 @@ echo "$result"
 
 Expect 42. The input starts at byte 48 of the frame. Its row stride is −24 bytes and its column stride is 8 bytes. The output starts at byte 16 and advances by 24 and 4 bytes. Try reversing the wrong axis. The total alone can miss the error, so the program checks the output in order.
 
-Each program below returns 42. Try `./ava run` first, then inspect the assembly.
+Each program below returns 42. Try `./ava eval` first, then inspect the assembly.
 
 | Program | What to look for |
 |---|---|

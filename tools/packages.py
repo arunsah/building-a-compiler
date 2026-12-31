@@ -103,7 +103,7 @@ def main(args):
         fetch(*map(Path, args[1:]))
     elif len(args) == 2 and args[0] == "verify":
         print("snapshot", verify(Path(args[1]))[1])
-    elif len(args) >= 4 and args[0] == "offline" and args[2] in ("show", "check", "run", "build", "emit"):
+    elif len(args) >= 4 and args[0] == "offline" and args[2] in ("show", "check", "run", "eval", "build", "emit"):
         root, _ = verify(Path(args[1]))
         # Everything after the separator belongs to the application.
         end = args.index("--", 3) if "--" in args[3:] else len(args)

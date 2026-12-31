@@ -11,7 +11,7 @@ check_main() {
     path=$1
     expected=$2
     name=$(basename "$path" .ava)
-    result=$("$ava" run "$path")
+    result=$("$ava" eval "$path")
     if [ "$result" != "$expected" ]; then echo "$name returned $result, expected $expected" >&2; exit 1; fi
     "$ava" build "$path" "$tmp/$name"
     if "$native"; then

@@ -59,7 +59,11 @@ def packages(tmp, first, other):
     assert not (store/"packages/other.io").exists()
     assert fetch.endswith(run(*PACKAGE, "verify", store))
     argc = ROOT/"examples/process/argc.ava"
-    assert run(*PACKAGE, "offline", store, "run", argc, "--", "--packages").strip() == b"1"
+    # A nonzero application status survives the offline wrapper.
+    app = subprocess.run([*PACKAGE, "offline", store, "run", argc,
+                          "--", "two words", "--packages"], capture_output=True)
+    assert (app.returncode, app.stdout, app.stderr) == (2, b"", b""), app
+    assert run(*PACKAGE, "offline", store, "eval", argc, "--", "--packages").strip() == b"1"
     run(*PACKAGE, "offline", store, "run", argc, "--packages", mirror, "--", "--packages",
         error=b"offline selects")
     assert list(program.parent.iterdir()) == [program]
@@ -70,7 +74,7 @@ def packages(tmp, first, other):
     def build(folder, mode, expected):
         p = folder/"app/chart.ava"
         check = [*PACKAGE, "offline", folder/"store"]
-        assert run(*check, "run", p).strip() == str(expected).encode()
+        assert run(*check, "eval", p).strip() == str(expected).encode()
         output = folder/"clean"
         run(*check, "build", p, output, "--reproducible")
         log = run(*REUSE, cache, out, "build", p, "--packages", folder/"store/packages",
@@ -94,7 +98,7 @@ def packages(tmp, first, other):
     replacement = tmp/"revision"
     run(*PACKAGE, "fetch", program, mirror, replacement)
     assert (replacement/"receipt").read_bytes() != old
-    assert run(*PACKAGE, "offline", replacement, "run", program).strip() == b"31"
+    assert run(*PACKAGE, "offline", replacement, "eval", program).strip() == b"31"
     shutil.copytree(first/"app", other/"app")
     shutil.copytree(store, other/"store")
     mirror.rename(tmp/"removed")
@@ -127,7 +131,7 @@ def spellings(tmp):
     source = tmp/"names.ava"
     def check(text, error=None):
         source.write_text(text)
-        return run(AVA, "run", source, "--packages", root, error=error)
+        return run(AVA, "eval", source, "--packages", root, error=error)
     for spelling in ["plot", "plot@1.2", "plot@01.2.3", "plot@1.2.3/..", "plot@1.2.3//x"]:
         check(f'import "avalang.io/{spelling}"\nfn main() -> i32 {{ 1 }}', b"expected domain")
     check('import "avalang.io/plot@9.9.9"\nfn main() -> i32 { 0 }', b"cannot resolve")
@@ -177,7 +181,7 @@ def boundaries(tmp):
                       'import "lab.io/piece@1.0.0"\n'
                       'fn main() -> i32 { sum.second() + piece.value() }\n')
     run(*PACKAGE, "fetch", source, root, store)
-    assert run(*PACKAGE, "offline", store, "run", source).strip() == b"42"
+    assert run(*PACKAGE, "offline", store, "eval", source).strip() == b"42"
     print("release roots, relative boundaries, same-release paths and file submodules passed")
 
 

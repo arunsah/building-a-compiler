@@ -17,7 +17,7 @@ reject() {
     test -s "$d/err"
     test ! -e "$d/no"
 }
-./ava run examples/sum-even.ava --profile "$d/small" > "$d/out"
+./ava eval examples/sum-even.ava --profile "$d/small" > "$d/out"
 "$d/prof" report "$d/small" --output "$d/even page"
 grep -q '4 of 4 outcomes' "$d/even page"
 "$d/prof" arena --output "$d/arena"

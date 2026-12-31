@@ -29,7 +29,7 @@ for src in "$dir"/*.ava "$@"; do
     if [ "$src" = "$dir/pages.ava" ]; then
         reject 'Linux system calls require native execution' run "$src"
     else
-        answer=$("$ava" run "$src")
+        answer=$("$ava" eval "$src")
         if [ "$answer" != 42 ]; then
             echo "$src produced $answer, expected 42" >&2
             exit 1

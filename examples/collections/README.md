@@ -12,12 +12,12 @@ Each program returns 42. Its tests inspect the intermediate results, too. Use `r
 
 ```sh
 cc -std=c17 -Wall -Wextra -Werror -pedantic ava.c -o ava
-./ava run examples/collections/array-list.ava
-./ava run examples/collections/array-list-history.ava
-./ava run examples/collections/hash-map.ava
-./ava run examples/collections/hash-map-counts.ava
-./ava run examples/collections/hash-set.ava
-./ava run examples/collections/hash-set-algebra.ava
+./ava eval examples/collections/array-list.ava
+./ava eval examples/collections/array-list-history.ava
+./ava eval examples/collections/hash-map.ava
+./ava eval examples/collections/hash-map-counts.ava
+./ava eval examples/collections/hash-set.ava
+./ava eval examples/collections/hash-set-algebra.ava
 ./ava test examples/collections/hash-set-algebra.ava
 sh examples/collections/check.sh
 ```

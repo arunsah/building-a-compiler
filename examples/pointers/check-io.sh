@@ -20,17 +20,20 @@ reject() {
 }
 
 ./ava test "$io"
-test "$(./ava run "$io/probe.ava")" = 42
-test "$(./ava run "$io/scanner.ava")" = 6
+test "$(./ava eval "$io/probe.ava")" = 42
+test "$(./ava eval "$io/scanner.ava")" = 6
 sed 's/decode(buffer\[\.\.3\])/decode(buffer[..])/' "$io/scanner.ava" > "$work/spare.ava"
-test "$(./ava run "$work/spare.ava")" = 15
-reject 'pointer representation requires native execution' run "$io/once.ava"
+test "$(./ava eval "$work/spare.ava")" = 15
+printf '4+2' > "$work/sample"
+./ava run "$io/once.ava" < "$work/sample" > "$work/copy"
+cmp "$work/sample" "$work/copy"
 
 # Give a temporary copy of the real methods a scripted source and sink.
 # Only the two calls to Linux change. Retain the decoder and completion loops.
 {
     echo 'import "std/testing" { assert_eq, TestContext }'
     sed -e '/pub fn .*self,/s/Error] {/Error] with (script: \&mut Script) {/' \
+        -e '/^fn .*_once(/s/i64 {/i64 with (script: \&mut Script) {/' \
         -e 's/linux.read(/scripted_read(/' -e 's/linux.write(/scripted_write(/' lib/std/io/handle.ava
     cat <<'AVA'
 

@@ -21,7 +21,7 @@ stream() {
 }
 for n in growth clone utf8 failed borrow collection; do
     file="examples/strings/$n.ava"
-    test "$("$ava" run "$file")" = 42
+    test "$("$ava" eval "$file")" = 42
     stream "$n" "$file" 42 '' ''
 done
 "$ava" test examples/strings/utf8.ava

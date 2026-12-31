@@ -4,10 +4,10 @@ Lesson 37, Part A. Run the examples from the repository root with the matching `
 
 ```sh
 cc -std=c17 -Wall -Wextra -Werror -pedantic ava.c -o ava
-./ava run examples/ownership/ticket.ava
+./ava eval examples/ownership/ticket.ava
 ./ava test examples/ownership/ticket.ava
 ./ava show ir examples/ownership/one.ava
-./ava run examples/ownership/transfer.ava
+./ava eval examples/ownership/transfer.ava
 ./ava test examples/ownership/parts.ava
 ./ava test examples/ownership/arguments.ava
 ./ava test examples/ownership/flow.ava
@@ -70,7 +70,7 @@ The counters in these examples are test instruments. Each raw pointer refers to 
 
 ## Observing a real close on Linux x86-64
 
-[descriptor.ava](descriptor.ava) borrows standard output and duplicates it. The hook attempts to close only the duplicate. The caller checks its counter, queries both descriptors and returns the saved 42. Run the generated executable with standard output open. `ava run` stops at the first system call.
+[descriptor.ava](descriptor.ava) borrows standard output and duplicates it. The hook attempts to close only the duplicate. The caller checks its counter, queries both descriptors and returns the saved 42. Run the generated executable with standard output open. `ava eval` stops at the first system call.
 
 ```sh
 out=$(mktemp -d)

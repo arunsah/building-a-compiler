@@ -8,7 +8,7 @@ Run from the repository root with the rebuilt compiler beside `lib/`.
 ./ava test examples/testing/properties
 ./ava test examples/testing/properties/digits.ava --filter decimal
 ./ava test examples/testing/properties --exact 'decimal first error'
-./ava run examples/testing/properties/digits.ava
+./ava eval examples/testing/properties/digits.ava
 ```
 
 The directory has 15 passing tests. Four live alongside [the decoder](digits.ava). The exact label selects two implementations of the same test, one using [an explicit search](search.ava) and one using [check_property](../../../lib/std/testing/testing.ava). Running the application prints 42.

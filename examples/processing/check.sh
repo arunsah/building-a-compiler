@@ -9,7 +9,7 @@ if [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ]; then native=true; fi
 for name in query collisions patterns split nfc fields
 do
     file="$src/$name.ava"
-    answer=$("$ava" run "$file")
+    answer=$("$ava" eval "$file")
     if [ "$answer" != 42 ]; then echo "$name gave $answer"; exit 1; fi
     "$ava" build "$file" "$work/$name"
     if "$native"; then

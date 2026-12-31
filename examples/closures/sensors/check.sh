@@ -6,7 +6,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cp "$dir/rules.ava" "$work"
 trial() {
-    actual=$("$ava" run "$work/main.ava")
+    actual=$("$ava" eval "$work/main.ava")
     echo "$1 -> $actual"
     test "$actual" = "$2"
 }

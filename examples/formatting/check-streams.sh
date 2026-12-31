@@ -7,6 +7,13 @@ native=false
 if [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ]; then native=true; fi
 stream() {
     name=$1
+    code=0
+    "$ava" run "$2" >"$d/out" 2>"$d/err" || code=$?
+    if [ "$code" -ne "$3" ]; then cat "$d/err"; echo "$name returned $code"; exit 1; fi
+    printf '%b' "$4" >"$d/stdout"
+    printf '%b' "$5" >"$d/stderr"
+    cmp "$d/stdout" "$d/out"
+    cmp "$d/stderr" "$d/err"
     "$ava" build "$2" "$d/$name"
     if "$native"; then
         chmod +x "$d/$name"
