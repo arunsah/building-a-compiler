@@ -127,4 +127,8 @@ impl Debug for {name} {{
     fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {{ self.display(out) }}
 }}
 """
-fmt.write_text(text)
+end = '// End of generated floating adapters.'
+before, found, after = fmt.read_text().partition(end)
+if not found:
+    raise ValueError("missing end marker for generated floating adapters")
+fmt.write_text(text + end + after)

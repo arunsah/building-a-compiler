@@ -599,3 +599,118 @@ impl Display for f128 {
 impl Debug for f128 {
     fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] { self.display(out) }
 }
+// End of generated floating adapters.
+
+// Structural formatters borrow the elements in logical order.
+impl Display for void {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        out.write("()")
+    }
+}
+impl[const N: usize, T: Display] Display for [N]T {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        out.write("[")?
+        for i in 0usize..N {
+            if i != 0 { out.write(", ")? }
+            self[i].display(out)?
+        }
+        out.write("]")
+    }
+}
+impl[T: Display...] Display for (T...) {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        out.write("(")?
+        var count = 0
+        const for field in self {
+            if count != 0 { out.write(", ")? }
+            field.display(out)?
+            count += 1
+        }
+        if count == 1 { out.write(",")? }
+        out.write(")")
+    }
+}
+impl[T: Display] Display for Option[T] {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        match self {
+            Option.None -> out.write("Option.None"),
+            Option.Some(value) -> {
+                out.write("Option.Some(")?
+                value.display(out)?
+                out.write(")")
+            },
+        }
+    }
+}
+impl[T: Display, E: Display] Display for Result[T, E] {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        match self {
+            Result.Ok(value) -> {
+                out.write("Result.Ok(")?
+                value.display(out)?
+                out.write(")")
+            },
+            Result.Err(value) -> {
+                out.write("Result.Err(")?
+                value.display(out)?
+                out.write(")")
+            },
+        }
+    }
+}
+impl Debug for void {
+    fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        out.write("()")
+    }
+}
+impl[const N: usize, T: Debug] Debug for [N]T {
+    fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        out.write("[")?
+        for i in 0usize..N {
+            if i != 0 { out.write(", ")? }
+            self[i].inspect(out)?
+        }
+        out.write("]")
+    }
+}
+impl[T: Debug...] Debug for (T...) {
+    fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        out.write("(")?
+        var count = 0
+        const for field in self {
+            if count != 0 { out.write(", ")? }
+            field.inspect(out)?
+            count += 1
+        }
+        if count == 1 { out.write(",")? }
+        out.write(")")
+    }
+}
+impl[T: Debug] Debug for Option[T] {
+    fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        match self {
+            Option.None -> out.write("Option.None"),
+            Option.Some(value) -> {
+                out.write("Option.Some(")?
+                value.inspect(out)?
+                out.write(")")
+            },
+        }
+    }
+}
+impl[T: Debug, E: Debug] Debug for Result[T, E] {
+    fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        match self {
+            Result.Ok(value) -> {
+                out.write("Result.Ok(")?
+                value.inspect(out)?
+                out.write(")")
+            },
+            Result.Err(value) -> {
+                out.write("Result.Err(")?
+                value.inspect(out)?
+                out.write(")")
+            },
+        }
+    }
+}

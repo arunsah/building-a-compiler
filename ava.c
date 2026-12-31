@@ -1747,6 +1747,8 @@ typedef struct {
     size_t update;      // One-based index of an optional update block.
     size_t loop_body;   // Resolved destination of a break or continue.
     bool pack_group, pack_item, pack_binding;
+    Token walk_source;
+    size_t constant_array, constant_item; // One-based declaration and element expression.
     bool iterates, has_value;
     IterationPlan walk;
 } Statement;
@@ -1893,6 +1895,7 @@ typedef struct {
     size_t label_id;
     MatchArm *arms;
     size_t arm_count;
+    bool shared_match; // Observe a shared parameter without taking its payload.
     bool inferred_variant; // Dot without an owner, resolved from context.
     // Synthetic record syntax retains source coordinates on the original template.
     enum { NO_PIECE, TEXT_PIECE, FORMAT_PIECE, SHARED_FIELD } piece;
@@ -1988,6 +1991,7 @@ typedef struct {
     bool is_mutable;
     bool address_taken;
     const Statement *constant_decl;
+    const Statement *iteration;
     Statement *pending_integer;
     const Block *integer_scope;
     size_t local_address; // One-based root of an address known to point into this frame.
@@ -2367,6 +2371,8 @@ typedef struct {
     TypeArgument *definitions;
     size_t definition_count, definition_capacity;
     TypeScope scope; // Rigid arguments of a uniform head.
+    Token tuple_pack; // Opening token of the source pattern for arity replay.
+    size_t shape; // SIZE_MAX for arrays, tuple arity for products, zero for nominal types.
     TypeId closed; // Exact owner, or zero for a uniform implementation.
     Token debug_request;
     size_t extra_derive; // A second comparison trait path, one-based.
@@ -3509,9 +3515,9 @@ typedef struct {
     Program *program;
     size_t module_id;
     size_t impl_id; // Zero outside an impl, otherwise the block index plus one.
-    Function *pack;
+    Function *pack, *procedure;
     bool accepts_pack, type_pack, heterogeneous, shared_pack;
-    size_t requested_width;
+    size_t requested_width, tuple_width;
     bool replay;
 } Parser;
 
@@ -5917,18 +5923,53 @@ static bool pack_walk(Parser *p, Statement *s, bool expand) {
     if (p->heterogeneous && !expand)
         return declaration_error(src, at, "use const for to traverse a heterogeneous pack");
     if (!advance_token(p) || !take_token(p, TOKEN_IDENTIFIER, "expected an item", &item) ||
-        !word(p, p->current, "in") || !advance_token(p) ||
-        !same_name(src, p->current, p->pack->pack_name) || !advance_token(p) ||
+        !word(p, p->current, "in") || !advance_token(p))
+        return declaration_error(src, at, "expected 'const for item in source { ... }'");
+    Token input;
+    if (!take_token(p, TOKEN_IDENTIFIER, "expected a named traversal source", &input) ||
         p->current.kind != TOKEN_LEFT_BRACE)
-        return declaration_error(src, at, "expected 'const for item in pack { ... }'");
+        return declaration_error(src, at, "bind the traversal source to a name first");
+    bool pack = p->pack && same_name(src, input, p->pack->pack_name);
+    size_t width = pack ? p->pack->pack_width : 0, constant = 0;
+    if (!pack && p->procedure) {
+        Function *f = p->procedure;
+        for (size_t i = 0; i < f->parameter_count; i++) {
+            if (!same_name(src, input, f->parameters[i].name)) continue;
+            const TypeNodes *types = &p->program->types;
+            const TypeSyntax *type = type_node(types, f->parameters[i].type);
+            if (type->kind == TYPE_SYNTAX_REFERENCE) type = type_node(types, type->child);
+            if (f->impl_id && type->kind == TYPE_SYNTAX_NAME &&
+                spelling_equals(src, &type->first, "Self"))
+                type = type_node(types, p->program->impls[f->impl_id - 1].target);
+            if (type->kind != TYPE_SYNTAX_TUPLE)
+                return declaration_error(src, input, "const for needs a tuple parameter, pack or constant array");
+            width = type->tuple.count;
+            break;
+        }
+    }
+    if (!pack && !width) {
+        for (size_t k = 0; k < p->program->constant_count; k++) {
+            const ModuleConstant *m = &p->program->constants[k];
+            if (m->scope.module_id != p->module_id || m->scope.impl_id || m->metadata ||
+                !same_name(src, m->declaration.name, input)) continue;
+            const Expression *list = &m->scope.expressions.nodes[m->declaration.value_index];
+            if (list->kind != EXPR_ARRAY) break;
+            constant = k + 1;
+            width = list->tuple.count;
+            break;
+        }
+        if (!constant) return declaration_error(src, input,
+            "const for needs a tuple parameter, pack or preceding constant array literal");
+    }
     Token yes = at;
     yes.kind = TOKEN_TRUE;
-    *s = (Statement){.kind = STMT_WHILE, .pack_group = true, .keyword = at};
+    *s = (Statement){.kind = STMT_WHILE, .pack_group = true, .keyword = at,
+                     .walk_source = pack ? (Token){0} : input, .constant_array = constant};
     Expression truth = {.kind = EXPR_LEAF, .token = yes};
     Expression group = {.kind = EXPR_BLOCK, .token = at};
     if (!append_expression(p->expressions, truth, &s->condition_index)) return false;
     Parser start = *p;
-    if (!p->pack->pack_width) {
+    if (!width) {
         size_t depth = 0;
         do {
             if (p->current.kind == TOKEN_LEFT_BRACE) depth++;
@@ -5936,18 +5977,36 @@ static bool pack_walk(Parser *p, Statement *s, bool expand) {
             if (p->current.kind == TOKEN_EOF || !advance_token(p)) return false;
         } while (depth);
     }
-    for (size_t i = 0; i < start.pack->pack_width; i++) {
+    for (size_t i = 0; i < width; i++) {
         *p = start;
         if (++p->program->pack_expansions > 4096) {
             declaration_error(src, at, "pack expansion budget exceeded");
             goto failed;
         }
-        Token name = pack_parameter(p->pack, i).name;
+        Token name = pack ? pack_parameter(p->pack, i).name : input;
         Statement bind = {.kind = STMT_DECLARATION, .keyword = item, .name = item};
         bind.keyword.kind = TOKEN_LET;
         Expression read = {.kind = EXPR_LEAF, .token = name};
         if (!append_expression(p->expressions, read, &bind.value_index)) goto failed;
-        if (p->shared_pack) {
+        if (constant) {
+            const ModuleConstant *m = &p->program->constants[constant - 1];
+            const Expression *list = &m->scope.expressions.nodes[m->declaration.value_index];
+            bind.constant_array = constant;
+            bind.constant_item = list->tuple.elements[i] + 1;
+            Expression index = {.kind = EXPR_LEAF, .token = input, .has_magnitude = true, .magnitude = i};
+            index.token.kind = TOKEN_INTEGER;
+            Expression lookup = {.kind = EXPR_BRACKETS, .token = input, .base_index = bind.value_index};
+            size_t pos, capacity = 0;
+            if (!append_expression(p->expressions, index, &pos) ||
+                !append_tuple_element(&lookup.tuple, &capacity, pos) ||
+                !append_expression(p->expressions, lookup, &bind.value_index)) goto failed;
+        } else if (!pack) {
+            Expression field = {.kind = EXPR_PROJECT, .token = item,
+                                .base_index = bind.value_index, .position = i};
+            field.token.kind = TOKEN_INTEGER;
+            if (!append_expression(p->expressions, field, &bind.value_index)) goto failed;
+        }
+        if (!constant && (!pack || p->shared_pack)) {
             bind.pack_binding = true;
             Expression lend = {.kind = EXPR_UNARY, .token = item, .operand = bind.value_index};
             lend.token.kind = TOKEN_BIT_AND;
@@ -5971,7 +6030,7 @@ failed:
 
 static bool parse_statement(Parser *parser, Statement *statement) {
     Token token = parser->current;
-    if (token.kind == TOKEN_CONST && parser->pack) {
+    if (token.kind == TOKEN_CONST) {
         Lexer scan = parser->lexer;
         Token head, item;
         if (!next_token(&scan, &head)) return false;
@@ -6678,7 +6737,10 @@ static bool parse_function(Parser *parser, Function *function) {
     }
 
     if (function->implementation == IMPL_SOURCE) {
+        Function *outer = parser->procedure;
+        parser->procedure = function;
         bool ok = parse_block(parser, &function->body);
+        parser->procedure = outer;
         function->source_end = parser->current.start;
         parser->pack = NULL;
         return ok;
@@ -8490,8 +8552,47 @@ static bool parse_derive(Parser *parser, ImplBlock *request) {
     return true;
 }
 
+// Give a tuple pattern ordinary, distinct type parameters. Their names
+// are private keys with the original span, just like a function pack.
+static bool tuple_head(Parser *p, ImplBlock *head) {
+    const Source *src = p->lexer.source;
+    TypeParameter pack = head->parameters[0];
+    TypeSyntax tuple = {.kind = TYPE_SYNTAX_TUPLE, .first = p->current};
+    if (head->count != 1 || !advance_token(p) || tuple.first.kind != TOKEN_LEFT_PAREN ||
+        p->current.kind != TOKEN_IDENTIFIER || !same_name(src, p->current, pack.name) ||
+        !advance_token(p) || !expect_token(p, TOKEN_ELLIPSIS, "expected a tuple pack") ||
+        !take_token(p, TOKEN_RIGHT_PAREN, "expected ')' after the tuple pack", &tuple.last))
+        return declaration_error(src, tuple.first, "expected a single type pack in (T...)");
+    size_t width = p->tuple_width ? p->tuple_width : 2;
+    TypeParameter *params = realloc(head->parameters, width * sizeof *params);
+    if (!params) return false;
+    head->parameters = params;
+    size_t capacity = 0;
+    for (size_t i = 0; i < width; i++) {
+        TypeParameter parameter = pack;
+        if (!pack_key(src, &parameter.name, i)) goto fail;
+        if (i && pack.bound_count) {
+            parameter.bounds = malloc(pack.bound_count * sizeof *parameter.bounds);
+            if (!parameter.bounds) goto fail;
+            memcpy(parameter.bounds, pack.bounds, pack.bound_count * sizeof *parameter.bounds);
+            parameter.bound_capacity = pack.bound_count;
+        }
+        params[i] = parameter;
+        head->count = i + 1;
+        TypeSyntax element = {.kind = TYPE_SYNTAX_NAME, .first = parameter.name, .last = parameter.name};
+        TypeSyntaxIndex id;
+        if (!append_type(&p->program->types, element, &id) ||
+            !append_tuple_element(&tuple.tuple, &capacity, id)) goto fail;
+    }
+    return append_type(&p->program->types, tuple, &head->target);
+fail:
+    free(tuple.tuple.elements);
+    return false;
+}
+
 static bool parse_impl(Parser *parser, const Function *external) {
     Program *program = parser->program;
+    Token start = parser->current;
     ImplBlock block = {.module_id = parser->module_id, .trait_path = NO_TYPE_SYNTAX};
     if (external) block.external_module = external->external_module;
     if (!advance_token(parser) || !append_impl(program, block)) return false;
@@ -8500,7 +8601,11 @@ static bool parse_impl(Parser *parser, const Function *external) {
         if (external)
             return declaration_error(parser->lexer.source, parser->current,
                                      "external generic impls are unavailable");
+        parser->accepts_pack = true;
+        parser->type_pack = false;
         if (!parse_type_parameter_list(parser, &slot->parameters, &slot->count)) return false;
+        if (parser->type_pack) slot->tuple_pack = start;
+        parser->accepts_pack = parser->type_pack = false;
         block = *slot;
     }
     if (!parse_type(parser, TYPE_INDEPENDENT, "expected a type after 'impl'", &block.target))
@@ -8511,10 +8616,16 @@ static bool parse_impl(Parser *parser, const Function *external) {
             return declaration_error(parser->lexer.source, parser->current,
                                      "external trait implementations are unavailable");
         block.trait_path = block.target;
-        if (!advance_token(parser) ||
-            !parse_type(parser, TYPE_INDEPENDENT, "expected a type after 'for'", &block.target))
+        if (!advance_token(parser)) return false;
+        if (block.tuple_pack.length) {
+            if (!tuple_head(parser, slot)) return false;
+            block.parameters = slot->parameters;
+            block.count = slot->count;
+            block.target = slot->target;
+        } else if (!parse_type(parser, TYPE_INDEPENDENT, "expected a type after 'for'", &block.target))
             return false;
-    }
+    } else if (block.tuple_pack.length)
+        return declaration_error(parser->lexer.source, start, "a tuple pack requires a trait");
     if (!expect_token(parser, TOKEN_LEFT_BRACE, "expected '{' after the impl type")) return false;
     *slot = block;
     parser->impl_id = program->impl_count;
@@ -9012,6 +9123,7 @@ static size_t record_binding(Bindings *bindings, ActiveBindings *active,
         .is_contextual = statement->is_contextual,
         .type = type,
         .is_mutable = statement->keyword.kind == TOKEN_VAR,
+        .iteration = statement->constant_array ? statement : NULL,
         .constant_decl = statement->keyword.kind == TOKEN_CONST ? statement : NULL,
         .calculation = statement->calculation,
         .first = first
@@ -13423,6 +13535,11 @@ static bool matches_argument(const TypeTable *table, TypeScope scope, TypeId pat
 static bool matches_owner(const Compilation *c, const ImplBlock *block, TypeId type) {
     if (!block->trait || !block->owner) return false;
     if (block->closed) return block->closed == type;
+    if (block->shape == SIZE_MAX) return array_for(&c->types, type) != NULL;
+    if (block->shape) {
+        const AggregateType *tuple = tuple_for(&c->types, type);
+        return tuple && tuple->count == block->shape;
+    }
     if (!block->count && !block->derive.length) return owner_type(c, block->owner) == type;
     const TypeEntry *entry = type_entry(&c->types, type);
     return entry && entry->kind == KIND_STRUCTURE && entry->argument_count >= block->count &&
@@ -13599,6 +13716,21 @@ static bool require_copy(const Compilation *c, TypeId type, Token at, const char
     return false;
 }
 
+// Use the same substitutions for a proof and the method it permits.
+// Copy the array description before interning an extent can grow the table.
+static TypeId *receiver_inputs(Compilation *c, TypeId type, TypeId dimensions[2]) {
+    const TypeEntry *e = type_entry(&c->types, type);
+    if (e && e->kind == KIND_ARRAY) {
+        ArrayType a = e->array;
+        dimensions[0] = a.symbolic;
+        dimensions[1] = a.element;
+        if (!a.symbolic && !intern_value(c, TYPE_USIZE, a.length, dimensions)) return NULL;
+        return dimensions;
+    }
+    if (e && e->kind == KIND_TUPLE) return tuple_for(&c->types, type)->elements;
+    return e ? e->arguments : NULL;
+}
+
 // No functions are queued here. During validation of a derive request,
 // a parameter can acquire a condition. A concrete use must discharge it.
 static bool prove(Compilation *c, TypeId type, const Trait *trait, bool deriving,
@@ -13630,7 +13762,8 @@ static bool prove(Compilation *c, TypeId type, const Trait *trait, bool deriving
         if (!block) return false;
         if (!block->derive.length || !entry || !entry->argument_count) {
             TypeScope scope = block->scope;
-            if (block->count) scope.arguments = entry->arguments;
+            TypeId dimensions[2];
+            if (block->count && !(scope.arguments = receiver_inputs(c, type, dimensions))) return false;
             for (size_t i = 0; i < trait->output_count; i++) {
                 TypeId actual, expected = required_output(trait, i);
                 if (expected && (!defined_output(c, block, scope, trait->outputs[i].name, &actual) ||
@@ -15161,7 +15294,13 @@ static bool check_match(const Source *source, Function *fn, ActiveBindings *acti
     if (node->operand != SIZE_MAX) {
         if (!visit_expected_expression(source, fn, active, node->operand,
                                        TYPE_UNKNOWN, "the match subject")) return false;
-        coverage.type = nodes[node->operand].type;
+        Expression *subject = &nodes[node->operand];
+        coverage.type = subject->type;
+        if (subject->kind == EXPR_LEAF && subject->is_binding) {
+            const Binding *binding = &fn->bindings.items[subject->binding_index];
+            const TypeEntry *ref = reference_for(active->compilation, binding->type);
+            node->shared_match = binding->is_parameter && ref && !ref->exclusive;
+        }
         const Structure *owner = structure_for(active->compilation, coverage.type);
         coverage.cases = owner ? owner->enumeration : NULL;
         if (!coverage.cases && coverage.type != TYPE_BOOL && !ordered_scalar(coverage.type))
@@ -15187,6 +15326,14 @@ static bool check_match(const Source *source, Function *fn, ActiveBindings *acti
             coverage.useful = false;
             if (!check_pattern(source, fn, active, &coverage, arm.test,
                                arm.guard != SIZE_MAX, false)) goto done;
+            if (node->shared_match) {
+                for (size_t k = saved; k < active->count; k++) {
+                    Binding *b = &fn->bindings.items[active->indices[k]];
+                    if (!can_copy(active->compilation, b->type) &&
+                        !intern_reference(&active->compilation->types, b->type, false, &b->type))
+                        goto done;
+                }
+            }
             if (!coverage.useful) {
                 declaration_error(source, nodes[arm.test].token, "unreachable match arm");
                 goto done;
@@ -16396,7 +16543,15 @@ static bool check_declaration(const Source *source, Function *function, ActiveBi
     if (statement->has_type &&
         !resolve_type(active->compilation, function->module_id, visible, statement->type, &type))
         return false;
+    if (statement->constant_array) {
+        Token input = function->expressions.nodes[init->base_index].token;
+        size_t shadow;
+        if (find_binding(source, bindings, active, input, &shadow))
+            return declaration_error(source, input, "expected the constant array, found a local binding");
+    }
     if (!check_initialiser(source, function, active, statement, &type)) return false;
+    if (statement->constant_array && !is_integer(type) && type != TYPE_BOOL)
+        return declaration_error(source, statement->name, "expected scalar integer or Boolean elements");
     if (!can_store(active->compilation, type) && active->needs_flow) {
         *active->needs_flow = true;
         if (reference_for(active->compilation, type) && statement->keyword.kind != TOKEN_LET)
@@ -17099,6 +17254,13 @@ static bool check_walk(const Source *src, Function *fn, ActiveBindings *a, State
 }
 
 static bool check_loop_statement(const Source *src, Function *fn, ActiveBindings *a, Statement *s) {
+    // Check the source even when an empty expansion emits no projections.
+    if (s->pack_group && s->walk_source.length) {
+        size_t slot;
+        bool local = find_binding(src, &fn->bindings, a, s->walk_source, &slot);
+        if (s->constant_array ? local : (!local || !fn->bindings.items[slot].is_parameter))
+            return declaration_error(src, s->walk_source, "const for source is shadowed by a local binding");
+    }
     size_t saved = a->count;
     if (s->iterates) {
         if (!check_walk(src, fn, a, s)) return false;
@@ -18100,8 +18262,17 @@ static bool bind_term(ValueContext v, size_t index, TypeId expected, TypeId *out
     if (!op.length) {
         if (t.kind == TOKEN_IDENTIFIER) {
             size_t binding;
-            if (v.scope.active && find_binding(src, v.scope.locals, v.scope.active, t, &binding))
-                return declaration_error(src, t, "expected a compile-time value, found a local binding");
+            if (v.scope.active && find_binding(src, v.scope.locals, v.scope.active, t, &binding)) {
+                const Binding *local = &v.scope.locals->items[binding];
+                const Statement *step = local->iteration;
+                if (!step)
+                    return declaration_error(src, t, "expected a compile-time value, found a local binding");
+                ModuleConstant *m = &c->program.constants[step->constant_array - 1];
+                ValueContext inner = {.c = c, .module = m->scope.module_id, .constant = &m->scope};
+                TypeId raw;
+                return bind_value(inner, step->constant_item - 1, local->type, &raw) &&
+                       evaluate_value_argument(c, inner.scope, raw, out);
+            }
             for (size_t i = 0; i < v.scope.count; i++) {
                 TypeId id = v.scope.first + (TypeId)i;
                 const TypeParameter *p = type_entry(&c->types, id)->parameter;
@@ -21813,7 +21984,9 @@ static bool concrete_method(Compilation *c, TypeId type, const Trait *trait, Tok
             return specialise(c, &caller, &request, decl->default_body - 1, index, args);
         }
         if (block->count) {
-            TypeId *args = checked_records(entry->arguments, block->count, sizeof *args);
+            TypeId dimensions[2], *head = receiver_inputs(c, type, dimensions);
+            if (!head) return false;
+            TypeId *args = checked_records(head, block->count, sizeof *args);
             if (!args) return false;
             // The head already supplies every argument, including the ones
             // inferred for an operator. No additional call syntax is needed.
@@ -22153,6 +22326,7 @@ static bool collect_signatures(Compilation *compilation) {
         if (function->implementation == IMPL_INTRINSIC)
             identify_intrinsic(source, function);
         if (function->impl_id && program->impls[function->impl_id - 1].owner->kind == NAME_ARRAY &&
+            !program->impls[function->impl_id - 1].trait &&
             !array_query(function->intrinsic_kind))
             return declaration_error(source, name, "expected an array builtin method");
         if (function->type_parameter_count &&
@@ -23220,7 +23394,26 @@ static bool bind_trait_impl(Compilation *c, size_t index) {
 
     const Structure *decl = NULL;
     TypeId type = type_from_syntax(source, target);
-    if (type != TYPE_UNKNOWN) {
+    if (target->kind == TYPE_SYNTAX_ARRAY || target->kind == TYPE_SYNTAX_TUPLE) {
+        bool array = target->kind == TYPE_SYNTAX_ARRAY;
+        size_t width = array ? 2 : target->tuple.count;
+        if (applied || trait->arity || trait->output_count || block->derive.length ||
+            trait == c->types.equal_trait || trait == c->types.order_trait ||
+            (block->count && width != block->count))
+            return declaration_error(source, path->last, "expected a structural trait with a uniform target");
+        for (size_t j = 0; j < block->count; j++) {
+            const TypeParameter *arg = &block->parameters[j];
+            TypeSyntaxIndex part = array ? (j ? target->child : target->extent) : target->tuple.elements[j];
+            const TypeSyntax *component = type_node(&program->types, part);
+            if (component->kind != TYPE_SYNTAX_NAME || component->formula_op.length ||
+                arg->value_type != (array && !j ? TYPE_USIZE : TYPE_UNKNOWN) ||
+                arg->default_type != NO_TYPE_SYNTAX || !same_name(source, component->first, arg->name))
+                return declaration_error(source, path->last, "list each structural parameter once in target order");
+        }
+        block->shape = array ? SIZE_MAX : width;
+        c->arrays.qualifier.kind = NAME_ARRAY;
+        block->owner = &c->arrays.qualifier;
+    } else if (type != TYPE_UNKNOWN) {
         if (applied || block->count)
             return declaration_error(source, target->last, "expected a generic structure");
         block->owner = &c->primitives[type].qualifier;
@@ -23289,6 +23482,7 @@ static bool check_overlap(Compilation *c) {
             const ImplBlock *other = &p->impls[j];
             if (trait_base(other->trait) != trait_base(block->trait) ||
                 owner_type(c, other->owner) != owner_type(c, block->owner)) continue;
+            if (block->shape != other->shape) continue;
             if (block->closed && other->closed && block->closed != other->closed) continue;
             // Two distinct closed arguments cannot unify. Open arguments may.
             bool disjoint = false;
@@ -23350,6 +23544,11 @@ static bool bind_impls(Compilation *c) {
         const TypeSyntax *target = type_node(&program->types, block->target);
         const TypeSyntax *applied = target->kind == TYPE_SYNTAX_APPLY ? target : NULL;
         if (applied) target = type_node(&program->types, applied->child);
+        if (block->trait_path != NO_TYPE_SYNTAX &&
+            (target->kind == TYPE_SYNTAX_ARRAY || target->kind == TYPE_SYNTAX_TUPLE)) {
+            if (!bind_trait_impl(c, i)) return false;
+            continue;
+        }
         if (target->kind == TYPE_SYNTAX_ARRAY) {
             const Source *src = &c->sources.items[target->first.source_id];
             if (!is_core_source(c, block->module_id))
@@ -23424,7 +23623,7 @@ static bool bind_members(Compilation *c) {
     Program *program = &c->program;
     for (size_t i = 0; i < program->impl_count; i++) {
         ImplBlock *block = &program->impls[i];
-        if (block->count || type_node(&program->types, block->target)->kind != TYPE_SYNTAX_APPLY)
+        if (block->count || (!block->shape && type_node(&program->types, block->target)->kind != TYPE_SYNTAX_APPLY))
             continue;
         if (!resolve_type(c, block->module_id, (TypeScope){0}, block->target, &block->closed))
             return false;
@@ -24243,7 +24442,9 @@ static size_t access_expr(BorrowFlow *g, size_t index, size_t next) {
             rest = add_access(g, (Access){.next = body, .other = rest});
         }
         if (x->operand == SIZE_MAX) return rest;
-        size_t begin = access_expr(g, x->operand, rest);
+        size_t begin = x->shared_match ?
+            access_place(g, &g->nodes[x->operand], (Access){.next = rest}) :
+            access_expr(g, x->operand, rest);
         if (borrowed_parts(g->c, g->nodes[x->operand].type)) {
             for (size_t i = 0; i < x->arm_count; i++) {
                 const Expression *p = &g->nodes[x->arms[i].test];
@@ -32511,14 +32712,14 @@ static bool binds_payload(const Lowering *l, const Expression *p) {
     return false;
 }
 
-static bool extract_bindings(Lowering *l, const Expression *p, TypeId owner, size_t subject) {
+static bool extract_bindings(Lowering *l, const Expression *p, TypeId owner, size_t subject, bool shared) {
     const AggregateType *shape = ir_aggregate(l->program->owner, owner);
     const Variant *v = &shape->alternatives->variants[p->alternative - 1];
     for (size_t i = 0; i < p->argument_count; i++) {
         const Argument *arg = &p->arguments[i];
         const Expression *part = &l->function->expressions.nodes[arg->value_index];
         bool ignored = is_discard(l->source, part);
-        if (ignored && type_entry(l->program->owner->types, owner)->drop_slot) continue;
+        if (ignored && (shared || type_entry(l->program->owner->types, owner)->drop_slot)) continue;
         if (ignored && !needs_drop(l->program, part->type)) continue;
         IrInstruction get = {.opcode = IR_PAYLOAD, .type = part->type, .token = part->token,
                              .operand = subject, .enum_type = owner, .variant = p->alternative - 1,
@@ -32527,7 +32728,21 @@ static bool extract_bindings(Lowering *l, const Expression *p, TypeId owner, siz
         if (!emit_result(l->program, get, &value)) return false;
         if (ignored) {
             if (!pending_owner(l, part->type, value, part->token)) return false;
-        } else if (!lower_binding(l, part->binding_index, value)) return false;
+        } else {
+            TypeId type = l->function->bindings.items[part->binding_index].type;
+            if (shared && type != part->type) {
+                // The checked payload is a snapshot. Its owner remains with
+                // the caller. The arm cannot consume or return this loan.
+                size_t slot;
+                if (!cleanup_slot(l, part->type, &slot) ||
+                    !emit_store(l->program, slot, value, part->token)) return false;
+                l->program->local_readonly[slot] = true;
+                IrInstruction loan = {.opcode = IR_BORROW, .token = part->token, .type = type,
+                                      .location = {.slot = slot, .root_type = part->type}};
+                if (!emit_result(l->program, loan, &value)) return false;
+            }
+            if (!lower_binding(l, part->binding_index, value)) return false;
+        }
     }
     return true;
 }
@@ -32674,8 +32889,8 @@ static bool lower_match(Lowering *l, const Expression *node, size_t *result) {
             if (!start_block(l, TYPE_UNKNOWN, NULL)) goto done;
         }
         size_t arm_depth = l->action_count;
-        if (binds && !extract_bindings(l, p, owner, key)) goto done;
-        if ((!binds || (entry && entry->drop_slot)) && owner &&
+        if (binds && !extract_bindings(l, p, owner, key, node->shared_match)) goto done;
+        if (!node->shared_match && (!binds || (entry && entry->drop_slot)) && owner &&
             !pending_owner(l, owner, original, p->token)) goto done;
         size_t payload_end = l->action_count;
         if (arm.guard != SIZE_MAX) {
@@ -33251,7 +33466,7 @@ static bool lend_temporary(Lowering *l, size_t index, TypeId loan, size_t *resul
     if (!lower_expression(l, index, &value)) return false;
     if (l->terminated) return true;
     if (!cleanup_slot(l, item->type, &slot) ||
-        !emit_store(ir, slot, value, item->token)) return false;
+        (item->type != TYPE_UNIT && !emit_store(ir, slot, value, item->token))) return false;
     if (!needs_drop(ir, item->type) && !ir_ref(ir->owner, loan)->exclusive)
         ir->local_readonly[slot] = true;
     if (needs_drop(ir, item->type) &&
@@ -49697,6 +49912,43 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
 
 // Resolve arity before binding, while appending a declaration is still safe.
 // Replayed bodies can forward to another pack, so visit appended bodies too.
+// Syntax gives the finite set of arities without requesting any concrete
+// method bodies. A written pair is the first pattern, unit is separate.
+static bool expand_tuple_patterns(Compilation *c) {
+    Program *p = &c->program;
+    bool want[65] = {false};
+    for (size_t i = 0; i < p->types.count; i++) {
+        const TypeSyntax *x = &p->types.nodes[i];
+        if (x->kind == TYPE_SYNTAX_TUPLE && x->tuple.count <= 64) want[x->tuple.count] = true;
+    }
+    for (size_t i = 0; i < p->count + p->constant_count; i++) {
+        const Expressions *list = i < p->count ? &p->functions[i].expressions :
+                                  &p->constants[i - p->count].scope.expressions;
+        for (size_t j = 0; j < list->count; j++) {
+            const Expression *x = &list->nodes[j];
+            if (x->kind == EXPR_TUPLE && x->tuple.count <= 64) want[x->tuple.count] = true;
+        }
+    }
+    size_t count = p->impl_count;
+    for (size_t i = 0; i < count; i++) {
+        Token start = p->impls[i].tuple_pack;
+        if (!start.length) continue;
+        const Source *src = &c->sources.items[start.source_id];
+        for (size_t width = 1; width <= 64; width++) {
+            if (!want[width] || width == 2) continue;
+            if (++p->pack_expansions > 4096)
+                return declaration_error(src, start, "pack expansion budget exceeded");
+            Parser parser = {.program = p, .module_id = p->impls[i].module_id,
+                .tuple_width = width, .current = start,
+                .lexer = {.source = src, .source_id = start.source_id,
+                          .position = start.start + start.length, .line = start.line,
+                          .column = start.column + start.length}};
+            if (!parse_impl(&parser, NULL)) return false;
+        }
+    }
+    return true;
+}
+
 static bool demand_pack_width(Compilation *c, size_t index, size_t width) {
     Program *program = &c->program;
     Function decl = program->functions[index];
@@ -49828,7 +50080,7 @@ static bool derive_debug(Compilation *c, const Structure *d) {
         if (t->value_type) fputs("const ", out);
         debug_name(out, src, t->name);
         if (t->value_type) fprintf(out, ": %s", type_names[t->value_type]);
-        else fputs(d->enumeration ? ": Debug + Copy" : ": Debug", out);
+        else fputs(": Debug", out);
     }
     if (d->type_parameter_count) fputs("]", out);
     fputs(" Debug for ", out);
@@ -50256,7 +50508,7 @@ static int process_program(Compilation *compilation, ParsedAction action,
             program->structures = records;
             program->structure_capacity = capacity;
         }
-        if (!reserve_structures(compilation)) return 1;
+        if (!expand_tuple_patterns(compilation) || !reserve_structures(compilation)) return 1;
         if (!collect_trait_roles(compilation)) return 1;
         if (!bind_module_names(compilation)) return 1;
         if (!expand_packs(compilation)) return 1;

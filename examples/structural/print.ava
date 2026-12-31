@@ -1,0 +1,11 @@
+import "std/io"
+import "std/fmt" { debug }
+fn main() {
+    let m = [[1, 2], [3, 4]]
+    let none: Option[i32] = Option.None
+    let ok: Result[(i32, bool), u8] = Result.Ok((42, true))
+    let err: Result[i32, u8] = Result.Err(9)
+    io.println(m, (42, "λ", true))
+    io.println(debug(m), debug((42, "λ", true)))
+    io.println(Option.Some(0), none, ok, err, ())
+}

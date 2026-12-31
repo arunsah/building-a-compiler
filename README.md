@@ -27,6 +27,7 @@ Replace `answer.ava` with one complete program at a time. Use `./ava run answer.
 | Handle missing values and errors | [Option](#arrays-and-views) · [Result](#return-an-error) |
 | Read and write | [Console input](#console-input) · [Files](#files-and-stored-data) · [Word count](#count-words-in-a-file) · [Check a function](#check-a-function) |
 | Use a library | [Borrowing](#borrowing-and-allocation) · [Collections](#collections) · [Sort and search](#sort-and-search) · [Standard library quick reference](#standard-library-quick-reference) |
+| Build an abstraction | [Imports and generics](#imports-and-generic-functions) · [Traits and operators](#traits-and-operators) · [Packs and constant loops](#packs-and-constant-loops) · [Formatting](#formatting-values) |
 
 ### Your first program
 
@@ -965,6 +966,38 @@ expected 'usize' as an array index, found 'i32'
 
 Use `row.get(i)` for a possible miss. If every position is nonnegative by construction, choose an unsigned cursor such as `usize` or `u16`.
 
+#### Multiply a row by a column
+
+<!-- ava: eval id=apps/matrix -->
+```ava
+fn product[const P: usize, const Q: usize, const N: usize](
+    a: &[P, Q]i32, b: &[Q, N]i32
+) -> [P, N]i32 {
+    var c: [P, N]i32 = 0
+    for i in 0usize..P {
+        for j in 0usize..N {
+            for k in 0usize..Q { c[i, j] += a[i, k] * b[k, j] }
+        }
+    }
+    c
+}
+
+fn main() -> i32 {
+    let a = [[1, 2, 3]]
+    let b = [[2], [5], [10]]
+    let c = product(a, b)
+    c[0, 0]
+}
+```
+
+**Return value**
+
+```text
+42
+```
+
+Each result cell is a dot product. Both inputs must agree on `Q`. Delete the last row of `b` to see the check.
+
 ### Text
 
 <!-- ava: eval id=text/utf8 -->
@@ -1528,6 +1561,25 @@ expected 'void' as a standalone expression, found 'Result[i32, i32]'
 ```
 
 Consume the result with `catch` or write `let _ = attempt()` to discard it intentionally.
+
+#### Keep the tag when printing an outcome
+
+<!-- ava: run id=errors/variant -->
+```ava
+import "std/io"
+
+fn main() {
+    let none: Option[i32] = Option.None
+    let bad: Result[i32, u8] = Result.Err(7)
+    io.println(Option.Some(0), none, bad)
+}
+```
+
+**Output**
+
+```text
+Option.Some(0) Option.None Result.Err(7)
+```
 
 ### Borrowing and allocation
 
@@ -2698,6 +2750,546 @@ fn main() -> i32 with (allocator: &mut AppAllocator) {
 
 Create an empty `input` first. The word counter above prints no rows on that input.
 
+### Imports and generic functions
+
+Keep this line in `math.ava` next to `answer.ava` for the next two programs.
+
+```ava
+pub fn twice(x: i32) -> i32 { x * 2 }
+```
+
+
+#### Call a public function from a neighbouring file
+
+<!-- ava: eval id=modules/add file=math.ava:pub%20fn%20twice%28x%3A%20i32%29%20-%3E%20i32%20%7B%20x%20%2A%202%20%7D%0A -->
+```ava
+import "./math.ava"
+
+fn main() -> i32 { math.twice(21) }
+```
+
+**Return value**
+
+```text
+42
+```
+
+Remove `pub` from `math.ava`. Run the same client again.
+
+#### Check the module boundary
+
+<!-- ava: reject id=modules/private file=math.ava:fn%20twice%28x%3A%20i32%29%20-%3E%20i32%20%7B%20x%20%2A%202%20%7D%0A at=3:25 -->
+```ava
+import "./math.ava"
+
+fn main() -> i32 { math.twice(21) }
+```
+
+**Diagnostic**
+
+```text
+private name 'twice'
+```
+
+Restore `pub` to let clients call the function.
+
+
+#### Import a library function
+
+<!-- ava: eval id=math/factorial -->
+```ava
+import "std/math" { factorial }
+
+fn main() -> i32 {
+    factorial(5)
+}
+```
+
+**Return value**
+
+```text
+120
+```
+
+
+#### Infer a type from an argument
+
+<!-- ava: eval id=generics/functions -->
+```ava
+fn identity[T](x: T) -> T { x }
+
+fn main() -> i32 {
+    identity(42)
+}
+```
+
+**Return value**
+
+```text
+42
+```
+
+Write `identity[u8](42)` when the width matters.
+
+
+#### Compute a default from the type argument
+
+<!-- ava: eval id=generics/structure -->
+```ava
+struct Item[T] { value: T, bytes: usize = size_of[T]() }
+
+fn main() -> i32 {
+    let a = Item[u16] { value = 42 }
+    let b = Item[u16] { value = 42, bytes = 40 }
+    (a.bytes + b.bytes) as i32
+}
+```
+
+**Return value**
+
+```text
+42
+```
+
+
+#### Compare active payloads
+
+<!-- ava: eval id=generics/enums -->
+```ava
+@derive(Equal)
+enum Pick[T] { First(T), Second(T) }
+
+fn main() -> i32 {
+    let a = Pick.First(42)
+    if a == Pick.First(42) { return 42 }
+    0
+}
+```
+
+**Return value**
+
+```text
+42
+```
+
+Use `Pick.Second(42)` on the right. The tag changes and the comparison fails.
+
+
+#### Supply a length explicitly
+
+<!-- ava: eval id=generics/arguments -->
+```ava
+fn fill[const N: usize](x: i32) -> [N]i32 { let row: [N]i32 = x; row }
+
+fn main() -> i32 {
+    let a = fill[3](14)
+    a[0] + a[1] + a[2]
+}
+```
+
+**Return value**
+
+```text
+42
+```
+
+
+#### Override a contextual argument for one call
+
+<!-- ava: eval id=context/provider -->
+```ava
+fn cost(n: i32) -> i32 with (rate: i32) { n * rate }
+
+fn main() -> i32 {
+    with (let rate = 2) {
+        let a = cost(10)
+        let b = cost(1) with (rate = 4)
+        a + b + cost(9)
+    }
+}
+```
+
+**Return value**
+
+```text
+42
+```
+
+
+### Traits and operators
+
+
+#### Use a Unicode name
+
+<!-- ava: eval id=traits/names -->
+```ava
+fn जोड़(left: i32, right: i32) -> i32 { left + right }
+
+fn main() -> i32 {
+    let Δinput = 20
+    let café = 22
+    let ℘ = जोड़(Δinput, café)
+    if ℘ ≥ 42 and ℘ ≤ 42 and ℘ ≠ 0 { ℘ } else { 0 }
+}
+```
+
+**Return value**
+
+```text
+42
+```
+
+Identifier lookup recognises equivalent composed and decomposed spellings. The diagnostic keeps the original source.
+
+
+#### Give two symbols different precedence
+
+<!-- ava: eval id=traits/operator -->
+```ava
+fn main() -> i32 {
+    2 ⊕ 4 ⊗ 10
+}
+
+trait Combine {
+    type Output
+    @operator("+^")
+    @operator("⊕")
+    @operator("⊕⊕")
+    @operator("⊗+")
+    fn combine(self: Self, right: Self) -> Self.Output
+}
+
+impl Combine for i32 {
+    type Output = i32
+    fn combine(self: Self, right: Self) -> Self.Output { self + right }
+}
+
+trait Multiply {
+    type Output
+    @operator("⊗", precedence = .multiplicative)
+    fn multiply(self: Self, right: Self) -> Self.Output
+}
+
+impl Multiply for i32 {
+    type Output = i32
+    fn multiply(self: Self, right: Self) -> Self.Output { self * right }
+}
+```
+
+**Return value**
+
+```text
+42
+```
+
+Multiplication binds first. Group `(2 ⊕ 4) ⊗ 10` to get 60.
+
+
+#### Select an associated result by its input
+
+<!-- ava: eval id=traits/bounds -->
+```ava
+struct Vec2 { x: i32, y: i32 }
+
+trait Mul[Right] {
+    type Output
+    fn mul(self: Self, rhs: Right) -> Self.Output
+}
+
+impl Mul[i32] for Vec2 {
+    type Output = Self
+    fn mul(self: Self, rhs: i32) -> Vec2 {
+        Vec2 { x = self.x * rhs, y = self.y * rhs }
+    }
+}
+
+impl Mul[Vec2] for Vec2 {
+    type Output = i32
+    fn mul(self: Self, rhs: Vec2) -> i32 {
+        self.x * rhs.x + self.y * rhs.y
+    }
+}
+
+fn both[T: Mul[i32] + Mul[Vec2] + Copy](v: T, w: Vec2)
+    -> (Mul[i32, Self = T].Output, Mul[Vec2, Self = T].Output)
+{
+    (Mul[i32, Self = T].mul(v, 2), Mul[Vec2, Self = T].mul(v, w))
+}
+
+fn main() -> i32 {
+    let v = Vec2 { x = 3, y = 4 }
+    let w = Vec2 { x = 4, y = 6 }
+    let (scaled, dot) = both(v, w)
+    scaled.x + dot
+}
+```
+
+**Return value**
+
+```text
+42
+```
+
+The same receiver has a scaling operation and a dot product. The right operand determines the result type.
+
+
+#### Use one trait for nested values
+
+<!-- ava: eval id=traits/points -->
+```ava
+trait Points { fn points(self: &Self) -> i32 }
+impl Points for i32 { fn points(self: &Self) -> i32 { self } }
+impl Points for bool { fn points(self: &Self) -> i32 { if self { 2 } else { 0 } } }
+impl[const N: usize, T: Points] Points for [N]T {
+    fn points(self: &Self) -> i32 {
+        var result = 0
+        for i in 0usize..N {
+            result += self[i].points()
+        }
+        result
+    }
+}
+impl[T: Points...] Points for (T...) {
+    fn points(self: &Self) -> i32 {
+        var n = 0
+        const for item in self { n += item.points() }
+        n
+    }
+}
+fn main() -> i32 {
+    let pair = ([19, 21], true)
+    let triple = (10, true, 30)
+    if triple.points() != 42 { return 1 }
+    pair.points()
+}
+```
+
+**Return value**
+
+```text
+42
+```
+
+The array rule removes one dimension. The tuple rule borrows each field with its own type.
+
+
+#### Spot an overlapping implementation
+
+<!-- ava: reject id=traits/overlap at=18:6 -->
+```ava
+trait Points { fn points(self: &Self) -> i32 }
+impl Points for i32 { fn points(self: &Self) -> i32 { self } }
+impl Points for bool { fn points(self: &Self) -> i32 { if self { 2 } else { 0 } } }
+impl[const N: usize, T: Points] Points for [N]T {
+    fn points(self: &Self) -> i32 {
+        var result = 0
+        for i in 0usize..N {
+            result += self[i].points()
+        }
+        result
+    }
+}
+fn main() -> i32 {
+    let scores = [19, 21]
+    let flags = [true, false]
+    scores.points() + flags.points()
+}
+impl Points for [3]i32 { fn points(self: &Self) -> i32 { 0 } }
+```
+
+**Diagnostic**
+
+```text
+duplicate implementation for this trait and type
+```
+
+The general implementation already covers three integers. Keep one rule or give the specialised behaviour a separate name.
+
+
+### Packs and constant loops
+
+
+#### Forward a borrowed pack
+
+<!-- ava: eval id=packs/score -->
+```ava
+trait Points { fn points(self: &Self) -> i32 }
+impl Points for i32 { fn points(self: &Self) -> i32 { self } }
+impl Points for bool { fn points(self: &Self) -> i32 { if self { 2 } else { 0 } } }
+fn score[T: Points...](values: &T...) -> i32 {
+    var total = 0
+    const for item in values {
+        let n = item.points()
+        if n == 0 { continue }
+        if n < 0 { break }
+        total += n
+    }
+    total
+}
+fn relay[T: Points...](values: &T...) -> i32 { score(values...) }
+fn sum(values: i32...) -> i32 {
+    var total = 0
+    for item in values { total += item }
+    total
+}
+fn main() -> i32 {
+    let a = relay(10, true, 11)
+    let b = score(0, 10, -1, 400)
+    sum(a, b, score(), 9)
+}
+```
+
+**Return value**
+
+```text
+42
+```
+
+
+#### Visit a borrowed pair
+
+<!-- ava: eval id=packs/tuple -->
+```ava
+trait Points { fn points(self: &Self) -> i32 }
+impl Points for i32 { fn points(self: &Self) -> i32 { self } }
+impl Points for bool { fn points(self: &Self) -> i32 { if self { 2 } else { 0 } } }
+fn total(values: &(i32, bool)) -> i32 {
+    var result = 0
+    const for item in values {
+        result += item.points()
+    }
+    result
+}
+fn main() -> i32 {
+    let pair = (40, true)
+    total(pair)
+}
+```
+
+**Return value**
+
+```text
+42
+```
+
+
+#### Use a constant width inside an array type
+
+<!-- ava: eval id=constants/widths -->
+```ava
+const WIDTHS: [3]usize = [2, 4, 8]
+
+fn sum[const N: usize](row: &[N]i32) -> i32 {
+    var result = 0
+    for value in row {
+        result += value
+    }
+    result
+}
+fn main() -> i32 {
+    var result = 0
+    const for n in WIDTHS {
+        let row: [n]i32 = 3
+        result += sum(row)
+    }
+    result
+}
+```
+
+**Return value**
+
+```text
+42
+```
+
+Each width supplies a different type. The three sums are 6, 12 and 24.
+
+
+#### Try a runtime array instead
+
+<!-- ava: reject id=constants/runtime at=3:20 -->
+```ava
+fn main() -> i32 {
+    let a = [2, 4]
+    const for x in a { return x }
+    0
+}
+```
+
+**Diagnostic**
+
+```text
+const for needs a tuple parameter, pack or preceding constant array literal
+```
+
+Use `for` for runtime data. Use a preceding module constant when the elements must determine types.
+
+
+### Formatting values
+
+
+#### Choose display or diagnosis
+
+<!-- ava: run id=fmt/adapters -->
+```ava
+import "std/fmt" { Formatter, FormatError, Display, Debug, debug }
+import "std/io"
+struct Private { secret: i32 }
+impl Debug for Private {
+    fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        out.write("<hidden>")
+    }
+}
+@derive(Debug)
+struct Span { start: i32, end: i32 }
+impl Display for Span {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        out.write("[")?
+        self.start.display(out)?
+        out.write(", ")?
+        self.end.display(out)?
+        out.write(")")
+    }
+}
+fn main() {
+    let span = Span { start = 22, end = 40 }
+    io.println(span, debug(span))
+}
+```
+
+**Output**
+
+```text
+[22, 40) Span { start: 22, end: 40 }
+```
+
+
+#### Keep a private field hidden
+
+<!-- ava: run id=traits/derive -->
+```ava
+import "std/fmt" { Formatter, FormatError, Display, Debug, debug }
+import "std/io"
+struct Private { secret: i32 }
+impl Debug for Private {
+    fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        out.write("<hidden>")
+    }
+}
+@derive(Debug)
+struct Row { id: i32, secret: Private }
+fn main() {
+    let row = Row { id = 42, secret = Private { secret = 90 } }
+    io.println(debug(row))
+}
+```
+
+**Output**
+
+```text
+Row { id: 42, secret: <hidden> }
+```
+
 ### Check a function
 
 <!-- ava: test id=testing/equality -->
@@ -2716,6 +3308,28 @@ test "double" { assert_eq(twice(21), 42) }
 ```
 
 Run `./ava test answer.ava`. Change the expected value to 41 to see the failure.
+
+#### Check a repeatable property
+
+<!-- ava: test id=testing/property -->
+```ava
+import "std/testing" { check_property }
+
+fn generate(state: u32) -> (u32, u32) { (state + 1, state % 10) }
+fn digit(n: u32) -> bool { n < 10 }
+
+test "digits" {
+    check_property(generate, digit, cases = 10, seed = 31u32)
+}
+```
+
+**Tests**
+
+```text
+1 passed
+```
+
+Change `n < 10` to `n < 9` and replay with the same seed.
 
 ### Standard library quick reference
 

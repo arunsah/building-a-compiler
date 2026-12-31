@@ -1,0 +1,17 @@
+const WIDTHS: [3]usize = [2, 4, 8]
+
+fn sum[const N: usize](row: &[N]i32) -> i32 {
+    var result = 0
+    for value in row {
+        result += value
+    }
+    result
+}
+fn main() -> i32 {
+    var result = 0
+    const for n in WIDTHS {
+        let row: [n]i32 = 3
+        result += sum(row)
+    }
+    result
+}

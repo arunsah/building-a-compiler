@@ -1,0 +1,20 @@
+const STEPS: [5]usize = [2, 0, 4, 2, 1]
+const EMPTY: [0]usize = []
+
+fn total() -> i32 {
+    var n = 0
+    const for step in STEPS {
+        if step == 0 { continue }
+        if step == 1 { break }
+        let row: [step]i32 = 3
+        for x in row { n += x }
+    }
+    const for skip in EMPTY { n += 100 }
+    n
+}
+
+const ANSWER = total()
+fn main() -> i32 {
+    if ANSWER != 24 { return 1 }
+    total() + 18
+}

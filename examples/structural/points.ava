@@ -1,0 +1,25 @@
+trait Points { fn points(self: &Self) -> i32 }
+impl Points for i32 { fn points(self: &Self) -> i32 { self } }
+impl Points for bool { fn points(self: &Self) -> i32 { if self { 2 } else { 0 } } }
+impl[const N: usize, T: Points] Points for [N]T {
+    fn points(self: &Self) -> i32 {
+        var result = 0
+        for i in 0usize..N {
+            result += self[i].points()
+        }
+        result
+    }
+}
+impl[T: Points...] Points for (T...) {
+    fn points(self: &Self) -> i32 {
+        var n = 0
+        const for item in self { n += item.points() }
+        n
+    }
+}
+fn main() -> i32 {
+    let pair = ([19, 21], true)
+    let triple = (10, true, 30)
+    if triple.points() != 42 { return 1 }
+    pair.points()
+}

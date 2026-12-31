@@ -1,0 +1,12 @@
+trait Points { fn points(self: &Self) -> i32 }
+impl Points for i32 { fn points(self: &Self) -> i32 { self } }
+impl Points for bool { fn points(self: &Self) -> i32 { if self { 2 } else { 0 } } }
+impl[A: Points, B: Points] Points for (A, B) {
+    fn points(self: &Self) -> i32 {
+        self.0.points() + self.1.points()
+    }
+}
+fn main() -> i32 {
+    let pair = (40, true)
+    pair.points()
+}

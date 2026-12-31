@@ -1,0 +1,29 @@
+import "std/memory" { Arena, Traced, Box }
+import "std/io"
+import "std/fmt" { Display, Formatter, FormatError, Debug, debug }
+
+struct Secret { data: Box[i32] }
+impl Debug for Secret {
+    fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        out.write("<hidden>")
+    }
+}
+@derive(Debug)
+enum Event[T] { Hidden(T), Empty }
+
+fn main() -> i32 {
+    var bytes: [8]u8 = 0
+    var t = Traced[Arena].new(Arena.new(bytes))
+    {
+        let first = Box[i32].new(21) with (allocator = t) catch _ { return 1 }
+        let next = Box[i32].new(42) with (allocator = t) catch _ { return 2 }
+        let item = Event.Hidden(Secret { data = first })
+        let good: Result[Secret, i32] = Result.Ok(Secret { data = next })
+        let pair = (item, good)
+        io.println(debug(pair))
+        io.println(debug(pair))
+        if t.live() != 8 or t.retired() != 0 { return 3 }
+    }
+    if t.live() != 0 or t.retired() != 2 { return 4 }
+    42
+}

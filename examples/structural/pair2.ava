@@ -1,0 +1,14 @@
+trait Points { fn points(self: &Self) -> i32 }
+impl Points for i32 { fn points(self: &Self) -> i32 { self } }
+impl Points for bool { fn points(self: &Self) -> i32 { if self { 2 } else { 0 } } }
+fn total(values: &(i32, bool)) -> i32 {
+    var result = 0
+    const for item in values {
+        result += item.points()
+    }
+    result
+}
+fn main() -> i32 {
+    let pair = (40, true)
+    total(pair)
+}
