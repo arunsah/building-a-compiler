@@ -167,6 +167,122 @@ unknown name 'totla'
 
 Read the location first. Change the third line to `total`, then evaluate the program.
 
+### Try an expression
+
+Type `./ava eval --type '250u8.wide_add(10)'`. The shell removes the outer quotes. Each example labelled **Type and value** is one expression for this command. Use `./ava check --type '1 / 0'` to see `i32` without executing a division. Each command starts fresh. An operand ending in `.ava` names a file. Choose explicitly with `--expr` or `--file`.
+
+#### Choose a byte
+
+<!-- ava: eval-type id=values/width -->
+```ava
+42u8
+```
+
+**Type and value**
+
+```text
+u8 = 42
+```
+
+
+#### Wrap at 256
+
+<!-- ava: eval-type id=values/wrap -->
+```ava
+250u8 + 10
+```
+
+**Type and value**
+
+```text
+u8 = 4
+```
+
+
+#### Keep the carry
+
+<!-- ava: eval-type id=values/wide -->
+```ava
+250u8.wide_add(10)
+```
+
+**Type and value**
+
+```text
+u16 = 260
+```
+
+
+#### Stop at the largest byte
+
+<!-- ava: eval-type id=values/saturation -->
+```ava
+250u8.saturating_add(10)
+```
+
+**Type and value**
+
+```text
+u8 = 255
+```
+
+
+#### Handle an overflow
+
+<!-- ava: eval-type id=values/checked -->
+```ava
+250u8.checked_add(10)
+```
+
+**Type and value**
+
+```text
+Result[u8, ArithmeticError] = Result.Err(ArithmeticError.Overflow)
+```
+
+
+#### Infer a floating type
+
+<!-- ava: eval-type id=values/float -->
+```ava
+1.5 * 2.0
+```
+
+**Type and value**
+
+```text
+f32 = 3.0
+```
+
+
+#### Keep a wide product
+
+<!-- ava: eval-type id=values/large -->
+```ava
+(1u128 << 50) * (1u128 << 50)
+```
+
+**Type and value**
+
+```text
+UInt[128usize] = 1267650600228229401496703205376
+```
+
+`UInt[128usize]` is the full spelling of `u128`. Try `./ava eval --type "Option.None"`. The missing element type is ambiguous. Give it explicitly with `Option[i32].None`.
+
+#### Ask for the shape
+
+<!-- ava: eval-type id=tools/type -->
+```ava
+[[1, 2], [3, 4]].shape()
+```
+
+**Type and value**
+
+```text
+[2]usize = [2, 2]
+```
+
 ### Values and types
 
 #### Calculate a constant
@@ -679,6 +795,55 @@ fn main() {
 ```
 
 Swap 23 for 10. There are still four days, and the new maximum is 19.
+
+#### Remember a running total
+
+<!-- ava: eval id=closures/counter -->
+```ava
+fn main() -> i32 {
+    var total = 5
+    var inc = fn(x: i32) {
+        total += x
+        total
+    }
+    let a = inc(10)
+    let b = inc(7)
+    a + b + total
+}
+```
+
+**Return value**
+
+```text
+42
+```
+
+The closure updates its own saved integer. The two calls return 15 and 22. The outer total is still 5, so the sum is 42.
+
+
+#### Give away a ticket once
+
+<!-- ava: reject id=closures/once at=8:17 -->
+```ava
+@move_only
+struct Ticket { id: i32 }
+
+fn main() -> i32 {
+    let ticket = Ticket { id = 42 }
+    let deliver = fn() { ticket }
+    let received = deliver()
+    let again = deliver()
+    received.id + again.id
+}
+```
+
+**Diagnostic**
+
+```text
+value 'deliver' is used after being moved
+```
+
+Remove the second call and return `received.id`. The first call moved the ticket out of the closure.
 
 ### Arrays and views
 
@@ -3528,6 +3693,77 @@ fn main() -> i32 {
 ```
 
 The derivative of x² at 21 is 42. Both inputs to multiplication refer to the same node. Both paths contribute.
+
+#### Try a call with a precondition
+
+<!-- ava: eval id=contracts/checked -->
+```ava
+fn divides(n: u32, d: u32) -> bool {
+    d != 0 and n % d == 0
+}
+fn quotient(n: u32, d: u32) -> u32
+    requires divides(n, d)
+    ensures result * d == n
+{
+    n / d
+}
+fn main() -> i32 {
+    if quotient.checked(84, 0).is_err() { quotient(84, 2) as i32 } else { 0 }
+}
+```
+
+**Return value**
+
+```text
+42
+```
+
+With zero the checked call returns an error before division. The second call has a valid divisor.
+
+
+#### Check a C-compatible layout
+
+<!-- ava: check id=boundary/layout -->
+```ava
+@repr("c")
+struct Point { x: i32, y: i32 }
+
+fn main() -> i32 {
+    if size_of[Point]() == 8 { 42 } else { 0 }
+}
+```
+
+**Check**
+
+```text
+check ok
+```
+
+Use `eval` on this example to test the actual size on the target.
+
+
+#### Keep the pointed-to integer live
+
+<!-- ava: check id=boundary/pointer -->
+```ava
+import "std/ptr"
+
+fn main() -> i32 {
+    var value = 40
+    let p = ptr.from_mut(value)
+    // The writable pointer refers to value for this operation.
+    unsafe { *p += 2 }
+    value
+}
+```
+
+**Check**
+
+```text
+check ok
+```
+
+Raw access requires you to establish validity, lifetime and exclusive access yourself. Prefer a checked borrow for ordinary code.
 
 ### Standard library quick reference
 

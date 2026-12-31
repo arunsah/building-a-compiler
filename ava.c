@@ -383,6 +383,7 @@ typedef struct TextIndex {
     NameKey *keys;
     Literal *literals[64];
     Fence *fences;
+    size_t hole, fragment; // A separate expression input in a virtual source.
 } TextIndex;
 
 static void free_source(Source *file) {
@@ -795,7 +796,7 @@ typedef struct {
     size_t column;
     size_t text_depth;
     bool after_dot;
-    bool static_quote;
+    bool static_quote, fragment;
 } Lexer;
 
 // A CRLF pair occupies two bytes but advances the line number only once.
@@ -1294,6 +1295,12 @@ static bool skip_fence(Lexer *lexer) {
     Lexer open = *lexer;
     size_t start = open.position, width = byte_run(s, start, 0x60);
     size_t line_start = s->text->starts[lexer->line - 1];
+    if (lexer->fragment) {
+        line_start = start;
+        while (line_start > s->text->fragment &&
+               s->bytes[line_start - 1] != '\n' && s->bytes[line_start - 1] != '\r')
+            line_start--;
+    }
     for (size_t i = line_start; i < start; i++)
         if (!horizontal(s->bytes[i]))
             return text_error(&open, "a comment fence must start a line");
@@ -1525,6 +1532,8 @@ static bool scan_token(Lexer *lexer, Token *token) {
     const Source *source = lexer->source;
 
     while (lexer->position < source->length) {
+        if (source->text && source->text->fragment &&
+            lexer->position == source->text->fragment && !lexer->fragment) break;
         unsigned char byte = source->bytes[lexer->position];
 
         if (byte == ' ' || byte == '\t' || byte == '\r' || byte == '\n') {
@@ -3115,6 +3124,9 @@ typedef struct {
     Modules modules;
     // Both run and eval use the same interpreted launch image.
     bool interpreting;
+    bool show_type, force_file, force_expr;
+    const char *query;
+    TypeId query_type;
     char **application_args;
     size_t application_count;
     char **environment;
@@ -5457,6 +5469,20 @@ static bool parse_range(Parser *p, size_t lo, size_t *index) {
 // loop, so a - b - c groups as (a - b) - c.
 static bool parse_expression(Parser *parser, int minimum, size_t *index,
                              const char *expected) {
+    // The expression has its own EOF. It cannot close the driver block,
+    // add declarations or accidentally take on a contextual result type.
+    const Source *unit = parser->lexer.source;
+    if (unit->text && unit->text->fragment && parser->current.start == unit->text->hole) {
+        Parser inner = *parser;
+        inner.lexer = (Lexer){.source = unit, .source_id = parser->lexer.source_id,
+            .position = unit->text->fragment, .line = 1, .column = 1, .fragment = true};
+        inner.current = (Token){0};
+        if (!advance_token(&inner) ||
+            !parse_expression(&inner, PREC_LOWEST, index, "expected an expression")) return false;
+        if (inner.current.kind != TOKEN_EOF)
+            return declaration_error(unit, inner.current, "expected one complete expression");
+        return advance_token(parser);
+    }
     if (minimum == PREC_LOWEST && range_operator(parser->current.kind))
         return parse_range(parser, SIZE_MAX, index);
     size_t left;
@@ -6123,6 +6149,8 @@ static bool parse_statement(Parser *parser, Statement *statement) {
         return true;
     }
     case TOKEN_RETURN:
+        if (parser->lexer.fragment && parser->procedure && !parser->procedure->is_anonymous)
+            return declaration_error(parser->lexer.source, token, "finish the expression with a value instead of return");
         statement->kind = STMT_RETURN;
         statement->keyword = token;
 
@@ -7291,14 +7319,15 @@ static bool check_interface_header(const Source *file, const Target *target) {
 // command-line spelling for diagnostics. Imported sources borrow their path.
 static bool start_module(Compilation *compilation, ModuleIds *stack,
                          char *canonical_path, const char *root_path) {
-    struct stat info;
-    if (stat(canonical_path, &info) != 0) {
+    struct stat info = {0};
+    bool query = compilation->query && !compilation->modules.count;
+    if (!query && stat(canonical_path, &info) != 0) {
         perror(canonical_path);
         free(canonical_path);
         return false;
     }
     bool folder = S_ISDIR(info.st_mode);
-    if (!S_ISREG(info.st_mode) && (!folder || root_path)) {
+    if (!query && !S_ISREG(info.st_mode) && (!folder || root_path)) {
         fprintf(stderr, "%s: expected %s\n", canonical_path,
                 root_path ? "a regular file" : "a regular file or directory");
         free(canonical_path);
@@ -7336,7 +7365,30 @@ static bool start_module(Compilation *compilation, ModuleIds *stack,
             && push_module_id(stack, id);
     }
     const char *path = root_path ? root_path : canonical_path;
-    if (!load_source(&compilation->sources, path, &module->source_id)) return false;
+    size_t hole = 0, fragment = 0;
+    if (query) {
+        const char *source = compilation->interpreting ?
+            "import \"std/io\"\nimport \"std/fmt\" { debug, line, matrix, volume }\n"
+            "fn main() { let __answer = 0; io.println(debug(__answer)) }\n" :
+            "import \"std/io\"\nimport \"std/fmt\" { debug, line, matrix, volume }\n"
+            "fn main() { let __answer = 0; }\n";
+        fragment = strlen(source);
+        hole = (size_t)(strchr(source, '0') - source);
+        Source input = {.path = path, .bytes = (unsigned char *)compilation->query,
+                        .length = strlen(compilation->query)};
+        if (!reserve_source(&compilation->sources)) return false;
+        bool valid = prepare_text(&input);
+        input.bytes = NULL;
+        free_source(&input);
+        if (!valid) return false;
+        unsigned char *data = malloc(fragment + input.length + 1);
+        if (!data) return false;
+        memcpy(data, source, fragment);
+        memcpy(data + fragment, compilation->query, input.length + 1);
+        module->source_id = compilation->sources.count++;
+        compilation->sources.items[module->source_id] = (Source){
+            .path = path, .bytes = data, .length = fragment + input.length};
+    } else if (!load_source(&compilation->sources, path, &module->source_id)) return false;
     Source *file = &compilation->sources.items[module->source_id];
     if (compilation->reproducible) {
         // Discovery IDs also occur in show dependencies. Keep equal basenames distinct.
@@ -7350,8 +7402,10 @@ static bool start_module(Compilation *compilation, ModuleIds *stack,
         }
         snprintf(file->runtime_path, (size_t)n + 1, "module/%zu/%s", id, leaf);
     }
-    return prepare_text(&compilation->sources.items[module->source_id])
-        && check_interface_header(&compilation->sources.items[module->source_id],
+    if (!prepare_text(file)) return false;
+    file->text->fragment = fragment;
+    file->text->hole = hole;
+    return check_interface_header(&compilation->sources.items[module->source_id],
                                   compilation->target)
         && read_header(compilation, module)
         && push_module_id(stack, id);
@@ -7635,7 +7689,7 @@ static bool discover_canonical(Compilation *compilation, char *path, const char 
 }
 
 static bool discover_root(Compilation *compilation, const char *root_path, bool folder) {
-    char *path = realpath(root_path, NULL);
+    char *path = compilation->query && !compilation->modules.count ? strdup("/<expr>") : realpath(root_path, NULL);
     if (!path) {
         perror(root_path);
         return false;
@@ -25780,6 +25834,15 @@ static bool close_function(Compilation *c, Function *fn, const ScopeLink *link, 
 static bool check_function(Compilation *compilation, Function *function,
                            const ScopeLink *outer) {
     const Source *source = &compilation->sources.items[function->name.source_id];
+    // Attribute requests for the driver's formatting adapter to the input.
+    if (source->text && source->text->fragment && !function->is_anonymous) {
+        function->name.line = function->name.column = 1;
+        for (size_t i = 0; i < function->expressions.count; i++) {
+            Expression *x = &function->expressions.nodes[i];
+            if (x->token.start < source->text->fragment)
+                x->token.line = x->token.column = 1;
+        }
+    }
     if (function->deduce_result) {
         if (function->checked_result) return true;
         if (function->checking_result)
@@ -31076,6 +31139,8 @@ static int64_t resolved_file(int fd, unsigned char *out, size_t count) {
 // permits access only during this call. A negative reply uses Ava's errno ABI.
 typedef struct ProgramHost {
     bool filesystem;
+    const Compilation *query;
+    bool unfinished, reporting;
     FileTable files;
     void *context;
     int64_t (*transfer)(void *, bool, int32_t, unsigned char *, size_t);
@@ -31302,7 +31367,20 @@ static bool serve_guest(Interpreter *vm, const Source *src, const IrInstruction 
             ssize_t done = input ? read(file->fd, data, n) : write(file->fd, data, n);
             reply = done < 0 ? transfer_error(errno) : done;
         }
-    } else if (n) reply = host->transfer(host->context, input, fd, data, n);
+    } else if (n) {
+        if (!input && fd == 1 && host->query && host->reporting) {
+            if (host->unfinished) putchar('\n');
+            if (host->query->show_type) {
+                write_checked_type(stdout, host->query, host->query->query_type);
+                fputs(" = ", stdout);
+            }
+            host->query = NULL;
+            if (fflush(stdout) != 0) return false;
+        }
+        reply = host->transfer(host->context, input, fd, data, n);
+        if (!input && fd == 1 && reply > 0 && (uint64_t)reply <= n)
+            host->unfinished = data[reply - 1] != '\n';
+    }
     if (reply < -4095 || (reply >= 0 && (uint64_t)reply > n))
         return declaration_error(src, call->token, "invalid transfer count from host");
     *bits = (uint64_t)reply;
@@ -31759,6 +31837,11 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
             }
 
             const IrFunction *callee = &owner->functions[index];
+            if (vm->host && vm->host->query && program == &owner->functions[owner->main_index] &&
+                instruction.token.source_id == 0 &&
+                instruction.token.start < sources->items[0].text->fragment &&
+                spelling_equals(&sources->items[callee->name.source_id], &callee->name, "println"))
+                vm->host->reporting = true;
             if (callee->service) {
                 if (!serve_guest(vm, source, &instruction, callee, &bits)) return false;
                 if (vm->host->stopped) return true;
@@ -49882,7 +49965,7 @@ static bool process_bodies(Compilation *compilation, ParsedAction action,
         if (ok && action == SHOW_LINK_NAMES) {
             print_link_names(compilation);
         } else if (ok && action == CHECK_PROGRAM) {
-            if (!compilation->case_run) puts("check ok");
+            if (!compilation->case_run) { if (!compilation->show_type) puts("check ok"); }
             else if (compilation->case_kind == CASE_TEST)
                 compilation->suite_status = run_tests(compilation, &runtime);
         } else if (ok && action == SHOW_INTERFACE) {
@@ -50620,12 +50703,36 @@ static int process_program(Compilation *compilation, ParsedAction action,
         if (action == SHOW_CALLS) {
             print_calls(compilation);
         } else {
+            if (compilation->show_type || compilation->query) {
+                if (program->main_index == NO_MAIN) return 1;
+                const Function *entry = &program->functions[program->main_index];
+                compilation->query_type = entry->result_kind;
+                if (compilation->query) {
+                    for (size_t i = 0; i < entry->bindings.count; i++) {
+                        Binding b = entry->bindings.items[i];
+                        if (spelling_equals(&compilation->sources.items[0], &b.name, "__answer") &&
+                            b.name.start < compilation->sources.items[0].text->hole)
+                            compilation->query_type = b.type;
+                    }
+                    if (compilation->interpreting) compilation->host->query = compilation;
+                }
+            }
             Value returned = {0};
             ok = process_bodies(compilation, action, output_path, &returned);
             if (ok && compilation->host && compilation->host->stopped) return (int)compilation->host->status;
             if (ok && action == RUN_PROGRAM)
                 return returned.type == TYPE_UNIT ? 0 : (int)(returned.bits & 255);
-            if (ok && action == EVAL_PROGRAM) {
+            if (ok && action == CHECK_PROGRAM && compilation->show_type && !compilation->early) {
+                write_checked_type(stdout, compilation, compilation->query_type);
+                putchar('\n');
+                if (fflush(stdout) != 0 || ferror(stdout)) return 1;
+            }
+            if (ok && action == EVAL_PROGRAM && !compilation->query) {
+                if (compilation->host && compilation->host->unfinished) putchar('\n');
+                if (compilation->show_type) {
+                    write_checked_type(stdout, compilation, compilation->query_type);
+                    fputs(" = ", stdout);
+                }
                 print_value(returned);
                 putchar('\n');
                 // A completed profile survives a later failure writing the answer.
@@ -50863,7 +50970,8 @@ static int show_source(const Source *file) {
 static int usage(void) {
     fputs("Usage: ava check SOURCE_FILE\n"
           "       ava run SOURCE_FILE [--profile FILE] [-- ARG...]\n"
-          "       ava eval SOURCE_FILE [--profile FILE] [-- ARG...]\n"
+          "       ava eval [--type] [--expr|--file] INPUT [--profile FILE] [-- ARG...]\n"
+          "       ava check --type [--expr|--file] INPUT\n"
           "       ava test PATH [--fail-fast] [--steps N] [--filter TEXT | --exact LABEL]\n"
           "       ava verify SOURCE_FILE FUNCTION [--induct | --unroll N] [--smt-dir DIR]\n"
           "       ava bench PATH [--fail-fast] [--timeout-ms N] [--filter TEXT | --exact LABEL]\n"
@@ -51639,6 +51747,18 @@ static int dispatch(Compilation *compilation, int argc, char *argv[]) {
         show_config(compilation);
         return 0;
     }
+    if (argc == 3 && (compilation->show_type || compilation->force_file || compilation->force_expr ||
+                      string_equals(command, "eval"))) {
+        size_t n = strlen(argv[2]);
+        bool file = n >= 4 && !strcmp(argv[2] + n - 4, ".ava");
+        if (compilation->force_expr || (!file && !compilation->force_file)) {
+            if (compilation->application_args || compilation->kind == COMPILE_LIBRARY) return usage();
+            compilation->query = argv[2];
+            return process_source_file(compilation, "<expr>",
+                compilation->interpreting ? EVAL_PROGRAM : CHECK_PROGRAM, NULL);
+        }
+        if (compilation->show_type && compilation->kind == COMPILE_LIBRARY) return usage();
+    }
     if (argc == 3 && string_equals(command, "check")) {
         return process_source_file(compilation, argv[2], CHECK_PROGRAM, NULL);
     }
@@ -51703,6 +51823,13 @@ static bool read_options(Compilation *compilation, int *argc, char **argv) {
                 break;
             }
             options = false;
+        } else if (options && (!strcmp(argv[1], "eval") || !strcmp(argv[1], "check")) &&
+                   (!strcmp(argv[i], "--type") || !strcmp(argv[i], "--file") || !strcmp(argv[i], "--expr"))) {
+            if (!strcmp(argv[i], "--type") && !compilation->show_type) compilation->show_type = true;
+            else if (strcmp(argv[i], "--type") && !compilation->force_file && !compilation->force_expr) {
+                compilation->force_file = !strcmp(argv[i], "--file");
+                compilation->force_expr = !compilation->force_file;
+            } else { fputs("ava: duplicate or conflicting query options\n", stderr); return false; }
         } else if (options && compilation->interpreting && string_equals(argv[i], "--profile")) {
             if (!take_option(*argc, argv, &i, &compilation->profile_path)) return false;
         } else if (options && suite && string_equals(argv[i], "--fail-fast")) {

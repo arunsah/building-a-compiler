@@ -1032,3 +1032,12 @@ impl[T: Debug] Debug for VolumeView[T] {
         out.write("]")
     }
 }
+
+impl Debug for ArithmeticError {
+    fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        match self {
+            ArithmeticError.Overflow -> out.write("ArithmeticError.Overflow"),
+            ArithmeticError.ZeroDivisor -> out.write("ArithmeticError.ZeroDivisor"),
+        }
+    }
+}
