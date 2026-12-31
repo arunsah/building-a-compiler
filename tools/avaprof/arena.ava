@@ -1,0 +1,52 @@
+// A controlled observation of two known grants. Only snapshots and values
+// survive the reset. No address or borrow leaves this function.
+import "std/memory" { Traced, Arena, Box, Inspect, Resettable, Stats, Event }
+import "std/fmt" { Debug, Formatter, FormatError }
+
+@derive(Debug)
+pub struct Token { pub kind: u8, pub offset: u32 }
+
+struct Storage { header: u64 = 0, bytes: [24]u8 = 0 }
+
+pub struct Session {
+    pub input: [3]u8, pub token: Token,
+    pub first: Event, pub second: Event, pub states: [4]Stats,
+}
+
+@derive(Equal)
+pub enum ObservationError { Allocation, MissingGrant }
+
+pub fn observe(limit: usize = 3) -> Result[Session, ObservationError] {
+    var storage = Storage {}
+    var trace = Traced[Arena].new(Arena.new(storage.bytes), limit = limit)
+    let bytes: [3]u8 = [52, 43, 50]
+    let a = Box[[3]u8].new(bytes) with (allocator = trace) catch _ {
+        return Result.Err(ObservationError.Allocation)
+    }
+    let b = Box[Token].new(Token { kind = 1, offset = 42 }) with (allocator = trace) catch _ {
+        return Result.Err(ObservationError.Allocation)
+    }
+    let first = trace.event(0) ?? { return Result.Err(ObservationError.MissingGrant) }
+    let second = trace.event(1) ?? { return Result.Err(ObservationError.MissingGrant) }
+    let input = a.value()
+    let token = b.value()
+    let both = trace.stats()
+    drop(a)
+    let one = trace.stats()
+    drop(b)
+    let neither = trace.stats()
+    trace.reset()
+    let fresh = trace.stats()
+    Result.Ok(Session { input, token, first, second, states = [both, one, neither, fresh] })
+}
+
+// A small file format. Keep the unused bytes zero even if the live
+// record had padding. A different target can decode the same numbers.
+pub fn encode(s: &Session) -> [24]u8 {
+    var data: [24]u8 = 0
+    for i in 0usize..3 { data[i] = s.input[i] }
+    data[4] = s.token.kind
+    let offset = s.token.offset.to_le_bytes()
+    for i in 0usize..4 { data[8+i] = offset[i] }
+    data
+}

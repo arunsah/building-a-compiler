@@ -1,0 +1,86 @@
+import "./arena.ava" { Session, Token, ObservationError, observe, encode }
+import "./profile.ava" { Profile, read }
+import "./report.ava" { render, arena, point, series, Point }
+import "std/collections" { ArrayList }
+import "std/memory" { Arena }
+import "std/strings" { String }
+import "std/testing" { assert_eq }
+
+fn main() -> i32 {
+    let s = observe() catch _ { return -1 }
+    let data = encode(s)
+    data[8] as i32
+}
+
+test "drops and reset change different counts even after the log fills" -> Result[void, i32] {
+    let s = observe() catch _ { return Result.Err(1) }
+    let all = observe(8) catch _ { return Result.Err(2) }
+    assert_eq(s.first.offset, 0usize)
+    assert_eq(s.second.offset, 4usize)
+    let live: [4]usize = [11, 8, 0, 0]
+    let held: [4]usize = [0, 3, 11, 0]
+    let missed: [4]usize = [0, 0, 1, 2]
+    for i in 0usize..4 {
+        assert_eq(s.states[i].live, live[i])
+        assert_eq(s.states[i].retained, Option.Some(held[i]))
+        assert_eq(s.states[i].missed, Option.Some(missed[i]))
+        assert_eq(all.states[i].missed, Option.Some(0usize))
+        assert_eq(all.states[i].live, live[i])
+        assert_eq(all.states[i].retained, s.states[i].retained)
+        assert_eq(all.states[i].reserved, s.states[i].reserved)
+    }
+    assert_eq(s.states[2].available, Option.Some(12usize))
+    assert_eq(s.states[3].available, Option.Some(24usize))
+    assert_eq(s.states[3].peak_reserved, Option.Some(12usize))
+    Result.Ok(())
+}
+
+test "the image comes from the saved fields, including all offset bytes" -> Result[void, i32] {
+    var s = observe() catch _ { return Result.Err(1) }
+    s.token = Token { kind = 7, offset = 0x12345678 }
+    let data: [24]u8 = [52,43,50,0,7,0,0,0,120,86,52,18,0,0,0,0,0,0,0,0,0,0,0,0]
+    assert_eq(encode(s), data)
+    Result.Ok(())
+}
+
+test "follow both links even when only one is taken" -> Result[void, i32] {
+    var bytes: [131072]u8 = 0
+    var pool = Arena.new(bytes)
+    var p = Profile.init() with (allocator = pool)
+    let x = "ava-profile 1\nresult 42\nfunction 0 0 1 1 5 main\nblock 0 1 3 branch 0 1 2 3 5 1 0\nblock 3 1 2 return\nblock 5 0 2 fail\nend 1 3\n"
+    read(x, p) catch _ { return Result.Err(1) }
+    var out = String.init() with (allocator = pool)
+    render(out, x, p) catch _ { return Result.Err(2) }
+    assert_eq(out.as_str().find("href='#f0-b5'").is_some(), true)
+    assert_eq(out.as_str().find("id='f0-b5'").is_some(), true)
+    assert_eq(out.as_str().find("1 of 2 outcomes").is_some(), true)
+    let zero = point(p, 0, 5, 8) ?? { return Result.Err(3) }
+    assert_eq(zero.visits, 0usize)
+    assert_eq(point(p, 0, 99, 8).is_none(), true)
+    var rows = ArrayList[Point].init() with (allocator = pool)
+    rows.append(zero) catch _ { return Result.Err(4) }
+    var chart = String.init() with (allocator = pool)
+    series(chart, 0, 5, rows) catch _ { return Result.Err(5) }
+    assert_eq(chart.as_str().find("0 visits").is_some(), true)
+    Result.Ok(())
+}
+
+test "the page includes the typed value, history limit and encoded bytes" -> Result[void, i32] {
+    let s = observe() catch _ { return Result.Err(1) }
+    var bytes: [131072]u8 = 0
+    var pool = Arena.new(bytes)
+    var out = String.init() with (allocator = pool)
+    arena(out, s) catch _ { return Result.Err(2) }
+    assert_eq(out.as_str().find("Missed events 2").is_some(), true)
+    assert_eq(out.as_str().find("offset: 42").is_some(), true)
+    assert_eq(out.as_str().find("34 2b 32 00 01 00 00 00\n2a").is_some(), true)
+    Result.Ok(())
+}
+
+test "an incomplete grant history is different from allocation failure" -> Result[void, i32] {
+    assert_eq(observe(0).err(), Option.Some(ObservationError.MissingGrant))
+    assert_eq(observe(1).err(), Option.Some(ObservationError.MissingGrant))
+    let short = observe(2) catch _ { return Result.Err(1) }
+    for k in 0usize..4 { assert_eq(short.states[k].missed, Option.Some(k)) }
+    Result.Ok(())
+}

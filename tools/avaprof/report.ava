@@ -1,0 +1,181 @@
+import "std/collections" { ArrayList }
+import "./profile.ava" { Profile, Body, Block, Exit, name }
+import "./arena.ava" { Session, encode }
+import "std/memory" { AllocError }
+import "std/strings" { String }
+import "std/fmt" { Display, write, debug }
+
+pub enum Error { Output, Measurement }
+
+fn put[T: Display](out: &mut String, value: &T) -> Result[void, Error] {
+    write[String, AllocError, T](out, value) catch _ { return Result.Err(Error.Output) }
+    Result.Ok(())
+}
+
+fn start(out: &mut String, title: str) -> Result[void, Error] {
+    put(out, "<!doctype html><html lang='en'><meta charset='utf-8'>")?
+    put(out, "<meta name='viewport' content='width=device-width,initial-scale=1'><title>{title}</title>")?
+    put(out, '''
+        <style>
+        :root{color-scheme:light dark;--paper:#f9f8f4;--ink:#1a272c;--faint:#536368;--rule:#cdd6d3;--sea:#08756d;--clay:#ac471f;--ground:#e4e8e6}
+        @media(prefers-color-scheme:dark){:root{--paper:#162021;--ink:#ecf3f0;--faint:#bbc9c4;--rule:#3c5255;--sea:#70d5c1;--clay:#ffa780;--ground:#314144}}
+        *{box-sizing:border-box}body{background:var(--paper);color:var(--ink);font:1rem/1.55 system-ui,sans-serif;font-variant-numeric:tabular-nums;margin:auto;width:min(58rem,92%);padding:3rem 0;overflow-wrap:anywhere}
+        header,section,details,footer{border-top:1px solid var(--rule);padding:1.2rem 0}
+        header{border-top:4px solid var(--sea)}
+        h1,h2{font-family:Georgia,serif;font-weight:normal;line-height:1.1;margin:.4em 0}
+        h1{font-size:clamp(2.25rem,6vw,4rem);letter-spacing:-.03em}h2{font-size:1.7rem}
+        p{max-width:68ch;margin:.65em 0}small,footer,aside{font-size:.92rem;color:var(--faint)}
+        a,.yes{color:var(--sea)}.no{color:var(--clay)}summary{cursor:pointer;min-height:2.75rem}
+        strong{font-weight:600}code{font-size:1em}b,code{font-family:ui-monospace,monospace}
+        .row{display:flex;gap:.5em 1.25em;align-items:baseline;flex-wrap:wrap;justify-content:space-between}
+        .bar,.strip{display:flex;background:var(--ground);height:.6rem;margin:.5rem 0}
+        .bar i,.live{background:var(--sea)}.bar em,.held{background:var(--clay)}
+        .strip{height:1.65rem;gap:2px;background:none}.strip i{flex:1}
+        .free{background:var(--ground)}.gap{background:repeating-linear-gradient(45deg,var(--faint) 0 2px,transparent 2px 5px)}
+        article{margin-top:1em;padding:.75rem 0;border-top:1px dashed var(--rule)}
+        :target{outline:2px solid var(--sea);outline-offset:4px}
+        pre{white-space:pre-wrap;line-height:1.8}
+        </style><body><header id="top"><strong>AVA &nbsp; / &nbsp; FIELD NOTES</strong>
+        ''')?
+    put(out, "<h1>{title}</h1>")
+}
+
+fn end(out: &mut String) -> Result[void, Error] {
+    put(out, "<footer>Building a Compiler &nbsp; / &nbsp; 60 &nbsp; · &nbsp; <a href='#top'>Back to top</a></footer></body></html>\n")
+}
+
+fn block(out: &mut String, f: Body, b: Block) -> Result[void, Error] {
+    put(out, "<article id='f{f.id}-b{b.pc}'><div class='row'><b>Block {b.pc}</b>")?
+    let visits = if b.visits == 1 { "visit" } else { "visits" }
+    let steps = if b.width == 1 { "dispatch" } else { "dispatches" }
+    put(out, "<span>{b.visits} {visits} · {b.width} {steps} each</span></div>")?
+    if b.kind == Exit.Branch {
+        if b.line != 0 { put(out, "<small>Source {b.source} · line {b.line}, column {b.column}</small>")? }
+        else { put(out, "<small>Generated condition</small>")? }
+        // Both weights are counts. An unvisited branch has an empty track.
+        put(out, "<div class='bar' aria-hidden='true'><i style='flex:{b.yes}'></i><em style='flex:{b.no}'></em></div>")?
+        put(out, "<div class='row'><a class='yes' href='#f{f.id}-b{b.left}'>True {b.yes} → block {b.left}</a>")?
+        put(out, "<a class='no' href='#f{f.id}-b{b.right}'>False {b.no} → block {b.right}</a></div>")?
+    } else if b.kind == Exit.Jump {
+        put(out, "<a href='#f{f.id}-b{b.left}'>Jump to block {b.left}</a>")?
+    } else if b.kind == Exit.Return { put(out, "Return")? }
+    else { put(out, "Failure exit")? }
+    put(out, "</article>")
+}
+
+pub fn render(out: &mut String, text: str, p: &Profile) -> Result[void, Error] {
+    start(out, "Where did the work go?")?
+    put(out, "<div class='row'><strong>Result {p.result}</strong><span>{p.steps} IR dispatches</span>")?
+    let outcomes = p.branches * 2
+    if outcomes == 0 { put(out, "<span>No conditional branches</span>")? }
+    else { put(out, "<span>{p.covered} of {outcomes} outcomes taken</span>")? }
+    put(out, "</div><p>Each function bar shows its own share of the interpreter dispatches. Open a function to follow its jumps. Branch bars split visits between true and false.</p></header>")?
+    for i in 0usize..p.bodies.len() {
+        let f = p.bodies[i]
+        let other = p.steps - f.steps
+        let label = name(text, f)
+        let expand = if f.steps > other or p.bodies.len() == 1 { " open" } else { "" }
+        put(out, "<details id='f{f.id}'{expand}><summary><b>f{f.id} · {label}</b>")?
+        put(out, " &nbsp; Calls {f.calls} · Self dispatches {f.steps}</summary>")?
+        put(out, "<div class='bar' aria-hidden='true'><i style='flex:{f.steps}'></i><span style='flex:{other}'></span></div>")?
+        if f.line != 0 { put(out, "<small>Source {f.source} · line {f.line}</small>")? }
+        for j in f.first..f.end { block(out, f, p.blocks[j])? }
+        put(out, "</details>")?
+    }
+    end(out)
+}
+
+// This example knows which owner it dropped at each step. The event
+// offsets place the two grants. The current counters check that picture.
+fn state(out: &mut String, s: &Session, k: usize, title: str) -> Result[void, Error] {
+    let snap = s.states[k]
+    let retained = snap.retained ?? { return Result.Err(Error.Measurement) }
+    let available = snap.available ?? { return Result.Err(Error.Measurement) }
+    let gaps = snap.gaps ?? { return Result.Err(Error.Measurement) }
+    let generation = snap.generation ?? { return Result.Err(Error.Measurement) }
+    let missed = snap.missed ?? { return Result.Err(Error.Measurement) }
+    let reserved = snap.reserved ?? { return Result.Err(Error.Measurement) }
+    put(out, "<section><small>0{k+1} / Generation {generation}</small><h2>{title}</h2>")?
+    put(out, "<div class='strip' aria-hidden='true'>")?
+    var live = 0usize
+    var held = 0usize
+    var gap = 0usize
+    for i in 0usize..24 {
+        let input = i >= s.first.offset and i - s.first.offset < s.first.bytes
+        let token = i >= s.second.offset and i - s.second.offset < s.second.bytes
+        if i >= reserved { put(out, "<i class='free'></i>")? }
+        else if not input and not token {
+            gap += 1
+            put(out, "<i class='gap'></i>")?
+        } else if (input and k >= 1) or (token and k >= 2) {
+            held += 1
+            put(out, "<i class='held'></i>")?
+        } else {
+            live += 1
+            put(out, "<i class='live'></i>")?
+        }
+    }
+    if gap != gaps or live != snap.live or held != retained or reserved + available != 24 {
+        return Result.Err(Error.Measurement)
+    }
+    put(out, "</div><div class='row'><span class='yes'>Live {live}</span><span class='no'>Retained {held}</span>")?
+    put(out, "<span>Alignment gaps {gap}</span><span>Available {available}</span></div>")?
+    put(out, "<small>Reserved {reserved} · Missed events {missed}</small></section>")
+}
+
+fn digit(n: u8) -> char {
+    let digits = "0123456789abcdef"
+    digits.char_at(n as usize) ?? '?'
+}
+
+pub fn arena(out: &mut String, s: &Session) -> Result[void, Error] {
+    start(out, "When is a byte free?")?
+    put(out, "<p>One cell per byte, starting at offset 0. We saved the first two grants and took four snapshots. Each missed event is an operation the log could no longer hold.</p>")?
+    put(out, "<p>Grant {s.first.id} · input at {s.first.offset} for {s.first.bytes} bytes<br>")?
+    put(out, "Grant {s.second.id} · Token at {s.second.offset} for {s.second.bytes} bytes</p></header>")?
+    state(out, s, 0, "Both owners are live")?
+    state(out, s, 1, "Drop the input")?
+    state(out, s, 2, "Drop the token")?
+    state(out, s, 3, "Reset the arena")?
+    put(out, "<section><h2>What we saved before the drops</h2><code>{debug(s.token)}</code>")?
+    put(out, "<p>The file image below uses a little-endian offset. We filled unused positions with zero. These cells show the bytes we chose to write.</p><pre>")?
+    let data = encode(s)
+    for i in 0usize..24 {
+        let b = data[i]
+        put(out, "{digit(b / 16)}{digit(b % 16)}")?
+        if i % 8 == 7 { put(out, "\n")? } else { put(out, " ")? }
+    }
+    put(out, "</pre></section>")?
+    end(out)
+}
+
+pub struct Point { pub size: usize, pub visits: usize, pub result: i32 }
+
+pub fn point(p: &Profile, id: usize, pc: usize, size: usize) -> Option[Point] {
+    for i in 0usize..p.bodies.len() {
+        let f = p.bodies[i]
+        if f.id != id { continue }
+        for j in f.first..f.end {
+            let b = p.blocks[j]
+            if b.pc == pc { return Option.Some(Point { size, visits = b.visits, result = p.result }) }
+        }
+    }
+    Option.None
+}
+
+pub fn series(out: &mut String, id: usize, pc: usize, points: &ArrayList[Point]) -> Result[void, Error] {
+    start(out, "How does the work grow?")?
+    put(out, "<div class='row'><b>f{id} · block {pc}</b><span>Visits per run</span></div>")?
+    put(out, "<p>Each row is one measured run. You supply the sizes. The longest bar marks the largest count in this series.</p></header>")?
+    var most = 0usize
+    for j in 0usize..points.len() { if points[j].visits > most { most = points[j].visits } }
+    for j in 0usize..points.len() {
+        let item = points[j]
+        let rest = most - item.visits
+        let unit = if item.visits == 1 { "visit" } else { "visits" }
+        put(out, "<section><div class='row'><b>n = {item.size}</b><strong>{item.visits} {unit}</strong><span>Result {item.result}</span></div>")?
+        put(out, "<div class='bar' aria-hidden='true'><i style='flex:{item.visits}'></i><span style='flex:{rest}'></span></div></section>")?
+    }
+    put(out, "<p>Keep the sizes and change the input values. Which counts depend on that choice?</p>")?
+    end(out)
+}

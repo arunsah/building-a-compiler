@@ -1,13 +1,29 @@
 import "./profile.ava" { Profile, read, message }
-import "./text.ava" { summary, compare }
-import "std/memory" { PageAllocator }
+import "./text.ava" { summary, compare, aligned }
+import "std/memory" { PageAllocator, Image }
+import "std/collections" { ArrayList }
 import "std/process" { Arguments }
 import "std/fs"
 import "std/io"
 
+import "./arena.ava" { observe, encode }
+import "./report.ava" { render, arena, series, Point, point }
+import "std/strings" { String }
+import "std/io" { Handle }
+
 fn usage() -> i32 {
     io.eprintln("Usage: avaprof summary FILE | compare BEFORE AFTER")
+    io.eprintln("       avaprof report FILE --output PAGE | arena --output PAGE | image")
+    io.eprintln("       avaprof series FUNCTION BLOCK N FILE N FILE ... --output PAGE")
     2
+}
+
+fn save(path: str, out: &String) -> i32 {
+    fs.write_new(path, out.as_str().as_bytes()) catch _ {
+        io.eprintln("Cannot create {path}. Choose a fresh output path.")
+        return 1
+    }
+    0
 }
 
 fn parse(path: str, text: str, p: &mut Profile) -> bool {
@@ -18,15 +34,107 @@ fn parse(path: str, text: str, p: &mut Profile) -> bool {
     true
 }
 
+// Keep the first input alive for layout checks. Release each subsequent
+// input as soon as its point is recorded.
+fn growth(args: &Arguments) -> i32 {
+    if args.len() < 9 or args.len() % 2 != 1 { return usage() }
+    let flag = args.text(args.len()-2) catch _ { return usage() }
+    if flag != "--output" { return usage() }
+    let dest = args.text(args.len()-1) catch _ { return usage() }
+    let fid = args.text(1) catch _ { return usage() }
+    let block = args.text(2) catch _ { return usage() }
+    let id = usize.parse(fid) catch _ { return usage() }
+    let pc = usize.parse(block) catch _ { return usage() }
+    var pages = PageAllocator.new()
+    var points = ArrayList[Point].init() with (allocator = pages)
+    let path = args.text(4) catch _ { return usage() }
+    let first = fs.read_text(path, 8388608) with (allocator = pages) catch _ {
+        io.eprintln("Cannot read {path} as UTF-8 within 8 MiB")
+        return 1
+    }
+    let x = first.as_str()
+    var a = Profile.init() with (allocator = pages)
+    if not parse(path, x, a) { return 1 }
+    var i = 3usize
+    while i < args.len()-2 {
+        let n = args.text(i) catch _ { return usage() }
+        let size = usize.parse(n) catch _ { return usage() }
+        var sample = Option[Point].None
+        if i == 3 { sample = point(a, id, pc, size) }
+        else {
+            let other = args.text(i+1) catch _ { return usage() }
+            let next = fs.read_text(other, 8388608) with (allocator = pages) catch _ {
+                io.eprintln("Cannot read {other} as UTF-8 within 8 MiB")
+                return 1
+            }
+            let y = next.as_str()
+            var b = Profile.init() with (allocator = pages)
+            if not parse(other, y, b) { return 1 }
+            if not aligned(x, a, y, b) {
+                io.eprintln("Different profile layout in {other}")
+                return 1
+            }
+            sample = point(b, id, pc, size)
+        }
+        let row = sample ?? {
+            io.eprintln("No block {pc} in f{id}")
+            return 1
+        }
+        points.append(row) catch _ {
+            io.eprintln("Cannot save sample")
+            return 1
+        }
+        i += 2
+    }
+    var out = String.init() with (allocator = pages)
+    series(out, id, pc, points) catch _ {
+        io.eprintln("Cannot render series")
+        return 1
+    }
+    save(dest, out)
+}
+
 fn main(args: &Arguments) -> i32 {
     let action = args.text(0) catch _ { return usage() }
-    if action == "summary" {
+    if action == "series" { return growth(args) }
+    var pages = PageAllocator.new()
+    if action == "image" or action == "arena" {
+        if action == "image" and args.len() != 1 { return usage() }
+        if action == "arena" {
+            if args.len() != 3 { return usage() }
+            let flag = args.text(1) catch _ { return usage() }
+            if flag != "--output" { return usage() }
+        }
+        let s = observe() catch _ {
+            io.eprintln("Cannot record grants")
+            return 1
+        }
+        if action == "image" {
+            let data = Image[24].new(encode(s))
+            data.dump(Handle.STDOUT) catch _ {
+                io.eprintln("Cannot write image")
+                return 1
+            }
+            return 0
+        }
+        let dest = args.text(2) catch _ { return usage() }
+        var out = String.init() with (allocator = pages)
+        arena(out, s) catch _ {
+            io.eprintln("Cannot render arena")
+            return 1
+        }
+        return save(dest, out)
+    }
+    if action == "report" {
+        if args.len() != 4 { return usage() }
+        let flag = args.text(2) catch _ { return usage() }
+        if flag != "--output" { return usage() }
+    } else if action == "summary" {
         if args.len() != 2 { return usage() }
     } else if action == "compare" {
         if args.len() != 3 { return usage() }
     } else { return usage() }
 
-    var pages = PageAllocator.new()
     let path = args.text(1) catch _ { return usage() }
     let first = fs.read_text(path, 8388608) with (allocator = pages) catch _ {
         io.eprintln("Cannot read {path} as UTF-8 within 8 MiB")
@@ -38,6 +146,15 @@ fn main(args: &Arguments) -> i32 {
     if action == "summary" {
         summary(x, a)
         return 0
+    }
+    if action == "report" {
+        let dest = args.text(3) catch _ { return usage() }
+        var out = String.init() with (allocator = pages)
+        render(out, x, a) catch _ {
+            io.eprintln("Cannot render profile")
+            return 1
+        }
+        return save(dest, out)
     }
     let other = args.text(2) catch _ { return usage() }
     let second = fs.read_text(other, 8388608) with (allocator = pages) catch _ {
