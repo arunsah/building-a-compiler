@@ -190,3 +190,8 @@ unsafe fn launch_context_app_unit(stack: *usize, entry: fn(&Context) -> void wit
     var provider = unsafe { AppAllocator.start() }
     entry(value) with (allocator = provider)
 }
+
+// Borrow the original, null-terminated environment vector across exec only.
+pub unsafe fn environment_slots(ctx: &Context) -> *u8 {
+    unsafe { ctx.env.slots as *u8 }
+}

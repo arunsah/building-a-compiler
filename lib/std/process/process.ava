@@ -6,3 +6,7 @@ if target.os == .linux and target.arch == .x86_64 {
 if build.prelude {
     pub import "./launch/launch.ava" { Argument, Arguments, ArgError, Context, Entry, Environment, EnvError }
 }
+
+if build.prelude {
+    pub import "./launch/child.ava" { run, capture, capture_bytes, Status, Failure, Output }
+}

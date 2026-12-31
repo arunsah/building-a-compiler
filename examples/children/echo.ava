@@ -1,0 +1,13 @@
+import "std/process"
+import "std/io"
+import "std/strings" { from_utf8 }
+import "std/memory" { AppAllocator }
+
+fn main(ctx: &process.Context) -> i32 with (allocator: &mut AppAllocator) {
+    let args = ["%s", "two words"]
+    let child = process.capture(ctx, "/usr/bin/printf", args) catch _ { return 1 }
+    if not child.status.success() { return 2 }
+    let text = from_utf8(child.stdout[..child.written]) catch _ { return 3 }
+    io.println(text)
+    0
+}

@@ -1,0 +1,13 @@
+import "std/process" { Context, Status, capture }
+import "std/memory" { AppAllocator }
+import "std/strings" { from_utf8 }
+
+fn main(ctx: &Context) -> i32 with (allocator: &mut AppAllocator) {
+    let compiler = ctx.args.text(0) catch _ { return 2 }
+    let dir = ctx.args.text(1) catch _ { return 2 }
+    let result = capture(ctx, compiler, ["check", "answer.ava"], cwd = dir, limit = 4096) catch _ { return 3 }
+    if result.status != Status.Exited(1) or result.written != 0 { return 4 }
+    let err = from_utf8(result.stderr[..result.errors]) catch _ { return 5 }
+    if err.starts_with("answer.ava:3:5: error: cannot assign to immutable binding 'x'\n") { return 0 }
+    6
+}

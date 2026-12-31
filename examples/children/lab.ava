@@ -1,0 +1,72 @@
+import "std/process" { Context, Status, Failure, capture, capture_bytes, run }
+import "std/strings" { from_utf8 }
+import "std/memory" { AppAllocator, Arena }
+
+fn invalid_first(ctx: &Context, tool: str) -> bool {
+    var space: [20]u8 = 0
+    var a = Arena.new(space)
+    match capture(ctx, "", ["x"], limit = 10) with (allocator = a) {
+        Result.Err(e) -> { if e != Failure.Invalid { return false } },
+        Result.Ok(_) -> { return false },
+    }
+    let child = capture(ctx, tool, ["127"], limit = 10) with (allocator = a) catch _ { return false }
+    child.status == Status.Exited(127)
+}
+
+fn small(ctx: &Context, tool: str) -> bool {
+    var space: [12]u8 = 0
+    var a = Arena.new(space)
+    let result = capture(ctx, tool, ["127"], limit = 10) with (allocator = a)
+    match result {
+        Result.Err(e) -> e == Failure.Storage,
+        Result.Ok(_) -> false,
+    }
+}
+
+fn main(ctx: &Context) -> i32 with (allocator: &mut AppAllocator) {
+    let first = ctx.args.get(0) ?? { return 1 }
+    let tool = first.text() catch _ { return 2 }
+    let second = ctx.args.get(1) ?? { return 3 }
+    let folder = second.text() catch _ { return 4 }
+    if not invalid_first(ctx, tool) { return 36 }
+    if not small(ctx, tool) { return 5 }
+    if (run(ctx, tool, ["127"]) catch _ { return 6 }) != Status.Exited(127) { return 7 }
+    if (run(ctx, tool, ["env"]) catch _ { return 8 }) != Status.Exited(42) { return 9 }
+    if (run(ctx, tool, ["file"], cwd = folder) catch _ { return 10 }) != Status.Exited(42) { return 11 }
+    if (run(ctx, tool, ["signal"]) catch _ { return 12 }) != Status.Signal(15) { return 13 }
+    if run(ctx, "no-such-tool", ["x"]) != Result.Err(Failure.Launch) { return 14 }
+    if run(ctx, tool, ["x\0y"]) != Result.Err(Failure.Invalid) { return 15 }
+    if run(ctx, tool, ["timeout"], timeout_ms = 100) != Result.Err(Failure.Timeout) { return 16 }
+    let quiet = capture(ctx, tool, ["quiet"], timeout_ms = 100, limit = 32) catch e {
+        if e != Failure.Timeout { return 17 }
+        return more(ctx, tool)
+    }
+    18
+}
+
+fn more(ctx: &Context, tool: str) -> i32 with (allocator: &mut AppAllocator) {
+    let args = ["args", "four numbers.ava", "", "λ", "--"]
+    let child = capture(ctx, tool, args, limit = 10) catch _ { return 19 }
+    if child.status != Status.Exited(42) { return 20 }
+    let out = from_utf8(child.stdout[..child.written]) catch _ { return 21 }
+    let err = from_utf8(child.stderr[..child.errors]) catch _ { return 22 }
+    if out != "answer" or err != "note" { return 23 }
+    match capture(ctx, tool, args, limit = 9) {
+        Result.Err(e) -> { if e != Failure.Limit { return 24 } },
+        Result.Ok(_) -> { return 25 },
+    }
+    let empty = capture(ctx, tool, ["read"], limit = 0) catch _ { return 26 }
+    if empty.written != 0 { return 27 }
+    let reply = capture(ctx, tool, ["read"], stdin = "21\n", limit = 4) catch _ { return 28 }
+    if reply.written != 3 or reply.stdout[2] != 10 { return 29 }
+    let raw = capture(ctx, tool, ["binary"], limit = 2) catch _ { return 30 }
+    if raw.written != 2 or raw.stdout[0] != 0 or raw.stdout[1] != 255 { return 31 }
+    let bytes: [262144]u8 = 42
+    let busy = capture_bytes(ctx, tool, ["traffic"], bytes, limit = 262144) catch _ { return 32 }
+    if busy.written != 131072 or busy.errors != 131072 or busy.status != Status.Exited(42) { return 33 }
+    for i in 0..24 {
+        let result = capture_bytes(ctx, tool, ["127"], bytes, limit = 3) catch _ { return 34 }
+        if result.status != Status.Exited(127) { return 35 }
+    }
+    42
+}

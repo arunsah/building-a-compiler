@@ -2794,6 +2794,87 @@ Hi, Ava!
 
 Run `GREETING=Hi ./ava run answer.ava -- Ava`. Omit the environment setting to use the default.
 
+### Run another program
+
+Pass the context, the executable path and an array of arguments. The child inherits the environment. These examples use common macOS and Linux utilities. A program launched this way has your permissions. Use programs and arguments you trust.
+
+#### Inspect a nonzero status
+
+<!-- ava: run id=process/run -->
+```ava
+import "std/process"
+import "std/io"
+import "std/strings" { from_utf8 }
+
+fn main(ctx: &process.Context) -> i32 {
+    let status = process.run(ctx, "/usr/bin/false", [""]) catch _ { return 1 }
+    if status == process.Status.Exited(1) { io.println("exited with 1") }
+    0
+}
+```
+
+**Output**
+
+```text
+exited with 1
+```
+
+The utility ignores its argument. For no arguments, bind `let args: [0]str = []`. The child uses the parent’s streams.
+
+
+#### Read the bytes a child wrote
+
+<!-- ava: run id=process/capture -->
+```ava
+import "std/process"
+import "std/io"
+import "std/strings" { from_utf8 }
+import "std/memory" { AppAllocator }
+
+fn main(ctx: &process.Context) -> i32 with (allocator: &mut AppAllocator) {
+    let reply = process.capture(ctx, "/usr/bin/printf", ["%s\n", "two words"], limit = 128) catch _ { return 1 }
+    if not reply.status.success() { return 2 }
+    let out = from_utf8(reply.stdout[..reply.written]) catch _ { return 3 }
+    let err = from_utf8(reply.stderr[..reply.errors]) catch _ { return 4 }
+    io.print(out)
+    io.eprint(err)
+    0
+}
+```
+
+**Output**
+
+```text
+two words
+```
+
+Only the two used prefixes contain output. Check each as UTF-8 if text is expected. `stdin` defaults to empty input followed by EOF. Set `cwd` or `timeout_ms` by name.
+
+
+#### Recognise a failed launch
+
+<!-- ava: run id=process/missing -->
+```ava
+import "std/process"
+import "std/io"
+import "std/strings" { from_utf8 }
+
+fn main(ctx: &process.Context) -> i32 {
+    let args: [0]str = []
+    let result = process.run(ctx, "./missing-ava-child", args)
+    if result == Result.Err(process.Failure.Launch) { io.println("could not start") }
+    0
+}
+```
+
+**Output**
+
+```text
+could not start
+```
+
+Use `capture_bytes` for raw input. A timeout and an output limit are distinct from a failed launch.
+
 ### Files and stored data
 
 

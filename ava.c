@@ -1859,7 +1859,7 @@ typedef enum {
 // substitutes these operations, at a call with the same verified signature.
 typedef enum {
     HOST_NONE, HOST_READ, HOST_WRITE, HOST_STOP, HOST_APP,
-    HOST_OPEN, HOST_MKDIR, HOST_UNLINK, HOST_RENAME, HOST_SYNC, HOST_MODE, HOST_ENTRIES, HOST_CWD, HOST_STAT, HOST_FSTAT, HOST_RESOLVE, HOST_CLOSE, HOST_PID
+    HOST_OPEN, HOST_MKDIR, HOST_UNLINK, HOST_RENAME, HOST_SYNC, HOST_MODE, HOST_ENTRIES, HOST_CWD, HOST_STAT, HOST_FSTAT, HOST_RESOLVE, HOST_CLOSE, HOST_PID, HOST_CHILD
 } HostOperation;
 
 // Keep the original coordinates even when a scalar removes an axis.
@@ -7792,6 +7792,7 @@ typedef enum {
     PROVIDER_PTR,
     PROVIDER_ORDER,
     PROVIDER_IO_HANDLE, PROVIDER_IO, PROVIDER_FILES, PROVIDER_OS_IO,
+    PROVIDER_CHILD,
     PROVIDER_FMT_FORMAT,
     PROVIDER_COUNT
 } StandardProvider;
@@ -7803,6 +7804,7 @@ static const char *const providers[PROVIDER_COUNT] = {
     [PROVIDER_TESTING_CONTEXT] = "testing/context.ava",
     [PROVIDER_BENCHMARK] = "benchmark/benchmark.ava",
     [PROVIDER_BENCHMARK_CONTEXT] = "benchmark/context.ava",
+    [PROVIDER_CHILD] = "process/launch/child.ava",
     [PROVIDER_PROCESS_LAUNCH] = "process/launch/launch.ava",
     [PROVIDER_PTR] = "ptr/ptr.ava",
     [PROVIDER_ORDER] = "order/order.ava",
@@ -22280,6 +22282,7 @@ static HostOperation host_operation(const Compilation *c, const Function *fn) {
     if (fn->impl_id || fn->implementation != IMPL_SOURCE) return HOST_NONE;
     const Source *src = &c->sources.items[fn->name.source_id];
     static const struct { const char *name; StandardProvider provider; HostOperation op; } names[] = {
+        {"supervise", PROVIDER_CHILD, HOST_CHILD},
         {"read_once", PROVIDER_IO_HANDLE, HOST_READ},
         {"write_once", PROVIDER_IO_HANDLE, HOST_WRITE},
         {"stop_program", PROVIDER_IO, HOST_STOP},
@@ -22327,6 +22330,20 @@ static const char *file_parameters(HostOperation op) {
 static bool host_signature(const TypeTable *t, HostOperation op, const Signature *sig) {
     if (!sig || sig->abi != ABI_AVA || sig->clause_count || sig->count != sig->ordinary_count)
         return false;
+    if (op == HOST_CHILD) {
+        if (sig->count != 7 || sig->is_unsafe || sig->result != TYPE_I64 ||
+            sig->parameters[4] != TYPE_BOOL || sig->parameters[5] != TYPE_USIZE ||
+            !pointer_for(t, sig->parameters[6])) return false;
+        for (size_t i = 0; i < 4; i++) {
+            TypeId id = sig->parameters[i];
+            const TypeEntry *ref = type_entry(t, id);
+            uint64_t extent;
+            if (!view_reference(t, id) || ref->exclusive != (i >= 2) ||
+                view_element(t, ref->referent) != TYPE_U8 ||
+                fixed_extent(t, ref->referent, &extent)) return false;
+        }
+        return true;
+    }
     const char *params = file_parameters(op);
     if (params) {
         if (!sig->is_unsafe || sig->result != TYPE_I64 || sig->count != strlen(params)) return false;
@@ -31180,6 +31197,114 @@ static int64_t transfer_error(int code) {
     return -5; // EIO
 }
 
+// A typed, synchronous call. The packet contains cwd, executable and arguments,
+// each terminated by zero. The output views are disjoint caller-owned buffers.
+static int64_t supervisor_ms(void);
+
+static void finish_endpoint(int *p) {
+    if (*p >= 0) close(*p);
+    *p = -1;
+}
+
+static int64_t supervise_child(unsigned char *packet, size_t size, const unsigned char *input,
+                               size_t remaining, unsigned char *dest[2], size_t limit,
+                               bool capture, uint64_t timeout) {
+    char *args[66] = {0}, *cwd = NULL;
+    size_t fields = 0;
+    for (size_t i = 0; i < size;) {
+        unsigned char *end = memchr(packet + i, 0, size - i);
+        if (!end || fields >= 66) return -1;
+        if (fields == 0) cwd = (char *)packet;
+        else args[fields - 1] = (char *)packet + i;
+        fields++;
+        i = (size_t)(end - packet) + 1;
+    }
+    if (fields < 2 || !*args[0] || !timeout || timeout > 3600000 || limit > 0xffffff) return -1;
+    int64_t start = supervisor_ms(), result = -5;
+    if (start < 0) return -5;
+    // Pair 3 closes on successful exec. An actual exit 127 keeps it empty.
+    int ends[4][2] = {{-1,-1},{-1,-1},{-1,-1},{-1,-1}};
+    int first = capture ? 0 : 3;
+    for (int i = first; i < 4; i++) {
+        if (pipe(ends[i])) goto done;
+        for (int j = 0; j < 2; j++)
+            if (ends[i][j] <= 2 || fcntl(ends[i][j], F_SETFD, FD_CLOEXEC) < 0) goto done;
+        if (fcntl(ends[i][i == 0], F_SETFL, O_NONBLOCK) < 0) goto done;
+    }
+    pid_t child = fork();
+    if (child < 0) goto done;
+    if (!child) {
+        signal(SIGPIPE, SIG_DFL);
+        if (*cwd && chdir(cwd)) goto failed;
+        if (capture) for (int i = 0; i < 3; i++)
+            if (dup2(ends[i][i != 0], i) < 0) goto failed;
+        execve(args[0], args, environ);
+failed: {
+            unsigned char failed = 1;
+            ssize_t n;
+            do n = write(ends[3][1], &failed, 1); while (n < 0 && errno == EINTR);
+            _exit(127);
+        }
+    }
+    for (int i = first; i < 4; i++) finish_endpoint(&ends[i][i != 0]);
+    bool collected = false;
+    size_t used[2] = {0};
+    int status = 0;
+    for (;;) {
+        if (!collected) {
+            pid_t r = waitpid(child, &status, WNOHANG);
+            if (r < 0 && errno != EINTR) { if (errno == ECHILD) collected = true; break; }
+            if (r == child) collected = true;
+        }
+        if (!remaining || collected) finish_endpoint(&ends[0][1]);
+        struct pollfd fds[4];
+        bool open = false;
+        for (int i = 0; i < 4; i++) {
+            fds[i] = (struct pollfd){.fd = ends[i][i == 0], .events = i ? POLLIN : POLLOUT};
+            if (fds[i].fd >= 0) open = true;
+        }
+        if (collected && !open) {
+            if (WIFEXITED(status) || WIFSIGNALED(status)) {
+                int outcome = WIFEXITED(status) ? WEXITSTATUS(status) : 256 + WTERMSIG(status);
+                result = outcome | ((int64_t)used[0] << 16) | ((int64_t)used[1] << 40);
+            }
+            break;
+        }
+        int64_t now = supervisor_ms();
+        if (now < 0) break;
+        int64_t left = start + (int64_t)timeout - now;
+        if (left <= 0) { result = -3; break; }
+        if (poll(fds, 4, left > 5 ? 5 : (int)left) < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        for (int i = 0; i < 4; i++) {
+            if (!fds[i].revents) continue;
+            unsigned char buf[8192];
+            int *p = &ends[i][i == 0];
+            ssize_t n = i ? read(*p, buf, sizeof buf)
+                          : write(*p, input, remaining > sizeof buf ? sizeof buf : remaining);
+            if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+            if (!n || (!i && n < 0 && errno == EPIPE)) { finish_endpoint(p); continue; }
+            if (n < 0) goto stop;
+            if (!i) { input += n; remaining -= (size_t)n; continue; }
+            if (i == 3) { result = -2; goto stop; }
+            if ((size_t)n > limit - used[0] - used[1]) { result = -4; goto stop; }
+            memcpy(dest[i - 1] + used[i - 1], buf, (size_t)n);
+            used[i - 1] += (size_t)n;
+        }
+    }
+stop:
+    if (!collected) {
+        kill(child, SIGKILL);
+        while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    }
+done:
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 2; j++) finish_endpoint(&ends[i][j]);
+    return result;
+}
+
 static int64_t console_transfer(void *context, bool input, int32_t fd,
                                 unsigned char *bytes, size_t count) {
     (void)context;
@@ -31329,6 +31454,18 @@ static bool serve_guest(Interpreter *vm, const Source *src, const IrInstruction 
                 src->path, call->token.line, call->token.column,
                 vm->mode == EXEC_RUNTIME ? "runtime" : "compile-time");
         return false;
+    }
+    if (fn->service == HOST_CHILD) {
+        if (!host->filesystem) return declaration_error(src, call->token, "process service unavailable");
+        unsigned char *data[4];
+        size_t length[4];
+        for (size_t i = 0; i < 4; i++)
+            if (!host_bytes(vm, values[call->arguments[i].index], i >= 2, data + i, length + i))
+                return declaration_error(src, call->token, "expected contiguous child buffers");
+        *bits = length[2] != length[3] ? (uint64_t)-1 :
+            (uint64_t)supervise_child(data[0], length[0], data[1], length[1], data + 2, length[2],
+                values[call->arguments[4].index].bits != 0, values[call->arguments[5].index].bits);
+        return true;
     }
     if (file_parameters(fn->service)) {
         if (!host->filesystem)
