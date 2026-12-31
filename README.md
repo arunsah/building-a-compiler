@@ -13,6 +13,8 @@ cc -std=c17 -Wall -Wextra -Werror -pedantic ava.c -o ava
 
 The interpreter prints `42`. To see how the compiler represents the loop, run `./ava show ir examples/sum-even.ava`. Generated native executables target x86-64 Linux.
 
+You can build the compiler and run Ava programs without Python. See [Optional tools](tools/README.md) for verification, build reuse, offline package snapshots and regenerating source files.
+
 ## Follow a lesson
 
 Start with the [preface](https://arunsah.com/building-a-compiler/preface/) or browse the [examples](examples/README.md). Lesson 1 contains example programs. The compiler starts in Lesson 2.
