@@ -1,6 +1,6 @@
 # Building a Compiler
 
-This repository accompanies [Building a Compiler](https://arunsah.com/building-a-compiler/) by [Arun Sah](https://arunsah.com/). We build a compiler for Ava in C. You can use it to write and run Ava programs on macOS and Linux. It can also produce native executables for Linux x86-64.
+This is the companion to [Building a Compiler](https://arunsah.com/building-a-compiler/) by [Arun Sah](https://arunsah.com/). The book is complete in 68 lessons. We build the Ava compiler in C, then use Ava to check the examples in [the guide below](#a-short-guide-to-ava). You can run Ava programs on macOS and Linux and build native executables for Linux x86-64.
 
 ## Run a program
 
@@ -4896,7 +4896,9 @@ The standalone guide uses the companion compiler through Lesson 68. Keep the com
 
 Begin with the [preface](https://arunsah.com/building-a-compiler/preface/). Use [generics](#imports-and-generic-functions), [traits](#traits-and-operators) and [closures](#remember-a-running-total) above for the basics. For larger variants see the [generic](examples/generics/README.md), [trait](examples/traits/README.md) and [closure](examples/closures/README.md) directories. The [examples](examples/README.md) include [entry points](examples/execution/README.md), [program arguments](examples/process/README.md) and [profiles](examples/profiles/README.md). Try `./ava eval examples/sum-even.ava` and `./ava show ir examples/sum-even.ava` to follow the same calculation at two levels.
 
-Use the [checkpoint list](https://arunsah.com/building-a-compiler/first-edition/checkpoints.tsv) to find the code for a lesson. For example, `git switch --detach v0.4.0` selects Lesson 4. Rebuild the compiler when switching versions and use the matching library. From Lesson 6 through Lesson 60, `run` displays the result. Use `eval` for that purpose from Lesson 61 onward.
+Use the [list of all 68 checkpoints](https://arunsah.com/building-a-compiler/checkpoints.tsv) to find the code for a lesson. For example, `git switch --detach v0.4.0` selects Lesson 4. Rebuild the compiler when switching versions and use the matching library. From Lesson 6 through Lesson 60, `run` displays the result. Use `eval` for that purpose from Lesson 61 onward.
+
+[Lesson 68](https://arunsah.com/building-a-compiler/can-we-trust-the-examples-in-our-documentation/) is the final lesson. Its [compiler and library](https://github.com/arunsah/building-a-compiler/tree/v0.68.0) are tagged `v0.68.0`. The [epilogue](https://arunsah.com/building-a-compiler/epilogue/) looks back at what we built and asks how much of the compiler we can now write in Ava.
 
 Building the compiler and running the guide need no Python. See [Optional tools](tools/README.md) for proof, build reuse, offline packages and table generation.
 
