@@ -1,0 +1,253 @@
+import "std/io"
+import "std/collections" { List, HashSet }
+import "std/strings" { String }
+import "std/memory" { AppAllocator }
+
+pub struct Span { pub lo: usize = 0, pub hi: usize = 0 }
+pub fn part(text: str, area: Span) -> str {
+    text.slice_bytes(area.lo..area.hi) catch _ { "" }
+}
+pub struct Example {
+    pub line: usize = 0, pub id: Span = Span {}, pub mode: Span = Span {},
+    pub flags: Span = Span {}, pub source: Span = Span {}, pub label: Span = Span {},
+    pub expected: Span = Span {},
+}
+pub struct Book { pub cases: List[Example], pub guide: Span }
+
+pub fn option(text: str, ex: Example, key: str) -> str {
+    var pos = ex.flags.lo
+    for field in part(text, ex.flags).split(' ') {
+        let start = pos
+        pos += field.byte_len() + 1
+        let (k, v) = field.split_once('=') ?? { continue }
+        if k == key { return part(text, Span { lo = start + k.byte_len() + 1, hi = start + field.byte_len() }) }
+    }
+    ""
+}
+
+fn problem(line: usize, message: str) -> Result[Book, void] {
+    io.eprintln("line {line}: {message}")
+    Result.Err(())
+}
+
+fn ticks(line: str) -> usize {
+    let bytes = line.as_bytes()
+    var n = 0usize
+    while n < bytes.len() and bytes[n] == 96 { n += 1 }
+    n
+}
+
+fn name_ok(name: str) -> bool {
+    if name.is_empty() { return false }
+    let bytes = name.as_bytes()
+    for c in bytes {
+        if c != 45 and (c < 48 or c > 57) and (c < 97 or c > 122) { return false }
+    }
+    true
+}
+
+fn valid_id(name: str) -> bool {
+    let (group, task) = name.split_once('/') ?? { return false }
+    name_ok(group) and name_ok(task)
+}
+
+fn hexdigit(c: u8) -> bool {
+    (c >= 48 and c <= 57) or (c >= 65 and c <= 70) or (c >= 97 and c <= 102)
+}
+
+fn encoded(s: str) -> bool {
+    let bytes = s.as_bytes()
+    var i = 0usize
+    while i < bytes.len() {
+        if bytes[i] == 37 {
+            if i + 2 >= bytes.len() or not hexdigit(bytes[i + 1]) or not hexdigit(bytes[i + 2]) { return false }
+            i += 2
+        }
+        i += 1
+    }
+    true
+}
+
+fn positive(s: str) -> bool {
+    let bytes = s.as_bytes()
+    if bytes.len() == 0 or bytes[0] == 48 { return false }
+    for c in bytes { if c < 48 or c > 57 { return false } }
+    true
+}
+
+fn fields_ok(text: str, ex: Example) -> bool {
+    let flags = part(text, ex.flags)
+    let mode = part(text, ex.mode)
+    var mask = 0u8
+    for field in flags.split(' ') {
+        if field.is_empty() { continue }
+        let (key, value) = field.split_once('=') ?? { return false }
+        if value.is_empty() { return false }
+        var bit = 0u8
+        if key == "at" and mode == "reject" {
+            bit = 1
+            let (row, col) = value.split_once(':') ?? { return false }
+            if not positive(row) or not positive(col) { return false }
+        } else if key == "phase" and mode == "reject" and value == "lexer" { bit = 2 }
+        else if key == "file" {
+            bit = 4
+            let (path, content) = value.split_once(':') ?? { return false }
+            if (path != "math.ava" and path != "input") or not encoded(content) { return false }
+        } else if key == "arg" and mode == "run" { bit = 8 }
+        else if key == "stdin" and mode == "run" and encoded(value) { bit = 16 }
+        else if key == "env" and mode == "run" and value == "GREETING:Hi" { bit = 32 }
+        else { return false }
+        if (bit & mask) != 0 { return false }
+        mask |= bit
+    }
+    (mode != "reject" or (mask & 1) != 0) and ((mask & 32) == 0 or (mask & 8) != 0)
+}
+
+fn label_ok(mode: str, label: str) -> bool {
+    if mode == "run" { return label == "**Output**" or label == "**Standard error**" or label == "**Exit status**" }
+    if mode == "check" { return label == "**Check**" }
+    if mode == "test" { return label == "**Tests**" }
+    if mode == "eval" { return label == "**Return value**" }
+    if mode == "eval-type" { return label == "**Type and value**" }
+    mode == "reject" and label == "**Diagnostic**"
+}
+
+// The guide uses ASCII heading links. Ignore punctuation in the slug.
+fn anchor(title: str) -> Result[String, void] with (allocator: &mut AppAllocator) {
+    var result = String.init()
+    let bytes = title.as_bytes()
+    for b in bytes {
+        var c = b
+        if c >= 65 and c <= 90 { c += 32 }
+        if c == 32 { c = 45 }
+        if (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 45 {
+            result.push(c as char) catch _ { return Result.Err(()) }
+        }
+    }
+    Result.Ok(result)
+}
+
+// States 0 prose, 1 waiting for code, 2 waiting for a label, 3 waiting
+// for text. While inside a fence only a long enough closing line matters.
+pub fn plan(text: str) -> Result[Book, void] with (allocator: &mut AppAllocator) {
+    var cases = List[Example].init()
+    var ids = HashSet[String].init()
+    var anchors = HashSet[String].init()
+    var links = List[Span].init()
+    var guide = Span {}
+    var current = Example {}
+    var pos = 0usize
+    var number = 0usize
+    var fence = 0usize
+    var state = 0
+    var opened = 0usize
+    for line in text.split('\n') {
+        number += 1
+        let start = pos
+        let end = pos + line.byte_len()
+        pos = end + 1
+        let n = ticks(line)
+        if fence != 0 {
+            if n < fence or not (line.slice_bytes(n..) catch _ { "?" }).trim().is_empty() { continue }
+            fence = 0
+            if state == 1 {
+                current.source.hi = start
+                let mode = part(text, current.mode)
+                if mode == "illustration" or mode == "fixture" {
+                    cases.append(current) catch _ { return problem(number, "out of storage") }
+                    state = 0
+                } else { state = 2 }
+            } else if state == 3 {
+                current.expected.hi = start
+                if part(text, current.mode) == "reject" {
+                    let detail = part(text, current.expected).trim()
+                    if detail.is_empty() or detail.contains("\n") or detail.byte_len() + 1 != start - current.expected.lo {
+                        return problem(number, "expected one nonempty diagnostic line")
+                    }
+                }
+                cases.append(current) catch _ { return problem(number, "out of storage") }
+                state = 0
+            }
+            continue
+        }
+        if n >= 3 {
+            fence = n
+            opened = number
+            let lang = (line.slice_bytes(n..) catch _ { "" }).trim()
+            if state == 1 and lang == "ava" {
+                current.source.lo = pos
+                current.line = number + 1
+            } else if state == 3 and lang == "text" {
+                current.expected.lo = pos
+            } else if state != 0 or lang == "ava" or lang == "text" {
+                return problem(number, "missing directive or unexpected fence")
+            }
+            continue
+        }
+        if line.trim().is_empty() { continue }
+        if state == 2 and label_ok(part(text, current.mode), line) {
+            current.label = Span { lo = start, hi = end }
+            state = 3
+            continue
+        }
+        if state != 0 or line.starts_with("**") { return problem(number, "expected code, label or result") }
+        if line == "<!-- ava:guide begin -->" {
+            if guide.lo != 0 { return problem(number, "duplicate guide") }
+            guide.lo = pos
+        } else if line == "<!-- ava:guide end -->" {
+            if guide.lo == 0 or guide.hi != 0 { return problem(number, "unexpected guide end") }
+            guide.hi = start
+        } else if line.starts_with("<!-- ava:") {
+            if not line.starts_with("<!-- ava: ") or not line.ends_with(" -->") { return problem(number, "invalid directive") }
+            let body = line.slice_bytes(10..line.byte_len() - 4) catch _ { return problem(number, "missing directive") }
+            let (mode, rest) = body.split_once(" id=") ?? { return problem(number, "expected id") }
+            let name = (rest.split_once(' ') ?? (rest, "")).0
+            if name.byte_len() > 120 or not valid_id(name) { return problem(number, "invalid identifier") }
+            let key = String.from_str(name) catch _ { return problem(number, "out of storage") }
+            if ids.contains(key) { return problem(number, "duplicate identifier") }
+            let _ = ids.insert(key) catch _ { return problem(number, "out of storage") }
+            let m = start + 10
+            let i = m + mode.byte_len() + 4
+            current = Example { id = Span { lo = i, hi = i + name.byte_len() }, mode = Span { lo = m, hi = m + mode.byte_len() },
+                flags = Span { lo = i + name.byte_len(), hi = end - 4 } }
+            if current.flags.hi - current.flags.lo > 16000 or not fields_ok(text, current) { return problem(number, "bad example settings") }
+            state = 1
+        } else if line.starts_with("#") {
+            let (_, title) = line.split_once(' ') ?? { return problem(number, "heading needs a title") }
+            let id = anchor(title)?
+            let _ = anchors.insert(id) catch _ { return problem(number, "out of storage") }
+        } else if line.starts_with("|") {
+            var p = start
+            for link in line.split("](#") {
+                if p != start {
+                    let (target, _) = link.split_once(')') ?? { return problem(number, "invalid link") }
+                    links.append(Span { lo = p, hi = p + target.byte_len() }) catch _ { return problem(number, "out of storage") }
+                }
+                p += link.byte_len() + 3
+            }
+        }
+    }
+    if fence != 0 { return problem(opened, "unclosed fence") }
+    if state != 0 or (guide.lo != 0 and guide.hi == 0) or cases.len() == 0 { return problem(number, "incomplete page") }
+    for ex in cases {
+        let fixture = option(text, ex, "file")
+        if fixture.is_empty() { continue }
+        let (_, data) = fixture.split_once(':') ?? { return problem(ex.line, "missing fixture name") }
+        if not data.starts_with("@") { continue }
+        let name = data.slice_bytes(1..) catch _ { return problem(ex.line, "missing fixture") }
+        var found = false
+        for item in cases {
+            if part(text, item.id) == name and part(text, item.mode) == "fixture" { found = true }
+        }
+        if not found { return problem(ex.line, "unknown fixture") }
+    }
+    for target in links {
+        let name = part(text, target)
+        let id = String.from_str(name) catch _ { return problem(number, "out of storage") }
+        if not anchors.contains(id) {
+            io.eprintln("missing heading", name)
+            return Result.Err(())
+        }
+    }
+    Result.Ok(Book { cases, guide })
+}

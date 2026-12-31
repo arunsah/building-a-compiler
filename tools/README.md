@@ -64,3 +64,7 @@ Both Unicode generators require Python's Unicode **16.0.0** database. Check it w
 ## Read an interpreter profile
 
 [avaprof](avaprof/README.md) is written in Ava. Use it to check the file produced by `ava run` with `--profile`, count branch outcomes and compare runs.
+
+## Lesson 68 · Verify and extract Ava examples
+
+[avadoc](avadoc/README.md) reads the example directives in the companion README. Run `./ava run tools/avadoc/main.ava -- check README.md` to check the page structure. Change `check` to `test` to run trusted examples. The `guide` and `extract` commands create new copies without running the programs. The tool itself is written in Ava.

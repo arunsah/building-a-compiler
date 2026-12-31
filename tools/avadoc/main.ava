@@ -1,0 +1,59 @@
+import "./plan.ava" { plan, part }
+import "./execute.ava" { perform }
+import "std/process" { Context }
+import "std/io"
+import "std/fs"
+import "std/strings" { replace }
+import "std/memory" { AppAllocator }
+
+fn usage() -> i32 {
+    io.eprintln("avadoc check|test|extract|guide PAGE [-o NEW_PATH] [--compiler PATH] [--id TOPIC] [--include-errors]")
+    2
+}
+
+fn main(ctx: &Context) -> i32 with (allocator: &mut AppAllocator) {
+    let action = ctx.args.text(0) catch _ { return usage() }
+    let path = ctx.args.text(1) catch _ { return usage() }
+    let run = action == "test"
+    let export_cases = action == "extract"
+    if not run and not export_cases and action != "guide" and action != "check" { return usage() }
+    var i = 2usize
+    var include = run
+    var destination = 0usize
+    var compiler = 0usize
+    var filter = 0usize
+    while i < ctx.args.len() {
+        let flag = ctx.args.text(i) catch _ { return usage() }
+        i += 1
+        if flag == "--include-errors" and export_cases and not include { include = true; continue }
+        if i == ctx.args.len() { return usage() }
+        if flag == "-o" and destination == 0 and action != "check" { destination = i }
+        else if flag == "--compiler" and run and compiler == 0 { compiler = i }
+        else if flag == "--id" and (run or export_cases) and filter == 0 { filter = i }
+        else { return usage() }
+        i += 1
+    }
+    let output = if destination > 0 { ctx.args.text(destination) catch _ { return usage() } }
+                 else if run { ".avadoc-work" } else { "" }
+    let tool = if compiler > 0 { ctx.args.text(compiler) catch _ { return usage() } } else { "./ava" }
+    let topic = if filter > 0 { ctx.args.text(filter) catch _ { return usage() } } else { "" }
+    if action != "check" and output.is_empty() { return usage() }
+    let raw = fs.read_text(path, 262144) catch _ { io.eprintln("cannot read", path); return 1 }
+    let doc = replace(raw.as_str(), "\r\n", "\n") catch _ { return 1 }
+    let text = doc.as_str()
+    let page = plan(text) catch _ { return 1 }
+    if action == "check" { io.println(page.cases.len(), "classified"); return 0 }
+    if action == "guide" {
+        if page.guide.hi <= page.guide.lo { return usage() }
+        let body = part(text, page.guide)
+        // Material outside the selected region cannot satisfy a link or a fixture.
+        let _ = plan(body) catch _ { return 1 }
+        fs.write_new(output, body.as_bytes()) catch _ { io.eprintln("need a new file", output); return 1 }
+        return 0
+    }
+    if export_cases { return perform(ctx, "", output, text, page, topic, false, include) }
+    let absolute = fs.absolute(tool) catch _ { return 1 }
+    let rooted = absolute.as_path()
+    let name = rooted.text() catch _ { return 1 }
+    perform(ctx, name, output, text, page, topic, true, true)
+}

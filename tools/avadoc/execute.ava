@@ -1,0 +1,203 @@
+import "./plan.ava" { Book, Example, part, option }
+import "std/fmt" { to_string }
+import "std/memory" { AppAllocator, Arena }
+import "std/process" { Context, capture, capture_bytes, Output, Status, Failure }
+import "std/strings" { from_utf8, String }
+import "std/fs"
+import "std/io"
+
+fn nibble(c: u8) -> u8 {
+    if c <= 57 { return c - 48 }
+    (c | 32) - 87
+}
+
+// The planner has already checked the two hexadecimal digits after every %.
+fn decode(source: str, bytes: &mut [?]u8) -> usize {
+    let src = source.as_bytes()
+    var i = 0usize
+    var n = 0usize
+    while i < src.len() {
+        if src[i] == 37 {
+            bytes[n] = nibble(src[i + 1]) * 16 + nibble(src[i + 2])
+            i += 3
+        } else { bytes[n] = src[i]; i += 1 }
+        n += 1
+    }
+    n
+}
+
+fn save(dir: str, name: str, data: &[?]u8) -> Result[void, void] with (allocator: &mut AppAllocator) {
+    let path = to_string("{dir}/{name}") catch _ { return Result.Err(()) }
+    fs.write_new(path.as_str(), data) catch _ { return Result.Err(()) }
+    Result.Ok(())
+}
+
+fn difference(want: str, got: str) -> bool {
+    if want == got { return true }
+    let a = want.as_bytes()
+    let b = got.as_bytes()
+    var i = 0usize
+    while i < a.len() and i < b.len() and a[i] == b[i] { i += 1 }
+    io.eprintln("first difference at byte {i}, expected {a.len()} bytes, received {b.len()}")
+    io.eprintln("expected", want)
+    io.eprintln("received", got)
+    false
+}
+
+fn compare(text: str, ex: Example, result: &Output) -> bool with (allocator: &mut AppAllocator) {
+    let out = from_utf8(result.stdout[..result.written]) catch _ { return false }
+    let err = from_utf8(result.stderr[..result.errors]) catch _ { return false }
+    let code = match result.status {
+        Status.Exited(n) -> n,
+        Status.Signal(n) -> { io.eprintln("signal", n); return false },
+    }
+    let expected = part(text, ex.expected)
+    let label = part(text, ex.label)
+    if label == "**Diagnostic**" {
+        let at = option(text, ex, "at")
+        let prefix = if option(text, ex, "phase") == "lexer" { "" } else { "error: " }
+        let wanted = to_string("answer.ava:{at}: {prefix}{expected}") catch _ { return false }
+        if code == 1 and out.is_empty() and err.starts_with(wanted.as_str()) { return true }
+        io.eprintln("status", code)
+        return difference(wanted.as_str(), err) and code == 1 and out.is_empty()
+    }
+    if label == "**Exit status**" {
+        let actual = to_string("{code}\n") catch _ { return false }
+        return difference(expected, actual.as_str()) and err.is_empty() and out.is_empty()
+    }
+    if code != 0 { io.eprintln("status", code, err); return false }
+    if label == "**Standard error**" { return out.is_empty() and difference(expected, err) }
+    if not err.is_empty() { io.eprintln(err); return false }
+    if label == "**Tests**" {
+        if expected != "1 passed\n" { return false }
+        return out.ends_with("\n1 passed, 0 failed, 0 unsupported, 0 runner errors, 0 not run, 0 filtered out\n")
+    }
+    difference(expected, out)
+}
+
+fn execute(ctx: &Context, compiler: str, dir: str, text: str, ex: Example,
+           input: &[?]u8) -> bool with (allocator: &mut AppAllocator) {
+    let mode = part(text, ex.mode)
+    let arg = option(text, ex, "arg")
+    let env = option(text, ex, "env")
+    let cmd = if mode == "reject" { "check" } else { mode }
+    // Each run has its own short-lived pair of output buffers.
+    var bytes: [32768]u8 = 0
+    var a = Arena.new(bytes)
+    let result = if mode == "eval-type" {
+        let source = part(text, ex.source)
+        capture(ctx, compiler, ["eval", "--type", "--expr", source], cwd = dir, limit = 16384) with (allocator = a)
+    } else if not env.is_empty() {
+        capture_bytes(ctx, "/usr/bin/env", ["GREETING=Hi", compiler, "run", "answer.ava", "--", arg], input, cwd = dir, limit = 16384) with (allocator = a)
+    } else if not arg.is_empty() {
+        capture_bytes(ctx, compiler, ["run", "answer.ava", "--", arg], input, cwd = dir, limit = 16384) with (allocator = a)
+    } else {
+        capture_bytes(ctx, compiler, [cmd, "answer.ava"], input, cwd = dir, limit = 16384) with (allocator = a)
+    }
+    let value = result catch e {
+        if e == Failure.Timeout { io.eprintln("child timeout") }
+        else if e == Failure.Limit { io.eprintln("output limit") }
+        else { io.eprintln("could not run compiler") }
+        return false
+    }
+    compare(text, ex, value)
+}
+
+fn cleanup(dir: str) -> void with (allocator: &mut AppAllocator) {
+    let names = ["answer.ava", "input", "math.ava", "result", "expression.txt", "stdin"]
+    for name in names {
+        let path = to_string("{dir}/{name}") catch _ { return }
+        let _ = fs.remove_file(path.as_str())
+    }
+    let _ = fs.remove_dir(dir)
+}
+
+fn work(ctx: &Context, compiler: str, dir: str, text: str, page: &Book,
+        ex: Example, run: bool) -> Result[void, void] with (allocator: &mut AppAllocator) {
+    fs.create_dir(dir) catch _ { return Result.Err(()) }
+    defer { if run { cleanup(dir) } }
+    let mode = part(text, ex.mode)
+    let code = part(text, ex.source)
+    let file = if mode == "eval-type" { "expression.txt" } else { "answer.ava" }
+    save(dir, file, code.as_bytes())?
+    let fixture = option(text, ex, "file")
+    var bytes: [16384]u8 = 0
+    if not fixture.is_empty() {
+        let (name, content) = fixture.split_once(':') ?? { return Result.Err(()) }
+        if content.starts_with("@") {
+            let ref = content.slice_bytes(1..) catch _ { return Result.Err(()) }
+            var found = false
+            for item in page.cases {
+                if part(text, item.id) == ref and part(text, item.mode) == "fixture" {
+                    save(dir, name, part(text, item.source).as_bytes())?
+                    found = true
+                }
+            }
+            if not found { return Result.Err(()) }
+        } else {
+            let n = decode(content, bytes)
+            save(dir, name, bytes[..n])?
+        }
+    }
+    let input = option(text, ex, "stdin")
+    var used = 0usize
+    if not input.is_empty() {
+        used = decode(input, bytes)
+        bytes[used] = 10
+        used += 1
+        if not run { save(dir, "stdin", bytes[..used])? }
+    }
+    if run and not execute(ctx, compiler, dir, text, ex, bytes[..used]) { return Result.Err(()) }
+    if not run {
+        save(dir, "expected.txt", part(text, ex.expected).as_bytes())?
+        let options = part(text, ex.flags)
+        let label = part(text, ex.label)
+        let note = to_string("{mode} {file}{options}\n{label}\n") catch _ { return Result.Err(()) }
+        save(dir, "case.txt", note.as_str().as_bytes())?
+    }
+    Result.Ok(())
+}
+
+pub fn perform(ctx: &Context, compiler: str, root: str, text: str, page: &Book,
+               topic: str, run: bool, errors: bool) -> i32 with (allocator: &mut AppAllocator) {
+    var selected = 0usize
+    var skipped = 0usize
+    for ex in page.cases {
+        let key = part(text, ex.id)
+        let mode = part(text, ex.mode)
+        let (group, _) = key.split_once('/') ?? { return 1 }
+        if not topic.is_empty() and key != topic and topic != group { continue }
+        if mode == "illustration" or mode == "fixture" or (mode == "reject" and not errors) {
+            skipped += 1
+            continue
+        }
+        selected += 1
+    }
+    if selected == 0 { io.eprintln("no executable examples selected"); return 1 }
+    fs.create_dir(root) catch _ { io.eprintln("need a new directory", root); return 1 }
+    defer { if run { let _ = fs.remove_dir(root) } }
+    var index = String.init()
+    var count = 0usize
+    for ex in page.cases {
+        let key = part(text, ex.id)
+        let mode = part(text, ex.mode)
+        let (group, name) = key.split_once('/') ?? { return 1 }
+        if not topic.is_empty() and key != topic and topic != group { continue }
+        if mode == "illustration" or mode == "fixture" or (mode == "reject" and not errors) { continue }
+        let dirname = to_string("{root}/{group}.{name}") catch _ { return 1 }
+        work(ctx, compiler, dirname.as_str(), text, page, ex, run) catch _ {
+            io.eprintln("line {ex.line}: {key} failed")
+            io.eprintln("repeat with --id", key)
+            return 1
+        }
+        if not run {
+            let row = to_string("{key} {mode} {group}.{name}/ line {ex.line}\n") catch _ { return 1 }
+            index.append(row.as_str()) catch _ { return 1 }
+        }
+        count += 1
+    }
+    if not run { save(root, "index.txt", index.as_str().as_bytes()) catch _ { return 1 } }
+    let verb = if run { "verified" } else { "extracted" }
+    io.println("{count} {verb}, {skipped} supporting or excluded")
+    0
+}

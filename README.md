@@ -17,17 +17,20 @@ The second command prints `Hello, World!`. To make it your own, save the first p
 
 ## A short guide to Ava
 
-Replace `answer.ava` with one complete program at a time. Use `./ava run answer.ava` to see what it writes, `./ava eval answer.ava` to also see its return value, and `./ava check answer.ava` to check it without running it. A **diagnostic** marks a deliberate mistake.
+Replace `answer.ava` with one complete program at a time. Use `./ava run answer.ava` to see what it writes, `./ava eval answer.ava` to also see its return value, and `./ava check answer.ava` to check it without running it. A **diagnostic** marks a deliberate mistake. To look up an API, search this page for the type or choose a task below. Each complete program includes its imports.
 
 | I want to… | Start here |
 |---|---|
-| Run a program | [First program](#your-first-program) · [Hello, World!](#hello-world) · [Commands](#commands) |
+| Run a program | [First program](#your-first-program) · [Hello, World!](#hello-world) · [Try an expression](#try-an-expression) · [Commands](#commands) |
 | Learn the basics | [Values and types](#values-and-types) · [Decisions and loops](#decisions-and-loops) · [Functions](#functions) |
 | Work with data | [Arrays and views](#arrays-and-views) · [Text](#text) · [Structures](#structures) · [Enums and pattern matching](#enums-and-pattern-matching) |
-| Handle missing values and errors | [Option](#arrays-and-views) · [Result](#return-an-error) |
+| Choose a collection | [List](#list-and-arraylist) · [Map](#map-and-hashmap) · [Set](#set-and-hashset) · [Stack](#stack-and-arraystack) · [Queue](#queue-and-arrayqueue) · [Deque](#deque-and-arraydeque) · [Heaps](#priorityqueue-and-heappriorityqueue) · [Trees](#treemap-and-treeset) |
+| Handle missing values and errors | [Option](#option-and-a-missing-value) · [Result](#return-an-error) |
 | Read and write | [Console input](#console-input) · [Files](#files-and-stored-data) · [Word count](#count-words-in-a-file) · [Check a function](#check-a-function) |
 | Use a library | [Borrowing](#borrowing-and-allocation) · [Collections](#collections) · [Sort and search](#sort-and-search) · [Standard library quick reference](#standard-library-quick-reference) |
 | Build an abstraction | [Imports and generics](#imports-and-generic-functions) · [Traits and operators](#traits-and-operators) · [Packs and constant loops](#packs-and-constant-loops) · [Formatting](#formatting-values) |
+| Solve a problem | [Stock counts](#map-and-hashmap) · [Moving average](#deque-and-arraydeque) · [Earliest appointment](#treemap-and-treeset) · [Shortest route](#find-a-route-through-a-building) · [Image filter](#smooth-a-sensor-image) · [Model scores](#score-two-observations) |
+| Work with tools | [Run another program](#run-another-program) · [Measure and verify](#measure-and-verify) · [Extract examples](#take-the-examples-with-you) |
 
 ### Your first program
 
@@ -184,7 +187,6 @@ Type `./ava eval --type '250u8.wide_add(10)'`. The shell removes the outer quote
 u8 = 42
 ```
 
-
 #### Wrap at 256
 
 <!-- ava: eval-type id=values/wrap -->
@@ -197,7 +199,6 @@ u8 = 42
 ```text
 u8 = 4
 ```
-
 
 #### Keep the carry
 
@@ -212,7 +213,6 @@ u8 = 4
 u16 = 260
 ```
 
-
 #### Stop at the largest byte
 
 <!-- ava: eval-type id=values/saturation -->
@@ -225,7 +225,6 @@ u16 = 260
 ```text
 u8 = 255
 ```
-
 
 #### Handle an overflow
 
@@ -240,7 +239,6 @@ u8 = 255
 Result[u8, ArithmeticError] = Result.Err(ArithmeticError.Overflow)
 ```
 
-
 #### Infer a floating type
 
 <!-- ava: eval-type id=values/float -->
@@ -253,7 +251,6 @@ Result[u8, ArithmeticError] = Result.Err(ArithmeticError.Overflow)
 ```text
 f32 = 3.0
 ```
-
 
 #### Keep a wide product
 
@@ -427,6 +424,30 @@ fn main() {
 ```
 
 Multiplication takes precedence. Parentheses change which operation runs first.
+
+#### Count changed flags
+
+Compare two bytes of device flags.
+
+<!-- ava: run id=values/mask -->
+```ava
+import "std/io"
+import "std/bits"
+
+fn main() {
+    let before = 0b0011u8
+    let after = 0b0101u8
+    io.println(bits.pop_count(after), bits.hamming_distance(before, after))
+}
+```
+
+**Output**
+
+```text
+2 2
+```
+
+Two flags are set in the new byte. One flag turned off and another turned on, so two positions changed.
 
 ### Decisions and loops
 
@@ -606,7 +627,6 @@ fn main() -> i32 {
 
 Both variables start at zero. The first comparison chooses `usize` for `i`. The sum stays `i32`. If you update the cursor first, declare it as `var i: usize = 0`.
 
-
 #### Keep arithmetic wide enough
 
 <!-- ava: eval id=integers/return -->
@@ -626,7 +646,6 @@ fn main() -> i32 {
 ```
 
 Every byte fits in a `u16`. Moving the addition inside `read` makes it wrap to 14 before the caller sees it.
-
 
 #### Compare signed and unsigned values
 
@@ -820,7 +839,6 @@ fn main() -> i32 {
 
 The closure updates its own saved integer. The two calls return 15 and 22. The outer total is still 5, so the sum is 42.
 
-
 #### Give away a ticket once
 
 <!-- ava: reject id=closures/once at=8:17 -->
@@ -884,7 +902,6 @@ fn main() -> i32 {
 
 The type is `[2]i32`. Change one score and observe the sum.
 
-
 #### Evaluate a fill once
 
 <!-- ava: eval id=arrays/fill -->
@@ -904,7 +921,6 @@ fn main() -> i32 {
 
 All six elements receive 42. The expression runs once.
 
-
 #### Keep the shape of an empty array
 
 <!-- ava: eval id=arrays/empty -->
@@ -920,7 +936,6 @@ fn main() -> i32 {
 ```text
 3
 ```
-
 
 #### Use a coordinate vector
 
@@ -939,7 +954,6 @@ fn main() -> i32 {
 42
 ```
 
-
 #### Ask before indexing
 
 <!-- ava: eval id=arrays/get -->
@@ -957,7 +971,6 @@ fn main() -> i32 {
 ```
 
 `get` returns an `Option`. A direct subscript must be in bounds.
-
 
 #### Diagnose a transposed shape
 
@@ -978,7 +991,6 @@ expected '[3, 2]i32' as the initialiser, found '[2, 3]i32'
 
 Equal storage sizes do not make the dimensions interchangeable.
 
-
 #### Choose open endpoints
 
 <!-- ava: eval id=views/selection -->
@@ -996,7 +1008,6 @@ fn main() -> i32 {
 ```text
 42
 ```
-
 
 #### Change one column
 
@@ -1018,7 +1029,6 @@ fn main() -> i32 {
 
 The view writes through to the matrix. Its last use comes before we read the matrix again.
 
-
 #### Walk rows backwards and skip columns
 
 <!-- ava: eval id=views/reverse -->
@@ -1035,7 +1045,6 @@ fn main() -> i32 {
 ```text
 42
 ```
-
 
 #### Require contiguous storage
 
@@ -1066,7 +1075,6 @@ fn main() -> i32 {
 ```
 
 The full matrix contributes six elements twice. Both checks refuse the cropped matrix.
-
 
 #### Check two lengths before a call
 
@@ -1110,7 +1118,6 @@ fn main() -> i32 {
 ```
 
 Use a signed coordinate before subtracting. Change `x` to 2 to find 20. Use `get(y, x)` to check both axes of a matrix.
-
 
 #### Why does a signed subscript fail?
 
@@ -1185,7 +1192,6 @@ fn main() {
 
 The marker stands for omitted elements. Defaults share a visit budget across the dimensions. To inspect a borrowed view, pass `line(view)`, `matrix(view)` or `volume(view)` from `std/fmt`.
 
-
 #### Ask for every element
 
 <!-- ava: run id=arrays/full -->
@@ -1209,6 +1215,102 @@ fn main() {
 ```
 
 The policy belongs to this presentation. `full` can generate a great deal of output.
+
+#### Allocate an array with a runtime length
+
+Use `std/array` when you know the size only after reading the arguments. The first counter is reserved. Each argument adds another counter.
+
+<!-- ava: run id=arrays/runtime -->
+```ava
+import "std/io"
+import "std/array"
+import "std/process" { Arguments }
+import "std/memory" { AppAllocator }
+
+fn main(args: &Arguments) -> i32 with (allocator: &mut AppAllocator) {
+    let n = args.len() + 1
+    var counts = array.filled([n], 0) catch _ { return 1 }
+    counts[n - 1] = 4
+    io.println(counts.len(), counts[n - 1])
+    0
+}
+```
+
+**Output**
+
+```text
+1 4
+```
+
+Slot zero is the default counter. With no arguments it is the only one. Try `./ava run answer.ava -- red blue` to get `3 4`.
+
+#### Smooth a sensor image
+
+Average each cell with its horizontal and vertical neighbours. At the edges count only samples inside the image.
+
+<!-- ava: run id=apps/image -->
+```ava
+import "std/io"
+
+fn main() {
+    let pixels = [[10, 20, 30], [40, 50, 60], [70, 80, 90]]
+    let offsets = [(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)]
+    var out: [3, 3]i32 = 0
+    for row in 0..3 {
+        for col in 0..3 {
+            var total = 0
+            var count = 0
+            for step in offsets {
+                let y = (row as i32) + step.0
+                let x = (col as i32) + step.1
+                let sample = pixels.get(y, x) ?? { continue }
+                total += sample
+                count += 1
+            }
+            out[row, col] = total / count
+        }
+    }
+    io.println(out)
+}
+```
+
+**Output**
+
+```text
+[[23, 27, 36], [42, 50, 57], [63, 72, 76]]
+```
+
+At the top left we have 10, 20 and 40. Integer division gives 23. Including the centre guarantees a nonzero count. A separate output array keeps later cells from reading earlier averages.
+
+#### Score two observations
+
+Each row has three measurements. Each column of weights produces one score. Add one bias per output column.
+
+<!-- ava: run id=numeric/scores -->
+```ava
+import "std/io"
+import "std/numeric"
+
+fn main() -> i32 {
+    let x = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+    let weights = [[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]
+    var product: [2, 2]f32 = 0.0
+    var scores: [2, 2]f32 = 0.0
+    let bias = [2.0, 4.0]
+    numeric.matmul_into(x, weights, product)
+    numeric.add_axis_into(product, bias, axis = 1, out = scores) catch _ { return 1 }
+    io.println(scores)
+    0
+}
+```
+
+**Output**
+
+```text
+[[6.0, 9.0], [12.0, 15.0]]
+```
+
+The first score is `1 + 3 + 2`. Change `axis` to 0 and predict which scores change. The result still has the correct shape.
 
 ### Text
 
@@ -1392,6 +1494,67 @@ a|b|
 
 The trailing separator survives. The owned result uses the allocator requested by `main`.
 
+#### String and str
+
+Build a label from several pieces and reuse the same storage.
+
+<!-- ava: run id=text/labels -->
+```ava
+import "std/io"
+import "std/strings" { String }
+import "std/memory" { AppAllocator }
+
+fn main() -> i32 with (allocator: &mut AppAllocator) {
+    var label = String.init()
+    label.append("Room") catch _ { return 1 }
+    label.push(' ') catch _ { return 1 }
+    label.append("A") catch _ { return 1 }
+    io.println(label.as_str())
+    label.clear()
+    label.append("café") catch _ { return 2 }
+    io.println(label.as_str(), label.byte_len())
+    0
+}
+```
+
+**Output**
+
+```text
+Room A
+café 5
+```
+
+`String` owns its UTF-8 storage. `as_str()` borrows it. Finish reading that view before changing the string. `push` takes one character and `append` takes text.
+
+#### Split a configuration line
+
+Read the first equals sign as the separator. Spaces around the name and value are optional.
+
+<!-- ava: run id=text/fields -->
+```ava
+import "std/io"
+
+fn main() -> i32 {
+    let line = " channels = red,green,blue "
+    let (key, value) = line.split_once('=') ?? { return 1 }
+    io.println(key.trim())
+    for field in value.trim().split(',') {
+        io.println(field)
+    }
+    0
+}
+```
+
+**Output**
+
+```text
+channels
+red
+green
+blue
+```
+
+Without an equals sign the function returns status 1 before printing a key. The pieces borrow the original text.
 
 #### Borrow text from a String
 
@@ -1414,7 +1577,6 @@ fn main() -> i32 with (allocator: &mut AppAllocator) {
 ```
 
 Use `str` while its owner is live. Keep the `String` when the text must survive.
-
 
 #### Choose a normal form
 
@@ -1628,6 +1790,37 @@ missing case 'true'
 
 Add an unguarded `true` arm after the first arm.
 
+### Option and a missing value
+
+A missing reading and a measured zero have different meanings. Keep the distinction until the caller chooses a fallback.
+
+<!-- ava: run id=outcomes/optional -->
+```ava
+import "std/io"
+
+fn reading(index: i32) -> Option[i32] {
+    let values = [0, 21]
+    values.get(index)
+}
+
+fn main() {
+    for i in [0, 1, 2] {
+        let doubled = reading(i).map(fn(x) { x * 2 })
+        io.println(doubled ?? -1)
+    }
+}
+```
+
+**Output**
+
+```text
+0
+42
+-1
+```
+
+`map` calls the function only for `Option.Some`. The fallback after `??` runs only for `Option.None`. Use `Result` when the caller also needs a reason.
+
 ### Return an error
 
 <!-- ava: eval id=outcomes/digits -->
@@ -1795,7 +1988,6 @@ Option.Some(0) Option.None Result.Err(7)
 
 ### Borrowing and allocation
 
-
 #### Copy an array by value
 
 <!-- ava: eval id=ownership/copy -->
@@ -1813,7 +2005,6 @@ fn main() -> i32 {
 ```text
 42
 ```
-
 
 #### Share one value and edit another
 
@@ -1837,7 +2028,6 @@ fn main() -> i32 {
 
 The parameter types describe the permissions. An explicit `add(&mut n, &delta)` also works.
 
-
 #### End the borrow after its last use
 
 <!-- ava: eval id=ownership/last-use -->
@@ -1856,7 +2046,6 @@ fn main() -> i32 {
 ```text
 42
 ```
-
 
 #### Reject overlapping arguments
 
@@ -1877,7 +2066,6 @@ fn main() -> i32 {
 cannot take exclusive access while this binding is borrowed
 ```
 
-
 #### Borrow two separate elements
 
 <!-- ava: eval id=ownership/disjoint -->
@@ -1896,7 +2084,6 @@ fn main() -> i32 {
 ```text
 42
 ```
-
 
 #### Request storage once at entry
 
@@ -1920,7 +2107,6 @@ fn main() -> i32 with (allocator: &mut AppAllocator) {
 ```
 
 `AppAllocator` lives until `main` has released its local owners. The interpreter supplies an 8 MiB arena. Native Linux uses a page provider.
-
 
 #### Observe the first grant
 
@@ -1946,7 +2132,6 @@ fn main() -> i32 {
 
 The list asks for four 4-byte slots on its first append.
 
-
 #### Handle a small arena
 
 <!-- ava: eval id=memory/limit -->
@@ -1971,7 +2156,6 @@ fn main() -> i32 {
 
 The list asks for four 4-byte slots on its first append.
 
-
 #### Return storage to the parent
 
 <!-- ava: eval id=memory/return -->
@@ -1995,7 +2179,6 @@ fn main() -> i32 with (allocator: &mut AppAllocator) {
 42
 ```
 
-
 #### Reject an escaping allocator handle
 
 <!-- ava: reject id=memory/escape at=2:4 -->
@@ -2017,7 +2200,6 @@ returned value depends on a local allocator or local backing storage
 
 The local backing array would disappear on return.
 
-
 #### Use an owner only once
 
 <!-- ava: reject id=memory/move at=7:5 -->
@@ -2037,7 +2219,6 @@ fn main() -> i32 with (allocator: &mut AppAllocator) {
 ```text
 value 'x' is used after being moved
 ```
-
 
 #### Give a helper a smaller budget
 
@@ -2061,7 +2242,6 @@ fn main() -> i32 with (allocator: &mut AppAllocator) {
 ```
 
 A failed explicit allocation never falls back to the application allocator.
-
 
 #### Clean up on propagation
 
@@ -2087,7 +2267,6 @@ fn main() -> i32 {
 42
 ```
 
-
 #### Separate retired bytes from reusable bytes
 
 <!-- ava: eval id=memory/release -->
@@ -2112,6 +2291,198 @@ fn main() -> i32 {
 The arena keeps the four bytes until reset.
 
 ### Collections
+
+Choose a type by the operation you need. Import the names in the middle column from `std/collections`. For example, `List[T]` is the short name for `ArrayList[T]`. Import either name. The fixed-capacity examples use the separate `std/collections/fixed` import.
+
+| I need to | Start with | Other choices |
+|---|---|---|
+| Edit a sequence by position | [List](#list-and-arraylist) | [LinkedList](#linkedlist), [fixed.List](#fixed-capacity-collections) |
+| Look up a value by key | [Map](#map-and-hashmap) | [TreeMap](#treemap-and-treeset) for ordered queries |
+| Keep each value once | [Set](#set-and-hashset) | [TreeSet](#treemap-and-treeset) for sorted values |
+| Undo the last change | [Stack](#stack-and-arraystack) | [LinkedStack](#linkedstack-and-linkedqueue) |
+| Process arrivals in order | [Queue](#queue-and-arrayqueue) | [LinkedQueue](#linkedstack-and-linkedqueue) |
+| Add or remove at either end | [Deque](#deque-and-arraydeque) | [fixed.Deque](#fixed-capacity-collections) |
+| Take the next job by priority | [PriorityQueue](#priorityqueue-and-heappriorityqueue) | [BinaryHeap and StableHeap](#binaryheap-and-stableheap) |
+| Transform a sequence | [Filter, map and fold](#filter-map-take-and-fold) | [Collect into a set](#collect-a-list-into-a-set) |
+
+#### List and ArrayList
+
+A sensor sent its middle reading late. Start with an empty `List[i32]`, append two values, insert the missing reading and correct it in place.
+
+<!-- ava: run id=collections/readings -->
+```ava
+import "std/io"
+import "std/collections" { List }
+import "std/memory" { AppAllocator }
+
+fn main() -> i32 with (allocator: &mut AppAllocator) {
+    var readings = List[i32].init()
+    readings.append(12) catch _ { return 1 }
+    readings.append(18) catch _ { return 1 }
+    readings.insert(1, 14) catch _ { return 1 }
+    readings[1] += 1
+
+    io.println(readings.len(), readings[1])
+    io.println(readings.get(3) ?? -1)
+    for value in readings { io.println(value) }
+    0
+}
+```
+
+**Output**
+
+```text
+3 15
+-1
+12
+15
+18
+```
+
+Positions start at zero. `readings[1]` requires an existing element. For a copyable value, `get(3)` returns `Option.None` here. The application supplies storage once at construction. If a growth request fails the example exits with status 1.
+
+
+| With a mutable `List[T]` named `xs` | What happens |
+|---|---|
+| `List[i32].from_array([4, 9])` or `List[i32].from_slice(row)` | Copy initial elements into owned storage. Handle the allocation result. |
+| `xs.len()`, `xs.is_empty()`, `xs.capacity()` | Read the number of live items, whether it is zero and the available slots including live ones. |
+| `xs.reserve(n)`, `xs.reserve_additional(n)` | Request room for at least `n` items in total or `n` more. A reservation does not append any items. |
+| `xs.append(x)`, `xs.insert(i, x)` | Add at the end or before position `i`. An insertion position may equal the length. |
+| `xs.get_ref(i)`, `xs.get_mut(i)` | Borrow an existing item if present. Finish using the borrow before growing the list. |
+| `xs.replace(i, x)` | Replace a valid item and return the previous one. |
+| `xs.remove(i)`, `xs.swap_remove(i)` | Return the item if present. The first shifts the tail. The second fills the gap with the last item. |
+| `xs.pop()`, `xs.clear()` | Take the last item if present, or discard all items and retain capacity. |
+| `xs.as_slice()`, `xs.copy_into(dst)` | Borrow the live prefix, or copy the items into a sufficiently large destination. |
+| `xs.iter()`, `xs.iter_mut()`, `xs.into_iter()` | Read, edit through a borrow, or consume the list. |
+
+#### Keep names in a List
+
+For literal labels you can store `StaticStr`. For names built from input use an owned `String`.
+
+<!-- ava: run id=collections/names -->
+```ava
+import "std/collections" { List }
+import "std/io"
+import "std/memory" { AppAllocator }
+import "std/strings" { String }
+
+fn main() -> i32 with (allocator: &mut AppAllocator) {
+    var labels = List[StaticStr].init()
+    labels.append("owner") catch _ { return 1 }
+    var names = List[String].init()
+    for name in "Ada,Grace".split(',') {
+        let owned = String.from_str(name) catch _ { return 2 }
+        names.append(owned) catch _ { return 3 }
+    }
+    for person in names.iter() {
+        io.println(labels[0].as_str(), person.as_str())
+    }
+    0
+}
+```
+
+**Output**
+
+```text
+owner Ada
+owner Grace
+```
+
+The list takes ownership of the string at `append`. Iterating borrows each name so the list remains usable.
+
+#### Remove a cancelled stop
+
+A trip visits stops 10, 20, 30 and 40 in that order. Remove the cancelled second stop, then change the final stop.
+
+<!-- ava: run id=collections/edits -->
+```ava
+import "std/io"
+import "std/collections" { List }
+import "std/memory" { AppAllocator }
+
+fn main() -> i32 with (allocator: &mut AppAllocator) {
+    var route = List[i32].from_array([10, 20, 30, 40]) catch _ { return 1 }
+    let cancelled = route.remove(1) ?? { return 2 }
+    let previous = route.replace(2, 45)
+    io.println(cancelled, previous)
+    io.println(route.pop() ?? -1, route.len())
+    io.println(route[0], route[1])
+    route.clear()
+    io.println(route.is_empty())
+    0
+}
+```
+
+**Output**
+
+```text
+20 40
+45 2
+10 30
+true
+```
+
+Try `swap_remove(1)`. The last stop moves to position 1. Now `replace` returns 30 and the two stops left after `pop` are 10 and 40.
+
+#### Copy a slice and keep a snapshot
+
+Copy only the middle two readings. Reserve space for one more and copy the result back to a fixed array.
+
+<!-- ava: run id=collections/snapshot -->
+```ava
+import "std/io"
+import "std/collections" { List }
+import "std/memory" { AppAllocator }
+
+fn main() -> i32 with (allocator: &mut AppAllocator) {
+    let all = [3, 8, 5, 9]
+    var xs = List[i32].from_slice(all[1..3]) catch _ { return 1 }
+    xs.reserve_additional(1) catch _ { return 2 }
+    xs.append(7) catch _ { return 3 }
+    var saved: [3]i32 = 0
+    let copied = xs.copy_into(saved) ?? { return 4 }
+    xs[0] = 0
+    io.println(copied, saved, xs[0])
+    0
+}
+```
+
+**Output**
+
+```text
+3 [8, 5, 7] 0
+```
+
+A snapshot survives the edit. For a temporary read without copying, [borrow the live prefix](#borrow-the-live-prefix-and-save-a-copy).
+
+#### Find a median and count ties
+
+Sort five response times. Subtract the first index of the median from the first position past it.
+
+<!-- ava: run id=collections/median -->
+```ava
+import "std/io"
+import "std/collections" { List }
+import "std/memory" { AppAllocator }
+
+fn main() -> i32 with (allocator: &mut AppAllocator) {
+    var ms = List[i32].from_array([12, 7, 9, 18, 9]) catch _ { return 1 }
+    ms.sort()
+    let middle = ms[ms.len() / 2]
+    io.println(middle, ms.upper_bound(middle) - ms.lower_bound(middle))
+    0
+}
+```
+
+**Output**
+
+```text
+9 2
+```
+
+The input has an odd, positive length. Before using this on arbitrary data, decide what an empty input or an even number of samples should mean.
+
+#### Supply a small arena explicitly
 
 <!-- ava: eval id=collections/list -->
 ```ava
@@ -2155,6 +2526,35 @@ fn main() -> i32 with (allocator: &mut AppAllocator) {
 42
 ```
 
+#### LinkedList
+
+Restore a missing first page and add the last page. Remove pages from either end until the middle one remains.
+
+<!-- ava: run id=collections/linked-ends -->
+```ava
+import "std/io"
+import "std/collections" { LinkedList }
+import "std/memory" { AppAllocator }
+
+fn main() -> i32 with (allocator: &mut AppAllocator) {
+    var pages = LinkedList[i32].init()
+    pages.push_back(2) catch _ { return 1 }
+    pages.push_front(1) catch _ { return 1 }
+    pages.push_back(3) catch _ { return 1 }
+    io.println(pages.pop_front() ?? 0, pages.pop_back() ?? 0)
+    io.println(pages.len(), pages.pop_front() ?? 0)
+    0
+}
+```
+
+**Output**
+
+```text
+1 3
+1 2
+```
+
+Choose a contiguous `List` when indexing and borrowing slices are the main operations.
 
 #### Remove from opposite ends
 
@@ -2176,6 +2576,68 @@ fn main() -> i32 with (allocator: &mut AppAllocator) {
 42
 ```
 
+#### Map and HashMap
+
+A shop needs to distinguish an empty shelf from an unknown product. The product number is the key.
+
+<!-- ava: run id=collections/inventory -->
+```ava
+import "std/io"
+import "std/collections" { Map }
+import "std/memory" { AppAllocator }
+
+fn main() -> i32 with (allocator: &mut AppAllocator) {
+    var stock = Map[i32, i32].init()
+    let _ = stock.put(101, 5) catch _ { return 1 }
+    stock[101] -= 2
+    let previous = stock.put(101, 0) catch _ { return 2 }
+    io.println(previous ?? -1, stock.len())
+    io.println(stock.get(101) ?? -1, stock.get(202) ?? -1)
+    io.println(stock.remove(101) ?? -1, stock.contains_key(101))
+    0
+}
+```
+
+**Output**
+
+```text
+3 1
+0 -1
+0 false
+```
+
+`put` returns the previous value if there was one. `get` and `remove` return an option. We chose −1 to show a missing key because stock cannot be negative. Only use `stock[key]` when the key exists.
+
+#### Look up a String key with borrowed text
+
+Keep the service table alive and look up more than one label without allocating a fresh key for each query.
+
+<!-- ava: run id=collections/lookup -->
+```ava
+import "std/collections" { Map }
+import "std/io"
+import "std/memory" { AppAllocator }
+import "std/strings" { String }
+
+fn main() -> i32 with (allocator: &mut AppAllocator) {
+    var ports = Map[String, i32].init()
+    let key = String.from_str("web") catch _ { return 1 }
+    let _ = ports.put(key, 8080) catch _ { return 2 }
+    for name in "web,mail".split(',') {
+        io.println(name, ports.get_by(name) ?? -1)
+    }
+    0
+}
+```
+
+**Output**
+
+```text
+web 8080
+mail -1
+```
+
+Use `get_by` with a compatible borrowed key. The table owns the inserted `String`.
 
 #### Replace a value for the same key
 
@@ -2198,6 +2660,38 @@ fn main() -> i32 with (allocator: &mut AppAllocator) {
 42
 ```
 
+#### Set and HashSet
+
+A scanner can report a ticket more than once. Print each ticket on its first arrival and then cancel ticket 18.
+
+<!-- ava: run id=collections/arrivals -->
+```ava
+import "std/io"
+import "std/collections" { Set }
+import "std/memory" { AppAllocator }
+
+fn main() -> i32 with (allocator: &mut AppAllocator) {
+    var seen = Set[i32].init()
+    for ticket in [18, 12, 18, 31, 12] {
+        let fresh = seen.insert(ticket) catch _ { return 1 }
+        if fresh { io.println(ticket) }
+    }
+    let removed = seen.remove(18)
+    io.println(removed, seen.contains(18), seen.len())
+    0
+}
+```
+
+**Output**
+
+```text
+18
+12
+31
+true false 2
+```
+
+The order comes from the input. Traversing a hash set afterwards need not reproduce it.
 
 #### Count distinct items
 
@@ -2219,8 +2713,11 @@ fn main() -> i32 with (allocator: &mut AppAllocator) {
 2
 ```
 
+#### Stack and ArrayStack
 
-#### Undo and redo a change
+##### Undo and redo a change
+
+Undo and redo use two stacks. `push` adds to the top. `pop` removes the most recent item and returns `Option.None` on an empty stack.
 
 <!-- ava: eval id=collections/stack -->
 ```ava
@@ -2242,8 +2739,51 @@ fn main() -> i32 with (allocator: &mut AppAllocator) {
 42
 ```
 
+#### Check balanced brackets with a Stack
 
-#### Reuse the front of a queue
+A stack remembers which closing bracket is due next. Ignore all other characters.
+
+<!-- ava: run id=apps/groups -->
+```ava
+import "std/collections/fixed" as fixed
+import "std/io"
+
+fn balanced(text: str) -> Option[bool] {
+    var expected = fixed.Stack[char, 16].init()
+    for c in text.chars() {
+        if c == '(' {
+            expected.push(')') catch _ { return Option.None }
+        } else if c == '[' {
+            expected.push(']') catch _ { return Option.None }
+        } else if c == ')' or c == ']' {
+            if expected.pop() != Option.Some(c) { return Option.Some(false) }
+        }
+    }
+    Option.Some(expected.is_empty())
+}
+
+fn main() {
+    for text in ["a[(b)]", "([)]", "x("] {
+        io.println(balanced(text) ?? false)
+    }
+}
+```
+
+**Output**
+
+```text
+true
+false
+false
+```
+
+`Option.None` means the nesting exceeded 16 levels. This caller treats that as a failed check. The function distinguishes exhaustion from mismatched brackets.
+
+#### Queue and ArrayQueue
+
+##### Reuse the front of a queue
+
+Serve the first arrival with `dequeue`, then put a new job at the back with `enqueue`. The two jobs still waiting are 19 and 23.
 
 <!-- ava: eval id=collections/queue -->
 ```ava
@@ -2264,6 +2804,69 @@ fn main() -> i32 with (allocator: &mut AppAllocator) {
 42
 ```
 
+#### LinkedStack and LinkedQueue
+
+Keep incoming jobs in arrival order. Undo finished jobs in reverse order.
+
+<!-- ava: run id=collections/linked-work -->
+```ava
+import "std/io"
+import "std/collections" { LinkedStack, LinkedQueue }
+import "std/memory" { AppAllocator }
+
+fn main() -> i32 with (allocator: &mut AppAllocator) {
+    var waiting = LinkedQueue[i32].init()
+    var done = LinkedStack[i32].init()
+    for id in [17, 24] { waiting.enqueue(id) catch _ { return 1 } }
+    while not waiting.is_empty() {
+        let job = waiting.dequeue() ?? { return 2 }
+        done.push(job) catch _ { return 3 }
+    }
+    io.println(done.pop() ?? -1, done.pop() ?? -1)
+    0
+}
+```
+
+**Output**
+
+```text
+24 17
+```
+
+Switch both types to the short names `Stack` and `Queue` and update the import. The same operations work with the array implementations.
+
+#### Deque and ArrayDeque
+
+Report a rolling three-day average. Keep a running sum and subtract the oldest reading when it leaves the window.
+
+<!-- ava: run id=collections/moving-average -->
+```ava
+import "std/io"
+import "std/collections" { Deque }
+import "std/memory" { AppAllocator }
+
+fn main() -> i32 with (allocator: &mut AppAllocator) {
+    var days = Deque[i32].init()
+    var sum = 0
+    for value in [6, 9, 12, 18, 15] {
+        if days.len() == 3 { sum -= days.pop_front() ?? 0 }
+        days.push_back(value) catch _ { return 1 }
+        sum += value
+        if days.len() == 3 { io.println(sum / 3) }
+    }
+    0
+}
+```
+
+**Output**
+
+```text
+9
+13
+15
+```
+
+Only three readings are live. We use integer division and small positive inputs. Change the last value and only the last line changes.
 
 #### Push at either end
 
@@ -2286,8 +2889,11 @@ fn main() -> i32 with (allocator: &mut AppAllocator) {
 42
 ```
 
+#### PriorityQueue and HeapPriorityQueue
 
-#### Break priority ties in insertion order
+##### Break priority ties in insertion order
+
+Pass the priority first and the job second to `push`. `pop` returns the pair. Here both jobs have priority 5. The first arrival wins the tie.
 
 <!-- ava: eval id=collections/heap -->
 ```ava
@@ -2309,6 +2915,164 @@ fn main() -> i32 with (allocator: &mut AppAllocator) {
 42
 ```
 
+#### BinaryHeap and StableHeap
+
+Use `BinaryHeap` when the item is its own priority. These are the next three deadlines in minutes.
+
+<!-- ava: run id=collections/binary -->
+```ava
+import "std/io"
+import "std/collections" { BinaryHeap }
+import "std/memory" { AppAllocator }
+
+fn main() -> i32 with (allocator: &mut AppAllocator) {
+    var times = BinaryHeap[i32].init()
+    for time in [30, 10, 20] { times.push(time) catch _ { return 1 } }
+    while not times.is_empty() { io.println(times.pop() ?? -1) }
+    0
+}
+```
+
+**Output**
+
+```text
+10
+20
+30
+```
+
+Use `.max()` to take the greatest value first. Use `StableHeap` when two records can compare equal and arrival order matters.
+
+#### Dispatch jobs with equal deadlines
+
+Compare only the due time. Look at the order of the two jobs due at minute 10.
+
+<!-- ava: run id=collections/stable -->
+```ava
+import "std/io"
+import "std/collections" { StableHeap }
+import "std/memory" { AppAllocator }
+import "std/order" { Order, Ordering }
+
+struct Job { due: i32, id: i32 }
+
+fn earlier(a: &Job, b: &Job) -> Ordering { a.due.compare(b.due) }
+
+fn main() -> i32 with (allocator: &mut AppAllocator) {
+    var jobs = StableHeap[Job].by(earlier)
+    jobs.push(Job { due = 10, id = 8 }) catch _ { return 1 }
+    jobs.push(Job { due = 5, id = 9 }) catch _ { return 1 }
+    jobs.push(Job { due = 10, id = 2 }) catch _ { return 1 }
+    for job in jobs.into_iter() { io.println(job.id) }
+    0
+}
+```
+
+**Output**
+
+```text
+9
+8
+2
+```
+
+Changing the last deadline to 4 puts job 2 first. `into_iter()` takes ownership of the heap.
+
+#### Fixed capacity collections
+
+A device can hold two pending samples. Record a failed third enqueue, take one sample and retry.
+
+<!-- ava: run id=collections/fixed-window -->
+```ava
+import "std/io"
+import "std/collections/fixed" as fixed
+
+fn main() -> i32 {
+    var pending = fixed.Queue[i32, 2].init()
+    pending.enqueue(11) catch _ { return 1 }
+    pending.enqueue(12) catch _ { return 1 }
+    io.println(pending.enqueue(13).is_err())
+    io.println(pending.dequeue() ?? -1)
+    pending.enqueue(13) catch _ { return 2 }
+    io.println(pending.dequeue() ?? -1, pending.dequeue() ?? -1)
+    0
+}
+```
+
+**Output**
+
+```text
+true
+11
+12 13
+```
+
+These slots live inside the collection. The final argument is the capacity. The same import provides `fixed.Stack[T, N]`, `fixed.Deque[T, N]`, `fixed.List[T, N]`, `fixed.BinaryHeap[T, N]`, `fixed.StableHeap[T, N]` and `fixed.PriorityQueue[P, T, N]`.
+
+#### Count events with a fixed Map and Set
+
+There are only two possible sensor IDs. Store their counts without requesting an application allocator.
+
+<!-- ava: run id=collections/fixed-map -->
+```ava
+import "std/io"
+import "std/collections/fixed" as fixed
+
+fn main() -> i32 {
+    var counts = fixed.Map[i32, i32, 2].init()
+    var active = fixed.Set[i32, 2].init()
+    for id in [11, 11, 24, 11] {
+        let n = counts.get(id) ?? 0
+        let _ = counts.put(id, n + 1) catch _ { return 1 }
+        let _ = active.insert(id) catch _ { return 2 }
+    }
+    io.println(active.len(), counts[11], counts[24])
+    0
+}
+```
+
+**Output**
+
+```text
+2 3 1
+```
+
+Replace the last 11 with a third distinct key. The map refuses the new entry. Updating an existing key still works at capacity.
+
+#### Keep a bounded work list
+
+Move a job from a fixed deque to a stack of completed jobs. Then choose the earliest queued priority.
+
+<!-- ava: run id=collections/fixed-work -->
+```ava
+import "std/io"
+import "std/collections/fixed" as fixed
+
+fn main() -> i32 {
+    var todo = fixed.Deque[i32, 2].init()
+    var done = fixed.Stack[i32, 2].init()
+    todo.push_back(10) catch _ { return 1 }
+    todo.push_front(20) catch _ { return 1 }
+    done.push(todo.pop_front() ?? -1) catch _ { return 1 }
+    io.println(done.pop() ?? -1, todo.pop_back() ?? -1)
+
+    var queue = fixed.PriorityQueue[i32, i32, 2].init()
+    queue.push(3, 10) catch _ { return 2 }
+    queue.push(1, 20) catch _ { return 2 }
+    let (priority, id) = queue.pop() ?? { return 3 }
+    io.println(priority, id)
+    0
+}
+```
+
+**Output**
+
+```text
+20 10
+1 20
+```
+
+In this queue a smaller number wins. Both jobs fit. Reducing the queue capacity to one makes the second push fail.
 
 #### Recover a refused item
 
@@ -2328,7 +3092,6 @@ fn main() -> i32 {
 ```text
 42
 ```
-
 
 #### Clear and refill a list
 
@@ -2351,6 +3114,40 @@ fn main() -> i32 with (allocator: &mut AppAllocator) {
 42
 ```
 
+#### TreeMap and TreeSet
+
+Choose the first appointment at or after 10. Then take each distinct hour in ascending order.
+
+<!-- ava: run id=collections/appointments -->
+```ava
+import "std/io"
+import "std/collections" { TreeMap, TreeSet }
+import "std/memory" { AppAllocator }
+
+fn main() -> i32 with (allocator: &mut AppAllocator) {
+    var bookings = TreeMap[i32, i32].init()
+    var hours = TreeSet[i32].init()
+    for hour in [14, 9, 11, 9] {
+        let _ = bookings.put(hour, hour + 100) catch _ { return 1 }
+        let _ = hours.insert(hour) catch _ { return 2 }
+    }
+    let (hour, room) = bookings.lower_bound(10) ?? { return 3 }
+    io.println(hour, room)
+    while not hours.is_empty() { io.println(hours.pop_first() ?? -1) }
+    0
+}
+```
+
+**Output**
+
+```text
+11 111
+9
+11
+14
+```
+
+`lower_bound` includes an exact match. Try 11 with `upper_bound` to find the first strictly later booking. Both lookups can miss.
 
 #### Find the first key at or above a limit
 
@@ -2374,6 +3171,35 @@ fn main() -> i32 with (allocator: &mut AppAllocator) {
 42
 ```
 
+#### Edit a list and find the first alert
+
+A thermometer reads two degrees too low. Correct the readings in place and find the first corrected temperature above 30.
+
+<!-- ava: run id=collections/calibration -->
+```ava
+import "std/io"
+import "std/collections" { List }
+import "std/memory" { AppAllocator }
+
+fn main() -> i32 with (allocator: &mut AppAllocator) {
+    var values = List[i32].from_array([22, 29, 30]) catch _ { return 1 }
+    for value in values.iter_mut() { value += 2 }
+    var cursor = values.iter()
+    let alert = cursor.find(fn(v) { v > 30 }) ?? { return 2 }
+    io.println(alert)
+    io.println(values[0], values[2])
+    0
+}
+```
+
+**Output**
+
+```text
+31
+24 32
+```
+
+The cursor stops at the first match. A fresh `values.iter()` starts at the first reading.
 
 #### Resume a cursor
 
@@ -2395,7 +3221,6 @@ fn main() -> i32 with (allocator: &mut AppAllocator) {
 ```text
 42
 ```
-
 
 #### Filter, map, take and fold
 
@@ -2423,7 +3248,6 @@ fn main() -> i32 with (allocator: &mut AppAllocator) {
 
 The first two positive numbers are 9 and 12. Doubling happens as the fold requests each value.
 
-
 #### Reduce an empty list
 
 <!-- ava: eval id=collections/reduce -->
@@ -2444,7 +3268,6 @@ fn main() -> i32 with (allocator: &mut AppAllocator) {
 ```text
 42
 ```
-
 
 #### Transfer an owner into the cursor
 
@@ -2470,7 +3293,6 @@ fn main() -> i32 with (allocator: &mut AppAllocator) {
 42
 ```
 
-
 #### Collect a list into a set
 
 <!-- ava: eval id=collections/convert -->
@@ -2490,7 +3312,6 @@ fn main() -> i32 with (allocator: &mut AppAllocator) {
 ```text
 2
 ```
-
 
 #### Borrow the live prefix and save a copy
 
@@ -2540,6 +3361,50 @@ ArrayDeque[2, 3, 4, 5]
 
 Printing leaves the front item available for `pop_front`.
 
+#### Find a route through a building
+
+Rooms are numbered from 0 to 4. From room 0 we can reach rooms 1 and 2. A corridor in the reverse direction is a separate entry. Find the fewest doors to room 4.
+
+<!-- ava: run id=apps/route -->
+```ava
+import "std/io"
+import "std/collections" { Queue }
+import "std/memory" { AppAllocator }
+
+fn main() -> i32 with (allocator: &mut AppAllocator) {
+    let doors: [5, 5]bool = [
+        [false, true,  true,  false, false],
+        [true,  false, false, true,  false],
+        [true,  false, false, true,  true ],
+        [false, true,  true,  false, true ],
+        [false, false, true,  true,  false],
+    ]
+    var distance: [5]i32 = -1
+    var pending = Queue[usize].init()
+    distance[0] = 0
+    pending.enqueue(0) catch _ { return 1 }
+
+    while not pending.is_empty() {
+        let room = pending.dequeue() ?? { return 2 }
+        for next in 0..doors.len() {
+            if not doors[room, next] or distance[next] >= 0 { continue }
+            distance[next] = distance[room] + 1
+            pending.enqueue(next) catch _ { return 1 }
+        }
+    }
+    io.println(distance)
+    0
+}
+```
+
+**Output**
+
+```text
+[0, 1, 1, 2, 2]
+```
+
+The queue visits rooms in increasing distance. Marking a room when we enqueue it avoids duplicate visits. Close the door from 2 to 4. The last distance becomes 3. Close the door from 3 to 4 as well and it stays −1. Scanning one full row per visited room takes at most `n²` checks for `n` rooms.
+
 ### Sort and search
 
 <!-- ava: eval id=ordering/search -->
@@ -2585,7 +3450,6 @@ fn main() -> i32 {
 
 Both 142 and 111 belong to group one. The earlier value stays first.
 
-
 #### Find an insertion position
 
 <!-- ava: eval id=sort/search -->
@@ -2604,7 +3468,6 @@ fn main() -> i32 {
 ```text
 2
 ```
-
 
 #### Reuse storage across two sorts
 
@@ -2627,7 +3490,6 @@ fn main() -> i32 {
 ```text
 42
 ```
-
 
 #### Gather and scatter by position
 
@@ -2747,6 +3609,45 @@ missing input
 
 Redirect stdout to a file. The message stays on stderr.
 
+#### Handle a partial write
+
+A sink accepts two bytes, then asks us to wait. The caller has to know which bytes to retry.
+
+<!-- ava: run id=io/partial -->
+```ava
+import "std/io" { ByteSink, buffered, ErrorKind }
+import "std/io"
+
+struct Device { accepted: usize = 0 }
+
+impl ByteSink for Device {
+    fn transfer(self: &mut Self, data: &[?]u8) -> Result[usize, ErrorKind] {
+        if self.accepted > 0 { return Result.Err(ErrorKind.WouldBlock) }
+        let n = if data.len() > 2 { 2usize } else { data.len() }
+        self.accepted += n
+        Result.Ok(n)
+    }
+}
+
+fn main() -> i32 {
+    var device = Device {}
+    var storage: [8]u8 = 0
+    var out = buffered(device, storage) catch _ { return 1 }
+    out.write("ABCD") catch _ { return 2 }
+    let delayed = out.flush().is_err()
+    io.println(delayed, out.pending())
+    0
+}
+```
+
+**Output**
+
+```text
+true 2
+```
+
+The writer still holds CD. Retry the flush when the device becomes ready. Resending all four bytes could duplicate AB.
+
 #### Flush a buffer
 
 <!-- ava: run id=io/buffering -->
@@ -2769,7 +3670,7 @@ fn main() -> i32 {
 42
 ```
 
-A successful write can leave bytes pending. [Force a partial transfer](examples/streams/progress.ava) to see how many reached the device.
+A successful write can leave bytes pending. The [partial write](#handle-a-partial-write) above shows why checking the flush matters.
 
 #### Pass an argument and an environment value
 
@@ -2821,7 +3722,6 @@ exited with 1
 
 The utility ignores its argument. For no arguments, bind `let args: [0]str = []`. The child uses the parent’s streams.
 
-
 #### Read the bytes a child wrote
 
 <!-- ava: run id=process/capture -->
@@ -2850,7 +3750,6 @@ two words
 
 Only the two used prefixes contain output. Check each as UTF-8 if text is expected. `stdin` defaults to empty input followed by EOF. Set `cwd` or `timeout_ms` by name.
 
-
 #### Recognise a failed launch
 
 <!-- ava: run id=process/missing -->
@@ -2877,7 +3776,6 @@ Use `capture_bytes` for raw input. A timeout and an output limit are distinct fr
 
 ### Files and stored data
 
-
 #### Read a short UTF-8 file
 
 <!-- ava: run id=files/read file=input:caf%C3%A9 -->
@@ -2900,7 +3798,6 @@ café
 ```
 
 Create `input` with `printf café > input` in an empty directory. A trailing newline would be a sixth byte.
-
 
 #### Handle a missing path
 
@@ -2928,7 +3825,6 @@ unavailable
 
 The catch handles every read failure here. Inspect `err.kind()` in a named catch to distinguish missing files.
 
-
 #### Count entries in an empty directory
 
 <!-- ava: run id=files/directory -->
@@ -2953,7 +3849,6 @@ true
 ```
 
 Run each file example in an empty working directory. This one removes the directory it just created.
-
 
 #### Preserve the first report
 
@@ -2980,7 +3875,6 @@ old
 
 The second exclusive installation fails. Use `fs.replace_file` when replacement is intentional.
 
-
 #### Intern a normalised spelling
 
 <!-- ava: eval id=names/intern -->
@@ -3004,6 +3898,60 @@ fn main() -> i32 with (allocator: &mut AppAllocator) {
 1
 ```
 
+#### Borrow a byte range
+
+A packet begins with two header bytes. Read the following three bytes without allocating a copy.
+
+<!-- ava: run id=encoding/span -->
+```ava
+import "std/io"
+import "std/bytes" { ByteSpan }
+
+fn main() -> i32 {
+    let packet: [5]u8 = [1, 3, 20, 40, 60]
+    let body = ByteSpan.new(packet, 2..5) ?? { return 1 }
+    io.println(body.len(), body.get(0) ?? 0, body.get(2) ?? 0)
+    0
+}
+```
+
+**Output**
+
+```text
+3 20 60
+```
+
+The first payload byte has index zero in the span. Try a range ending at 6. The constructor then returns `Option.None`.
+
+#### Store compact integers in a byte budget
+
+A packed list limits the encoded bytes. Larger integers can use more than one slot in that budget.
+
+<!-- ava: run id=encoding/packed -->
+```ava
+import "std/io"
+import "std/packed"
+
+fn main() -> i32 {
+    var offsets = packed.FixedList[u32, 6].init()
+    for n in [1u32, 127, 128, 300] {
+        offsets.append(n) catch _ { return 1 }
+    }
+    let last = offsets.try_get(3) catch _ { return 2 }
+    io.println(offsets.len(), offsets.byte_len(), last ?? 0)
+    io.println(offsets.append(0).is_err())
+    0
+}
+```
+
+**Output**
+
+```text
+4 6 300
+true
+```
+
+The four values occupy one, one, two and two bytes. Compare `fixed.List[u32, 6]`, which has room for six integers regardless of their encoded size.
 
 #### Write and read a compact integer
 
@@ -3029,7 +3977,6 @@ fn main() -> i32 {
 42
 ```
 
-
 #### Keep the prefix after a failed read
 
 <!-- ava: eval id=bytes/packed -->
@@ -3053,11 +4000,9 @@ fn main() -> i32 {
 
 The second integer needs another byte. A failed read keeps the cursor at the start of that integer.
 
-
 ### Count words in a file
 
 Save this complete program as `words.ava`. Prepare `input` with `printf "red blue red green blue" > input`. Run `./ava run words.ava -- input`. The table owns each distinct key. The rows keep offsets into the live text.
-
 
 #### Order the results by count and then spelling
 
@@ -3140,7 +4085,6 @@ green 1
 
 Replace the input with a single word and omit the final newline. The last word still counts.
 
-
 #### Read an empty file
 
 <!-- ava: run id=apps/empty file=input: -->
@@ -3168,14 +4112,14 @@ Create an empty `input` first. The word counter above prints no rows on that inp
 
 Keep this line in `math.ava` next to `answer.ava` for the next two programs.
 
+<!-- ava: fixture id=modules/math -->
 ```ava
 pub fn twice(x: i32) -> i32 { x * 2 }
 ```
 
-
 #### Call a public function from a neighbouring file
 
-<!-- ava: eval id=modules/add file=math.ava:pub%20fn%20twice%28x%3A%20i32%29%20-%3E%20i32%20%7B%20x%20%2A%202%20%7D%0A -->
+<!-- ava: eval id=modules/add file=math.ava:@modules/math -->
 ```ava
 import "./math.ava"
 
@@ -3207,7 +4151,6 @@ private name 'twice'
 
 Restore `pub` to let clients call the function.
 
-
 #### Import a library function
 
 <!-- ava: eval id=math/factorial -->
@@ -3224,7 +4167,6 @@ fn main() -> i32 {
 ```text
 120
 ```
-
 
 #### Infer a type from an argument
 
@@ -3245,7 +4187,6 @@ fn main() -> i32 {
 
 Write `identity[u8](42)` when the width matters.
 
-
 #### Compute a default from the type argument
 
 <!-- ava: eval id=generics/structure -->
@@ -3264,7 +4205,6 @@ fn main() -> i32 {
 ```text
 42
 ```
-
 
 #### Compare active payloads
 
@@ -3288,7 +4228,6 @@ fn main() -> i32 {
 
 Use `Pick.Second(42)` on the right. The tag changes and the comparison fails.
 
-
 #### Supply a length explicitly
 
 <!-- ava: eval id=generics/arguments -->
@@ -3306,7 +4245,6 @@ fn main() -> i32 {
 ```text
 42
 ```
-
 
 #### Override a contextual argument for one call
 
@@ -3329,9 +4267,7 @@ fn main() -> i32 {
 42
 ```
 
-
 ### Traits and operators
-
 
 #### Use a Unicode name
 
@@ -3354,7 +4290,6 @@ fn main() -> i32 {
 ```
 
 Identifier lookup recognises equivalent composed and decomposed spellings. The diagnostic keeps the original source.
-
 
 #### Give two symbols different precedence
 
@@ -3396,8 +4331,7 @@ impl Multiply for i32 {
 42
 ```
 
-Multiplication binds first. Group `(2 ⊕ 4) ⊗ 10` to get 60.
-
+Multiplication binds first. Group `(2 ⊕ 4) ⊗ 10` to get 60. In a companion checkout, try `./ava eval examples/operators/geometry/main.ava`. It imports the operator and uses both `+` and `⊕` on points. The result is 42.
 
 #### Select an associated result by its input
 
@@ -3446,7 +4380,6 @@ fn main() -> i32 {
 
 The same receiver has a scaling operation and a dot product. The right operand determines the result type.
 
-
 #### Use one trait for nested values
 
 <!-- ava: eval id=traits/points -->
@@ -3486,7 +4419,6 @@ fn main() -> i32 {
 
 The array rule removes one dimension. The tuple rule borrows each field with its own type.
 
-
 #### Spot an overlapping implementation
 
 <!-- ava: reject id=traits/overlap at=18:6 -->
@@ -3519,9 +4451,7 @@ duplicate implementation for this trait and type
 
 The general implementation already covers three integers. Keep one rule or give the specialised behaviour a separate name.
 
-
 ### Packs and constant loops
-
 
 #### Forward a borrowed pack
 
@@ -3559,7 +4489,6 @@ fn main() -> i32 {
 42
 ```
 
-
 #### Visit a borrowed pair
 
 <!-- ava: eval id=packs/tuple -->
@@ -3585,7 +4514,6 @@ fn main() -> i32 {
 ```text
 42
 ```
-
 
 #### Use a constant width inside an array type
 
@@ -3618,7 +4546,6 @@ fn main() -> i32 {
 
 Each width supplies a different type. The three sums are 6, 12 and 24.
 
-
 #### Try a runtime array instead
 
 <!-- ava: reject id=constants/runtime at=3:20 -->
@@ -3638,9 +4565,7 @@ const for needs a tuple parameter, pack or preceding constant array literal
 
 Use `for` for runtime data. Use a preceding module constant when the elements must determine types.
 
-
 ### Formatting values
-
 
 #### Choose display or diagnosis
 
@@ -3676,7 +4601,6 @@ fn main() {
 ```text
 [22, 40) Span { start: 22, end: 40 }
 ```
-
 
 #### Keep a private field hidden
 
@@ -3801,7 +4725,6 @@ fn main() -> i32 {
 
 With zero the checked call returns an error before division. The second call has a valid divisor.
 
-
 #### Check a C-compatible layout
 
 <!-- ava: check id=boundary/layout -->
@@ -3821,7 +4744,6 @@ check ok
 ```
 
 Use `eval` on this example to test the actual size on the target.
-
 
 #### Keep the pointed-to integer live
 
@@ -3848,26 +4770,102 @@ Raw access requires you to establish validity, lifetime and exclusive access you
 
 ### Standard library quick reference
 
-Use `import "std/io"` to call `io.println`, or `import "std/sort" { binary_search }` to bring a name into scope. Each link opens examples in this repository.
+Use `import "std/io"` to call `io.println`, or `import "std/sort" { binary_search }` to bring a name into scope. The task links jump to worked examples in this guide.
 
-| Task | Module | Try |
+| Try this | Module | What to remember |
 |---|---|---|
-| Print text or report an error | [`std/io`](examples/formatting/README.md) | `io.println`, `io.eprintln` |
-| Read lines and tokens | [`std/io`](examples/input/README.md) | [Reader examples](examples/input/reader.ava) |
-| Work with files and paths | [`std/fs`](examples/filesystem/README.md) | [Directory inventory](examples/filesystem/inventory.ava) |
-| Read arguments | [`std/process`](examples/process/README.md) | [Count arguments](examples/process/argc.ava) |
-| Own UTF-8 text | [`std/strings`](examples/strings/README.md) | [Grow a string](examples/strings/growth.ava) |
-| Supply storage | [`std/memory`](examples/memory/README.md) | `Arena.new`, `Box` |
-| Allocate an array | [`std/array`](examples/allocated/README.md) | `array.filled` |
-| Store and look up values | [`std/collections`](examples/collections/README.md) | `ArrayList`, `HashMap`, `HashSet` |
-| Sort and search | [`std/sort`](examples/ordering/README.md) | `sort`, `binary_search`, `lower_bound` |
-| Test a function | [`std/testing`](examples/testing/README.md) | `assert_eq` |
+| [Print a line](#hello-world) or [report an error](#use-the-error-stream) | `std/io` | `io.println` and `io.eprintln` write to different streams. [Flush](#flush-a-buffer) a buffered writer before returning. |
+| [Read a number](#double-a-number) | `std/io` | Handle the result of `read_value[i32]()`. [The rest of the line](#keep-the-remainder-of-a-line) can include spaces. |
+| [Inspect a value](#ask-for-every-element) | `std/fmt` | `preview` takes limits. `full` requests every element. |
+| [Read a file](#read-a-short-utf-8-file) | `std/fs` | `fs.read_text` checks UTF-8 and enforces a byte limit. |
+| [Read arguments](#pass-an-argument-and-an-environment-value) or [start a child](#run-another-program) | `std/process` | A launch failure and an ordinary nonzero exit require different checks. |
+| [Borrow text](#borrow-text-from-a-string) | `std/strings` | Keep the owner alive while using `as_str()`. |
+| [Normalise spelling](#choose-a-normal-form) | `std/unicode` | `unicode.nfc` can fail to allocate its result. |
+| [Intern a name](#intern-a-normalised-spelling) | `std/intern` | Normalise before calling `intern` if those spellings should agree. |
+| [Read a compact integer](#write-and-read-a-compact-integer) | `std/encoding` | `reader` borrows the input. Check the result of `read[u32]()`. |
+| [Allocate a row](#allocate-an-array-with-a-runtime-length) | `std/array` | `array.filled` takes dimensions and a value. Handle allocation failure. |
+| [Score two rows](#score-two-observations) | `std/numeric` | `matmul_into` and `add_axis_into` write to caller-supplied arrays. |
+| [Count changed flags](#count-changed-flags) | `std/bits` | `hamming_distance` counts bit positions that differ. |
+| [Borrow a packet](#borrow-a-byte-range) | `std/bytes` | `ByteSpan.new` checks a range against the source length. |
+| [Pack integers](#store-compact-integers-in-a-byte-budget) | `std/packed` | The capacity of `FixedList` is measured in bytes. |
+| [Supply storage](#handle-a-small-arena) | `std/memory` | `Arena.new` uses the bytes you supply. An allocation can fail. |
+| [Store and look up values](#collections) | `std/collections` | `List`, `HashMap` and `HashSet` keep the allocator selected at construction. |
+| [Recover a refused item](#recover-a-refused-item) | `std/collections/fixed` | `append_or_return` gives you the rejected item when the list is full. |
+| [Break a tie](#order-the-results-by-count-and-then-spelling) | `std/order` | Compare the second field only if the first comparison finds equal values. |
+| [Sort and search](#sort-and-search) | `std/sort` | Use the same ordering for `sort` and `binary_search`. |
+| [Import a calculation](#import-a-library-function) | `std/math` | `factorial(5)` gives 120. |
+| [Find a slope](#check-the-slope-of-a-square) | `std/diff` | `value_and_grad` writes into the gradient array you supply. |
+| [Check a pointer](#keep-the-pointed-to-integer-live) | `std/ptr` | `ptr.from_mut` needs a live target for the duration of access. |
+| [Check a function](#check-a-function) | `std/testing` | `assert_eq` takes the actual value first and the expected value second. |
+| [Validate a benchmark](#check-a-benchmark-before-timing) | `std/benchmark` | `measure` takes the workload and its validation function. |
+
+Use [the collection table](#collections) for stacks, queues, heaps, sets and lists. For fixed capacity, put the capacity last, as in `fixed.Queue[i32, 2]`.
+
+### Measure and verify
+
+The four optional exercises below are illustrations. The documentation checker counts them separately.
+
+#### Check a benchmark before timing
+
+<!-- ava: illustration id=testing/benchmark -->
+```ava
+import "std/benchmark" { measure }
+
+fn square(x: i32) -> i32 { x * x }
+
+bench "square" {
+    measure(square, validate = fn() { square(7) == 49 })
+}
+```
+
+Save this as `answer.ava` and run `./ava bench answer.ava --check`. On Linux x86-64 remove `--check` to run validation and measure the workload. A timing has no single expected value.
+
+#### Count visits
+
+<!-- ava: illustration id=tools/profile -->
+```ava
+fn twice(x: i32) -> i32 { x * 2 }
+
+fn main() -> i32 {
+    var total = 0
+    for i in 0..7 { total += twice(i as i32) }
+    total
+}
+```
+
+Use `./ava eval answer.ava --profile counts.txt` with a fresh output path. Find the entry for `twice`. Change the upper bound to 8 and compare the counts.
+
+#### State a condition on every input
+
+<!-- ava: illustration id=tools/proof -->
+```ava
+pub fn before(i: i64, n: u64) -> bool
+    ensures result == (i < 0 or (i as u64) < n)
+{
+    i < n
+}
+
+fn main() -> i32 { if before(-1, 0) { 42 } else { 0 } }
+```
+
+Try `./ava show proof answer.ava`. With `tools/verify.py` in the checkout and `z3-solver` installed for `python3`, `./ava verify answer.ava before` asks the solver about the stated condition. The proof concerns this function and its model.
+
+#### Change an independent copy
+
+<!-- ava: illustration id=tools/extract -->
+```ava
+fn main() -> i32 { 6 * 8 }
+```
+
+Extract `start/answer` as described below. Edit the copy to match this program. Evaluating it should give 48. The original example still gives 42.
 
 ### Commands
 
 | From the repository root | What to expect |
 |---|---|
 | `./ava check answer.ava` | Check the source without running the application. |
+| `./ava check --type answer.ava` | See the entry result type without running the body. |
+| `./ava eval --type '6 * 7'` | Inspect an expression, including its type. |
 | `./ava eval answer.ava` | Execute once and print the result, including unit. |
 | `./ava run answer.ava` | Execute once and use the application’s status. |
 | `./ava show ir answer.ava` | Inspect the instructions. |
@@ -3876,15 +4874,31 @@ Use `import "std/io"` to call `io.println`, or `import "std/sort" { binary_searc
 
 Use `--` before arguments for the application. Add `--profile FILE` before that separator to record interpreter counts in a new file. The profile records an integer. Unit maps to zero.
 
+### Take the examples with you
+
+From the companion root, choose new output paths. `test` executes trusted programs with the current user’s permissions. `extract` and `guide` only read the page and write copies.
+
+```sh
+./ava run tools/avadoc/main.ava -- test README.md --id start
+./ava run tools/avadoc/main.ava -- test README.md
+./ava run tools/avadoc/main.ava -- extract README.md -o lessons --id start/answer
+./ava eval lessons/start.answer/answer.ava
+./ava run tools/avadoc/main.ava -- guide README.md -o Ava.md
+```
+
+Look in the raw Markdown just above each example for `id=`. Use the complete name to select one case or the part before the slash for a group.
+
+The standalone guide uses the companion compiler through Lesson 68. Keep the compiler and its `lib` directory too if you want to run the programs offline. To check or extract examples offline, also keep `tools/avadoc/` and the source page. You can give `test` and `extract` the exported `Ava.md` in place of `README.md`. The optional links to additional examples require a connection. The code is available under the MIT licence. Copyright 2026 Arun Sah.
+
 <!-- ava:guide end -->
 
 ## Follow a lesson
 
-Begin with the [preface](https://arunsah.com/building-a-compiler/preface/). Explore [generics](examples/generics/README.md), [traits](examples/traits/README.md) and [closures](examples/closures/README.md). The [examples](examples/README.md) include [entry points](examples/execution/README.md), [program arguments](examples/process/README.md) and [profiles](examples/profiles/README.md). Try `./ava eval examples/sum-even.ava` and `./ava show ir examples/sum-even.ava` to follow the same calculation at two levels.
+Begin with the [preface](https://arunsah.com/building-a-compiler/preface/). Use [generics](#imports-and-generic-functions), [traits](#traits-and-operators) and [closures](#remember-a-running-total) above for the basics. For larger variants see the [generic](examples/generics/README.md), [trait](examples/traits/README.md) and [closure](examples/closures/README.md) directories. The [examples](examples/README.md) include [entry points](examples/execution/README.md), [program arguments](examples/process/README.md) and [profiles](examples/profiles/README.md). Try `./ava eval examples/sum-even.ava` and `./ava show ir examples/sum-even.ava` to follow the same calculation at two levels.
 
-Use the [checkpoint list](https://arunsah.com/building-a-compiler/first-edition/checkpoints.tsv) to find the code for a lesson. For example, `git switch --detach v0.4.0` selects Lesson 4. Rebuild the compiler when switching versions and use the matching library. At checkpoints through Lesson 60, `run` displays the result. Use `eval` for that purpose from Lesson 61 onward.
+Use the [checkpoint list](https://arunsah.com/building-a-compiler/first-edition/checkpoints.tsv) to find the code for a lesson. For example, `git switch --detach v0.4.0` selects Lesson 4. Rebuild the compiler when switching versions and use the matching library. From Lesson 6 through Lesson 60, `run` displays the result. Use `eval` for that purpose from Lesson 61 onward.
 
-The compiler and these examples need no Python. See [Optional tools](tools/README.md) for proof, build reuse, offline packages and table generation.
+Building the compiler and running the guide need no Python. See [Optional tools](tools/README.md) for proof, build reuse, offline packages and table generation.
 
 ## Licence
 
