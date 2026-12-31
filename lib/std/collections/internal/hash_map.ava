@@ -1,3 +1,4 @@
+import "std/fmt" { Debug, Display, Formatter, FormatError }
 import "../traits" as traits
 import "std/memory" { Allocator, AllocError, ReservationSource, Slots }
 import "./hash_key.ava" { HashKey, KeyQuery, Exact }
@@ -386,4 +387,44 @@ impl[K, V] traits.Map[K, V] for HashMap[K, V] {
     fn put(self: &mut Self, key: K, value: V) -> Result[Option[V], InsertError] { self.put(key, value) }
     fn get_ref(self: &Self, key: &K) -> Option[&V] { self.get_ref(key) }
     fn remove(self: &mut Self, key: &K) -> Option[V] { self.remove(key) }
+}
+
+// Present entries in the same order as an ordinary shared iteration.
+impl[K: HashKey + Storable + Debug, V: Storable + Debug] Debug for HashMap[K, V] {
+    fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        if not out.enter() { return out.write("...") }
+        defer out.leave()
+        out.write("HashMap[")?
+        let n = self.len()
+        let edge = out.prefix(n)
+        var count = 0usize
+        for (key, value) in self {
+            if count != 0 { out.write(", ")? }
+            if count == edge or not out.visit() { out.write("...")?; break }
+            key.inspect(out)?
+            out.write(": ")?
+            value.inspect(out)?
+            count += 1
+        }
+        out.write("]")
+    }
+}
+impl[K: HashKey + Storable + Display, V: Storable + Display] Display for HashMap[K, V] {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        if not out.enter() { return out.write("...") }
+        defer out.leave()
+        out.write("HashMap[")?
+        let n = self.len()
+        let edge = out.prefix(n)
+        var count = 0usize
+        for (key, value) in self {
+            if count != 0 { out.write(", ")? }
+            if count == edge or not out.visit() { out.write("...")?; break }
+            key.display(out)?
+            out.write(": ")?
+            value.display(out)?
+            count += 1
+        }
+        out.write("]")
+    }
 }

@@ -1,3 +1,4 @@
+import "std/fmt" { Debug, Display, Formatter, FormatError }
 import "../traits" as traits
 import "./iterator.ava" { Iterator, Iter, InsertError, Sink, Destination }
 import "std/memory" { Allocator, AllocError, ReservationSource }
@@ -252,4 +253,40 @@ impl[T] traits.Deque[T] for LinkedList[T] {
     fn push_front(self: &mut Self, item: T) -> Result[void, InsertError] { self.push_front(item) }
     fn pop_back(self: &mut Self) -> Option[T] { self.pop_back() }
     fn pop_front(self: &mut Self) -> Option[T] { self.pop_front() }
+}
+
+// Present entries in the same order as an ordinary shared iteration.
+impl[T: Storable + Debug] Debug for LinkedList[T] {
+    fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        if not out.enter() { return out.write("...") }
+        defer out.leave()
+        out.write("LinkedList[")?
+        let n = self.len()
+        let edge = out.prefix(n)
+        var count = 0usize
+        for value in self {
+            if count != 0 { out.write(", ")? }
+            if count == edge or not out.visit() { out.write("...")?; break }
+            value.inspect(out)?
+            count += 1
+        }
+        out.write("]")
+    }
+}
+impl[T: Storable + Display] Display for LinkedList[T] {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        if not out.enter() { return out.write("...") }
+        defer out.leave()
+        out.write("LinkedList[")?
+        let n = self.len()
+        let edge = out.prefix(n)
+        var count = 0usize
+        for value in self {
+            if count != 0 { out.write(", ")? }
+            if count == edge or not out.visit() { out.write("...")?; break }
+            value.display(out)?
+            count += 1
+        }
+        out.write("]")
+    }
 }

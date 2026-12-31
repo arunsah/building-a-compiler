@@ -1,3 +1,4 @@
+import "std/fmt" { Debug, Display, Formatter, FormatError }
 import "../traits" as traits
 import "std/memory" { Allocator, AllocError }
 import "std/order" { Order }
@@ -62,5 +63,41 @@ impl[T] TreeSet[T] {
     pub fn upper_bound(self: &Self, key: &T) -> Option[&T] {
         let (item, _) = self.map.upper_bound(key) ?? { return Option.None }
         Option.Some(&item)
+    }
+}
+
+// Present entries in the same order as an ordinary shared iteration.
+impl[T: Order + Storable + Debug] Debug for TreeSet[T] {
+    fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        if not out.enter() { return out.write("...") }
+        defer out.leave()
+        out.write("TreeSet[")?
+        let n = self.len()
+        let edge = out.prefix(n)
+        var count = 0usize
+        for value in self {
+            if count != 0 { out.write(", ")? }
+            if count == edge or not out.visit() { out.write("...")?; break }
+            value.inspect(out)?
+            count += 1
+        }
+        out.write("]")
+    }
+}
+impl[T: Order + Storable + Display] Display for TreeSet[T] {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        if not out.enter() { return out.write("...") }
+        defer out.leave()
+        out.write("TreeSet[")?
+        let n = self.len()
+        let edge = out.prefix(n)
+        var count = 0usize
+        for value in self {
+            if count != 0 { out.write(", ")? }
+            if count == edge or not out.visit() { out.write("...")?; break }
+            value.display(out)?
+            count += 1
+        }
+        out.write("]")
     }
 }

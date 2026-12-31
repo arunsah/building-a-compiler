@@ -1,3 +1,4 @@
+import "std/fmt" { Debug, Display, Formatter, FormatError }
 import "std/order" { Order, Ordering, ascending }
 import "std/sort/merge.ava" { Runs, stable }
 import "std/sort/search.ava" { boundary, find_first }
@@ -279,5 +280,41 @@ impl[T: Storable + Order] ArrayList[T] {
     pub fn binary_search(self: &Self, key: &T) -> Option[usize] {
         let probe = fn(i: usize) { ascending[T](&self[i], &key) }
         find_first(self.len(), probe)
+    }
+}
+
+// Present entries in the same order as an ordinary shared iteration.
+impl[T: Storable + Debug] Debug for ArrayList[T] {
+    fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        if not out.enter() { return out.write("...") }
+        defer out.leave()
+        out.write("ArrayList[")?
+        let n = self.len()
+        let edge = out.prefix(n)
+        var count = 0usize
+        for value in self {
+            if count != 0 { out.write(", ")? }
+            if count == edge or not out.visit() { out.write("...")?; break }
+            value.inspect(out)?
+            count += 1
+        }
+        out.write("]")
+    }
+}
+impl[T: Storable + Display] Display for ArrayList[T] {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        if not out.enter() { return out.write("...") }
+        defer out.leave()
+        out.write("ArrayList[")?
+        let n = self.len()
+        let edge = out.prefix(n)
+        var count = 0usize
+        for value in self {
+            if count != 0 { out.write(", ")? }
+            if count == edge or not out.visit() { out.write("...")?; break }
+            value.display(out)?
+            count += 1
+        }
+        out.write("]")
     }
 }

@@ -1,0 +1,35 @@
+import "std/fmt" { Display, TextSink, write, PreviewOptions, preview }
+
+struct Count { bytes: usize = 0, calls: usize = 0, limit: usize }
+impl TextSink[usize] for Count {
+    fn send(self: &mut Self, fragment: str) -> Result[void, usize] {
+        self.calls += 1
+        if self.calls > self.limit { return Result.Err(self.bytes) }
+        self.bytes += fragment.byte_len()
+        Result.Ok(())
+    }
+}
+
+fn render[T: Display](sink: &mut Count, value: &T) -> Result[void, void] {
+    write[Count, usize, T](sink, value) catch _ { return Result.Err(()) }
+    Result.Ok(())
+}
+
+fn main() -> i32 {
+    let data: [8, 8, 8, 8]i32 = 7
+    var stopped = Count { limit = 2 }
+    if render(stopped, data).is_ok() { return 1 }
+    if stopped.calls != 3 or stopped.bytes != 2 { return 2 }
+    var sink = Count { limit = 100 }
+    let text = "λ🙂λ🙂λ🙂"
+    render(sink, preview(text, PreviewOptions { bytes = 0 })) catch _ { return 3 }
+    if sink.bytes != 0 or sink.calls != 0 { return 4 }
+    var refusal = Count { limit = 1 }
+    if render(refusal, preview(text, PreviewOptions { bytes = 9 })).is_ok() { return 9 }
+    if refusal.calls != 2 or refusal.bytes != 6 { return 10 }
+    render(sink, preview(text, PreviewOptions { bytes = 9 })) catch _ { return 5 }
+    if sink.bytes != 9 { return 6 }
+    render(sink, preview(data, PreviewOptions { limit = 0 })) catch _ { return 7 }
+    if sink.bytes != 14 { return 8 }
+    42
+}

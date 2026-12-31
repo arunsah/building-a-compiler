@@ -1,3 +1,4 @@
+import "std/fmt" { Debug, Display, Formatter, FormatError }
 import "../traits" as traits
 import "std/memory" { Allocator, ReservationSource }
 import "./hash_key.ava" { HashKey, KeyQuery }
@@ -116,4 +117,40 @@ impl[T] traits.Set[T] for HashSet[T] {
     fn insert(self: &mut Self, item: T) -> Result[bool, InsertError] { self.insert(item) }
     fn contains(self: &Self, item: &T) -> bool { self.contains(item) }
     fn remove(self: &mut Self, item: &T) -> bool { self.remove(item) }
+}
+
+// Present entries in the same order as an ordinary shared iteration.
+impl[T: HashKey + Storable + Debug] Debug for HashSet[T] {
+    fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        if not out.enter() { return out.write("...") }
+        defer out.leave()
+        out.write("HashSet[")?
+        let n = self.len()
+        let edge = out.prefix(n)
+        var count = 0usize
+        for value in self {
+            if count != 0 { out.write(", ")? }
+            if count == edge or not out.visit() { out.write("...")?; break }
+            value.inspect(out)?
+            count += 1
+        }
+        out.write("]")
+    }
+}
+impl[T: HashKey + Storable + Display] Display for HashSet[T] {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        if not out.enter() { return out.write("...") }
+        defer out.leave()
+        out.write("HashSet[")?
+        let n = self.len()
+        let edge = out.prefix(n)
+        var count = 0usize
+        for value in self {
+            if count != 0 { out.write(", ")? }
+            if count == edge or not out.visit() { out.write("...")?; break }
+            value.display(out)?
+            count += 1
+        }
+        out.write("]")
+    }
 }

@@ -998,6 +998,53 @@ fn main() -> i32 {
 
 Each result cell is a dot product. Both inputs must agree on `Q`. Delete the last row of `b` to see the check.
 
+#### Check both ends of a row
+
+<!-- ava: run id=arrays/preview -->
+```ava
+import "std/io"
+
+fn main() {
+    var row: [1000]i32 = 0
+    row[0] = 11
+    row[999] = 99
+    io.println(row)
+}
+```
+
+**Output**
+
+```text
+[11, 0, ..., 0, 99]
+```
+
+The marker stands for omitted elements. Defaults share a visit budget across the dimensions. To inspect a borrowed view, pass `line(view)`, `matrix(view)` or `volume(view)` from `std/fmt`.
+
+
+#### Ask for every element
+
+<!-- ava: run id=arrays/full -->
+```ava
+import "std/io"
+import "std/fmt" { full, preview, PreviewOptions }
+
+fn main() {
+    let values = [1, 2, 3, 4, 5, 6]
+    let policy = PreviewOptions { edge = 1 }
+    io.println(preview(values, policy))
+    io.println(full(values))
+}
+```
+
+**Output**
+
+```text
+[1, ..., 6]
+[1, 2, 3, 4, 5, 6]
+```
+
+The policy belongs to this presentation. `full` can generate a great deal of output.
+
 ### Text
 
 <!-- ava: eval id=text/utf8 -->
@@ -2302,6 +2349,32 @@ fn main() -> i32 with (allocator: &mut AppAllocator) {
 42
 ```
 
+#### Read a deque in logical order
+
+<!-- ava: run id=collections/inspect -->
+```ava
+import "std/io"
+import "std/collections" { Deque }
+import "std/memory" { AppAllocator }
+
+fn main() -> i32 with (allocator: &mut AppAllocator) {
+    var q = Deque[i32].with_capacity(4) catch _ { return 1 }
+    for i in [1, 2, 3, 4] { q.push_back(i) catch _ { return 2 } }
+    let _ = q.pop_front()
+    q.push_back(5) catch _ { return 3 }
+    io.println(q)
+    0
+}
+```
+
+**Output**
+
+```text
+ArrayDeque[2, 3, 4, 5]
+```
+
+Printing leaves the front item available for `pop_front`.
+
 ### Sort and search
 
 <!-- ava: eval id=ordering/search -->
@@ -2323,6 +2396,101 @@ fn main() -> i32 {
 ```
 
 Sorting puts 42 at the last index. Search for 43 instead and `??` supplies the length, 3.
+
+#### Keep the order of ties
+
+<!-- ava: eval id=sort/stable -->
+```ava
+import "std/sort" { sort_by }
+
+fn group(x: &i32) -> i32 { x / 100 }
+
+fn main() -> i32 {
+    var a = [204, 142, 111]
+    sort_by(a, group)
+    a[0] % 100
+}
+```
+
+**Return value**
+
+```text
+42
+```
+
+Both 142 and 111 belong to group one. The earlier value stays first.
+
+
+#### Find an insertion position
+
+<!-- ava: eval id=sort/search -->
+```ava
+import "std/sort" { lower_bound, binary_search }
+
+fn main() -> i32 {
+    let a = [10, 20, 40]
+    if binary_search(a, 30).is_some() { return -1 }
+    lower_bound(a, 30) as i32
+}
+```
+
+**Return value**
+
+```text
+2
+```
+
+
+#### Reuse storage across two sorts
+
+<!-- ava: eval id=sort/scratch -->
+```ava
+import "std/sort" { sort, FixedScratch }
+
+fn main() -> i32 {
+    var work = FixedScratch[i32, 8].init()
+    var a = [19, 21, 23, 25, 27, 29, 31, 33, 20, 22, 24, 26, 28, 30, 32, 34, 36]
+    var b = [23, 25, 27, 29, 31, 33, 35, 37, 24, 26, 28, 30, 32, 34, 36, 38, 40]
+    sort(a, scratch = work)
+    sort(b, scratch = work)
+    a[0] + b[0]
+}
+```
+
+**Return value**
+
+```text
+42
+```
+
+
+#### Gather and scatter by position
+
+<!-- ava: eval id=sort/indices -->
+```ava
+import "std/sort" { IndexError, gather_into, scatter_into }
+
+fn main() -> i32 {
+    let a = [10, 20, 30, 40]
+    let ids: [3]usize = [2, 0, 2]
+    var out: [3]i32 = 0
+    if gather_into(a, ids, out).is_err() { return -1 }
+    if out != [30, 10, 30] { return -2 }
+    let updates = [5, 7, 9]
+    var dst = a
+    if scatter_into(updates, ids, dst).is_err() { return -3 }
+    if dst != [7, 20, 9, 40] { return -4 }
+    42
+}
+```
+
+**Return value**
+
+```text
+42
+```
+
+The last update wins when two destinations are equal. Both operations check the entire index vector before the first write.
 
 ### Console input
 
@@ -3330,6 +3498,36 @@ test "digits" {
 ```
 
 Change `n < 10` to `n < 9` and replay with the same seed.
+
+#### Check the slope of a square
+
+<!-- ava: eval id=numeric/gradient -->
+```ava
+import "std/diff" { Graph, Error }
+
+fn slope() -> Result[f32, Error] {
+    var g = Graph[2].init()
+    let x = g.input(0)?
+    let square = g.mul(x, x)?
+    var grad: [1]f32 = 0.0
+    let p = [21.0]
+    let _ = g.value_and_grad(square, p, grad)?
+    Result.Ok(grad[0])
+}
+
+fn main() -> i32 {
+    let derivative = slope() catch _ { return -1 }
+    derivative as i32
+}
+```
+
+**Return value**
+
+```text
+42
+```
+
+The derivative of x² at 21 is 42. Both inputs to multiplication refer to the same node. Both paths contribute.
 
 ### Standard library quick reference
 

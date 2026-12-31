@@ -12,12 +12,79 @@ pub trait Display {
 
 // The route exists for one synchronous call. Only its caller sees the
 // destination type and keeps the first concrete error.
-pub struct Formatter { route: &mut Scoped[str] }
+// One account for a whole presentation, shared by all nested formatters.
+pub struct PreviewOptions {
+    pub edge: usize = 2, pub limit: usize = 64, pub bytes: usize = 4096, pub depth: usize = 12,
+}
+pub struct Formatter {
+    route: &mut Scoped[str],
+    options: PreviewOptions = PreviewOptions {},
+    level: usize = 0, seen: usize = 0, used: usize = 0,
+    explicit: bool = false, unlimited: bool = false, cut: bool = false,
+}
+
+fn smaller(a: usize, b: usize) -> usize { if a < b { a } else { b } }
+
 
 impl Formatter {
-    pub fn write(self: &mut Self, fragment: str) -> Result[void, FormatError] {
+    fn send(self: &mut Self, fragment: str) -> Result[void, FormatError] {
         let cb = self.route
         if cb.call(fragment) { Result.Ok(()) } else { Result.Err(FormatError.Stopped) }
+    }
+
+    pub fn write(self: &mut Self, fragment: str) -> Result[void, FormatError] {
+        if self.cut { return Result.Err(FormatError.Stopped) }
+        if fragment.byte_len() == 0 { return Result.Ok(()) }
+        if self.unlimited or (self.level == 0 and not self.explicit) {
+            return self.send(fragment)
+        }
+        let left = self.options.bytes - self.used
+        let dots = smaller(3, left)
+        if fragment.byte_len() <= left - dots {
+            self.send(fragment)?
+            self.used += fragment.byte_len()
+            return Result.Ok(())
+        }
+        // Keep the marker inside the byte budget. A UTF-8 boundary is at
+        // most three bytes back. Never split one encoded scalar.
+        var n = left - dots
+        while n > 0 {
+            let prefix = fragment.slice_bytes(0..n) catch _ { n -= 1; continue }
+            self.send(prefix)?
+            self.used += n
+            break
+        }
+        if dots > 0 { self.send(if dots == 3 { "..." } else if dots == 2 { ".." } else { "." })? }
+        self.cut = true
+        Result.Err(FormatError.Stopped)
+    }
+
+    pub fn enter(self: &mut Self) -> bool {
+        if self.level == 0 and not self.explicit {
+            self.used = 0
+            self.seen = 0
+        }
+        if not self.unlimited and self.level >= self.options.depth { return false }
+        self.level += 1
+        true
+    }
+
+    pub fn leave(self: &mut Self) -> void {
+        if self.level > 0 { self.level -= 1 }
+    }
+
+    // Count containers as well as leaves. Even a row of empty arrays costs work.
+    pub fn visit(self: &mut Self) -> bool {
+        if self.unlimited { return true }
+        if self.seen >= self.options.limit { return false }
+        self.seen += 1
+        true
+    }
+
+    pub fn prefix(self: &Self, length: usize) -> usize {
+        let e = self.options.edge
+        if self.unlimited or length == 0 or e >= length / 2 { return length }
+        e
     }
 
     // Called only for freshly encoded scalars and ASCII digits. The caller
@@ -158,7 +225,9 @@ impl[S: TextSink[E], E] Receiver[str] for Frame[S, E] {
 
 fn render[T: Display](value: &T, cb: &mut Scoped[str]) -> Result[void, FormatError] {
     var out = Formatter { route = &mut cb }
-    value.display(out)
+    let result = value.display(out)
+    if out.cut { return Result.Ok(()) }
+    result
 }
 
 pub fn write[S: TextSink[E], E, T: Display](device: &mut S, value: &T)
@@ -214,7 +283,10 @@ impl[T: Display] Display for SharedField[T] {
 impl[T: Display, Tail: Pieces] Pieces for Format[T, Tail] {
     fn pieces(self: &Self, out: &mut Formatter, trim: bool) -> Result[void, FormatError] {
         self.before.pieces(out, trim)?
-        self.value.display(out)?
+        let written = self.value.display(out)
+        if out.cut and not out.explicit and out.level == 0 {
+            out.cut = false
+        } else { written? }
         self.rest.pieces(out, trim)
     }
 }
@@ -601,116 +673,362 @@ impl Debug for f128 {
 }
 // End of generated floating adapters.
 
-// Structural formatters borrow the elements in logical order.
-impl Display for void {
+
+// These adapters hold shared loans. The outermost policy owns the limits.
+pub struct Preview[T] { value: &T, options: PreviewOptions, unlimited: bool }
+
+pub fn preview[T: Display](value: &T, options: PreviewOptions = PreviewOptions {}) -> Preview[T] {
+    Preview[T] { value = &value, options, unlimited = false }
+}
+
+pub fn full[T: Display](value: &T) -> Preview[T] {
+    Preview[T] { value = &value, options = PreviewOptions {}, unlimited = true }
+}
+
+impl[T: Display] Display for Preview[T] {
     fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
-        out.write("()")
+        let value = self.value
+        if out.level != 0 or out.explicit { return value.display(out) }
+        let saved = out.options
+        out.options = self.options
+        out.explicit = true
+        out.unlimited = self.unlimited
+        out.seen = 0
+        out.used = 0
+        let result = value.display(out)
+        out.options = saved
+        out.explicit = false
+        out.unlimited = false
+        if out.cut { out.cut = false; return Result.Ok(()) }
+        result
     }
 }
+
+impl Display for void {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] { out.write("()") }
+}
+
 impl[const N: usize, T: Display] Display for [N]T {
     fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        if not out.enter() { return out.write("...") }
+        defer out.leave()
         out.write("[")?
-        for i in 0usize..N {
+        let n = N
+        let edge = out.prefix(n)
+        var i = 0usize
+        while i < n {
             if i != 0 { out.write(", ")? }
+            if i == edge {
+                out.write("...")?
+                if edge == 0 or (not out.unlimited and out.seen == out.options.limit) { break }
+                out.write(", ")?
+                i = n - edge
+            }
+            if not out.visit() { out.write("...")?; break }
             self[i].display(out)?
+            i += 1
         }
         out.write("]")
     }
 }
+
 impl[T: Display...] Display for (T...) {
     fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        if not out.enter() { return out.write("...") }
+        defer out.leave()
         out.write("(")?
         var count = 0
+        var complete = true
         const for field in self {
             if count != 0 { out.write(", ")? }
+            if not out.visit() { out.write("...")?; complete = false; break }
             field.display(out)?
             count += 1
         }
-        if count == 1 { out.write(",")? }
+        if count == 1 and complete { out.write(",")? }
         out.write(")")
     }
 }
+
 impl[T: Display] Display for Option[T] {
     fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        if not out.enter() { return out.write("...") }
+        defer out.leave()
         match self {
             Option.None -> out.write("Option.None"),
             Option.Some(value) -> {
                 out.write("Option.Some(")?
-                value.display(out)?
+                if out.visit() { value.display(out)? } else { out.write("...")? }
                 out.write(")")
             },
         }
     }
 }
+
 impl[T: Display, E: Display] Display for Result[T, E] {
     fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        if not out.enter() { return out.write("...") }
+        defer out.leave()
         match self {
             Result.Ok(value) -> {
                 out.write("Result.Ok(")?
-                value.display(out)?
+                if out.visit() { value.display(out)? } else { out.write("...")? }
                 out.write(")")
             },
             Result.Err(value) -> {
                 out.write("Result.Err(")?
-                value.display(out)?
+                if out.visit() { value.display(out)? } else { out.write("...")? }
                 out.write(")")
             },
         }
     }
 }
+
 impl Debug for void {
-    fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
-        out.write("()")
-    }
+    fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] { out.write("()") }
 }
+
 impl[const N: usize, T: Debug] Debug for [N]T {
     fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        if not out.enter() { return out.write("...") }
+        defer out.leave()
         out.write("[")?
-        for i in 0usize..N {
+        let n = N
+        let edge = out.prefix(n)
+        var i = 0usize
+        while i < n {
             if i != 0 { out.write(", ")? }
+            if i == edge {
+                out.write("...")?
+                if edge == 0 or (not out.unlimited and out.seen == out.options.limit) { break }
+                out.write(", ")?
+                i = n - edge
+            }
+            if not out.visit() { out.write("...")?; break }
             self[i].inspect(out)?
+            i += 1
         }
         out.write("]")
     }
 }
+
 impl[T: Debug...] Debug for (T...) {
     fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        if not out.enter() { return out.write("...") }
+        defer out.leave()
         out.write("(")?
         var count = 0
+        var complete = true
         const for field in self {
             if count != 0 { out.write(", ")? }
+            if not out.visit() { out.write("...")?; complete = false; break }
             field.inspect(out)?
             count += 1
         }
-        if count == 1 { out.write(",")? }
+        if count == 1 and complete { out.write(",")? }
         out.write(")")
     }
 }
+
 impl[T: Debug] Debug for Option[T] {
     fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        if not out.enter() { return out.write("...") }
+        defer out.leave()
         match self {
             Option.None -> out.write("Option.None"),
             Option.Some(value) -> {
                 out.write("Option.Some(")?
-                value.inspect(out)?
+                if out.visit() { value.inspect(out)? } else { out.write("...")? }
                 out.write(")")
             },
         }
     }
 }
+
 impl[T: Debug, E: Debug] Debug for Result[T, E] {
     fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        if not out.enter() { return out.write("...") }
+        defer out.leave()
         match self {
             Result.Ok(value) -> {
                 out.write("Result.Ok(")?
-                value.inspect(out)?
+                if out.visit() { value.inspect(out)? } else { out.write("...")? }
                 out.write(")")
             },
             Result.Err(value) -> {
                 out.write("Result.Err(")?
-                value.inspect(out)?
+                if out.visit() { value.inspect(out)? } else { out.write("...")? }
                 out.write(")")
             },
         }
+    }
+}
+
+pub struct LineView[T] { values: &[?]T }
+pub fn line[T](values: &[?]T) -> LineView[T] {
+    LineView[T] { values = &values }
+}
+
+impl[T: Display] Display for LineView[T] {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        if not out.enter() { return out.write("...") }
+        defer out.leave()
+        let a = self.values
+        out.write("[")?
+        let n = a.len()
+        let edge = out.prefix(n)
+        var i = 0usize
+        while i < n {
+            if i != 0 { out.write(", ")? }
+            if i == edge {
+                out.write("...")?
+                if edge == 0 or (not out.unlimited and out.seen == out.options.limit) { break }
+                out.write(", ")?
+                i = n - edge
+            }
+            if not out.visit() { out.write("...")?; break }
+            a[i].display(out)?
+            i += 1
+        }
+        out.write("]")
+    }
+}
+
+impl[T: Debug] Debug for LineView[T] {
+    fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        if not out.enter() { return out.write("...") }
+        defer out.leave()
+        let a = self.values
+        out.write("[")?
+        let n = a.len()
+        let edge = out.prefix(n)
+        var i = 0usize
+        while i < n {
+            if i != 0 { out.write(", ")? }
+            if i == edge {
+                out.write("...")?
+                if edge == 0 or (not out.unlimited and out.seen == out.options.limit) { break }
+                out.write(", ")?
+                i = n - edge
+            }
+            if not out.visit() { out.write("...")?; break }
+            a[i].inspect(out)?
+            i += 1
+        }
+        out.write("]")
+    }
+}
+
+pub struct MatrixView[T] { values: &[?, ?]T }
+pub fn matrix[T](values: &[?, ?]T) -> MatrixView[T] {
+    MatrixView[T] { values = &values }
+}
+
+impl[T: Display] Display for MatrixView[T] {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        if not out.enter() { return out.write("...") }
+        defer out.leave()
+        let a = self.values
+        out.write("[")?
+        let n = a.len()
+        let edge = out.prefix(n)
+        var i = 0usize
+        while i < n {
+            if i != 0 { out.write(", ")? }
+            if i == edge {
+                out.write("...")?
+                if edge == 0 or (not out.unlimited and out.seen == out.options.limit) { break }
+                out.write(", ")?
+                i = n - edge
+            }
+            if not out.visit() { out.write("...")?; break }
+            let row = line(a[i, ..])
+            row.display(out)?
+            i += 1
+        }
+        out.write("]")
+    }
+}
+
+impl[T: Debug] Debug for MatrixView[T] {
+    fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        if not out.enter() { return out.write("...") }
+        defer out.leave()
+        let a = self.values
+        out.write("[")?
+        let n = a.len()
+        let edge = out.prefix(n)
+        var i = 0usize
+        while i < n {
+            if i != 0 { out.write(", ")? }
+            if i == edge {
+                out.write("...")?
+                if edge == 0 or (not out.unlimited and out.seen == out.options.limit) { break }
+                out.write(", ")?
+                i = n - edge
+            }
+            if not out.visit() { out.write("...")?; break }
+            let row = line(a[i, ..])
+            row.inspect(out)?
+            i += 1
+        }
+        out.write("]")
+    }
+}
+
+pub struct VolumeView[T] { values: &[?, ?, ?]T }
+pub fn volume[T](values: &[?, ?, ?]T) -> VolumeView[T] {
+    VolumeView[T] { values = &values }
+}
+
+impl[T: Display] Display for VolumeView[T] {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        if not out.enter() { return out.write("...") }
+        defer out.leave()
+        let a = self.values
+        out.write("[")?
+        let n = a.len()
+        let edge = out.prefix(n)
+        var i = 0usize
+        while i < n {
+            if i != 0 { out.write(", ")? }
+            if i == edge {
+                out.write("...")?
+                if edge == 0 or (not out.unlimited and out.seen == out.options.limit) { break }
+                out.write(", ")?
+                i = n - edge
+            }
+            if not out.visit() { out.write("...")?; break }
+            let row = matrix(a[i, .., ..])
+            row.display(out)?
+            i += 1
+        }
+        out.write("]")
+    }
+}
+
+impl[T: Debug] Debug for VolumeView[T] {
+    fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        if not out.enter() { return out.write("...") }
+        defer out.leave()
+        let a = self.values
+        out.write("[")?
+        let n = a.len()
+        let edge = out.prefix(n)
+        var i = 0usize
+        while i < n {
+            if i != 0 { out.write(", ")? }
+            if i == edge {
+                out.write("...")?
+                if edge == 0 or (not out.unlimited and out.seen == out.options.limit) { break }
+                out.write(", ")?
+                i = n - edge
+            }
+            if not out.visit() { out.write("...")?; break }
+            let row = matrix(a[i, .., ..])
+            row.inspect(out)?
+            i += 1
+        }
+        out.write("]")
     }
 }

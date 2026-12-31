@@ -2115,7 +2115,7 @@ typedef struct {
 
 typedef struct Function {
     struct Function *syntax; // Owned by the abstract check, borrowed by its instances.
-    const struct Function *field_template; // A field scope lives outside Program.functions.
+    const struct Function *field_template; // Field and constant scopes live outside Program.functions.
     size_t template_index; // Source declaration of a concrete instance.
     TypeScope type_scope; // Also visible to nested anonymous functions.
     Token name; // The fn token for an anonymous function.
@@ -25180,6 +25180,9 @@ static bool apply_constant(Compilation *c, const Function *scope, Expression *no
         item->is_public = decl->is_public;
         types.arguments = checked_records(types.arguments, types.count, sizeof(TypeId));
         if (!types.arguments || !make_checked_view(&item->scope, fn->syntax, types)) return false;
+        // This index belongs to the constant table, never the function
+        // table. Keep the declaring scope for method and dependency lookup.
+        item->scope.field_template = fn;
         item->scope.template_index = index;
         item->scope.receiver_type = owner;
         item->scope.type_parameter_count = 0;
@@ -50059,6 +50062,7 @@ static void debug_fields(FILE *out, const Source *src, const Structure *decl, co
             if (named) { debug_name(out, src, field); fputs(": ", out); }
             fputs("\")?\n", out);
         }
+        fprintf(out, "if not out.visit() { return out.write(\"...%s\") }\n", named ? " }}" : ")");
         if (v) fprintf(out, "field%zu", i);
         else { fputs("self.", out); debug_name(out, src, field); }
         fputs(".inspect(out)?\n", out);
@@ -50091,6 +50095,7 @@ static bool derive_debug(Compilation *c, const Structure *d) {
     }
     if (d->type_parameter_count) fputs("]", out);
     fputs(" {\nfn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {\n", out);
+    fputs("if not out.enter() { return out.write(\"...\") }\ndefer out.leave()\n", out);
     if (!d->enumeration) debug_fields(out, src, d, NULL);
     else {
         const Enumeration *e = d->enumeration;

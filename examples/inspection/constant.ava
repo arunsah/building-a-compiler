@@ -1,0 +1,13 @@
+import "std/fmt" { Display }
+fn identity[T](x: T) -> T { x }
+
+struct Bounds[T] { min: T }
+impl[T] Bounds[T] {
+    pub const ZERO: i32 = identity(0)
+}
+
+fn main() -> i32 {
+    let min = i128.parse("-170141183460469231731687303715884105728") catch _ { return 1 }
+    if min != i128.MIN { return 2 }
+    Bounds[u8].ZERO + Bounds[u32].ZERO + 42
+}

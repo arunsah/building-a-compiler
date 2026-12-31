@@ -1,3 +1,4 @@
+import "std/fmt" { Debug, Display, Formatter, FormatError }
 import "std/memory" { Slice }
 import "../traits" as traits
 import "./iterator.ava" { Iterator, Iter, InsertError, Sink, Destination }
@@ -215,4 +216,40 @@ impl[T] traits.Deque[T] for ArrayDeque[T] {
 
 impl[T] ArrayDeque[T] {
     pub fn as_slices(self: &Self) -> (Slice[T], Slice[T]) { self.buffer.as_slices() }
+}
+
+// Present entries in the same order as an ordinary shared iteration.
+impl[T: Storable + Debug] Debug for ArrayDeque[T] {
+    fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        if not out.enter() { return out.write("...") }
+        defer out.leave()
+        out.write("ArrayDeque[")?
+        let n = self.len()
+        let edge = out.prefix(n)
+        var count = 0usize
+        for value in self {
+            if count != 0 { out.write(", ")? }
+            if count == edge or not out.visit() { out.write("...")?; break }
+            value.inspect(out)?
+            count += 1
+        }
+        out.write("]")
+    }
+}
+impl[T: Storable + Display] Display for ArrayDeque[T] {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        if not out.enter() { return out.write("...") }
+        defer out.leave()
+        out.write("ArrayDeque[")?
+        let n = self.len()
+        let edge = out.prefix(n)
+        var count = 0usize
+        for value in self {
+            if count != 0 { out.write(", ")? }
+            if count == edge or not out.visit() { out.write("...")?; break }
+            value.display(out)?
+            count += 1
+        }
+        out.write("]")
+    }
 }

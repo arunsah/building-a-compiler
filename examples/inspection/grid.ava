@@ -1,0 +1,35 @@
+import "std/fmt" { Display, Formatter, FormatError, TextSink, write, full, matrix }
+
+// A wrapper lets us count actual leaves independently of the sampler.
+struct Pixel { level: i32 }
+fn sample(p: &Pixel) -> i32 { p.level }
+impl Display for Pixel {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        let n = sample(self)
+        n.display(out)
+    }
+}
+
+struct Count { bytes: usize = 0 }
+impl TextSink[void] for Count {
+    fn send(self: &mut Self, fragment: str) -> Result[void, void] {
+        self.bytes += fragment.byte_len()
+        Result.Ok(())
+    }
+}
+
+fn render[T: Display](sink: &mut Count, value: &T) -> Result[void, void] {
+    write[Count, void, T](sink, value) catch _ { return Result.Err(()) }
+    Result.Ok(())
+}
+
+fn main() -> i32 {
+    var m: [8, 8]Pixel = Pixel { level = 0 }
+    m[0, 0].level = 11
+    m[7, 7].level = 99
+    let view = matrix(m[.., ..])
+    var out = Count {}
+    let chosen = view
+    render(out, chosen) catch _ { return -1 }
+    out.bytes as i32
+}

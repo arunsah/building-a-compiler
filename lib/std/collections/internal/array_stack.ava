@@ -1,3 +1,4 @@
+import "std/fmt" { Debug, Display, Formatter, FormatError }
 import "../traits" as traits
 import "./iterator.ava" { Iterator, Iter, InsertError, Sink, Destination }
 import "std/memory" { Allocator, AllocError, ReservationSource }
@@ -152,4 +153,40 @@ impl[T] traits.Collection for ArrayStack[T] {
 impl[T] traits.Stack[T] for ArrayStack[T] {
     fn push(self: &mut Self, item: T) -> Result[void, InsertError] { self.push(item) }
     fn pop(self: &mut Self) -> Option[T] { self.pop() }
+}
+
+// Present entries in the same order as an ordinary shared iteration.
+impl[T: Storable + Debug] Debug for ArrayStack[T] {
+    fn inspect(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        if not out.enter() { return out.write("...") }
+        defer out.leave()
+        out.write("ArrayStack[")?
+        let n = self.len()
+        let edge = out.prefix(n)
+        var count = 0usize
+        for value in self {
+            if count != 0 { out.write(", ")? }
+            if count == edge or not out.visit() { out.write("...")?; break }
+            value.inspect(out)?
+            count += 1
+        }
+        out.write("]")
+    }
+}
+impl[T: Storable + Display] Display for ArrayStack[T] {
+    fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
+        if not out.enter() { return out.write("...") }
+        defer out.leave()
+        out.write("ArrayStack[")?
+        let n = self.len()
+        let edge = out.prefix(n)
+        var count = 0usize
+        for value in self {
+            if count != 0 { out.write(", ")? }
+            if count == edge or not out.visit() { out.write("...")?; break }
+            value.display(out)?
+            count += 1
+        }
+        out.write("]")
+    }
 }
