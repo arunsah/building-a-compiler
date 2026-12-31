@@ -1,0 +1,31 @@
+// State the specification independently of the implementation.
+pub fn before(i: i64, n: u64) -> bool
+    ensures result == (i < 0 or (i as u64) < n)
+{
+    i < n
+}
+
+fn ordered(i: i64, n: u64) -> bool {
+    let lt = before(i, n)
+    let eq = i >= 0 and (i as u64) == n
+    let gt = not (lt or eq)
+    (i < n) == lt and (i <= n) == (lt or eq) and
+    (i > n) == gt and (i >= n) == (gt or eq) and
+    (n > i) == lt and (n >= i) == (lt or eq) and
+    (n < i) == gt and (n <= i) == (gt or eq) and
+    (i == n) == eq and (n == i) == eq and
+    (i != n) == (not eq) and (n != i) == (not eq)
+}
+
+const EDGE: bool = -1i64 < u64.MAX
+fn main() -> i32 {
+    if not EDGE { return 1 }
+    let signed: [6]i64 = [i64.MIN, -1, 0, 1, 2147483648, i64.MAX]
+    let natural: [6]u64 = [0, 1, 2147483648, 9223372036854775807, 9223372036854775808, u64.MAX]
+    for i in signed {
+        for n in natural {
+            if not ordered(i, n) { return 2 }
+        }
+    }
+    42
+}

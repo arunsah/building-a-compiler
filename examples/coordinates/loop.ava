@@ -1,0 +1,10 @@
+fn main() -> i32 {
+    let xs = [10, 12, 20]
+    var i = 0
+    var sum = 0
+    while i < xs.len() {
+        sum += xs[i]
+        i += 1
+    }
+    sum
+}

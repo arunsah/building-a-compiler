@@ -465,6 +465,71 @@ fn main() {
 
 Three cells contribute in row zero, none in row one and one in row two.
 
+#### Let the first comparison type the cursor
+
+<!-- ava: eval id=integers/counter -->
+```ava
+fn main() -> i32 {
+    let xs = [10, 12, 20]
+    var i = 0
+    var sum = 0
+    while i < xs.len() {
+        sum += xs[i]
+        i += 1
+    }
+    sum
+}
+```
+
+**Return value**
+
+```text
+42
+```
+
+Both variables start at zero. The first comparison chooses `usize` for `i`. The sum stays `i32`. If you update the cursor first, declare it as `var i: usize = 0`.
+
+
+#### Keep arithmetic wide enough
+
+<!-- ava: eval id=integers/return -->
+```ava
+fn read() -> u8 { 250 }
+
+fn main() -> i32 {
+    let x: u16 = read()
+    (x + 20) as i32
+}
+```
+
+**Return value**
+
+```text
+270
+```
+
+Every byte fits in a `u16`. Moving the addition inside `read` makes it wrap to 14 before the caller sees it.
+
+
+#### Compare signed and unsigned values
+
+<!-- ava: eval id=integers/order -->
+```ava
+fn main() -> i32 {
+    let offset = -1i32
+    if offset < 0u64 { return 42 }
+    0
+}
+```
+
+**Return value**
+
+```text
+42
+```
+
+A negative signed integer precedes every unsigned integer. Give a negative literal a signed suffix when comparing it with an unsigned value.
+
 ### Functions
 
 #### Pass two values
@@ -860,6 +925,45 @@ fn main() -> i32 {
 ```
 
 The repeated dimension name requires equal lengths. A checked call lets the caller recover.
+
+#### Look left without wrapping
+
+<!-- ava: eval id=integers/lookup -->
+```ava
+fn main() -> i32 {
+    let row = [10, 20, 30]
+    let x: i32 = 0
+    row.get(x - 1) ?? 42
+}
+```
+
+**Return value**
+
+```text
+42
+```
+
+Use a signed coordinate before subtracting. Change `x` to 2 to find 20. Use `get(y, x)` to check both axes of a matrix.
+
+
+#### Why does a signed subscript fail?
+
+<!-- ava: reject id=integers/index at=4:9 -->
+```ava
+fn main() -> i32 {
+    let row = [10, 20, 30]
+    let i: i32 = 0
+    row[i]
+}
+```
+
+**Diagnostic**
+
+```text
+expected 'usize' as an array index, found 'i32'
+```
+
+Use `row.get(i)` for a possible miss. If every position is nonnegative by construction, choose an unsigned cursor such as `usize` or `u16`.
 
 ### Text
 

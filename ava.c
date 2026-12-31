@@ -1959,6 +1959,8 @@ typedef struct {
     bool queried_view; // Query or index a returned shared view without another borrow.
     bool text_bytes; // The caller supplies the borrowed byte descriptor.
     bool live_prefix; // The same lifetime for a grant backed by a growable owner.
+    TypeId integer_source; // A value conversion after evaluating the original expression.
+    bool checked_coordinate;
     TypeId pointer_source; // Before a conversion that removes outer write permission.
     bool is_binding;       // Resolved local leaf, even through a place projection.
     TypeId receiver_borrow;
@@ -1986,6 +1988,8 @@ typedef struct {
     bool is_mutable;
     bool address_taken;
     const Statement *constant_decl;
+    Statement *pending_integer;
+    const Block *integer_scope;
     size_t local_address; // One-based root of an address known to point into this frame.
     size_t stable_value; // One-based initializer of a simple immutable binding.
     size_t extent_of, extent_axis; // One-based parameter for a local dimension name.
@@ -8911,6 +8915,7 @@ typedef struct LoopScope {
 } LoopScope;
 
 typedef struct ActiveBindings {
+    const Block *integer_scope;
     bool in_cleanup;
     bool *needs_flow; // Shared by nested scopes of this checked body.
     Loan *loans;
@@ -9146,7 +9151,11 @@ static bool check_place(const Source *, Function *, ActiveBindings *, size_t, bo
 // parent needs a capture. Proxies never enter the local declaration stack.
 static bool lexical_binding(const Source *source, Function *fn, const ActiveBindings *active,
                             Token name, size_t *index) {
-    if (find_binding(source, &fn->bindings, active, name, index)) return true;
+    if (find_binding(source, &fn->bindings, active, name, index)) {
+        // A borrow, update, capture or unconstrained read fixes the default.
+        fn->bindings.items[*index].pending_integer = NULL;
+        return true;
+    }
     const ScopeLink *link = active->outer;
     size_t origin;
     if (!link || !lexical_binding(source, link->parent, link->active, name, &origin)) return false;
@@ -9807,11 +9816,62 @@ static TypeId operand_value_type(const Function *function, size_t index) {
     return function->expressions.nodes[index].type;
 }
 
+// Only a single literal local may wait for its first direct use. Names
+// are resolved by binding identity, including when a nested block shadows one.
+static Binding *pending_integer(const Source *src, Function *fn, ActiveBindings *a, size_t i) {
+    Expression *x = &fn->expressions.nodes[i];
+    size_t slot;
+    if (x->kind != EXPR_LEAF || x->token.kind != TOKEN_IDENTIFIER ||
+        !find_binding(src, &fn->bindings, a, x->token, &slot)) return NULL;
+    Binding *b = &fn->bindings.items[slot];
+    return b->pending_integer && b->integer_scope == a->integer_scope ? b : NULL;
+}
+
+static bool choose_integer(const Source *src, Function *fn, ActiveBindings *a,
+                           size_t i, TypeId hint) {
+    if (!is_integer(hint)) return true;
+    Binding *b = pending_integer(src, fn, a, i);
+    if (!b) return true;
+    Statement *decl = b->pending_integer;
+    b->pending_integer = NULL;
+    Expression *init = &fn->expressions.nodes[decl->value_index];
+    bool negative = init->kind == EXPR_UNARY;
+    if (negative && !is_signed_integer(hint)) return true;
+    Expression *lit = negative ? &fn->expressions.nodes[init->operand] : init;
+    if (!is_signed_integer(hint) && lit->magnitude > value_mask(hint))
+        return declaration_error(src, lit->token, "integer literal is out of range for its first use");
+    lit->type = hint;
+    if (!check_integer_literal(src, lit, negative)) return false;
+    b->type = decl->declared_type = init->type = hint;
+    return true;
+}
+
+static bool fits_integer(TypeId from, TypeId to) {
+    if (!is_integer(from) || !is_integer(to)) return false;
+    if (is_signed_integer(from) && !is_signed_integer(to)) return false;
+    return value_width(from) + (is_signed_integer(to) && !is_signed_integer(from)) <= value_width(to);
+}
+
+static void widen_read(Expression *x, TypeId expected) {
+    if (x->type == expected || !fits_integer(x->type, expected)) return;
+    if ((x->kind == EXPR_LEAF && x->token.kind == TOKEN_IDENTIFIER) || x->kind == EXPR_MEMBER ||
+        x->kind == EXPR_PROJECT || x->kind == EXPR_BRACKETS || x->kind == EXPR_CALL) {
+        x->integer_source = x->type;
+        x->type = expected;
+    }
+}
+
+static bool visit_expression(const Source *, Function *, ActiveBindings *, size_t, TypeId);
+static bool check_expected_type(const Compilation *, Token, TypeId, TypeId, const char *);
+static bool visit_destination(const Source *, Function *, ActiveBindings *, size_t, TypeId,
+                              const char *);
 static bool check_comparison_operands(const Source *source, Function *function,
                                       ActiveBindings *active, Expression *node) {
     size_t first = node->left;
     size_t second = node->right;
-    if (needs_pointer_type(function, first) ||
+    if ((pending_integer(source, function, active, first) &&
+         !pending_integer(source, function, active, second) && !needs_integer_type(function, second)) ||
+        needs_pointer_type(function, first) ||
         check_second_first(function, first, second)) {
         first = node->right;
         second = node->left;
@@ -9822,6 +9882,22 @@ static bool check_comparison_operands(const Source *source, Function *function,
         return false;
     }
     TypeId first_type = operand_value_type(function, first);
+    if (is_integer(first_type)) {
+        Expression *b = &function->expressions.nodes[second];
+        if (!choose_integer(source, function, active, second, first_type)) return false;
+        if (needs_integer_type(function, second)) {
+            if (!is_signed_integer(first_type) && b->kind == EXPR_UNARY &&
+                b->token.kind == TOKEN_MINUS && unsuffixed_integer(function, b->operand))
+                fprintf(stderr, "%s:%zu:%zu: warning: unsigned negation in comparison; "
+                        "use a signed suffix for a negative value or an explicit unsigned suffix for wrapping\n",
+                        source->path, b->token.line, b->token.column);
+            supply_integer_type(function, second, first_type);
+        }
+        if (!visit_expression(source, function, active, second, first_type)) return false;
+        if (is_integer(b->type) || expression_flow(function, second) == FLOW_EXITS) return true;
+        return check_expected_type(active->compilation, b->token, first_type, b->type,
+                                   "a comparison operand");
+    }
     if (!visit_expected_expression(source, function, active, second,
                                    first_type, "a comparison operand")) {
         return false;
@@ -11328,8 +11404,8 @@ static bool check_input(const Source *source, Function *fn, ActiveBindings *acti
     Compilation *c = active->compilation;
     const TypeEntry *ref = reference_for(c, expected);
     if (!ref && !infer)
-        return visit_expected_expression(source, fn, active, arg->value_index,
-                                         expected, "the argument");
+        return visit_destination(source, fn, active, arg->value_index,
+                                 expected, "the argument");
 
     Expression *value = &fn->expressions.nodes[arg->value_index];
     bool exclusive = ref ? ref->exclusive : value->mut_start != 0;
@@ -11852,6 +11928,7 @@ static void transform_fact(AxisFact *a, bool reverse, uint64_t k) {
 
 static void select_fact(const Compilation *c, const Function *fn,
                         const Expression *index, AxisFact *axis) {
+    bool scalar = index->type == TYPE_USIZE;
     const Expression *nodes = fn->expressions.nodes;
     while (index->is_binding) {
         size_t init = fn->bindings.items[index->binding_index].stable_value;
@@ -11878,7 +11955,7 @@ static void select_fact(const Compilation *c, const Function *fn,
         axis->known = axis->stride_known = false;
         return;
     }
-    if (index->type == TYPE_USIZE) {
+    if (scalar) {
         axis->dropped = true;
         axis->known = literal_index(index, &axis->first);
         axis->length = 1;
@@ -12160,6 +12237,14 @@ static bool coordinate_width(const Source *src, Function *fn, ActiveBindings *ac
     Compilation *c = active->compilation;
     Expression *x = &fn->expressions.nodes[child];
     const ArrayType *a = array_for(&c->types, x->type);
+    if (!a && is_integer(x->type) && x->type != TYPE_USIZE) {
+        if (fits_integer(x->type, TYPE_USIZE) || node->array_role == ARRAY_GET) {
+            x->integer_source = x->type;
+            x->checked_coordinate = is_signed_integer(x->type);
+            x->type = TYPE_USIZE;
+        }
+    }
+    if (!a && node->array_role == ARRAY_GET && x->type == TYPE_USIZE) return true;
     if (!a) return check_expected_type(c, x->token, TYPE_USIZE, x->type, "an array index") &&
                    nonnegative_index(src, fn, child);
     if (count != 1)
@@ -12172,12 +12257,16 @@ static bool coordinate_width(const Source *src, Function *fn, ActiveBindings *ac
     return true;
 }
 
-static bool visit_index(const Source *src, Function *fn, ActiveBindings *a, size_t child) {
+static bool visit_index(const Source *src, Function *fn, ActiveBindings *a, size_t child,
+                        bool recover) {
     Expression *x = &fn->expressions.nodes[child];
     TypeId hint = TYPE_USIZE;
+    if (recover && x->kind == EXPR_UNARY && x->token.kind == TOKEN_MINUS &&
+        needs_integer_type(fn, child)) hint = TYPE_I32;
+    if (!choose_integer(src, fn, a, child, hint)) return false;
     if (x->kind == EXPR_ARRAY &&
         !intern_array(a->compilation, TYPE_USIZE, x->tuple.count, x->token, &hint)) return false;
-    if (needs_integer_type(fn, child)) supply_integer_type(fn, child, TYPE_USIZE);
+    if (needs_integer_type(fn, child)) supply_integer_type(fn, child, hint);
     return visit_expression(src, fn, a, child, hint);
 }
 
@@ -12275,10 +12364,11 @@ static bool check_indices(const Source *source, Function *fn, ActiveBindings *ac
         bool symbolic = !a || a->symbolic != 0;
         type = a ? a->element : element;
         if ((borrowing && index->kind != EXPR_ARRAY) || index->range_form) {
+            if (!choose_integer(source, fn, active, child, TYPE_USIZE)) return false;
             if (needs_integer_type(fn, child)) supply_integer_type(fn, child, TYPE_USIZE);
             if (!visit_expected_expression(source, fn, active, child, TYPE_UNKNOWN, "an index"))
                 return false;
-        } else if (!visit_index(source, fn, active, child)) return false;
+        } else if (!visit_index(source, fn, active, child, false)) return false;
         if (selector_type(types, index->type)) {
             if (!borrowing)
                 return declaration_error(source, node->token, "borrow a range selection with '&'");
@@ -12338,7 +12428,7 @@ static bool check_array_call(const Source *source, Function *caller, ActiveBindi
                     return call_error(&c->sources, arg->label, "unknown parameter", arg->label);
             }
             type = axis->element;
-            if (!visit_index(source, caller, active, arg->value_index) ||
+            if (!visit_index(source, caller, active, arg->value_index, true) ||
                 !coordinate_width(source, caller, active, call, arg->value_index,
                                   call->argument_count, &type)) return false;
         }
@@ -13921,7 +14011,7 @@ static bool check_view_call(const Source *src, Function *fn, ActiveBindings *act
             if (arg.named && (n != 1 || !spelling_equals(src, &arg.label, "index")))
                 return declaration_error(src, arg.label, "expected positional coordinates");
             t = axis_tail(types, t);
-            if (!visit_index(src, fn, active, arg.value_index) ||
+            if (!visit_index(src, fn, active, arg.value_index, true) ||
                 !coordinate_width(src, fn, active, call, arg.value_index, n, &t)) return false;
         }
         if (view_element(types, t))
@@ -14799,6 +14889,10 @@ static bool check_comparison(const Source *source, Function *function,
         if (!check_comparison_operands(source, function, active, node)) return false;
         TypeId left = operand_value_type(function, node->left);
         TypeId right = operand_value_type(function, node->right);
+        if (is_integer(left) && is_integer(right) && left != right) {
+            node->type = TYPE_BOOL;
+            return true;
+        }
         type = left != TYPE_UNKNOWN ? left : right;
     }
 
@@ -15930,6 +16024,20 @@ static bool visit_expected_expression(const Source *source, Function *function,
     return check_expected_type(active->compilation, value->token, expected, value->type, role);
 }
 
+// Use this only at a by-value boundary. Arithmetic, loans, overload
+// selection and recursive matching of storage retain exact types.
+static bool visit_destination(const Source *src, Function *fn, ActiveBindings *a,
+                              size_t i, TypeId expected, const char *role) {
+    if (!is_integer(expected) || needs_integer_type(fn, i))
+        return visit_expected_expression(src, fn, a, i, expected, role);
+    if (!choose_integer(src, fn, a, i, expected) ||
+        !visit_expression(src, fn, a, i, expected)) return false;
+    Expression *x = &fn->expressions.nodes[i];
+    if (expression_flow(fn, i) == FLOW_EXITS) return true;
+    widen_read(x, expected);
+    return check_expected_type(a->compilation, x->token, expected, x->type, role);
+}
+
 static void note_constant(const Source *source, Token name) {
     if (name.kind == TOKEN_CONST) {
         fprintf(stderr, "%s:%zu:%zu: note: while evaluating this const block\n",
@@ -15992,6 +16100,8 @@ static void array_result_hint(Function *fn, size_t index, TypeId type) {
 static bool check_initial_value(const Source *source, Function *fn, ActiveBindings *active,
                                 size_t index, TypeId expected, const char *role) {
     Compilation *c = active->compilation;
+    if (is_integer(expected))
+        return visit_destination(source, fn, active, index, expected, role);
     if (!array_for(&c->types, expected) || supplies_list(fn, index))
         return visit_expected_expression(source, fn, active, index, expected, role);
     TypeId leaf = array_leaf(&c->types, expected);
@@ -16310,6 +16420,15 @@ static bool check_declaration(const Source *source, Function *function, ActiveBi
     if (!statement->has_pattern) {
         statement->binding_index = record_binding(bindings, active, statement,
                                                   statement->name, type, 0);
+        if (!statement->has_type && !statement->is_contextual &&
+            (statement->keyword.kind == TOKEN_VAR || statement->keyword.kind == TOKEN_LET) &&
+            type == TYPE_I32 && (unsuffixed_integer(function, statement->value_index) ||
+            (init->kind == EXPR_UNARY && init->token.kind == TOKEN_MINUS &&
+             unsuffixed_integer(function, init->operand)))) {
+            Binding *b = &bindings->items[statement->binding_index];
+            b->pending_integer = statement;
+            b->integer_scope = active->integer_scope;
+        }
         bindings->items[statement->binding_index].local_address =
             local_address(active->compilation, function, statement->value_index);
         return !owned_view(&active->compilation->types, type) ||
@@ -16684,8 +16803,8 @@ static bool infer_pair(const Source *source, Function *function, ActiveBindings 
 static bool visit_result(const Source *source, Function *function,
                          ActiveBindings *active, size_t index) {
     if (function->result_kind != TYPE_UNKNOWN) {
-        if (!visit_expected_expression(source, function, active, index,
-                                       function->result_kind, "the function result")) return false;
+        if (!visit_destination(source, function, active, index,
+                               function->result_kind, "the function result")) return false;
     } else {
         ResultInference *r = &active->results;
         if (!r->root) r->root = add_positions(r, 0, 1);
@@ -17069,6 +17188,8 @@ static bool visit_block(const Source *source, Function *function,
     size_t saved_count = active->count;
     bool saved_dead = active->unreachable;
     bool saved_permission = active->allow_unsafe;
+    const Block *saved_scope = active->integer_scope;
+    active->integer_scope = block;
     active->allow_unsafe = saved_permission || block->is_unsafe;
 
     // Parameters share the outer block's scope. Nested blocks may shadow them.
@@ -17115,8 +17236,8 @@ static bool visit_block(const Source *source, Function *function,
                 break;
             }
             if (op.kind == TOKEN_ASSIGN || takes_matching_integers(op.kind)) {
-                ok = visit_expected_expression(source, function, active, statement->value_index,
-                                               target->type, "the assigned value");
+                ok = (op.kind == TOKEN_ASSIGN ? visit_destination : visit_expected_expression)(
+                    source, function, active, statement->value_index, target->type, "the assigned value");
                 if (ok && op.kind == TOKEN_ASSIGN && target->kind == EXPR_LEAF && target->is_binding) {
                     Binding *dest = &function->bindings.items[target->binding_index];
                     if (!reference_for(active->compilation, dest->type))
@@ -17193,6 +17314,7 @@ static bool visit_block(const Source *source, Function *function,
     active->unreachable = saved_dead;
     active->count = saved_count;
     active->allow_unsafe = saved_permission;
+    active->integer_scope = saved_scope;
     return ok;
 }
 
@@ -20340,7 +20462,7 @@ typedef struct {
     size_t value;
     TypeId formal;
     TypeSyntaxIndex syntax;
-    bool checked;
+    bool checked, tuple_element;
     struct CallInference *reference; // One set of answers for this occurrence.
     Argument *borrow;
     Loan *prior; // Loans visible before the next borrow in source order.
@@ -20730,9 +20852,11 @@ static bool plan_input(CallInference *m, Function *caller, size_t value,
             return declaration_error(&m->c->sources.items[node->token.source_id],
                                      node->token, "incompatible tuple arity");
         const TypeId *elements = tuple->elements;
-        for (size_t i = 0; i < node->tuple.count; i++)
+        for (size_t i = 0; i < node->tuple.count; i++) {
             if (!plan_input(m, caller, node->tuple.elements[i], elements[i],
                             t->tuple.elements[i])) return false;
+            m->inputs[m->count - 1].tuple_element = true;
+        }
     } else if (sig && node->kind == EXPR_ANONYMOUS_FUNCTION) {
         const Function *child = &m->c->program.functions[node->function_index];
         if (child->syntax) child = child->syntax;
@@ -21041,12 +21165,18 @@ static bool propagate_references(CallInference *m, Function *caller) {
 static bool infer_value_input(CallInference *m, const Source *source, Function *caller,
                               ActiveBindings *active, InferenceInput *next) {
     Expression *node = &caller->expressions.nodes[next->value];
+    TypeId fixed = next->formal;
     const Signature *sig = callback_hint(m->c, next->formal);
     if (sig && node->kind == EXPR_ANONYMOUS_FUNCTION) {
         if (!infer_callback(m, caller, active, node, next, *sig)) return false;
     } else {
         TypeId hint;
         if (!input_hint(m, next->formal, next->syntax, &hint)) return false;
+        // An owner argument is settled before the call. Do not use one
+        // generic function argument to convert a different argument.
+        if (fixed >= m->scope.first && fixed - m->scope.first < m->fn->owner_count)
+            fixed = hint;
+        if (!choose_integer(source, caller, active, next->value, fixed)) return false;
         if (needs_integer_type(caller, next->value))
             supply_integer_type(caller, next->value, integer_context(&m->c->types, hint) ? hint : decimal_group(caller, next->value) ? m->c->types.floating[DEFAULT_PRECISION] : TYPE_I32);
         // A qualified constructor may know its input even when the
@@ -21072,6 +21202,7 @@ static bool infer_value_input(CallInference *m, const Source *source, Function *
             node->type = hint;
     }
     if (expression_flow(caller, next->value) == FLOW_EXITS) return true;
+    if (!next->tuple_element && is_integer(fixed)) widen_read(node, fixed);
     // Without a result hint, *T can infer T from a *mut U argument. Make
     // this conversion here, never during recursive matching of storage.
     const TypeEntry *formal = type_entry(&m->c->types, next->formal);
@@ -33847,7 +33978,27 @@ static bool lower_expression(Lowering *lowering, size_t index, size_t *result) {
 
 static bool lower_operand(Lowering *lowering, size_t index, size_t *result) {
     Expression *node = &lowering->function->expressions.nodes[index];
-    if (node->pointer_source) {
+    if (node->integer_source) {
+        TypeId target = node->type;
+        node->type = node->integer_source;
+        bool ok = lower_value(lowering, index, result);
+        node->type = target;
+        if (!ok || lowering->terminated) return ok;
+        IrInstruction cast = {.opcode = IR_CAST, .type = target,
+                              .operand = *result, .token = node->token};
+        if (node->checked_coordinate) {
+            // A negative position becomes usize.MAX. No valid index can
+            // equal this sentinel, even when a logical extent is usize.MAX.
+            size_t x, shift, sign;
+            cast.type = TYPE_I64;
+            if (!emit_result(lowering->program, cast, &x) ||
+                !emit_literal(lowering, TYPE_USIZE, 63, &shift) ||
+                !emit_binary(lowering, IR_SHR, TYPE_I64, x, shift, &sign) ||
+                !emit_binary(lowering, IR_BIT_OR, TYPE_I64, x, sign, &cast.operand)) return false;
+            cast.type = target;
+        }
+        if (!emit_result(lowering->program, cast, result)) return false;
+    } else if (node->pointer_source) {
         // Loads and calls have to produce the declared type. Restore the
         // caller's expected type even when lowering exits through a branch.
         TypeId target = node->type;
@@ -34603,6 +34754,33 @@ static bool lower_value(Lowering *lowering, size_t index, size_t *result) {
 
         if (node->calls_equality)
             return lower_equal_call(lowering, node, left, right, result);
+
+        TypeId a = expressions->nodes[node->left].type;
+        TypeId b = expressions->nodes[node->right].type;
+        if (is_comparison(instruction.opcode) && a != b && is_integer(a) && is_integer(b)) {
+            bool sa = is_signed_integer(a), sb = is_signed_integer(b);
+            instruction.type = sa && sb ? TYPE_I64 : TYPE_U64;
+            if (sa == sb) {
+                if (!emit_cast(lowering, left, instruction.type, &left) ||
+                    !emit_cast(lowering, right, instruction.type, &right)) return false;
+            } else {
+                // Both inputs have already run. If the signed one was negative,
+                // compare zero with the unsigned maximum in the original order.
+                size_t x, y, shift, sign, mask, keep, magnitude;
+                if (!emit_cast(lowering, sa ? left : right, TYPE_I64, &x) ||
+                    !emit_cast(lowering, sa ? right : left, TYPE_U64, &y) ||
+                    !emit_literal(lowering, TYPE_USIZE, 63, &shift) ||
+                    !emit_binary(lowering, IR_SHR, TYPE_I64, x, shift, &sign) ||
+                    !emit_cast(lowering, sign, TYPE_U64, &mask) ||
+                    !emit_cast(lowering, x, TYPE_U64, &magnitude)) return false;
+                IrInstruction flip = {.opcode = IR_BIT_NOT, .type = TYPE_U64,
+                                      .token = node->token, .operand = mask};
+                if (!emit_result(lowering->program, flip, &keep) ||
+                    !emit_binary(lowering, IR_BIT_AND, TYPE_U64, magnitude, keep, sa ? &left : &right) ||
+                    !emit_binary(lowering, IR_BIT_OR, TYPE_U64, y, mask, sa ? &right : &left))
+                    return false;
+            }
+        }
 
         // A mismatch may skip later tests only after both operands finish.
         const AggregateType *tuple = ir_tuple(lowering->program->owner, instruction.type);

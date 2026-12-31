@@ -1,0 +1,25 @@
+fn tick(t: &mut i32, digit: i32) -> i32 {
+    t = t * 10 + digit
+    digit - 2
+}
+fn read(calls: &mut i32) -> u8 {
+    calls += 1
+    42
+}
+
+fn main() -> i32 {
+    var row: [256]u8 = 0
+    row[255u8] = 99
+    let x: u8 = 0
+    let pixel = row.get(x - 1) ?? 0
+    if pixel != 99 { return 1 }
+    let col: i32 = x
+    if (row.get(col - 1) ?? 42) != 42 { return 2 }
+    let grid = [[2, 4], [6, 8]]
+    var calls = 0
+    let n = grid.get(tick(calls, 1), tick(calls, 2)) ?? 0
+    if calls != 12 or n != 0 { return 3 }
+    let result: i32 = read(calls)
+    if calls != 13 { return 4 }
+    result
+}

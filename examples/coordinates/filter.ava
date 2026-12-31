@@ -1,0 +1,38 @@
+import "std/testing" { assert_eq }
+
+// Count only samples inside the selection unless zero padding was requested.
+fn mean(image: &[?, ?]u8, y: i32, x: i32, pad: bool) -> Option[i32] {
+    var sum = 0
+    var n = 0
+    for dy in -1i32..=1 {
+        for dx in -1i32..=1 {
+            match image.get(y + dy, x + dx) {
+                Option.Some(pixel) -> {
+                    let level: i32 = pixel
+                    sum += level
+                    n += 1
+                },
+                Option.None -> {},
+            }
+        }
+    }
+    if pad { return Option.Some(sum / 9) }
+    if n == 0 { return Option.None }
+    Option.Some(sum / n)
+}
+
+fn main() -> i32 {
+    let m: [3, 3]u8 = [[10, 20, 30], [40, 50, 60], [70, 80, 90]]
+    let a = mean(m, 0, 0, true) ?? 0
+    let b = mean(m, 0, 0, false) ?? 0
+    a + b
+}
+
+test "a black pixel counts, a missing pixel does not" {
+    var image: [3, 3]u8 = [[10, 20, 30], [40, 50, 60], [70, 80, 90]]
+    assert_eq(mean(image, 1, 1, true), Option.Some(50))
+    assert_eq(mean(image[1.., 1..], 0, 0, false), Option.Some(70))
+    assert_eq(mean(image[..0, ..], 0, 0, false), Option[i32].None)
+    image[0, 0] = 0
+    assert_eq(mean(image, 0, 0, false), Option.Some(27))
+}
