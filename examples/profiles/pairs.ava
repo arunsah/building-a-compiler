@@ -1,0 +1,51 @@
+import "std/process" { Arguments }
+import "std/testing" { assert_eq }
+
+fn duplicate(xs: &[?]u8) -> bool {
+    var i = 0usize
+    while i < xs.len() {
+        var j = i + 1
+        while j < xs.len() {
+            if xs[i] == xs[j] { return true }
+            j += 1
+        }
+        i += 1
+    }
+    false
+}
+
+// Every byte is a valid index. Pay for the table even on the shortest input.
+fn indexed(xs: &[?]u8) -> bool {
+    var seen: [256]bool = false
+    for value in xs {
+        if seen[value as usize] { return true }
+        seen[value as usize] = true
+    }
+    false
+}
+
+fn main(args: &Arguments) -> i32 {
+    if args.len() != 3 { return -1 }
+    let method = args.text(0) catch _ { return -1 }
+    let size = args.text(1) catch _ { return -1 }
+    let mode = args.text(2) catch _ { return -1 }
+    let n = usize.parse(size) catch _ { return -1 }
+    if n < 2 or n > 256 { return -1 }
+    var input: [256]u8 = 0
+    for i in 0usize..n { input[i] = i as u8 }
+    if mode == "first" { input[1] = 0 }
+    else if mode == "last" { input[n-1] = input[n-2] }
+    else if mode != "none" { return -1 }
+
+    if method == "pairs" { return if duplicate(&input[..n]) { 1 } else { 0 } }
+    if method == "index" { return if indexed(&input[..n]) { 1 } else { 0 } }
+    -1
+}
+
+test "the same predicate on empty, single, high and repeated bytes" {
+    let xs: [4]u8 = [255, 1, 2, 255]
+    for n in 0usize..=4 {
+        assert_eq(duplicate(&xs[..n]), n == 4)
+        assert_eq(indexed(&xs[..n]), n == 4)
+    }
+}

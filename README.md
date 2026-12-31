@@ -1,6 +1,6 @@
 # Building a Compiler
 
-This is the companion repository for [Building a Compiler](https://arunsah.com/building-a-compiler/) by [Arun Sah](https://arunsah.com/). Across 57 lessons, we build a compiler for Ava in C, from reading a source file to producing a Linux executable.
+This is the companion repository for [Building a Compiler](https://arunsah.com/building-a-compiler/) by [Arun Sah](https://arunsah.com/). We build a compiler for Ava in C, from reading a source file to producing a Linux executable.
 
 ## Run a program
 
@@ -12,6 +12,8 @@ cc -std=c17 -Wall -Wextra -Werror -pedantic ava.c -o ava
 ```
 
 The interpreter prints `42`. To see how the compiler represents the loop, run `./ava show ir examples/sum-even.ava`. Generated native executables target x86-64 Linux.
+
+To count interpreter dispatches, try the [profiling examples](examples/profiles/README.md).
 
 You can build the compiler and run Ava programs without Python. See [Optional tools](tools/README.md) for verification, build reuse, offline package snapshots and regenerating source files.
 

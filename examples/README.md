@@ -10,6 +10,8 @@ cc -std=c17 -Wall -Wextra ava.c -o ava
 
 The last command prints `42`. The interpreter displays the whole result. A Linux executable exposes only the low eight bits through `echo $?`, which matters for [power.ava](functions/power.ava).
 
+To see how often a branch runs, try the [interpreter profiles](profiles/README.md).
+
 ## Values and control flow
 
 The six original Part I examples keep their lesson paths. The files in `values/` explore the same language rules in isolation.

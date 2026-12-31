@@ -3110,6 +3110,7 @@ typedef struct {
     int timeout_ms;
     int bench_batch, bench_warmup, bench_samples; // -1 means inherit from the source.
     bool bench_raw;
+    const char *profile_path; // Borrowed from argv for one run.
     size_t *schedule; // Indices in Program.cases, in command-line selection order.
     size_t schedule_count, filtered;
     int suite_status;
@@ -29086,6 +29087,17 @@ typedef enum {
 } TestOutcome;
 
 typedef struct {
+    uint64_t visits;
+    uint64_t taken;
+} SiteCounts;
+
+typedef struct {
+    uint64_t steps;
+    SiteCounts *sites; // Indexed by the verified runtime instruction number.
+} BodyCounts;
+
+typedef struct {
+    BodyCounts *profile; // NULL for ordinary runs, tests and all compile-time calls.
     const Compilation *test_compilation; // Borrowed while running this test.
     uint32_t test_handle; // Zero for applications and all compile-time evaluation.
     TestOutcome stop;
@@ -30463,6 +30475,23 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
             vm->remaining--;
         }
         IrInstruction instruction = program->instructions[frame->pc++];
+        if (vm->profile) {
+            // enter_process uses a local copy of the launcher. Every nested
+            // call, including an indirect call, selects an actual array entry.
+            const IrProgram *ir = program->owner;
+            size_t root = ir->launcher ? ir->launcher - 1 : ir->main_index;
+            size_t index = vm->count == 1 ? root : (size_t)(program - ir->functions);
+            BodyCounts *body = &vm->profile[index];
+            if (body->steps == UINT64_MAX) {
+                fputs("ava: profile counter overflow\n", stderr);
+                return false;
+            }
+            body->steps++;
+            SiteCounts *site = &body->sites[frame->pc - 1];
+            site->visits++;
+            if (instruction.opcode == IR_BRANCH && values[instruction.operand].bits)
+                site->taken++;
+        }
         const TypeTable *types = program->owner ? program->owner->types : NULL;
         if ((vm->test_handle || vm->mode != EXEC_RUNTIME) &&
             stores_array(types, instruction.type)) {
@@ -30982,8 +31011,10 @@ static bool enter_process(Interpreter *vm, const Compilation *c) {
 }
 
 static bool execute_with_input(const Sources *sources, const IrFunction *program,
-                               SavedValue *result, const Compilation *invocation) {
-    Interpreter vm = {.mode = EXEC_RUNTIME, .remaining = CONST_INSTRUCTION_LIMIT};
+                               SavedValue *result, const Compilation *invocation,
+                               BodyCounts *profile) {
+    Interpreter vm = {.mode = EXEC_RUNTIME, .remaining = CONST_INSTRUCTION_LIMIT,
+                      .profile = profile};
     if (program->initialiser) {
         vm.mode = probing_let(program) ? EXEC_PROBE : EXEC_REQUIRED;
     }
@@ -31009,7 +31040,8 @@ static bool execute_with_input(const Sources *sources, const IrFunction *program
 
 // Extend the launcher's frame plan for this invocation only. Using an
 // ordinary compact local keeps all load, loan and memory-limit checks intact.
-static bool run_process(const Compilation *c, const IrProgram *ir, SavedValue *out) {
+static bool run_process(const Compilation *c, const IrProgram *ir, SavedValue *out,
+                        BodyCounts *profile) {
     IrFunction launch = ir->functions[ir->launcher - 1];
     size_t n = launch.local_count;
     TypeId *types = calloc(n + 1, sizeof *types);
@@ -31024,7 +31056,7 @@ static bool run_process(const Compilation *c, const IrProgram *ir, SavedValue *o
     launch.local_count++;
     launch.local_types = types;
     launch.local_readonly = readonly;
-    bool ok = execute_with_input(&c->sources, &launch, out, c);
+    bool ok = execute_with_input(&c->sources, &launch, out, c, profile);
     free(types);
     free(readonly);
     return ok;
@@ -31032,7 +31064,7 @@ static bool run_process(const Compilation *c, const IrProgram *ir, SavedValue *o
 
 static bool execute_program(const Sources *sources, const IrFunction *program,
                             SavedValue *result) {
-    return execute_with_input(sources, program, result, NULL);
+    return execute_with_input(sources, program, result, NULL, NULL);
 }
 
 // The parameter is an aggregate with one u32 component. No Ava caller exists
@@ -34377,7 +34409,8 @@ static bool lower_conditional_loop(Lowering *l, const Statement *s) {
         !lower_expression(l, s->condition_index, &condition)) return false;
     if (l->terminated) return true;
     size_t branch = ir->count;
-    IrInstruction test = {.opcode = IR_BRANCH, .operand = condition, .target = branch + 1};
+    IrInstruction test = {.opcode = IR_BRANCH, .operand = condition, .token = s->keyword,
+                          .target = branch + 1};
     if (!emit_ir(ir, test) || !start_block(l, TYPE_UNKNOWN, NULL)) return false;
 
     Loop loop = {.cleanup_depth = l->action_count, .body = s->body_index, .outer = l->loop, .last_break = SIZE_MAX,
@@ -34678,7 +34711,8 @@ static bool lower_walk(Lowering *l, const Statement *s) {
         if (!start_block(l, TYPE_USIZE, &axis->position) ||
             !emit_binary(l, IR_LT, TYPE_USIZE, axis->position, axis->length, &condition)) goto done;
         axis->test = ir->count;
-        IrInstruction branch = {.opcode = IR_BRANCH, .operand = condition, .target = ir->count + 1};
+        IrInstruction branch = {.opcode = IR_BRANCH, .operand = condition, .token = s->keyword,
+                                .target = ir->count + 1};
         if (!emit_ir(ir, branch) || !start_block(l, TYPE_UNKNOWN, NULL)) goto done;
         if (borrow) {
             const ArrayType *array = array_for(ir->owner->types, t);
@@ -47445,6 +47479,99 @@ static bool proof_ir(const Compilation *c, const IrProgram *ir) {
     return fflush(stdout) == 0 && !ferror(stdout);
 }
 
+// Successful runs leave each entered block through its last instruction.
+// The entry block begins at PC zero, but the caller supplies its parameters.
+static void write_profile(FILE *file, const IrProgram *ir, const BodyCounts *counts, Value result) {
+    fputs("ava-profile 1\nresult ", file);
+    write_value(file, result);
+    fputc('\n', file);
+    size_t functions = 0, blocks = 0;
+    for (size_t i = 0; i < ir->function_count; i++) {
+        const IrFunction *fn = &ir->functions[i];
+        if (!fn->count) continue;
+        const BodyCounts *body = &counts[i];
+        Token name = fn->name;
+        fprintf(file, "function %zu %zu %zu %" PRIu64 " %" PRIu64 " ",
+                i, name.source_id, name.line, body->sites[fn->parameter_count].visits, body->steps);
+        if (name.kind == TOKEN_IDENTIFIER)
+            fwrite(ir->sources->items[name.source_id].bytes + name.start, 1, name.length, file);
+        else fputs(name.kind == TOKEN_FN ? "lambda" : "generated", file);
+        fputc('\n', file);
+        functions++;
+
+        size_t start = 0, first = fn->parameter_count;
+        for (size_t pc = first; pc < fn->count; pc++) {
+            const IrInstruction *op = &fn->instructions[pc];
+            if (pc + 1 < fn->count && fn->instructions[pc + 1].opcode != IR_BLOCK) continue;
+            SiteCounts site = body->sites[pc];
+            fprintf(file, "block %zu %" PRIu64 " %zu ", start, site.visits, pc + 1 - first);
+            switch (op->opcode) {
+            case IR_BRANCH:
+                fprintf(file, "branch %zu %zu %zu %zu %zu %" PRIu64 " %" PRIu64 "\n",
+                        op->token.source_id, op->token.line, op->token.column,
+                        op->target, op->otherwise, site.taken, site.visits - site.taken);
+                break;
+            case IR_JUMP: fprintf(file, "jump %zu\n", op->target); break;
+            case IR_RETURN: fputs("return\n", file); break;
+            default: fputs("fail\n", file); break; // Unvisited failure terminator.
+            }
+            blocks++;
+            first = start = pc + 1;
+        }
+    }
+    fprintf(file, "end %zu %zu\n", functions, blocks);
+}
+
+static bool publish_profile(const char *path, const IrProgram *ir, const BodyCounts *counts,
+                            Value result) {
+    char *temporary = NULL;
+    FILE *file = open_staged(path, &temporary);
+    bool ok = false;
+    if (file) {
+        write_profile(file, ir, counts, result);
+        bool failed = ferror(file);
+        if (fclose(file) != 0 || failed) {
+            fprintf(stderr, "ava: could not finish profile '%s'\n", path);
+        } else if (link(temporary, path) != 0) {
+            perror(path);
+        } else ok = true;
+    }
+    return discard_staged(temporary) && ok;
+}
+
+static bool run_with_profile(const Compilation *c, const IrProgram *ir, SavedValue *result) {
+    const char *path = c->profile_path;
+    BodyCounts *counts = NULL;
+    bool ok = false;
+    if (path) {
+        if (!output_available(path)) return false;
+        counts = calloc(ir->function_count, sizeof *counts);
+        if (!counts) {
+            perror("profile");
+            return false;
+        }
+        for (size_t i = 0; i < ir->function_count; i++) {
+            size_t n = ir->functions[i].count;
+            if (!n) continue;
+            counts[i].sites = calloc(n, sizeof *counts[i].sites);
+            if (!counts[i].sites) {
+                perror("profile");
+                goto done;
+            }
+        }
+    }
+    ok = ir->launcher ? run_process(c, ir, result, counts)
+                      : execute_with_input(&c->sources, &ir->functions[ir->main_index],
+                                           result, NULL, counts);
+    if (ok && path) ok = publish_profile(path, ir, counts, result->value);
+done:
+    if (counts) {
+        for (size_t i = 0; i < ir->function_count; i++) free(counts[i].sites);
+        free(counts);
+    }
+    return ok;
+}
+
 static bool process_ir(const Compilation *compilation, const IrProgram *ir,
                        const IrProgram *evaluation,
                        ParsedAction action, const char *output_path) {
@@ -47489,12 +47616,19 @@ static bool process_ir(const Compilation *compilation, const IrProgram *ir,
 
     if (action == RUN_PROGRAM) {
         SavedValue result = {0};
-        if (ir->launcher) {
-            if (!run_process(compilation, ir, &result)) return false;
-        } else if (!execute_program(sources, &ir->functions[ir->main_index], &result)) return false;
+        if (!run_with_profile(compilation, ir, &result)) {
+            free(result.components);
+            return false;
+        }
         print_value(result.value);
         free(result.components);
         putchar('\n');
+        // The file and stdout are independent destinations. A complete
+        // profile remains useful even if the caller cannot read the answer.
+        if (fflush(stdout) != 0 || ferror(stdout)) {
+            fputs("ava: could not write the program result\n", stderr);
+            return false;
+        }
         return true;
     }
 
@@ -49714,7 +49848,7 @@ static int show_source(const Source *file) {
 
 static int usage(void) {
     fputs("Usage: ava check SOURCE_FILE\n"
-          "       ava run SOURCE_FILE [-- ARG...]\n"
+          "       ava run SOURCE_FILE [--profile FILE] [-- ARG...]\n"
           "       ava test PATH [--fail-fast] [--steps N] [--filter TEXT | --exact LABEL]\n"
           "       ava verify SOURCE_FILE FUNCTION [--induct | --unroll N] [--smt-dir DIR]\n"
           "       ava bench PATH [--fail-fast] [--timeout-ms N] [--filter TEXT | --exact LABEL]\n"
@@ -50552,6 +50686,8 @@ static bool read_options(Compilation *compilation, int *argc, char **argv) {
                 break;
             }
             options = false;
+        } else if (options && compilation->interpreting && string_equals(argv[i], "--profile")) {
+            if (!take_option(*argc, argv, &i, &compilation->profile_path)) return false;
         } else if (options && suite && string_equals(argv[i], "--fail-fast")) {
             if (compilation->fail_fast) {
                 fputs("duplicate --fail-fast option\n", stderr);

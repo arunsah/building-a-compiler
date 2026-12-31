@@ -1,0 +1,12 @@
+fn twice(n: i32) -> i32 { n + n }
+
+fn countdown(n: i32, f: fn(i32) -> i32) -> i32 {
+    if n == 0 { return 0 }
+    f(n) + countdown(n - 1, f)
+}
+
+fn main() -> i32 {
+    const check = twice(21)
+    if check != 42 { return -1 }
+    countdown(6, twice)
+}
