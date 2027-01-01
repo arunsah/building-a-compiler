@@ -1,0 +1,33 @@
+import "std/nn/optim" { Adam, Store, Owners, clip_norm, Problem }
+import "std/io"
+fn exercise() -> Result[i32,Problem] {
+    var ids = Owners.init()
+    if not Store[2].init(ids,[f32.NAN,0.0]).is_err() { return Result.Ok(6) }
+    var a = Store[2].init(ids,[2.0,3.0])?
+    var b = Store[2].init(ids,[2.0,3.0])?
+    var bad = [6.0,f32.INFINITY]
+    var g = [6.0,8.0]
+    if not clip_norm(bad,1.0).is_err() or bad[0] != 6.0 { return Result.Ok(1) }
+    let norm = clip_norm(g,1.0,divisor = 2.0)?
+    if norm != 5.0 or g != [0.6,0.8] { return Result.Ok(2) }
+    var left = Adam[2].init(a)
+    var right = Adam[2].init(b)
+    let old = a.revision()
+    if not left.step(a,old,bad,0.1).is_err() { return Result.Ok(3) }
+    let late = [1.0,2e19]
+    if not left.step(a,old,late,0.1).is_err() or a.get(a.key(0)?)? != 2.0 { return Result.Ok(7) }
+    let other = b.revision()
+    left.step(a,old,g,0.1)?
+    right.step(b,other,g,0.1)?
+    let first = a.key(0)?
+    let key = b.key(0)?
+    if a.get(first)? != b.get(key)? { return Result.Ok(4) }
+    let saved = a.get(first)?
+    a.train(first,false)?
+    let fresh = a.revision()
+    left.step(a,fresh,g,0.1,decay = 0.1)?
+    if a.get(first)? != saved { return Result.Ok(5) }
+    io.println(norm,saved)
+    Result.Ok(0)
+}
+fn main() -> i32 { exercise() catch _ { 6 } }

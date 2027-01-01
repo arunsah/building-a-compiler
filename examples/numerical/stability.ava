@@ -1,0 +1,69 @@
+import "std/io"
+import "std/diff" { Dual, Graph, Error }
+import "std/nn"
+
+```
+## A small slope with a large incoming gradient
+
+At x = 10, the f32 value of tanh is exactly 1. The derivative of the
+underlying function is still positive. Check both directions against
+the same independent reference for 10⁸ × sech²(10).
+```
+fn slopes() -> Result[bool,Error] {
+    var graph = Graph[4].init()
+    let x = graph.input(0)?
+    let y = graph.tanh(x)?
+    let scale = graph.constant(1e8)?
+    let root = graph.mul(y,scale)?
+    for v in [10.0,-10.0] {
+        let z = Dual { value = v, Δ = 1e8 }
+        let inputs = [v]
+        var g = [0.0]
+        let loss = graph.value_and_grad(root,inputs,g)?
+        let manual = nn.tanh_grad(v,1e8)
+        io.println(loss,manual,z.tanh().Δ,g[0])
+        if not ((manual-0.82446146).abs() < 1e-6) or z.tanh().Δ != manual or g[0] != manual {
+            return Result.Ok(false)
+        }
+    }
+    var invalid = Graph[2].init()
+    let a = invalid.input(0)?
+    let b = invalid.log(a)?
+    let negative = [-2.0]
+    var grad = [0.0]
+    let loss = invalid.value_and_grad(b,negative,grad)?
+    let z = Dual { value = -2.0, Δ = 1.0 }
+    Result.Ok(loss.is_nan() and grad[0].is_nan() and z.log().Δ.is_nan())
+}
+
+fn main() -> i32 {
+    if not (slopes() catch _ { false }) { return 1 }
+    if nn.gelu_grad(1e20,1.0) != 1.0 or nn.gelu_grad(-1e20,1.0) != 0.0 { return 2 }
+    let scores = [f32.MAX,-f32.MAX]
+    let ce = nn.cross_entropy(scores,0,0.1) catch _ { return 3 }
+    if not ((ce/f32.MAX-0.1).abs() < 1e-6) { return 4 }
+    let x = [1e19,1e19,1e19,1e19]
+    let zero: [4]f32 = 0.0
+    let mse = nn.mse(x,zero) catch _ { return 5 }
+    let pred = [[x]]
+    let targets = [[zero]]
+    let valid = [[true]]
+    var grad: [1,1,4]f32 = 0.0
+    let batch = nn.regression_into(pred,targets,valid,grad) catch _ { return 6 }
+    if not ((mse/1e38-1.0).abs() < 1e-6) or batch.loss != mse { return 7 }
+    let logits = [[0.0,0.0]]
+    let labels = [99usize]
+    let mask = [false]
+    var dst = [[42.0,42.0]]
+    if not nn.classification_into(logits,labels,mask,dst,.Sum,5.0).is_err() { return 8 }
+    if dst != [[42.0,42.0]] { return 9 }
+    let confident = [20.0,0.0]
+    let incoming = [1.0,0.0]
+    var probabilities = [0.0,0.0]
+    var outgoing = [0.0,0.0]
+    nn.softmax_into(confident,probabilities) catch _ { return 10 }
+    nn.softmax_grad_into(probabilities,incoming,outgoing)
+    if not (outgoing[0] > 0.0 and outgoing[0] == -outgoing[1]) { return 11 }
+    io.println(ce,mse)
+    0
+}

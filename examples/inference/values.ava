@@ -1,0 +1,46 @@
+import "std/io"
+
+struct Pixel { red: u8 }
+fn twice(x: u8) -> i32 { let n: i32 = x; n * 2 }
+fn label[T](value: T) -> str { type_name[T]() }
+fn next(count: &mut i32) -> u8 { count += 1; 7 }
+fn channel(value: i32) -> u8 {
+    if value < 0 or value > 255 { return 0 }
+    value
+}
+fn clipped(value: i32) -> u8 {
+    if 0 <= value and value < 256 { return value }
+    0
+}
+fn main() {
+    var total = 0
+    for n in 1..4 { total += n }
+    for n in 1..=4 { total += n }
+    io.println(total, type_name(total), type_name(1..4))
+
+    var balance = 0
+    for n in -2..=2 { balance += n }
+    io.println(balance, type_name(-2..=2))
+    let image: [2, 3]u8 = 0
+    io.println(type_name(image), label(true), label(42))
+    var count = 0
+    io.println(type_name(next(count)), count)
+    let a = 250u8.checked_add(1) ?? next(count)
+    let b = 250u8.checked_add(10) ?? next(count)
+    io.println(a, b, count)
+
+    var last = 0u8
+    for i in 0..256 { last = i }
+    let offset: i32 = 2
+    let row: [3]u8 = [1, offset, last]
+    let pixel = Pixel { red = offset }
+    io.println(row[offset], pixel.red, twice(offset))
+    for x in [-1, 0, 255, 256] { io.println(channel(x), clipped(x)) }
+
+    let left: i32 = -10
+    let right: u32 = 100
+    let sum: i64 = left + right
+    io.println(sum, left + 1u8, 1u8 + left, -1 < 1u32, 1u32 > -1)
+    let ignored = 255u8.checked_add(1) ?? { return }
+    io.println(ignored)
+}

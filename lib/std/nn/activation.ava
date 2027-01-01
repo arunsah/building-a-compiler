@@ -1,0 +1,54 @@
+import "./nn.ava" as nn
+
+```
+## Element-wise activations
+
+Import Activations for method syntax. The same code applies to every
+rank of fixed array. A half input is widened before the nonlinearity.
+```
+pub trait Activations {
+    fn relu(self) -> Self
+    fn sigmoid(self) -> Self
+    fn gelu(self) -> Self
+    fn silu(self) -> Self
+}
+impl Activations for f32 {
+    fn relu(self) -> Self { nn.relu(self) }
+    fn sigmoid(self) -> Self { nn.sigmoid(self) }
+    fn gelu(self) -> Self { nn.gelu(self) }
+    fn silu(self) -> Self { nn.silu(self) }
+}
+impl Activations for f16 {
+    fn relu(self) -> Self { nn.relu(self as f32) as f16 }
+    fn sigmoid(self) -> Self { nn.sigmoid(self as f32) as f16 }
+    fn gelu(self) -> Self { nn.gelu(self as f32) as f16 }
+    fn silu(self) -> Self { nn.silu(self as f32) as f16 }
+}
+impl Activations for bf16 {
+    fn relu(self) -> Self { nn.relu(self as f32) as bf16 }
+    fn sigmoid(self) -> Self { nn.sigmoid(self as f32) as bf16 }
+    fn gelu(self) -> Self { nn.gelu(self as f32) as bf16 }
+    fn silu(self) -> Self { nn.silu(self as f32) as bf16 }
+}
+impl[const N: usize, T: Activations + Copy] Activations for [N]T {
+    fn relu(self) -> Self {
+        var out = self
+        for i in 0..N { out[i] = self[i].relu() }
+        out
+    }
+    fn sigmoid(self) -> Self {
+        var out = self
+        for i in 0..N { out[i] = self[i].sigmoid() }
+        out
+    }
+    fn gelu(self) -> Self {
+        var out = self
+        for i in 0..N { out[i] = self[i].gelu() }
+        out
+    }
+    fn silu(self) -> Self {
+        var out = self
+        for i in 0..N { out[i] = self[i].silu() }
+        out
+    }
+}

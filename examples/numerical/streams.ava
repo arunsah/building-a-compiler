@@ -1,0 +1,26 @@
+import "std/random" as random
+import "std/memory" { Arena }
+import "std/io"
+struct Storage { align: u64 = 0, bytes: [16]u8 = 0 }
+fn main() -> i32 {
+    var storage = Storage {}
+    var arena = Arena.new(storage.bytes)
+    var r = random.Rng.new(42)
+    let saved = random.snapshot(r)
+    let a = random.normal_matrix[2,2]() with (rng = r) catch _ { return 1 }
+    var b = random.resume(saved) catch _ { return 2 }
+    let shape = [2usize,2]
+    let w = random.normal_owned(shape) with (allocator = arena, rng = b) catch _ { return 3 }
+    if w[1,1] != a[1,1] or b.count() != 4 { return 4 }
+    var gaps: [8]f32 = -1.0
+    random.normal_into(&mut gaps[..].step_by(2),std = -1.0) with (rng = b) catch _ {
+        if b.count() != 4 or gaps[0] != -1.0 { return 5 }
+    }
+    random.normal_into(&mut gaps[..].step_by(2)) with (rng = b) catch _ { return 6 }
+    if gaps[6] != b.normal_at(7) or gaps[7] != -1.0 { return 7 }
+    var ids = [0,1,2,3,4]
+    random.choose(ids,2) with (rng = b) catch _ { return 8 }
+    io.println(ids[0],ids[1],b.count())
+    if ids[0] == ids[1] or ids.sum() != 10 { return 9 }
+    0
+}

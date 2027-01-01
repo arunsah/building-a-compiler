@@ -1,0 +1,24 @@
+import "std/math" { ArrayMath }
+import "std/io"
+import "std/math"
+
+fn main() -> i32 {
+    let a = [[1.0,2.0],[3.0,4.0]]
+    let b = [[1.0],[2.0]]
+    let y = math.matmul(a,b)
+    let x = (a+a)*a
+    if a.square().sqrt() != a or math.sqrt(9.0) != 3.0 { return 6 }
+    let pixels = [[255u8,255],[0,1]]
+    io.println(y[0,0],y[1,0],x.sum(),pixels.sum())
+    if y != [[5.0],[11.0]] or x.sum() != 60.0 or pixels.sum() != 511 { return 1 }
+    if math.max(2,4,3,1) != 4 or math.min(1.0,2.0) != 1.0 { return 2 }
+    var out: [2,1]f32 = -1.0
+    var column: [2]f32 = 0.0
+    if math.matmul_packed_into(a,b,out,column[..1]) or out[0,0] != -1.0 { return 3 }
+    if not math.matmul_packed_into(a,b,out,column) or out != y { return 4 }
+    let batch = [a,a]
+    var result: [2,2,1]f32 = 0.0
+    math.batched_matmul_into(batch,b,result)
+    if result != [y,y] { return 5 }
+    0
+}

@@ -1,0 +1,69 @@
+import "std/io"
+import "std/diff" { Graph, Error, step }
+
+````
+## Two paths, one shared weight
+
+For input 3, both layers read slot 0. Slots 1 and 2 hold separate biases.
+
+```text
+h = w × 3 + b₁
+y = w × h + b₂
+L = (y − 10)²
+```
+
+Collect every contribution to ∂L/∂w, then step the owner once.
+````
+struct Layer { weight: usize, bias: usize }
+struct Block { layer: Layer }
+struct Model { encoder: Block, head: Layer }
+
+fn forward(m: &Model, p: &[3]f32) -> f32 {
+    let a = m.encoder.layer
+    let b = m.head
+    let h = p[a.weight]*3.0 + p[a.bias]
+    let e = p[b.weight]*h + p[b.bias] - 10.0
+    e*e
+}
+fn apply(g: &mut Graph[16], l: Layer, x: usize) -> Result[usize,Error] {
+    let w = g.input(l.weight)?
+    let b = g.input(l.bias)?
+    let v = g.mul(w,x)?
+    g.add(v,b)
+}
+fn backward(m: &Model, p: &[3]f32, grad: &mut [3]f32) -> Result[f32,Error] {
+    var g = Graph[16].init()
+    let x = g.constant(3.0)?
+    let h = apply(g,m.encoder.layer,x)?
+    let y = apply(g,m.head,h)?
+    let t = g.constant(10.0)?
+    let e = g.sub(y,t)?
+    let root = g.mul(e,e)?
+    g.value_and_grad(root,p,grad)
+}
+fn main() -> i32 {
+    let layer = Layer { weight = 0, bias = 1 }
+    let m = Model { encoder = Block { layer }, head = Layer { weight = 0, bias = 2 } }
+    var p = [2.0,1.0,-1.0]
+    var grad: [3]f32 = 0.0
+    let loss = backward(m,p,grad) catch _ { return 1 }
+    io.println(loss,grad[0],grad[1],grad[2])
+    if loss != forward(m,p) or grad != [78.0,12.0,6.0] { return 2 }
+    let h = 0.0009765625
+    for i in 0..3 {
+        var plus = p
+        var minus = p
+        plus[i] += h
+        minus[i] -= h
+        let d = (forward(m,plus) - forward(m,minus)) / (2.0*h)
+        if not ((d-grad[i]).abs() < 0.01) { return 3 }
+    }
+    let rate = 0.00390625
+    var wrong = p
+    let paths = [m.encoder.layer.weight,m.encoder.layer.bias,m.head.weight,m.head.bias]
+    for id in paths { wrong[id] -= rate * grad[id] }
+    step(p,grad,rate)
+    io.println(p[0],wrong[0],forward(m,p),forward(m,wrong))
+    if p[0] != 1.6953125 or wrong[0] != 1.390625 { return 4 }
+    0
+}

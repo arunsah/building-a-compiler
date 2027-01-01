@@ -136,7 +136,8 @@ pub struct Context {
     pub program_name: Option[Argument],
 }
 
-unsafe fn read_context(stack: *usize) -> Context {
+// The caller supplies the live process entry stack for the duration of main.
+pub unsafe fn read_context(stack: *usize) -> Context {
     unsafe {
         let args = arguments(stack)
         let n = *stack

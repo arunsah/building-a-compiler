@@ -1,0 +1,16 @@
+import "std/diff" { Tape, Error }
+import "std/io"
+
+fn loss(t: &mut Tape[4,12], id: usize) -> Result[usize,Error] {
+    let squared = t.mul(id,id)?
+    t.sum(squared)
+}
+fn main() -> i32 {
+    let x = [[1.0,2.0],[3.0,4.0]]
+    var g: [2,2]f32 = 0.0
+    let tape = Tape[4,12].init()
+    let y = tape.differentiate(x,g,loss) catch _ { return 1 }
+    io.println(y,g[1,1])
+    if y != 30.0 or g != x+x { return 2 }
+    0
+}

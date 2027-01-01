@@ -1,0 +1,116 @@
+pub import "std/numeric" { dot, matmul_into, transpose_into, sum_axis_into, add_axis_into, reshape }
+
+```
+## Order matters
+
+Sequential addition is the default. Pairwise uses a balanced tree with
+logarithmic stack depth. Compensated keeps the small residual of each
+finite addition. Use sum64 for a wider accumulator and result.
+```
+pub enum Algorithm { Sequential, Pairwise, Compensated }
+fn tree(a: &[?]f32) -> f32 {
+    if a.len() == 0 { return 0.0 }
+    if a.len() == 1 { return a[0] }
+    let mid = a.len()/2
+    tree(a[..mid]) + tree(a[mid..])
+}
+pub fn sum(a: &[?]f32, algorithm: Algorithm = Algorithm.Sequential) -> f32 {
+    var total = 0.0
+    match algorithm {
+        Algorithm.Pairwise -> { return tree(a) },
+        Algorithm.Sequential -> { for v in a { total += v } },
+        Algorithm.Compensated -> {
+            var c = 0.0
+            for x in a {
+                let t = total+x
+                if t.is_finite() {
+                    if total.abs() >= x.abs() { c += (total-t)+x } else { c += (x-t)+total }
+                }
+                total = t
+            }
+            total += c
+        },
+    }
+    total
+}
+pub fn sum64(a: &[?]f32) -> f64 {
+    var s = 0.0f64
+    for x in a { s += x as f64 }
+    s
+}
+pub fn mean(a: &[?]f32, algorithm: Algorithm = Algorithm.Sequential) -> Option[f32] {
+    if a.len() == 0 { return Option.None }
+    Option.Some(sum(a,algorithm)/(a.len() as f32))
+}
+pub fn variance(a: &[?]f32, correction: usize = 0) -> Option[f32] {
+    if a.len() <= correction { return Option.None }
+    let μ = sum64(a)/(a.len() as f64)
+    var s = 0.0f64
+    for x in a { s += ((x as f64)-μ).square() }
+    Option.Some((s/((a.len()-correction) as f64)) as f32)
+}
+pub fn matmul_half_into(a: &[m?,k?]f16, b: &[k?,n?]f16, out: &mut [m?,n?]f32) {
+    for i in 0..m {
+        for j in 0..n {
+            var s = 0.0
+            for p in 0..k { s += (a[i,p] as f32)*(b[p,j] as f32) }
+            out[i,j] = s
+        }
+    }
+}
+pub fn batched_matmul_into(a: &[b?,m?,k?]f32, w: &[k?,n?]f32, out: &mut [b?,m?,n?]f32) {
+    for i in 0..b {
+        for row in 0..m {
+            for j in 0..n {
+                var total = 0.0
+                for p in 0..k { total += a[i,row,p]*w[p,j] }
+                out[i,row,j] = total
+            }
+        }
+    }
+}
+
+pub fn matmul[const M: usize, const K: usize, const N: usize](a: &[M,K]f32, b: &[K,N]f32) -> [M,N]f32 {
+    var out: [M,N]f32 = 0.0
+    matmul_into(a,b,out)
+    out
+}
+
+```
+## Optional column scratch
+
+A caller may reuse one column of storage for successive products. The
+order of the inner products is unchanged. Check the scratch capacity
+once before touching either destination.
+```
+pub fn matmul_packed_into(a: &[m?,k?]f32, b: &[k?,n?]f32,
+                          out: &mut [m?,n?]f32, scratch: &mut [?]f32) -> bool {
+    if scratch.len() < k { return false }
+    for j in 0..n {
+        for p in 0..k { scratch[p] = b[p,j] }
+        for i in 0..m {
+            var total = 0.0
+            for p in 0..k { total += a[i,p]*scratch[p] }
+            out[i,j] = total
+        }
+    }
+    true
+}
+pub fn matmul_bfloat_into(a: &[m?,k?]bf16, b: &[k?,n?]bf16, out: &mut [m?,n?]f32) {
+    for i in 0..m {
+        for j in 0..n {
+            var total = 0.0
+            for p in 0..k { total += (a[i,p] as f32)*(b[p,j] as f32) }
+            out[i,j] = total
+        }
+    }
+}
+pub fn matmul_narrow_into(a: &[m?,k?]f32, b: &[k?,n?]f32, out: &mut [m?,n?]f16) {
+    for i in 0..m {
+        for j in 0..n {
+            var total = 0.0
+            for p in 0..k { total += a[i,p]*b[p,j] }
+            out[i,j] = total as f16
+        }
+    }
+}

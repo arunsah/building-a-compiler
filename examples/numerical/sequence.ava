@@ -1,0 +1,19 @@
+import "std/nn"
+import "std/io"
+fn main() -> i32 {
+    let x = [[[0.0,0.0],[0.0,0.0]],[[0.0,0.0],[f32.NAN,0.0]]]
+    let labels = [[0usize,1],[1,99]]
+    let valid = [[true,true],[true,false]]
+    var grad: [2,2,2]f32 = 42.0
+    let loss = nn.sequence_into(x,labels,valid,grad) catch _ { return 1 }
+    if grad[1,1,0] != 0.0 or grad[1,0,1] != -0.5/3.0 { return 2 }
+    let line = [3.0,5.0]
+    var y: [2]f32 = 0.0
+    let inv = nn.layer_norm_into(line,y) catch _ { return 3 }
+    var dx: [2]f32 = 0.0
+    let dy = [1.0,1.0]
+    nn.layer_norm_grad_into(y,inv,dy,dx)
+    io.println(loss,grad[0,0,0],dx.sum())
+    if y[0] != -y[1] or dx != [0.0,0.0] { return 4 }
+    0
+}

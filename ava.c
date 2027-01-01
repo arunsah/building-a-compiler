@@ -959,6 +959,9 @@ static bool is_digit_in_base(unsigned char byte, int base) {
                           (byte >= 'A' && byte <= 'F'));
 }
 
+// Raising this limit alone can admit integers that std/fmt cannot print.
+// Check Radix.display's width guard, word storage and binary digit buffer
+// in lib/std/fmt/format.ava, and the short-name length in integer_alias.
 enum { MAX_INTEGER_BITS = 4096 };
 
 // A short name is a spelling of a particular core application.
@@ -1844,6 +1847,7 @@ typedef enum {
     INTRINSIC_SIZE,
     INTRINSIC_ALIGN,
     INTRINSIC_OFFSET,
+    INTRINSIC_TYPE_NAME,
     ARRAY_TYPE_RANK,
     ARRAY_LEN,
     ARRAY_RANK,
@@ -2003,6 +2007,9 @@ typedef struct {
     const Statement *constant_decl;
     const Statement *iteration;
     Statement *pending_integer;
+    bool bounded_integer;
+    int64_t lower;
+    uint64_t upper; // Negative upper bounds may conservatively round up to zero.
     const Block *integer_scope;
     size_t local_address; // One-based root of an address known to point into this frame.
     size_t stable_value; // One-based initializer of a simple immutable binding.
@@ -2066,8 +2073,8 @@ static bool pointer_builtin(IntrinsicKind kind) {
     return kind == INTRINSIC_PTR_FROM || kind == INTRINSIC_PTR_FROM_MUT || data_builtin(kind);
 }
 
-static bool is_layout_query(IntrinsicKind kind) {
-    return kind == INTRINSIC_SIZE || kind == INTRINSIC_ALIGN || kind == INTRINSIC_OFFSET;
+static bool is_type_query(IntrinsicKind kind) {
+    return kind == INTRINSIC_TYPE_NAME || kind == INTRINSIC_SIZE || kind == INTRINSIC_ALIGN || kind == INTRINSIC_OFFSET;
 }
 
 static bool memory_service(IntrinsicKind k) {
@@ -2178,7 +2185,7 @@ typedef struct Function {
     size_t type_parameter_count;
     Token ellipsis;
     Token pack_start, pack_name;
-    size_t pack_owner, pack_width, pack_fixed;
+    size_t pack_owner, pack_width, pack_fixed, pending_pack_cost;
     Parameter *parameters;
     size_t parameter_count;
     size_t parameter_capacity;
@@ -2454,7 +2461,7 @@ typedef struct {
     ImplBlock *impls;
     size_t impl_count;
     size_t impl_capacity;
-    size_t pack_expansions;
+    size_t pack_expansions, speculative_expansions;
 } Program;
 
 typedef struct {
@@ -6718,7 +6725,9 @@ static bool parse_function(Parser *parser, Function *function) {
     if (!expect_token(parser, TOKEN_FN, "expected 'fn'")) return false;
     parser->pack = NULL;
     parser->accepts_pack = function->implementation == IMPL_SOURCE &&
-        !function->is_anonymous && !function->impl_id && !function->is_requirement;
+        !function->is_anonymous && !function->is_requirement &&
+        (!function->impl_id || (!parser->program->impls[function->impl_id - 1].count &&
+          parser->program->impls[function->impl_id - 1].trait_path == NO_TYPE_SYNTAX));
     parser->type_pack = false;
     function->pack_start = keyword;
     if (function->is_anonymous) {
@@ -6750,7 +6759,7 @@ static bool parse_function(Parser *parser, Function *function) {
     if (parser->current.kind != TOKEN_ARROW &&
         (function->is_anonymous || (function->implementation == IMPL_SOURCE &&
          !function->is_requirement && function->abi == ABI_AVA && !function->requests_c_export &&
-         parser->current.kind == TOKEN_LEFT_BRACE))) {
+         (parser->current.kind == TOKEN_LEFT_BRACE || at_with(parser))))) {
         function->deduce_result = !function->is_anonymous;
         function->return_type = NO_TYPE_SYNTAX;
     } else if (!expect_token(parser, TOKEN_ARROW, "expected '->' before return type") ||
@@ -7798,6 +7807,7 @@ typedef enum {
     PROVIDER_BENCHMARK,
     PROVIDER_BENCHMARK_CONTEXT,
     PROVIDER_PROCESS_LAUNCH,
+    PROVIDER_RNG, PROVIDER_RANDOM_LAUNCH,
     PROVIDER_PTR,
     PROVIDER_ORDER,
     PROVIDER_IO_HANDLE, PROVIDER_IO, PROVIDER_FILES, PROVIDER_OS_IO,
@@ -7814,6 +7824,8 @@ static const char *const providers[PROVIDER_COUNT] = {
     [PROVIDER_BENCHMARK] = "benchmark/benchmark.ava",
     [PROVIDER_BENCHMARK_CONTEXT] = "benchmark/context.ava",
     [PROVIDER_CHILD] = "process/launch/child.ava",
+    [PROVIDER_RNG] = "random/generator.ava",
+    [PROVIDER_RANDOM_LAUNCH] = "random/launch/application.ava",
     [PROVIDER_PROCESS_LAUNCH] = "process/launch/launch.ava",
     [PROVIDER_PTR] = "ptr/ptr.ava",
     [PROVIDER_ORDER] = "order/order.ava",
@@ -9090,7 +9102,15 @@ typedef struct LoopScope {
     TypeId result;
 } LoopScope;
 
+typedef struct IntegerGuard {
+    const struct IntegerGuard *outer;
+    const Function *owner;
+    size_t condition;
+    bool truth;
+} IntegerGuard;
+
 typedef struct ActiveBindings {
+    const IntegerGuard *guard;
     const Block *integer_scope;
     bool in_cleanup;
     bool *needs_flow; // Shared by nested scopes of this checked body.
@@ -9403,7 +9423,7 @@ static bool resolve_name(const Source *source, Function *scope,
         size_t index = entry->target;
         if (program->functions[index].intrinsic_kind == ARRAY_TYPE_RANK)
             return declaration_error(source, name, "array rank helper is only available in types");
-        if (is_layout_query(program->functions[index].intrinsic_kind)) {
+        if (is_type_query(program->functions[index].intrinsic_kind)) {
             if (use != USE_CALLEE)
                 return declaration_error(source, name,
                                          "call a layout query directly or wrap it in an Ava function");
@@ -9588,6 +9608,9 @@ static bool check_integer_literal(const Source *source, Expression *literal,
         return false;
     }
 
+    if (!is_signed_integer(literal->type) && literal->token.suffix_type == TYPE_UNKNOWN &&
+        directly_negated && literal->magnitude)
+        return declaration_error(source, literal->token, "negative literal cannot initialise an unsigned integer");
     uint64_t limit;
     switch (literal->type) {
     case TYPE_I8:  limit = INT8_MAX;  break;
@@ -10029,13 +10052,106 @@ static bool fits_integer(TypeId from, TypeId to) {
     return value_width(from) + (is_signed_integer(to) && !is_signed_integer(from)) <= value_width(to);
 }
 
-static void widen_read(Expression *x, TypeId expected) {
-    if (x->type == expected || !fits_integer(x->type, expected)) return;
-    if ((x->kind == EXPR_LEAF && x->token.kind == TOKEN_IDENTIFIER) || x->kind == EXPR_MEMBER ||
-        x->kind == EXPR_PROJECT || x->kind == EXPR_BRACKETS || x->kind == EXPR_CALL) {
-        x->integer_source = x->type;
-        x->type = expected;
+// Proofs use only immutable scalar reads. A mutable place (including a
+// mutable loan) never inherits a fact that an intervening write could invalidate.
+static bool integer_constant(const Function *fn, const Expression *x, int64_t *out) {
+    if (!is_integer(x->type)) return false;
+    if (x->kind == EXPR_LEAF && x->is_binding) {
+        const Binding *b = &fn->bindings.items[x->binding_index];
+        if (!b->bounded_integer || b->is_mutable || b->lower < 0 ||
+            (uint64_t)b->lower != b->upper) return false;
+        *out = b->lower;
+        return true;
     }
+    bool negate = x->kind == EXPR_UNARY && x->token.kind == TOKEN_MINUS;
+    if (negate) x = &fn->expressions.nodes[x->operand];
+    if (x->kind != EXPR_LEAF || x->token.kind != TOKEN_INTEGER)
+        return false;
+    TypeId type = x->integer_source ? x->integer_source : x->type;
+    if (!is_integer(type)) return false;
+    Value v = make_value(type, negate ? 0 - x->magnitude : x->magnitude);
+    if (!is_signed_integer(type) && v.bits > INT64_MAX) return false;
+    *out = is_signed_integer(type) ? signed_value(v) : (int64_t)v.bits;
+    return true;
+}
+
+static void note_integer_range(Binding *b, int64_t low, int64_t high) {
+    if (low > high || b->is_mutable || !is_integer(b->type)) return;
+    b->bounded_integer = true;
+    b->lower = low;
+    b->upper = high < 0 ? 0 : (uint64_t)high;
+}
+
+static void constrain_integer(const Function *fn, size_t index, bool truth, size_t slot,
+                              int64_t *low, uint64_t *high) {
+    const Expression *x = &fn->expressions.nodes[index];
+    if (x->kind != EXPR_BINARY) return;
+    TokenKind op = x->token.kind;
+    if ((truth && op == TOKEN_AND) || (!truth && op == TOKEN_OR)) {
+        constrain_integer(fn, x->left, truth, slot, low, high);
+        constrain_integer(fn, x->right, truth, slot, low, high);
+        return;
+    }
+    if (binary_precedence(op) != PREC_COMPARE) return;
+    const Expression *a = &fn->expressions.nodes[x->left], *b = &fn->expressions.nodes[x->right];
+    if (!(a->kind == EXPR_LEAF && a->is_binding && a->binding_index == slot)) {
+        const Expression *tmp = a; a = b; b = tmp;
+        if (op == TOKEN_LESS) op = TOKEN_GREATER;
+        else if (op == TOKEN_GREATER) op = TOKEN_LESS;
+        else if (op == TOKEN_LESS_EQUAL) op = TOKEN_GREATER_EQUAL;
+        else if (op == TOKEN_GREATER_EQUAL) op = TOKEN_LESS_EQUAL;
+    }
+    int64_t n;
+    if (a->kind != EXPR_LEAF || !a->is_binding || a->binding_index != slot ||
+        !integer_constant(fn, b, &n)) return;
+    bool equal = op == (truth ? TOKEN_EQUAL : TOKEN_NOT_EQUAL);
+    bool greater = op == (truth ? TOKEN_GREATER : TOKEN_LESS_EQUAL);
+    bool less = op == (truth ? TOKEN_LESS : TOKEN_GREATER_EQUAL);
+    if (greater && n < INT64_MAX) n++;
+    if (less && n > INT64_MIN) n--;
+    if (equal || greater || op == (truth ? TOKEN_GREATER_EQUAL : TOKEN_LESS))
+        if (n > *low) *low = n;
+    if (equal || less || op == (truth ? TOKEN_LESS_EQUAL : TOKEN_GREATER)) {
+        uint64_t limit = n < 0 ? 0 : (uint64_t)n;
+        if (limit < *high) *high = limit;
+    }
+}
+
+static bool proven_fit(const Function *fn, const ActiveBindings *active,
+                       const Expression *x, TypeId expected) {
+    if (!is_integer(expected) || !is_integer(x->type) || x->kind != EXPR_LEAF || !x->is_binding)
+        return false;
+    const Binding *b = &fn->bindings.items[x->binding_index];
+    if (b->is_mutable || b->type != x->type) return false;
+    int64_t low = is_signed_integer(b->type) ? -1 - (int64_t)(value_mask(b->type) >> 1) : 0;
+    uint64_t high = value_mask(b->type) >> is_signed_integer(b->type);
+    if (b->bounded_integer) { low = b->lower; high = b->upper; }
+    for (const IntegerGuard *g = active->guard; g; g = g->outer)
+        if (g->owner == fn) constrain_integer(fn, g->condition, g->truth, x->binding_index, &low, &high);
+    uint64_t max = value_mask(expected) >> is_signed_integer(expected);
+    return high <= max && low >= (is_signed_integer(expected) ? -1 - (int64_t)max : 0);
+}
+
+static void convert_integer(Expression *x, TypeId expected) {
+    if (x->type == expected) return;
+    if (!x->integer_source) x->integer_source = x->type;
+    x->type = expected;
+}
+
+// Without a declared destination, only the types supply evidence.
+// Never let a proof about today's value choose the width of later arithmetic.
+static TypeId integer_join(TypeId a, TypeId b) {
+    if (a == b) return a;
+    bool ab = fits_integer(a, b), ba = fits_integer(b, a);
+    if (ab != ba) return ab ? b : a;
+    return TYPE_UNKNOWN;
+}
+
+static void widen_read(Function *fn, ActiveBindings *active, Expression *x, TypeId expected) {
+    if (!fits_integer(x->type, expected) && !proven_fit(fn, active, x, expected)) return;
+    if ((x->kind == EXPR_LEAF && x->token.kind == TOKEN_IDENTIFIER) || x->kind == EXPR_MEMBER ||
+        x->kind == EXPR_PROJECT || x->kind == EXPR_BRACKETS || x->kind == EXPR_CALL)
+        convert_integer(x, expected);
 }
 
 static bool visit_expression(const Source *, Function *, ActiveBindings *, size_t, TypeId);
@@ -10063,11 +10179,11 @@ static bool check_comparison_operands(const Source *source, Function *function,
         Expression *b = &function->expressions.nodes[second];
         if (!choose_integer(source, function, active, second, first_type)) return false;
         if (needs_integer_type(function, second)) {
+            // Give a negative literal a signed interpretation before comparing.
             if (!is_signed_integer(first_type) && b->kind == EXPR_UNARY &&
                 b->token.kind == TOKEN_MINUS && unsuffixed_integer(function, b->operand))
-                fprintf(stderr, "%s:%zu:%zu: warning: unsigned negation in comparison; "
-                        "use a signed suffix for a negative value or an explicit unsigned suffix for wrapping\n",
-                        source->path, b->token.line, b->token.column);
+                return visit_expected_expression(source, function, active, second, TYPE_I64,
+                                                 "a signed comparison operand");
             supply_integer_type(function, second, first_type);
         }
         if (!visit_expression(source, function, active, second, first_type)) return false;
@@ -11753,6 +11869,15 @@ static bool check_data_call(const Source *source, Function *fn, ActiveBindings *
            region_result(c, payload, types->layout_error_owner, &call->type);
 }
 
+static bool select_pack(Program *program, size_t index, const Source *src, Token at) {
+    Function *f = &program->functions[index];
+    if (f->pending_pack_cost > 4096 - program->pack_expansions)
+        return declaration_error(src, at, "pack expansion budget exceeded");
+    program->pack_expansions += f->pending_pack_cost;
+    f->pending_pack_cost = 0;
+    return true;
+}
+
 static bool check_direct_call(const Source *source, Function *caller,
                               ActiveBindings *active, Expression *call, TypeId expected,
                               const Argument *checked) {
@@ -11795,6 +11920,7 @@ static bool check_direct_call(const Source *source, Function *caller,
     }
     if (callee->pack_name.length && !callee->pack_owner) {
         size_t n = call->ordinary_argument_count, fixed = callee->pack_fixed;
+        if (call->has_receiver && fixed) fixed--;
         for (size_t i = 0; i < n; i++)
             if (call->arguments[i].named && (i >= fixed ||
                 same_spelling(sources, call->arguments[i].label, callee->pack_name)))
@@ -11807,6 +11933,7 @@ static bool check_direct_call(const Source *source, Function *caller,
                    call->function_index + 1 || c->program.functions[i].pack_width != width)) i++;
             if (i == c->program.count)
                 return declaration_error(source, call->token, "unresolved argument pack width");
+            if (!select_pack(&c->program, i, source, call->token)) return false;
             call->function_index = i;
             callee = &c->program.functions[i];
             Expression *target = &caller->expressions.nodes[call->callee_index];
@@ -11923,8 +12050,21 @@ static bool check_named_expression(const Source *source, Function *scope,
     Compilation *c = active->compilation;
     if (node->is_function_ref && use == USE_VALUE) {
         const Function *decl = checked_function(&c->program, node->function_index);
-        if (decl->pack_name.length)
-            return declaration_error(source, node->token, "a pack needs a direct call");
+        if (decl->pack_name.length) {
+            // A stored method denotes its fixed prefix. Direct calls also
+            // accept trailing elements through the ordinary pack expansion.
+            if (!decl->is_method || decl->type_parameter_count)
+                return declaration_error(source, node->token, "a pack needs a direct call");
+            size_t i = node->function_index + 1;
+            while (i < c->program.count && (c->program.functions[i].pack_owner !=
+                node->function_index + 1 || c->program.functions[i].pack_width != 0)) i++;
+            if (i == c->program.count)
+                return declaration_error(source, node->token, "unresolved method pack");
+            if (!select_pack(&c->program, i, source, node->token)) return false;
+            node->function_index = i;
+            decl = &c->program.functions[i];
+            node->type = decl->signature_id;
+        }
         if (!node->type && decl->type_parameter_count &&
             !infer_reference(c, scope, node, expected)) return false;
         if (node->type == TYPE_UNKNOWN) {
@@ -12415,7 +12555,8 @@ static bool coordinate_width(const Source *src, Function *fn, ActiveBindings *ac
     Expression *x = &fn->expressions.nodes[child];
     const ArrayType *a = array_for(&c->types, x->type);
     if (!a && is_integer(x->type) && x->type != TYPE_USIZE) {
-        if (fits_integer(x->type, TYPE_USIZE) || node->array_role == ARRAY_GET) {
+        if (fits_integer(x->type, TYPE_USIZE) || proven_fit(fn, active, x, TYPE_USIZE) ||
+            node->array_role == ARRAY_GET) {
             x->integer_source = x->type;
             x->checked_coordinate = is_signed_integer(x->type);
             x->type = TYPE_USIZE;
@@ -12822,6 +12963,8 @@ static bool select_operation(const Source *source, Function *caller, ActiveBindi
     return check_receiver_call(source, caller, active, call, callee, expected);
 }
 
+static bool check_type_name(const Source *, Function *, ActiveBindings *, Expression *, const Function *);
+
 static bool check_call(const Source *source, Function *caller,
                        ActiveBindings *active, Expression *call, TypeId expected) {
     Expression *callee = &caller->expressions.nodes[call->callee_index];
@@ -12840,7 +12983,9 @@ static bool check_call(const Source *source, Function *caller,
         if (callee->is_function_ref) {
             call->function_index = callee->function_index;
             const Function *fn = checked_function(&active->compilation->program, call->function_index);
-            if (is_layout_query(fn->intrinsic_kind))
+            if (fn->intrinsic_kind == INTRINSIC_TYPE_NAME)
+                return check_type_name(source, caller, active, call, fn);
+            if (is_type_query(fn->intrinsic_kind))
                 return check_layout_query(active->compilation, caller, call, fn);
             return check_direct_call(source, caller, active, call, expected, NULL);
         }
@@ -13010,6 +13155,23 @@ static bool needs_array_hint(Function *fn, size_t index) {
            node->inferred_variant;
 }
 
+static bool join_array_element(Compilation *c, Function *fn, Expression *x, TypeId to) {
+    if (x->type == to) return true;
+    if (is_integer(to) && integer_join(x->type, to) == to) {
+        convert_integer(x, to);
+        return true;
+    }
+    const ArrayType *a = array_for(&c->types, to);
+    if (a && x->kind == EXPR_ARRAY && !a->symbolic && a->length == x->tuple.count) {
+        for (size_t j = 0; j < x->tuple.count; j++)
+            if (!join_array_element(c, fn, &fn->expressions.nodes[x->tuple.elements[j]],
+                                    a->element)) return false;
+        x->type = to;
+        return true;
+    }
+    return check_expected_type(c, x->token, to, x->type, "an array element");
+}
+
 static bool check_array(const Source *source, Function *fn, ActiveBindings *active,
                         Expression *node, TypeId expected) {
     Compilation *c = active->compilation;
@@ -13041,6 +13203,30 @@ static bool check_array(const Source *source, Function *fn, ActiveBindings *acti
             }
         }
     }
+    // Check typed elements once before giving flexible literals a width.
+    // A nested literal can widen its leaves, an existing row keeps its layout.
+    bool joining = !array && element && is_integer(array_leaf(&c->types, element));
+    if (joining) {
+        TypeId common = element;
+        for (size_t i = anchor + 1; i < count; i++) {
+            size_t item = node->tuple.elements[i];
+            if (needs_array_hint(fn, item) || expression_flow(fn, item) == FLOW_EXITS) continue;
+            if (!visit_expected_expression(source, fn, active, item, TYPE_UNKNOWN,
+                                           "an array element")) return false;
+            Expression *x = &fn->expressions.nodes[item];
+            // A later signed operand may contain two earlier, incompatible
+            // widths. Choose a candidate first and validate all leaves below.
+            TypeId leaf = array_leaf(&c->types, x->type);
+            if (is_integer(leaf) && value_width(leaf) > value_width(array_leaf(&c->types, common)))
+                common = x->type;
+        }
+        for (size_t i = 0; i < count; i++) {
+            size_t item = node->tuple.elements[i];
+            if (needs_array_hint(fn, item) || expression_flow(fn, item) == FLOW_EXITS) continue;
+            if (!join_array_element(c, fn, &fn->expressions.nodes[item], common)) return false;
+        }
+        element = common;
+    }
     // With only literals to guide us, [1, 2.5] and [2.5, 1] agree.
     if (!element) {
         for (size_t i = 0; i < count; i++) {
@@ -13057,7 +13243,9 @@ static bool check_array(const Source *source, Function *fn, ActiveBindings *acti
     for (size_t i = 0; i < count; i++) {
         if (i == anchor) continue;
         size_t item = node->tuple.elements[i];
-        if (!visit_expected_expression(source, fn, active, item, element,
+        if (joining && i > anchor && !needs_array_hint(fn, item) && expression_flow(fn, item) != FLOW_EXITS)
+            continue;
+        if (!visit_destination(source, fn, active, item, element,
                                        "an array element")) return false;
         if (expression_flow(fn, item) == FLOW_EXITS) exits = true;
         else if (!element) element = fn->expressions.nodes[item].type;
@@ -13165,6 +13353,20 @@ static bool check_range_expression(const Source *source, Function *fn, ActiveBin
         const Variant *v = &decl->enumeration->variants[k];
         node->alternative = k + 1;
         for (size_t j = 0; j < v->count; j++) node->arguments[j].parameter_index = v->first + j;
+        // Keep the usual usize default unless literal endpoints need a sign.
+        if (expected == TYPE_UNKNOWN) {
+            bool literals = true, negative = false;
+            for (size_t j = 0; j < v->count; j++) {
+                size_t index = node->arguments[j].value_index;
+                const Expression *x = &fn->expressions.nodes[index];
+                literals &= needs_integer_type(fn, index);
+                negative |= x->kind == EXPR_UNARY && x->token.kind == TOKEN_MINUS &&
+                            unsuffixed_integer(fn, x->operand);
+            }
+            TypeId endpoint = TYPE_I32;
+            if (literals && negative && !intern_structure(&c->types, i, &endpoint, 1, &expected))
+                return false;
+        }
         if (!infer_fields(source, fn, active, node, NULL, i, expected, inference, NULL)) return false;
         TypeId endpoint = type_entry(&c->types, node->type)->arguments[0];
         if (!is_integer(endpoint))
@@ -13428,7 +13630,7 @@ static bool check_structure_literal(const Source *source, Function *scope,
             Expression *child = &scope->expressions.nodes[item->value_index];
             if (child->kind == EXPR_STRUCT) child->required_literal = true;
         }
-        if (!visit_expected_expression(source, scope, active, item->value_index,
+        if (!visit_destination(source, scope, active, item->value_index,
                                        field->type_kind, "the field value")) {
             name_location(sources, field->name, "note: field declared here\n");
             return false;
@@ -14741,6 +14943,10 @@ static bool check_number(Compilation *c, const Source *source, Expression *x, bo
         }
         if (carry) goto overflow;
     }
+    if (!sign && negative && !at.wide_suffix && !at.suffix_type) {
+        for (size_t j = 0; j < size; j++)
+            if (data[j]) return declaration_error(source, at, "negative literal cannot initialise an unsigned integer");
+    }
     if (sign && data[size - 1] >= 128) {
         if (!negative || data[size - 1] != 128) goto overflow;
         for (size_t j = 0; j + 1 < size; j++) if (data[j]) goto overflow;
@@ -14982,6 +15188,9 @@ static bool user_operator(Compilation *c, Function *fn, Expression *node, Token 
         chosen = op;
     }
     if (!chosen) {
+        // An unrelated array overload should not obscure the scalar diagnostic.
+        if (left == TYPE_CHAR && use.kind != TOKEN_OPERATOR && right)
+            return check_integer_operands(src, use, left, right);
         call_error(&c->sources, use, seen ? "no matching implementation of operator" :
                    hidden ? "operator is not in scope" : "unknown operator", use);
         if (seen || hidden)
@@ -15407,7 +15616,7 @@ static bool check_match(const Source *source, Function *fn, ActiveBindings *acti
         if (arm.guard != SIZE_MAX && !visit_expected_expression(source, fn, active, arm.guard,
                                                                 TYPE_BOOL, "the match guard")) goto done;
         if (expected) {
-            if (!visit_expected_expression(source, fn, active, arm.body, expected, "a match arm"))
+            if (!visit_destination(source, fn, active, arm.body, expected, "a match arm"))
                 goto done;
         } else if (!collect_result(source, fn, active, arm.body, position, false)) goto done;
         if (expression_flow(fn, arm.body) != FLOW_EXITS) reaches = true;
@@ -15712,6 +15921,18 @@ static bool independent_value(const Compilation *c, TypeId type, size_t depth) {
     for (size_t i = 0; i < a->count; i++)
         if (!independent_value(c, a->elements[i], depth + 1)) return false;
     return true;
+}
+
+// A fact is scoped to one arm. An exiting arm can also establish its
+// opposite for the remaining statements of the enclosing block.
+static bool visit_arm(const Source *source, Function *fn, ActiveBindings *active,
+                      Expression *node, size_t arm, TypeId expected, bool exits) {
+    IntegerGuard guard = {active->guard, fn, node->condition_index, arm == node->then_index};
+    active->guard = &guard;
+    bool ok = exits ? visit_expression(source, fn, active, arm, expected)
+                    : visit_destination(source, fn, active, arm, expected, "a branch of 'if'");
+    active->guard = guard.outer;
+    return ok;
 }
 
 static bool visit_node(const Source *source, Function *function, ActiveBindings *active, size_t index,
@@ -16071,6 +16292,22 @@ static bool visit_node(const Source *source, Function *function, ActiveBindings 
         if (numeric_record(&active->compilation->types, left))
             return check_expected_type(active->compilation, node->token, left, right, "right operand") &&
                    number_operator(active->compilation, function, node, node->token, left, false);
+        // A destination can disambiguate incompatible operands. It never
+        // changes the width of arithmetic whose operands already agree.
+        TokenKind op = node->token.kind;
+        if (is_integer(left) && is_integer(right) && left != right &&
+            (op == TOKEN_PLUS || op == TOKEN_MINUS || op == TOKEN_STAR ||
+             op == TOKEN_SLASH || op == TOKEN_PERCENT)) {
+            TypeId common = fits_integer(left, right) && !fits_integer(right, left) ? right :
+                            fits_integer(right, left) && !fits_integer(left, right) ? left :
+                            fits_integer(left, expected) && fits_integer(right, expected) ? expected :
+                            TYPE_UNKNOWN;
+            if (common) {
+                convert_integer(&function->expressions.nodes[node->left], common);
+                convert_integer(&function->expressions.nodes[node->right], common);
+                left = right = common;
+            }
+        }
         if (!check_integer_operands(source, node->token, left, right)) {
             return false;
         }
@@ -16137,11 +16374,10 @@ static bool visit_node(const Source *source, Function *function, ActiveBindings 
         const TypeTable *types = &active->compilation->types;
         const TypeEntry *entry = type_entry(types, owner);
         bool catches = node->kind == EXPR_CATCH;
-        OutcomeRole role = catches ? types->result : types->option;
-        if (!has_role(entry, role, catches ? 2 : 1))
+        if (!has_role(entry, types->result, 2) && (catches || !has_role(entry, types->option, 1)))
             return declaration_error(source, node->token, catches
                 ? "left operand of catch must be a core Result"
-                : "left operand of ?? must be a core Option");
+                : "left operand of ?? must be a core Option or Result");
 
         // Only the recovery block sees the payload name. Restore visibility
         // even if checking the block fails. The permanent binding index survives.
@@ -16167,8 +16403,7 @@ static bool visit_node(const Source *source, Function *function, ActiveBindings 
 
         size_t first = node->then_index;
         if (!node->has_else) {
-            if (!visit_expected_expression(source, function, active, first,
-                                           TYPE_UNIT, "the branch of 'if' without 'else'")) {
+            if (!visit_arm(source, function, active, node, first, TYPE_UNIT, false)) {
                 return false;
             }
             node->type = TYPE_UNIT;
@@ -16191,7 +16426,7 @@ static bool visit_node(const Source *source, Function *function, ActiveBindings 
             size_t branch = branches[i];
             if (expression_flow(function, branch) == FLOW_EXITS) {
                 // An early field may execute before a later one leaves the branch.
-                if (!visit_expression(source, function, active, branch, expected))
+                if (!visit_arm(source, function, active, node, branch, expected, true))
                     return false;
                 continue;
             }
@@ -16199,12 +16434,20 @@ static bool visit_node(const Source *source, Function *function, ActiveBindings 
             // A generic call in either branch can use the enclosing result
             // type. A previous branch can also settle the integer width.
             TypeId hint = expected;
-            if (is_integer(result_type) || (result_type && needs_pointer_type(function, branch)))
+            if ((is_integer(result_type) && (expected || needs_integer_type(function, branch))) ||
+                (result_type && needs_pointer_type(function, branch)))
                 hint = result_type;
-            if (!visit_expected_expression(source, function, active, branch,
-                                           hint, "a branch of 'if'")) return false;
+            if (!visit_arm(source, function, active, node, branch, hint, false)) return false;
 
-            const Expression *value = &function->expressions.nodes[branch];
+            Expression *value = &function->expressions.nodes[branch];
+            if (!expected && is_integer(result_type) && is_integer(value->type)) {
+                TypeId common = integer_join(result_type, value->type);
+                if (common) {
+                    convert_integer(&function->expressions.nodes[first], common);
+                    convert_integer(value, common);
+                    result_type = common;
+                }
+            }
             if (!check_expected_type(active->compilation, value->token, result_type,
                                      value->type, "a branch of 'if'")) return false;
             if (result_type == TYPE_UNKNOWN) result_type = value->type;
@@ -16246,7 +16489,7 @@ static bool visit_destination(const Source *src, Function *fn, ActiveBindings *a
         !visit_expression(src, fn, a, i, expected)) return false;
     Expression *x = &fn->expressions.nodes[i];
     if (expression_flow(fn, i) == FLOW_EXITS) return true;
-    widen_read(x, expected);
+    widen_read(fn, a, x, expected);
     return check_expected_type(a->compilation, x->token, expected, x->type, role);
 }
 
@@ -16484,8 +16727,11 @@ static size_t local_address(const Compilation *c, const Function *fn, size_t ind
     if (x->kind == EXPR_PROJECT && x->position == 0 && pointer_for(&c->types, x->type) &&
         data_pair(&c->types, checked_node(fn, x->base_index)->type))
         return local_address(c, fn, x->base_index);
-    if ((x->kind == EXPR_PROPAGATE || x->kind == EXPR_CATCH) && data_pair(&c->types, x->type))
-        return local_address(c, fn, x->left);
+    if ((x->kind == EXPR_PROPAGATE || x->kind == EXPR_CATCH || x->kind == EXPR_FALLBACK) &&
+        data_pair(&c->types, x->type)) {
+        size_t left = local_address(c, fn, x->left);
+        return left || x->kind == EXPR_PROPAGATE ? left : local_address(c, fn, x->right);
+    }
     if (x->kind == EXPR_CONST || (x->kind == EXPR_CAST && pointer_for(&c->types, x->type)))
         return local_address(c, fn, x->operand);
     if (x->kind == EXPR_IF && x->has_else) {
@@ -16649,6 +16895,9 @@ static bool check_declaration(const Source *source, Function *function, ActiveBi
             b->pending_integer = statement;
             b->integer_scope = active->integer_scope;
         }
+        int64_t value;
+        if (integer_constant(function, init, &value))
+            note_integer_range(&bindings->items[statement->binding_index], value, value);
         bindings->items[statement->binding_index].local_address =
             local_address(active->compilation, function, statement->value_index);
         return !owned_view(&active->compilation->types, type) ||
@@ -16882,6 +17131,13 @@ static bool collect_result(const Source *source, Function *function, ActiveBindi
         // Check names, calls and function bodies while their scopes are live.
         if (!visit_expression(source, function, active, index, TYPE_UNKNOWN)) return false;
         if (expression_flow(function, index) == FLOW_EXITS) return true;
+        ResultPosition *p = &r->positions[position];
+        if (is_integer(node->type) && !p->target && !p->parent && position != r->root) {
+            if (is_integer(p->type)) {
+                if (value_width(node->type) > value_width(p->type)) p->type = node->type;
+            } else if (!observe_type(active, position, node->token, node->type)) return false;
+            return remember_result(function, r, position, node, false);
+        }
         return observe_type(active, position, node->token, node->type);
     }
     return remember_result(function, r, position, node, negated);
@@ -16928,6 +17184,13 @@ static bool finish_position(const Source *source, ActiveBindings *active, size_t
             !precision_of(&active->compilation->types, p->type)) {
             note_position(active, index, p->first);
             return declaration_error(source, item->node->token, "floating literal requires a floating result");
+        }
+        if (is_integer(item->node->type) && is_integer(p->type)) {
+            if (integer_join(item->node->type, p->type) != p->type)
+                return check_expected_type(active->compilation, item->node->token, p->type,
+                                           item->node->type, "an inferred result");
+            convert_integer(item->node, p->type);
+            continue;
         }
         item->node->type = p->type;
         if (numeric_record(&active->compilation->types, p->type) &&
@@ -17351,6 +17614,17 @@ static bool check_loop_statement(const Source *src, Function *fn, ActiveBindings
         size_t first = fn->bindings.count;
         if (!bind_pattern(src, fn, a, saved, &let, p->pattern, p->item, 0)) return false;
         p->item_count = fn->bindings.count - first;
+        const Expression *range = &nodes[p->source];
+        if (p->kind == WALK_RANGE && p->item_count == 1 && range->range_form > RANGE_FROM &&
+            range->argument_count && range->argument_count <= 2) {
+            size_t last = range->argument_count - 1;
+            int64_t low = 0, high;
+            bool inclusive = range->range_form == RANGE_INCLUSIVE || range->range_form == RANGE_THROUGH;
+            if ((!last || integer_constant(fn, &nodes[range->arguments[0].value_index], &low)) &&
+                integer_constant(fn, &nodes[range->arguments[last].value_index], &high) &&
+                (inclusive || high != INT64_MIN))
+                note_integer_range(&fn->bindings.items[first], low, inclusive ? high : high - 1);
+        }
         s->binding_index = p->item_count ? first : SIZE_MAX;
         size_t parent = 0;
         if ((p->kind == WALK_AXIS || p->kind == WALK_LINES || p->kind == WALK_ELEMENTS) && !p->temporary) {
@@ -17416,6 +17690,7 @@ static bool visit_block(const Source *source, Function *function,
     bool saved_dead = active->unreachable;
     bool saved_permission = active->allow_unsafe;
     const Block *saved_scope = active->integer_scope;
+    const IntegerGuard *saved_guard = active->guard;
     active->integer_scope = block;
     active->allow_unsafe = saved_permission || block->is_unsafe;
 
@@ -17463,7 +17738,7 @@ static bool visit_block(const Source *source, Function *function,
                 break;
             }
             if (op.kind == TOKEN_ASSIGN || takes_matching_integers(op.kind)) {
-                ok = (op.kind == TOKEN_ASSIGN ? visit_destination : visit_expected_expression)(
+                ok = visit_destination(
                     source, function, active, statement->value_index, target->type, "the assigned value");
                 if (ok && op.kind == TOKEN_ASSIGN && target->kind == EXPR_LEAF && target->is_binding) {
                     Binding *dest = &function->bindings.items[target->binding_index];
@@ -17511,7 +17786,9 @@ static bool visit_block(const Source *source, Function *function,
             } else if (position) {
                 ok = collect_result(source, function, active, index, position, false);
             } else {
-                ok = visit_expression(source, function, active, index, expected);
+                ok = is_integer(expected)
+                    ? visit_destination(source, function, active, index, expected, "the block result")
+                    : visit_expression(source, function, active, index, expected);
             }
             break;
         }
@@ -17533,6 +17810,16 @@ static bool visit_block(const Source *source, Function *function,
             ok = check_transfer(source, function, active, statement);
             break;
         }
+        if (ok && statement->kind == STMT_EXPRESSION && i + 1 < block->count) {
+            const Expression *test = &function->expressions.nodes[statement->value_index];
+            if (test->kind == EXPR_IF && !test->has_else &&
+                expression_flow(function, test->then_index) == FLOW_EXITS) {
+                IntegerGuard *guard = malloc(sizeof *guard);
+                if (!guard) { ok = false; break; }
+                *guard = (IntegerGuard){active->guard, function, test->condition_index, false};
+                active->guard = guard;
+            }
+        }
         Block single = {.statements = statement, .count = 1};
         if (ok && active->loop && !active->unreachable &&
             block_flow(function, &single) == FLOW_EXITS) active->unreachable = true;
@@ -17542,6 +17829,11 @@ static bool visit_block(const Source *source, Function *function,
     active->count = saved_count;
     active->allow_unsafe = saved_permission;
     active->integer_scope = saved_scope;
+    while (active->guard != saved_guard) {
+        const IntegerGuard *current = active->guard;
+        active->guard = current->outer;
+        free((void *)current);
+    }
     return ok;
 }
 
@@ -17580,6 +17872,7 @@ static void identify_intrinsic(const Source *source, Function *function) {
         [INTRINSIC_SIZE] = "layout.size",
         [INTRINSIC_ALIGN] = "layout.align",
         [INTRINSIC_OFFSET] = "layout.offset",
+        [INTRINSIC_TYPE_NAME] = "type.name",
         [ARRAY_TYPE_RANK] = "array.type_rank",
         [ARRAY_LEN] = "array.len",
         [ARRAY_RANK] = "array.rank",
@@ -17797,15 +18090,16 @@ static bool check_intrinsic(const Source *source, const TypeNodes *types,
     if (function->intrinsic_kind == INTRINSIC_TEST_FAIL)
         return check_test_failure(c, function) || declaration_error(source, name,
             "expected private std/testing operation [T](TestContext, T, T) -> void");
-    if (is_layout_query(function->intrinsic_kind)) {
+    if (is_type_query(function->intrinsic_kind)) {
         if (!function->is_public || !is_core_source(c, function->module_id))
             return declaration_error(source, name, "layout queries belong in the selected public core");
         if (function->type_parameter_count != 1 || function->type_parameters[0].bound_count ||
             function->type_parameters[0].default_type != NO_TYPE_SYNTAX ||
             function->is_unsafe || function->abi != ABI_AVA || function->parameter_count ||
-            function->ellipsis.kind == TOKEN_ELLIPSIS || function->result_kind != TYPE_USIZE)
+            function->ellipsis.kind == TOKEN_ELLIPSIS ||
+            function->result_kind != (function->intrinsic_kind == INTRINSIC_TYPE_NAME ? c->types.text : TYPE_USIZE))
             return declaration_error(source, name,
-                "a layout query requires one plain type parameter, no value parameters and result usize");
+                "invalid signature for a core type query");
         if (function->takes_path != (function->intrinsic_kind == INTRINSIC_OFFSET))
             return declaration_error(source, name, "only layout.offset requires (.path)");
         return true;
@@ -19923,7 +20217,7 @@ static bool resolve_bounds(Compilation *c, Function *fn, TypeParameter *paramete
 // A fresh slot makes the type rigid even if another declaration also says T.
 static bool declare_type_parameters(Compilation *c, Function *fn) {
     const Source *source = &c->sources.items[fn->name.source_id];
-    if ((fn->implementation != IMPL_SOURCE && !is_layout_query(fn->intrinsic_kind) &&
+    if ((fn->implementation != IMPL_SOURCE && !is_type_query(fn->intrinsic_kind) &&
          !pointer_builtin(fn->intrinsic_kind) && !memory_service(fn->intrinsic_kind) && !array_query(fn->intrinsic_kind) &&
          fn->intrinsic_kind != ARRAY_TYPE_RANK &&
          fn->intrinsic_kind != INTRINSIC_TEST_FAIL) ||
@@ -20270,6 +20564,47 @@ static bool offset_path(Compilation *c, const Function *caller, const Expression
     }
     *type = field.type;
     return true;
+}
+
+// Both spellings produce an ordinary pooled str. Replace the call before
+// ownership analysis and lowering so even a move-only operand stays put.
+static bool check_type_name(const Source *src, Function *caller, ActiveBindings *active,
+                            Expression *call, const Function *fn) {
+    Compilation *c = active->compilation;
+    const Expression *name = &caller->expressions.nodes[call->callee_index];
+    TypeId type = TYPE_UNKNOWN;
+    if (call->argument_count != call->ordinary_argument_count || call->checked_invocation)
+        return declaration_error(src, call->token, "expected a direct type_name query");
+    if (name->type_argument_count == 1 && !call->argument_count) {
+        if (!explicit_types(c, caller, name, fn, &type, NULL)) return false;
+    } else if (!name->type_argument_count && call->argument_count == 1 && !call->arguments[0].named) {
+        size_t child = call->arguments[0].value_index;
+        if (!visit_expected_expression(src, caller, active, child, TYPE_UNKNOWN, "a type query")) return false;
+        type = caller->expressions.nodes[child].type;
+    } else return declaration_error(src, call->token, "expected type_name(value) or type_name[T]()");
+    if (!type) return declaration_error(src, call->token, "expected a typed expression");
+    size_t length = 0;
+    char *bytes = NULL;
+    FILE *out = open_memstream(&bytes, &length);
+    if (!out) return false;
+    write_checked_type(out, c, type);
+    bool ok = !ferror(out);
+    if (fclose(out) || !ok) { free(bytes); return false; }
+    Literal *lit = calloc(1, sizeof *lit);
+    if (!lit) { free(bytes); return false; }
+    lit->bytes = (unsigned char *)bytes;
+    lit->length = length;
+    Literal **head = src->text->literals;
+    lit->next = *head;
+    *head = lit;
+    free(call->arguments);
+    call->arguments = NULL;
+    call->argument_count = call->ordinary_argument_count = 0;
+    call->kind = EXPR_LEAF;
+    call->token.kind = TOKEN_STRING;
+    call->token.literal = lit;
+    call->type = c->types.text;
+    return pool_text(&c->types, lit, &call->magnitude);
 }
 
 // A checked query has type usize even before we can supply its number.
@@ -21438,7 +21773,7 @@ static bool infer_value_input(CallInference *m, const Source *source, Function *
             node->type = hint;
     }
     if (expression_flow(caller, next->value) == FLOW_EXITS) return true;
-    if (!next->tuple_element && is_integer(fixed)) widen_read(node, fixed);
+    if (!next->tuple_element && is_integer(fixed)) widen_read(caller, active, node, fixed);
     // Without a result hint, *T can infer T from a *mut U argument. Make
     // this conversion here, never during recursive matching of storage.
     const TypeEntry *formal = type_entry(&m->c->types, next->formal);
@@ -22537,18 +22872,25 @@ static bool select_launcher(Compilation *c, const Function *entry) {
     if (args > 1 || entry->parameter_count > args + 1 ||
         entry->abi != ABI_AVA || entry->implementation != IMPL_SOURCE) return false;
     bool app = entry->parameter_count > args;
+    bool random = false;
     const Structure *record = NULL;
     const char *name = entry->result_kind == TYPE_UNIT ? "launch_app_unit" : "launch_app";
     if (app) {
         const Parameter *param = &entry->parameters[args];
         const TypeEntry *loan = reference_for(c, param->type_kind);
-        if (!loan || !loan->exclusive ||
-            !spelling_equals(&c->sources.items[param->name.source_id], &param->name, "allocator"))
-            return false;
+        if (!loan || !loan->exclusive) return false;
         record = structure_for(c, loan->referent);
-        if (!record || !standard_file(c, record->module_id, PROVIDER_MEMORY) ||
-            !spelling_equals(&c->sources.items[record->name.source_id], &record->name, "AppAllocator"))
-            return false;
+        if (!record) return false;
+        const Source *at = &c->sources.items[param->name.source_id];
+        const Source *def = &c->sources.items[record->name.source_id];
+        if (!args && spelling_equals(at, &param->name, "rng") &&
+            standard_file(c, record->module_id, PROVIDER_RNG) &&
+            spelling_equals(def, &record->name, "Rng")) {
+            random = true;
+            name = entry->result_kind == TYPE_UNIT ? "launch_rng_unit" : "launch_rng";
+        } else if (!spelling_equals(at, &param->name, "allocator") ||
+                   !standard_file(c, record->module_id, PROVIDER_MEMORY) ||
+                   !spelling_equals(def, &record->name, "AppAllocator")) return false;
     }
     if (args) {
         const TypeEntry *loan = reference_for(c, entry->parameters[0].type_kind);
@@ -22568,11 +22910,13 @@ static bool select_launcher(Compilation *c, const Function *entry) {
         }
     }
     if (!record) return false;
-    const Source *src = &c->sources.items[record->name.source_id];
     for (size_t i = 0; i < c->program.count; i++) {
         const Function *launch = &c->program.functions[i];
-        if (launch->module_id != record->module_id || launch->impl_id || launch->is_anonymous ||
-            !spelling_equals(src, &launch->name, name)) continue;
+        if (launch->impl_id || launch->is_anonymous ||
+            !spelling_equals(&c->sources.items[launch->name.source_id], &launch->name, name))
+            continue;
+        if (random ? !standard_file(c, launch->module_id, PROVIDER_RANDOM_LAUNCH)
+                   : launch->module_id != record->module_id) continue;
         if (launch->parameter_count != 2 || launch->ordinary_parameter_count != 2 ||
             launch->implementation != IMPL_SOURCE || launch->abi != ABI_AVA ||
             !launch->is_unsafe || launch->is_public || launch->type_parameter_count ||
@@ -22590,14 +22934,16 @@ extern char **environ;
 
 static bool plan_invocation(Compilation *c, const Function *entry) {
     const char *file = c->sources.items[entry->name.source_id].path;
-    if (entry->parameter_count > entry->ordinary_parameter_count &&
+    bool random = standard_file(c, c->program.functions[c->program.launcher - 1].module_id,
+                                PROVIDER_RANDOM_LAUNCH);
+    if (!random && entry->parameter_count > entry->ordinary_parameter_count &&
         (!intern_array(c, TYPE_U8, c->growing ? 1 : c->arena_bytes, entry->name, &c->app_storage) ||
          !intern_reference(&c->types, c->app_storage, true, &c->app_loan))) return false;
     // select_launcher has already validated the shared input and its provider.
     const TypeEntry *loan = reference_for(c, entry->parameters[0].type_kind);
     const Structure *record = structure_for(c, loan->referent);
-    if (entry->ordinary_parameter_count &&
-        spelling_equals(&c->sources.items[record->name.source_id], &record->name, "Context")) {
+    if (random || (entry->ordinary_parameter_count &&
+        spelling_equals(&c->sources.items[record->name.source_id], &record->name, "Context"))) {
         c->environment = environ;
         while (c->environment && c->environment[c->environment_count]) c->environment_count++;
     }
@@ -22663,7 +23009,7 @@ static bool select_entry(Compilation *compilation) {
     if (entry->parameter_count) {
         if (!select_launcher(compilation, entry))
             return declaration_error(entry_source, entry->name,
-                "main takes no parameters or one shared process.Arguments or process.Context, optionally with (allocator: &mut AppAllocator)");
+                "main takes no parameters or one shared process.Arguments or process.Context, optionally with (allocator: &mut AppAllocator), or main() with (rng: &mut Rng) from std/random/launch");
         if (compilation->interpreting && !plan_invocation(compilation, entry))
             return declaration_error(entry_source, entry->name, "cannot prepare process input");
     }
@@ -23720,7 +24066,7 @@ static bool bind_members(Compilation *c) {
             return declaration_error(&c->sources.items[fn->name.source_id], fn->name,
                                      "a trait method cannot add type parameters");
         if (!fn->owner_count && !inherit_owner(block, &program->functions[i])) return false;
-        if (block->trait) continue;
+        if (block->trait || fn->pack_owner) continue;
         ModuleName member = {.name = fn->name, .site = fn->name, .kind = NAME_FUNCTION,
                              .target = i, .is_public = fn->is_public};
         if (!add_associated_name(c, fn->impl_id, member)) return false;
@@ -24171,11 +24517,19 @@ static void keep_result(BorrowFlow *g, size_t index, size_t dest, size_t until) 
     }
     if (g->failed || !borrowed_parts(g->c, x->queried_view ? x->exposure : x->type)) return;
     switch (x->kind) {
+    case EXPR_BINARY:
+        // A user operator can return a descriptor retaining either operand.
+        // Its syntax has no argument list for the ordinary call walk below.
+        if (x->operator_id) {
+            keep_result(g, x->left, dest, until);
+            keep_result(g, x->right, dest, until);
+        }
+        break;
     case EXPR_UNARY:
         if (x->token.kind == TOKEN_BIT_AND) {
             const Expression *place = &g->nodes[x->operand];
             keep_place(g, place, dest, until, true);
-        }
+        } else if (x->operator_id) keep_result(g, x->operand, dest, until);
         break;
     case EXPR_LEAF:
     case EXPR_PROJECT:
@@ -26471,7 +26825,7 @@ static void print_signatures(const Compilation *compilation) {
         print_owner(compilation, function);
         print_spelling(source, function->name);
         size_t split = function->ordinary_parameter_count;
-        if (is_layout_query(function->intrinsic_kind) || function->intrinsic_kind == ARRAY_TYPE_RANK) {
+        if (is_type_query(function->intrinsic_kind) || function->intrinsic_kind == ARRAY_TYPE_RANK) {
             putchar('[');
             print_spelling(source, function->type_parameters[0].name);
             putchar(']');
@@ -50382,15 +50736,32 @@ static bool demand_pack_width(Compilation *c, size_t index, size_t width) {
     }
     Token at = decl.pack_start;
     const Source *src = &c->sources.items[at.source_id];
+    // The prepass may need multiple candidates for a receiver whose type
+    // is still unknown. Bound that work separately from selected instances.
+    size_t prior = program->pack_expansions;
+    if (decl.is_method) program->pack_expansions = 0;
     if (width > 64 || ++program->pack_expansions > 4096)
         return declaration_error(src, at, "pack expansion budget exceeded");
     Parser parser = {.program = program, .module_id = decl.module_id,
-        .replay = true, .requested_width = width, .current = at,
+        .impl_id = decl.impl_id, .replay = true, .requested_width = width, .current = at,
         .lexer = {.source = src, .source_id = at.source_id,
                   .position = at.start + at.length, .line = at.line, .column = at.column + at.length}};
-    Function fn = {.module_id = decl.module_id, .pack_owner = index + 1,
+    Function fn = {.module_id = decl.module_id, .pack_owner = index + 1, .impl_id = decl.impl_id,
                    .is_unsafe = decl.is_unsafe};
-    if (!parse_function(&parser, &fn) || !append_function(program, &fn)) {
+    if (!parse_function(&parser, &fn)) {
+        free_function(&fn);
+        return false;
+    }
+    if (decl.is_method) {
+        fn.pending_pack_cost = program->pack_expansions;
+        program->pack_expansions = prior;
+        program->speculative_expansions += fn.pending_pack_cost;
+        if (program->speculative_expansions > 4096 * 16) {
+            free_function(&fn);
+            return declaration_error(src, at, "too many candidate method expansions");
+        }
+    }
+    if (!append_function(program, &fn)) {
         free_function(&fn);
         return false;
     }
@@ -50423,23 +50794,23 @@ static bool text_arguments(Compilation *c) {
     return true;
 }
 
-static bool expand_packs(Compilation *c) {
+// Expansion can relocate the function table. Keep indices, and scan
+// only pack declarations when looking at an ordinary call or member.
+static bool expand_pack_calls(Compilation *c, const size_t *packs, size_t count) {
     Program *p = &c->program;
-    size_t count = p->count;
-    bool any = false;
-    for (size_t i = 0; i < count; i++) any |= p->functions[i].pack_name.length != 0;
-    if (!any) return true;
     for (size_t i = 0; i < p->constant_count + p->count; i++) {
         Expressions list = i < p->constant_count ? p->constants[i].scope.expressions :
                            p->functions[i - p->constant_count].expressions;
         for (size_t j = 0; j < list.count; j++) {
             Expression *call = &list.nodes[j];
-            if (call->kind != EXPR_CALL) continue;
-            for (size_t k = 0; k < count; k++) {
+            bool direct = call->kind == EXPR_CALL;
+            if (!direct && call->kind != EXPR_MEMBER) continue;
+            for (size_t pos = 0; pos < count; pos++) {
+                size_t k = packs[pos];
                 const Function *fn = &p->functions[k];
-                if (!fn->pack_name.length) continue;
+                if (!direct && !fn->is_method) continue;
                 bool match = same_spelling(&c->sources, call->token, fn->name);
-                for (size_t m = 0; !match && m < c->modules.count; m++) {
+                for (size_t m = 0; !fn->impl_id && !match && m < c->modules.count; m++) {
                     const Module *mod = &c->modules.items[m];
                     for (size_t r = 0; r < mod->name_count; r++) {
                         const ModuleName *entry = &mod->names[r];
@@ -50451,12 +50822,47 @@ static bool expand_packs(Compilation *c) {
                     }
                 }
                 if (!match) continue;
+                const Expression *target = direct ? &list.nodes[call->callee_index] : call;
+                if (fn->is_method && target->kind != EXPR_MEMBER) continue;
+                bool qualified = false;
+                if (fn->is_method && fn->impl_id) {
+                    const Expression *base = &list.nodes[target->base_index];
+                    if (base->kind == EXPR_LEAF && base->token.kind == TOKEN_IDENTIFIER) {
+                        const Source *src = &c->sources.items[base->token.source_id];
+                        qualified = is_integer(lookup_type(src, base->token)) || float_name(src, base->token);
+                        if (qualified) {
+                            const TypeSyntax *owner = type_node(&p->types, p->impls[fn->impl_id-1].target);
+                            if (owner->kind == TYPE_SYNTAX_NAME &&
+                                !same_spelling(&c->sources, base->token, owner->first)) continue;
+                        }
+                    }
+                }
                 size_t n = call->ordinary_argument_count, fixed = fn->pack_fixed;
                 if (!demand_pack_width(c, k, n > fixed ? n - fixed : 0)) return false;
+                // Before resolution either X.f(x, ...) or x.f(...) may
+                // have been written. Only the latter adds a receiver.
+                if (!qualified && p->functions[k].is_method && n >= fixed && n - fixed < 64 &&
+                    !demand_pack_width(c, k, n + 1 - fixed)) return false;
             }
         }
     }
     return true;
+}
+
+static bool expand_packs(Compilation *c) {
+    const Program *p = &c->program;
+    size_t count = 0;
+    for (size_t i = 0; i < p->count; i++)
+        if (p->functions[i].pack_name.length) count++;
+    if (!count) return true;
+    size_t *packs = calloc(count, sizeof *packs);
+    if (!packs) return false;
+    size_t pos = 0;
+    for (size_t i = 0; i < p->count; i++)
+        if (p->functions[i].pack_name.length) packs[pos++] = i;
+    bool ok = expand_pack_calls(c, packs, count);
+    free(packs);
+    return ok;
 }
 
 // Derivation builds ordinary Ava syntax. A generated method is subject to
@@ -51305,7 +51711,7 @@ static int show_source(const Source *file) {
     return 0;
 }
 
-#define AVA_VERSION "0.70.0"
+#define AVA_VERSION "0.70.1"
 
 static void print_usage(FILE *out) {
     fputs("Usage: ava check SOURCE_FILE\n"
@@ -51336,6 +51742,7 @@ static void print_usage(FILE *out) {
           "  ava build hello.ava -o greeting\n"
           "  ava show ir hello.ava\n"
           "  ava test examples/testing/math --list\n"
+          "Sampling (run, eval): --seed N overrides AVA_SEED in the process context\n"
           "Memory (run, eval, info): --memory SIZE or --arena SIZE, --vm-memory SIZE (e.g. 16MiB)\n"
           "Libraries: --lib-root DIR, AVA_LIB_ROOT, AVA_HOME/lib, then the installed lib directory.\n",
           out);
@@ -52314,10 +52721,23 @@ static bool read_options(Compilation *compilation, int *argc, char **argv) {
     int count = 2;
     bool suite = string_equals(argv[1], "test") || string_equals(argv[1], "bench");
     bool options = true;
-    const char *arena = NULL, *vm = NULL, *total = NULL;
+    const char *arena = NULL, *vm = NULL, *total = NULL, *seed = NULL;
     compilation->interpreting = string_equals(argv[1], "run") || string_equals(argv[1], "eval");
     bool sizes = compilation->interpreting || !strcmp(argv[1], "info");
     for (int i = 2; i < *argc; i++) {
+        if (options && compilation->interpreting && !strcmp(argv[i], "--seed")) {
+            if (!take_option(*argc, argv, &i, &seed)) return false;
+            char *end;
+            errno = 0;
+            uintmax_t n = strtoumax(seed, &end, 10);
+            if (errno || n > UINT64_MAX || *seed < '0' || *seed > '9' || *end) {
+                fputs("ava: --seed expects an unsigned decimal 64-bit integer\n", stderr);
+                return false;
+            }
+            // Only the process running the interpreter sees the override.
+            if (setenv("AVA_SEED", seed, 1)) { perror("AVA_SEED"); return false; }
+            continue;
+        }
         if (options && sizes && (!strcmp(argv[i], "--arena") || !strcmp(argv[i], "--vm-memory") ||
                                  !strcmp(argv[i], "--memory"))) {
             const char **setting = !strcmp(argv[i], "--arena") ? &arena : !strcmp(argv[i], "--memory") ? &total : &vm;

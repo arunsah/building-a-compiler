@@ -1,0 +1,13 @@
+import "std/math"
+import "std/io"
+fn main() -> i32 {
+    let a = [16777216.0, 1.0, -16777216.0, 1.0]
+    io.println(a.sum(),math.sum(a,.Pairwise),math.sum(a,.Compensated),math.sum64(a))
+    if math.sum(a,.Compensated) != 2.0 or a.sum() != 1.0 { return 1 }
+    let x: [1,2]f16 = [[256.0,1.0]]
+    let w: [2,1]f16 = [[256.0],[1.0]]
+    var y: [1,1]f32 = 0.0
+    math.matmul_half_into(x,w,y)
+    if y[0,0] != 65537.0 or x.sum() != 257.0 { return 2 }
+    0
+}

@@ -1,0 +1,52 @@
+pub import "../generator.ava" { Rng }
+import "std/process/launch/launch.ava" { read_context }
+import "std/io"
+import "std/process" { Context }
+import "std/fs" { File }
+
+pub enum SeedError { Invalid, Unavailable }
+
+```
+## Start one stream per application
+
+Read AVA_SEED once. A missing setting requests a fresh simulation seed.
+A malformed setting is an error so an attempted replay cannot silently
+turn into a new experiment. Save the seed before deriving child streams.
+```
+pub fn application(ctx: &Context) -> Result[Rng,SeedError] {
+    let setting = ctx.env.text("AVA_SEED") catch _ { return Result.Err(SeedError.Invalid) }
+    let text = setting ?? {
+        var file = File.open_read("/dev/urandom") catch _ { return Result.Err(SeedError.Unavailable) }
+        var bytes: [8]u8 = 0
+        var n = 0usize
+        while n < 8 {
+            let size = file.read(bytes[n..]) catch _ { return Result.Err(SeedError.Unavailable) }
+            if size == 0 { return Result.Err(SeedError.Unavailable) }
+            n += size
+        }
+        return Result.Ok(Rng.new(u64.from_le_bytes(bytes)))
+    }
+    for digit in text.chars() {
+        if digit < '0' or digit > '9' { return Result.Err(SeedError.Invalid) }
+    }
+    let seed = u64.parse(text) catch _ { return Result.Err(SeedError.Invalid) }
+    Result.Ok(Rng.new(seed))
+}
+
+unsafe fn launch_rng(stack: *usize, entry: fn() -> i32 with (rng: &mut Rng)) -> i32 {
+    let ctx = unsafe { read_context(stack) }
+    var stream = application(ctx) catch _ {
+        io.eprintln("Cannot initialise random stream. Set AVA_SEED to an unsigned decimal integer.")
+        return 1
+    }
+    entry() with (rng = stream)
+}
+unsafe fn launch_rng_unit(stack: *usize, entry: fn() -> void with (rng: &mut Rng)) -> void {
+    let ctx = unsafe { read_context(stack) }
+    var stream = application(ctx) catch _ {
+        io.eprintln("Cannot initialise random stream. Set AVA_SEED to an unsigned decimal integer.")
+        io.fail()
+        return
+    }
+    entry() with (rng = stream)
+}

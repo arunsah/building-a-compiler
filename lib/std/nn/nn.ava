@@ -1,0 +1,208 @@
+import "std/math/gradients.ava" { tanh_backward }
+
+````
+## Rectified linear unit (ReLU)
+
+For finite inputs, return the positive part of x. In the backward pass
+we choose slope zero at x = 0. A NaN input propagates through both passes.
+
+```ava
+let y = nn.relu(-2.0)
+let dx = nn.relu_grad(3.0, 5.0)
+```
+
+The results are 0 and 5. The second argument carries the incoming
+gradient ∂L/∂y. Multiply it by the local slope to obtain ∂L/∂x.
+````
+pub fn relu(x: f32) -> f32 { if x <= 0.0 { 0.0 } else { x } }
+pub fn relu_grad(x: f32, upstream: f32) -> f32 {
+    if x <= 0.0 { 0.0 } else { if x > 0.0 { upstream } else { x } }
+}
+pub fn relu_into(x: &[n?]f32, out: &mut [n?]f32) {
+    for i in 0..n { out[i] = relu(x[i]) }
+}
+pub enum Error { Empty, Domain, Label, Shape, NonFinite }
+
+```
+## Mean squared error
+
+For n matched elements, L = Σᵢ (predictionᵢ − targetᵢ)² / n.
+Both inputs may be strided columns. Empty inputs return Error.Empty.
+The gradient with respect to predictionᵢ is 2(predictionᵢ − targetᵢ) / n.
+```
+pub fn mse(pred: &[n?]f32, target: &[n?]f32) -> Result[f32, Error] {
+    if n == 0 { return Result.Err(Error.Empty) }
+    var total = 0.0f64
+    for i in 0..n {
+        let e = (pred[i] as f64) - (target[i] as f64)
+        total += e * e
+    }
+    Result.Ok((total / (n as f64)) as f32)
+}
+pub fn mse_grad_into(pred: &[n?]f32, target: &[n?]f32, out: &mut [n?]f32) -> Result[void, Error] {
+    if n == 0 { return Result.Err(Error.Empty) }
+    for i in 0..n { out[i] = (2.0f64 * ((pred[i] as f64) - (target[i] as f64)) / (n as f64)) as f32 }
+    Result.Ok(())
+}
+
+```
+## L2 penalty
+
+The parameter `lambda` is λ in λ Σᵢ wᵢ². The backward operation adds
+2λwᵢ to each existing gradient so the data contribution survives.
+```
+pub fn l2(weights: &[?]f32, lambda: f32) -> f32 {
+    var total = 0.0
+    for w in weights { total += w * w }
+    lambda * total
+}
+pub fn l2_grad_add(weights: &[n?]f32, lambda: f32, grad: &mut [n?]f32) {
+    for i in 0..n { grad[i] += 2.0 * lambda * weights[i] }
+}
+
+```
+## Stable activations and their backward passes
+
+The exponent is always nonpositive. For large positive x, compute the
+small sigmoid tail directly when forming the derivative.
+```
+pub fn sigmoid(x: f32) -> f32 {
+    let t = (-x.abs()).exp()
+    if x >= 0.0 { 1.0 / (1.0 + t) } else { t / (1.0 + t) }
+}
+pub fn sigmoid_grad(x: f32, upstream: f32) -> f32 {
+    upstream * sigmoid(x) * sigmoid(-x)
+}
+pub fn softplus(x: f32) -> f32 { relu(x) + (-x.abs()).exp().log1p() }
+pub fn softplus_grad(x: f32, upstream: f32) -> f32 { upstream * sigmoid(x) }
+pub fn silu(x: f32) -> f32 { x * sigmoid(x) }
+pub fn silu_grad(x: f32, upstream: f32) -> f32 {
+    upstream * sigmoid(x) + x * sigmoid_grad(x,upstream)
+}
+pub fn leaky_relu(x: f32, slope: f32 = 0.01) -> f32 {
+    if x < 0.0 { x*slope } else { x }
+}
+pub fn leaky_relu_grad(x: f32, upstream: f32, slope: f32 = 0.01) -> f32 {
+    if x < 0.0 { upstream*slope } else { upstream }
+}
+pub fn tanh_grad(x: f32, upstream: f32) -> f32 {
+    tanh_backward(x,upstream)
+}
+pub fn gelu(x: f32) -> f32 { 0.5*x*(1.0 + (0.79788456*(x + 0.044715*x.cube())).tanh()) }
+pub fn gelu_grad(x: f32, upstream: f32) -> f32 {
+    let z = 0.79788456*(x + 0.044715*x.cube())
+    // In either saturated tail the cubic derivative can overflow before
+    // multiplication by a zero slope. Take the limiting derivative directly.
+    if z.is_infinite() { return if x > 0.0 { upstream } else { 0.0 } }
+    let dz = 0.79788456*(1.0 + 0.134145*x.square())
+    0.5*upstream*(1.0 + z.tanh() + x*tanh_grad(z,dz))
+}
+
+```
+## Loss per observation
+
+Use logits directly to avoid taking the logarithm of a rounded zero.
+For binary classification supply a target in [0, 1]. Huber uses δ > 0.
+```
+pub fn binary_cross_entropy(x: f32, target: f32) -> f32 {
+    if x >= 0.0 { x*(1.0-target) + softplus(-x) } else { softplus(x) - target*x }
+}
+pub fn binary_cross_entropy_grad(x: f32, target: f32) -> f32 {
+    (1.0-target)*sigmoid(x) - target*sigmoid(-x)
+}
+pub fn absolute_error(x: f32, target: f32) -> f32 { (x-target).abs() }
+pub fn absolute_error_grad(x: f32, target: f32) -> f32 {
+    if x.is_nan() or target.is_nan() { return f32.NAN }
+    if x == target { 0.0 } else { if x < target { -1.0 } else { 1.0 } }
+}
+pub fn huber(x: f32, target: f32, delta: f32 = 1.0) -> f32 {
+    let d = (x-target).abs()
+    if d <= delta { 0.5*d*d } else { delta*(d-0.5*delta) }
+}
+pub fn huber_grad(x: f32, target: f32, delta: f32 = 1.0) -> f32 {
+    (x-target).max(-delta).min(delta)
+}
+pub fn l1(weights: &[?]f32, lambda: f32) -> f32 {
+    var total = 0.0
+    for w in weights { total += w.abs() }
+    lambda*total
+}
+pub fn l1_grad_add(weights: &[n?]f32, lambda: f32, grad: &mut [n?]f32) {
+    for i in 0..n { grad[i] += lambda*absolute_error_grad(weights[i],0.0) }
+}
+
+struct Partition { peak: f32, log_sum: f32 }
+fn partition(x: &[?]f32) -> Result[Partition, Error] {
+    if x.len() == 0 { return Result.Err(Error.Empty) }
+    var peak = x[0]
+    for v in x {
+        if not v.is_finite() { return Result.Err(Error.NonFinite) }
+        peak = peak.max(v)
+    }
+    // Keep one maximum separate. Even if 1 + tail rounds to one,
+    // log1p retains the small loss of a confident prediction.
+    var skipped = false
+    var tail = 0.0f64
+    for v in x {
+        if not skipped and v == peak { skipped = true; continue }
+        tail += ((v as f64)-(peak as f64)).exp()
+    }
+    Result.Ok(Partition { peak, log_sum = tail.log1p() as f32 })
+}
+pub fn softmax_into(x: &[n?]f32, out: &mut [n?]f32) -> Result[void, Error] {
+    let p = partition(x)?
+    for i in 0..n { out[i] = (x[i]-p.peak-p.log_sum).exp() }
+    Result.Ok(())
+}
+pub fn log_softmax_into(x: &[n?]f32, out: &mut [n?]f32) -> Result[void, Error] {
+    let p = partition(x)?
+    for i in 0..n { out[i] = x[i]-p.peak-p.log_sum }
+    Result.Ok(())
+}
+pub fn softmax_grad_into(y: &[n?]f32, upstream: &[n?]f32, out: &mut [n?]f32) {
+    // Form differences relative to the most probable class. Its probability
+    // can round to exactly one while other classes retain nonzero mass.
+    if n == 0 { return }
+    var peak = 0usize
+    for i in 1..n { if y[i] > y[peak] { peak = i } }
+    let origin = upstream[peak] as f64
+    var shift = 0.0f64
+    for i in 0..n { shift += (y[i] as f64)*((upstream[i] as f64)-origin) }
+    for i in 0..n { out[i] = ((y[i] as f64)*((upstream[i] as f64)-origin-shift)) as f32 }
+}
+
+```
+## Cross entropy with logits
+
+A row is one prediction. Subtract the maximum before the log sum.
+Smoothing mixes a one-hot label with a uniform distribution over classes.
+The gradient is p − target. Check labels and input before writing.
+```
+pub fn cross_entropy(x: &[?]f32, label: usize, smoothing: f32 = 0.0) -> Result[f32, Error] {
+    Result.Ok(cross_entropy64(x,label,smoothing)? as f32)
+}
+pub fn cross_entropy64(x: &[?]f32, label: usize, smoothing: f32 = 0.0) -> Result[f64, Error] {
+    if label >= x.len() { return Result.Err(Error.Label) }
+    if not (smoothing >= 0.0 and smoothing <= 1.0) { return Result.Err(Error.Domain) }
+    let p = partition(x)?
+    let peak = p.peak as f64
+    let s = smoothing as f64
+    var loss = (1.0f64-s)*(peak-(x[label] as f64)) + (p.log_sum as f64)
+    if s > 0.0 {
+        let share = s/(x.len() as f64)
+        for v in x { loss += share*(peak-(v as f64)) }
+    }
+    Result.Ok(loss)
+}
+pub fn cross_entropy_grad_into(x: &[n?]f32, label: usize, out: &mut [n?]f32,
+                               smoothing: f32 = 0.0) -> Result[void,Error] {
+    if label >= n { return Result.Err(Error.Label) }
+    if not (smoothing >= 0.0 and smoothing <= 1.0) { return Result.Err(Error.Domain) }
+    let p = partition(x)?
+    let share = smoothing/(n as f32)
+    for i in 0..n {
+        let z = x[i]-p.peak-p.log_sum
+        out[i] = if i == label { z.expm1() + (smoothing-share) } else { z.exp()-share }
+    }
+    Result.Ok(())
+}

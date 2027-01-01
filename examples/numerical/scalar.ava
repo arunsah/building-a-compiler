@@ -1,0 +1,15 @@
+import "std/io"
+fn main() -> i32 {
+    let a = 2.0.pow(3.0)
+    if a != 8.0 or a.max(1.0,9.0,4.0) != 9.0 or f32.min(1.0,0.0,-2.0) != -2.0 { return 1 }
+    if (-0.0).max(0.0).to_bits() != 0 or not f32.NAN.min(1.0).is_nan() { return 2 }
+    if not 2i8.checked_pow(7).is_err() or 2i8.pow(7) != i8.MIN { return 3 }
+    if (-3i8).saturating_pow(7) != i8.MIN or 15u32.gcd(6) != 3 { return 4 }
+    if (-2.0).pow(3.0) != -8.0 or 3.0.hypot(4.0) != 5.0 { return 5 }
+    if not ((2.0f64.sqrt()-1.4142135623730951).abs() <= 0.000000000000001) { return 6 }
+    if not ((1.0f64.exp()-2.718281828459045).abs() <= 0.000000000000001) { return 7 }
+    if not ((2.0f64.log()-0.6931471805599453).abs() <= 0.000000000000001) { return 8 }
+    if not (-1.0).sqrt().is_nan() or 0.0.log() != f32.NEG_INFINITY { return 9 }
+    io.println(a, 1.0.tanh(), 1.0f16.exp(), 2.0bf16.sqrt())
+    0
+}

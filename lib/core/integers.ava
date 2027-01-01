@@ -2,7 +2,9 @@
 impl i32 {
     pub const MAX: Self = 2147483647
 
-    pub fn max(self, other: Self) -> Self {
-        if self >= other { self } else { other }
+    pub fn max(self, other: Self, rest: Self...) -> Self {
+        var best = if self > other { self } else { other }
+        const for x in rest { if x > best { best = x } }
+        best
     }
 }

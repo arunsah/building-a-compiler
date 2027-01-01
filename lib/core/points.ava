@@ -1,0 +1,144 @@
+import "./core.ava" { Copy }
+
+```
+## Fixed arrays
+
+A pointwise operation preserves each dimension. Work on matching values,
+recursing into rows until reaching scalars. Use a destination kernel for
+large arrays or to broadcast singleton dimensions.
+```
+pub trait Pointwise {
+    fn plus(self, rhs: Self) -> Self
+    fn minus(self, rhs: Self) -> Self
+    fn times(self, rhs: Self) -> Self
+    fn divided_by(self, rhs: Self) -> Self
+}
+impl Pointwise for i8 {
+    fn plus(self, rhs: Self) -> Self { self + rhs }
+    fn minus(self, rhs: Self) -> Self { self - rhs }
+    fn times(self, rhs: Self) -> Self { self * rhs }
+    fn divided_by(self, rhs: Self) -> Self { self / rhs }
+}
+impl Pointwise for i16 {
+    fn plus(self, rhs: Self) -> Self { self + rhs }
+    fn minus(self, rhs: Self) -> Self { self - rhs }
+    fn times(self, rhs: Self) -> Self { self * rhs }
+    fn divided_by(self, rhs: Self) -> Self { self / rhs }
+}
+impl Pointwise for i32 {
+    fn plus(self, rhs: Self) -> Self { self + rhs }
+    fn minus(self, rhs: Self) -> Self { self - rhs }
+    fn times(self, rhs: Self) -> Self { self * rhs }
+    fn divided_by(self, rhs: Self) -> Self { self / rhs }
+}
+impl Pointwise for i64 {
+    fn plus(self, rhs: Self) -> Self { self + rhs }
+    fn minus(self, rhs: Self) -> Self { self - rhs }
+    fn times(self, rhs: Self) -> Self { self * rhs }
+    fn divided_by(self, rhs: Self) -> Self { self / rhs }
+}
+impl Pointwise for isize {
+    fn plus(self, rhs: Self) -> Self { self + rhs }
+    fn minus(self, rhs: Self) -> Self { self - rhs }
+    fn times(self, rhs: Self) -> Self { self * rhs }
+    fn divided_by(self, rhs: Self) -> Self { self / rhs }
+}
+impl Pointwise for u8 {
+    fn plus(self, rhs: Self) -> Self { self + rhs }
+    fn minus(self, rhs: Self) -> Self { self - rhs }
+    fn times(self, rhs: Self) -> Self { self * rhs }
+    fn divided_by(self, rhs: Self) -> Self { self / rhs }
+}
+impl Pointwise for u16 {
+    fn plus(self, rhs: Self) -> Self { self + rhs }
+    fn minus(self, rhs: Self) -> Self { self - rhs }
+    fn times(self, rhs: Self) -> Self { self * rhs }
+    fn divided_by(self, rhs: Self) -> Self { self / rhs }
+}
+impl Pointwise for u32 {
+    fn plus(self, rhs: Self) -> Self { self + rhs }
+    fn minus(self, rhs: Self) -> Self { self - rhs }
+    fn times(self, rhs: Self) -> Self { self * rhs }
+    fn divided_by(self, rhs: Self) -> Self { self / rhs }
+}
+impl Pointwise for u64 {
+    fn plus(self, rhs: Self) -> Self { self + rhs }
+    fn minus(self, rhs: Self) -> Self { self - rhs }
+    fn times(self, rhs: Self) -> Self { self * rhs }
+    fn divided_by(self, rhs: Self) -> Self { self / rhs }
+}
+impl Pointwise for usize {
+    fn plus(self, rhs: Self) -> Self { self + rhs }
+    fn minus(self, rhs: Self) -> Self { self - rhs }
+    fn times(self, rhs: Self) -> Self { self * rhs }
+    fn divided_by(self, rhs: Self) -> Self { self / rhs }
+}
+impl Pointwise for f16 {
+    fn plus(self, rhs: Self) -> Self { self + rhs }
+    fn minus(self, rhs: Self) -> Self { self - rhs }
+    fn times(self, rhs: Self) -> Self { self * rhs }
+    fn divided_by(self, rhs: Self) -> Self { self / rhs }
+}
+impl Pointwise for bf16 {
+    fn plus(self, rhs: Self) -> Self { self + rhs }
+    fn minus(self, rhs: Self) -> Self { self - rhs }
+    fn times(self, rhs: Self) -> Self { self * rhs }
+    fn divided_by(self, rhs: Self) -> Self { self / rhs }
+}
+impl Pointwise for f32 {
+    fn plus(self, rhs: Self) -> Self { self + rhs }
+    fn minus(self, rhs: Self) -> Self { self - rhs }
+    fn times(self, rhs: Self) -> Self { self * rhs }
+    fn divided_by(self, rhs: Self) -> Self { self / rhs }
+}
+impl Pointwise for f64 {
+    fn plus(self, rhs: Self) -> Self { self + rhs }
+    fn minus(self, rhs: Self) -> Self { self - rhs }
+    fn times(self, rhs: Self) -> Self { self * rhs }
+    fn divided_by(self, rhs: Self) -> Self { self / rhs }
+}
+impl Pointwise for f128 {
+    fn plus(self, rhs: Self) -> Self { self + rhs }
+    fn minus(self, rhs: Self) -> Self { self - rhs }
+    fn times(self, rhs: Self) -> Self { self * rhs }
+    fn divided_by(self, rhs: Self) -> Self { self / rhs }
+}
+impl[const N: usize, T: Pointwise + Copy] Pointwise for [N]T {
+    fn plus(self, rhs: Self) -> Self {
+        var out = self
+        for i in 0..N { out[i] = self[i].plus(rhs[i]) }
+        out
+    }
+    fn minus(self, rhs: Self) -> Self {
+        var out = self
+        for i in 0..N { out[i] = self[i].minus(rhs[i]) }
+        out
+    }
+    fn times(self, rhs: Self) -> Self {
+        var out = self
+        for i in 0..N { out[i] = self[i].times(rhs[i]) }
+        out
+    }
+    fn divided_by(self, rhs: Self) -> Self {
+        var out = self
+        for i in 0..N { out[i] = self[i].divided_by(rhs[i]) }
+        out
+    }
+}
+
+pub trait ArrayArithmetic {
+    @operator("+")
+    fn array_plus(self, rhs: Self) -> Self
+    @operator("-")
+    fn array_minus(self, rhs: Self) -> Self
+    @operator("*")
+    fn array_times(self, rhs: Self) -> Self
+    @operator("/")
+    fn array_divided_by(self, rhs: Self) -> Self
+}
+impl[const N: usize, T: Pointwise + Copy] ArrayArithmetic for [N]T {
+    fn array_plus(self, rhs: Self) -> Self { self.plus(rhs) }
+    fn array_minus(self, rhs: Self) -> Self { self.minus(rhs) }
+    fn array_times(self, rhs: Self) -> Self { self.times(rhs) }
+    fn array_divided_by(self, rhs: Self) -> Self { self.divided_by(rhs) }
+}

@@ -1,0 +1,13 @@
+import "std/io"
+
+struct Ticket { id: i32 }
+impl Drop for Ticket {
+    fn drop(self: &mut Self) -> void { io.println("drop", self.id) }
+}
+fn main() {
+    let ticket = Ticket { id = 1 }
+    io.println(type_name(ticket))
+    let result: Result[i32, Ticket] = Result.Err(ticket)
+    let value = result ?? 42
+    io.println(value)
+}

@@ -1,0 +1,66 @@
+import "./nn.ava" { Error, absolute_error_grad }
+import "./layers.ava" { Reduction }
+
+pub enum Loss { Squared, Absolute, Huber(f32) }
+pub struct Batch { pub loss: f32, pub count: usize }
+
+```
+## Regression with padding
+
+Choose Sum to combine unequal microbatches. Add the loss and the
+parameter gradients from every batch, then divide by the total count
+once. The denominator counts scalar errors, including the feature axis.
+Convert each input before subtracting or squaring.
+```
+pub trait TrainingValue { fn compute(self) -> f32 }
+impl TrainingValue for f16 { fn compute(self) -> f32 { self as f32 } }
+impl TrainingValue for bf16 { fn compute(self) -> f32 { self as f32 } }
+impl TrainingValue for f32 { fn compute(self) -> f32 { self } }
+
+pub fn regression_into[T: TrainingValue + Copy](x: &[b?,t?,f?]T, target: &[b?,t?,f?]T,
+    valid: &[b?,t?]bool, grad: &mut [b?,t?,f?]f32, loss: Loss = Loss.Squared,
+    reduction: Reduction = Reduction.Mean) -> Result[Batch,Error] {
+    match loss {
+        Loss.Huber(delta) -> {
+            if not delta.is_finite() or delta <= 0.0 { return Result.Err(Error.Domain) }
+        },
+        _ -> (),
+    }
+    var count = 0usize
+    for i in 0..b {
+        for j in 0..t {
+            if valid[i,j] { count += f }
+        }
+    }
+    let divisor = match reduction {
+        Reduction.Sum -> 1.0,
+        Reduction.Mean -> {
+            if count == 0 { return Result.Err(Error.Empty) }
+            count as f32
+        },
+    }
+    var total = 0.0f64
+    for i in 0..b {
+        for j in 0..t {
+            for k in 0..f {
+                if not valid[i,j] { grad[i,j,k] = 0.0; continue }
+                let a = x[i,j,k].compute()
+                let y = target[i,j,k].compute()
+                let d = (a as f64)-(y as f64)
+                let pair = match loss {
+                    Loss.Squared -> (d*d,2.0f64*d),
+                    Loss.Absolute -> (d.abs(),absolute_error_grad(a,y) as f64),
+                    Loss.Huber(delta) -> {
+                        let limit = delta as f64
+                        let linear = d.abs() > limit
+                        let value = if linear { limit*(d.abs()-0.5f64*limit) } else { 0.5f64*d*d }
+                        (value,d.clamp(-limit,limit))
+                    },
+                }
+                total += pair.0
+                grad[i,j,k] = (pair.1/(divisor as f64)) as f32
+            }
+        }
+    }
+    Result.Ok(Batch { loss = (total/(divisor as f64)) as f32, count })
+}

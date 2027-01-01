@@ -1,0 +1,76 @@
+```
+## A named alternative to methods
+
+The receiver is the first argument. All operands have the same type,
+and a minimum or maximum must have at least two inputs.
+```
+pub trait Extrema {
+    fn larger(self, other: Self) -> Self
+    fn smaller(self, other: Self) -> Self
+}
+impl Extrema for i8 {
+    fn larger(self, other: Self) -> Self { self.max(other) }
+    fn smaller(self, other: Self) -> Self { self.min(other) }
+}
+impl Extrema for i16 {
+    fn larger(self, other: Self) -> Self { self.max(other) }
+    fn smaller(self, other: Self) -> Self { self.min(other) }
+}
+impl Extrema for i32 {
+    fn larger(self, other: Self) -> Self { self.max(other) }
+    fn smaller(self, other: Self) -> Self { self.min(other) }
+}
+impl Extrema for i64 {
+    fn larger(self, other: Self) -> Self { self.max(other) }
+    fn smaller(self, other: Self) -> Self { self.min(other) }
+}
+impl Extrema for isize {
+    fn larger(self, other: Self) -> Self { self.max(other) }
+    fn smaller(self, other: Self) -> Self { self.min(other) }
+}
+impl Extrema for u8 {
+    fn larger(self, other: Self) -> Self { self.max(other) }
+    fn smaller(self, other: Self) -> Self { self.min(other) }
+}
+impl Extrema for u16 {
+    fn larger(self, other: Self) -> Self { self.max(other) }
+    fn smaller(self, other: Self) -> Self { self.min(other) }
+}
+impl Extrema for u32 {
+    fn larger(self, other: Self) -> Self { self.max(other) }
+    fn smaller(self, other: Self) -> Self { self.min(other) }
+}
+impl Extrema for u64 {
+    fn larger(self, other: Self) -> Self { self.max(other) }
+    fn smaller(self, other: Self) -> Self { self.min(other) }
+}
+impl Extrema for usize {
+    fn larger(self, other: Self) -> Self { self.max(other) }
+    fn smaller(self, other: Self) -> Self { self.min(other) }
+}
+impl Extrema for f16 {
+    fn larger(self, other: Self) -> Self { self.max(other) }
+    fn smaller(self, other: Self) -> Self { self.min(other) }
+}
+impl Extrema for bf16 {
+    fn larger(self, other: Self) -> Self { self.max(other) }
+    fn smaller(self, other: Self) -> Self { self.min(other) }
+}
+impl Extrema for f32 {
+    fn larger(self, other: Self) -> Self { self.max(other) }
+    fn smaller(self, other: Self) -> Self { self.min(other) }
+}
+impl Extrema for f64 {
+    fn larger(self, other: Self) -> Self { self.max(other) }
+    fn smaller(self, other: Self) -> Self { self.min(other) }
+}
+pub fn min[T: Extrema](a: T, b: T, rest: T...) -> T where T: Copy {
+    var best = a.smaller(b)
+    const for x in rest { best = best.smaller(x) }
+    best
+}
+pub fn max[T: Extrema](a: T, b: T, rest: T...) -> T where T: Copy {
+    var best = a.larger(b)
+    const for x in rest { best = best.larger(x) }
+    best
+}

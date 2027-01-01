@@ -1,0 +1,65 @@
+import "std/math/gradients.ava" { tanh_backward }
+
+````
+## Evaluate the value and its slope together
+
+A dual number carries a value x and a tangent Δx.
+The product rule is Δ(xy) = y Δx + x Δy.
+
+```ava
+let slope = grad(objective, 3.0)
+```
+
+For x² + 2x the expected slope is 8. The objective uses x + x
+to keep both operands the same type.
+````
+pub struct Dual { pub value: f32, pub Δ: f32 }
+pub trait Arithmetic {
+    @operator("+")
+    fn add(self, other: Self) -> Self
+    @operator("*")
+    fn mul(self, other: Self) -> Self
+}
+impl Arithmetic for Dual {
+    fn add(self, other: Self) -> Self {
+        Self { value = self.value + other.value, Δ = self.Δ + other.Δ }
+    }
+    fn mul(self, other: Self) -> Self {
+        Self { value = self.value * other.value,
+               Δ = self.Δ * other.value + self.value * other.Δ }
+    }
+}
+pub fn grad(f: Call(Dual) -> Dual, x: f32) -> f32 {
+    let y = f(Dual { value = x, Δ = 1.0 })
+    y.Δ
+}
+
+impl Dual {
+    pub fn exp(self) -> Self {
+        let y = self.value.exp()
+        Self { value = y, Δ = self.Δ*y }
+    }
+    pub fn log(self) -> Self { Self { value = self.value.log(), Δ = if self.value > 0.0 { self.Δ/self.value } else { f32.NAN } } }
+    pub fn tanh(self) -> Self {
+        let y = self.value.tanh()
+        Self { value = y, Δ = tanh_backward(self.value,self.Δ) }
+    }
+}
+
+```
+## Reuse a numerical function for values and tangents
+
+Use the same named arithmetic as plain scalars in a generic formula.
+For division, evaluate (Δx − (x/y)Δy)/y to avoid squaring y.
+```
+impl Pointwise for Dual {
+    fn plus(self, rhs: Self) -> Self { self + rhs }
+    fn minus(self, rhs: Self) -> Self {
+        Self { value = self.value-rhs.value, Δ = self.Δ-rhs.Δ }
+    }
+    fn times(self, rhs: Self) -> Self { self * rhs }
+    fn divided_by(self, rhs: Self) -> Self {
+        let q = self.value/rhs.value
+        Self { value = q, Δ = (self.Δ-q*rhs.Δ)/rhs.value }
+    }
+}

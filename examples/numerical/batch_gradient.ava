@@ -1,0 +1,65 @@
+import "std/nn"
+import "std/diff" { Graph, Error, step }
+import "std/io"
+
+// Two examples share two weights and a bias. Target shape is [2].
+fn objective(p: &[3]f32) -> f32 {
+    let y0 = nn.relu(p[0] + 2.0 * p[1] + p[2])
+    let y1 = nn.relu(2.0 * p[0] + p[1] + p[2])
+    let e0 = y0 - 1.0
+    let e1 = y1 - 2.0
+    0.5 * (e0 * e0 + e1 * e1) + nn.l2(p[..2], 0.25)
+}
+
+fn backward(p: &[3]f32, grad: &mut [3]f32) -> Result[f32,Error] {
+    var g = Graph[40].init()
+    let x = [[1.0,2.0],[2.0,1.0]]
+    let target = [1.0,2.0]
+    let w0 = g.input(0)?
+    let w1 = g.input(1)?
+    let bias = g.input(2)?
+    var total = g.constant(0.0)?
+    for i in 0..2 {
+        let a = g.constant(x[i,0])?
+        let b = g.constant(x[i,1])?
+        let u = g.mul(a,w0)?
+        let v = g.mul(b,w1)?
+        let dot = g.add(u,v)?
+        let z = g.add(dot,bias)?
+        let active = x[i,0]*p[0] + x[i,1]*p[1] + p[2] > 0.0
+        let y = if active { z } else { g.constant(0.0)? }
+        let t = g.constant(target[i])?
+        let e = g.sub(y,t)?
+        let sq = g.mul(e,e)?
+        total = g.add(total,sq)?
+    }
+    let half = g.constant(0.5)?
+    let mse = g.mul(total,half)?
+    let s0 = g.mul(w0,w0)?
+    let s1 = g.mul(w1,w1)?
+    let norm = g.add(s0,s1)?
+    let lambda = g.constant(0.25)?
+    let penalty = g.mul(lambda,norm)?
+    let root = g.add(mse,penalty)?
+    g.value_and_grad(root,p,grad)
+}
+
+fn main() -> i32 {
+    var p = [1.0,1.0,0.0]
+    var grad: [3]f32 = 0.0
+    let loss = backward(p,grad) catch _ { return 1 }
+    io.println(loss,grad[0],grad[1],grad[2])
+    if loss != objective(p) or grad != [4.5,5.5,3.0] { return 2 }
+    let h = 0.0009765625
+    for i in 0..3 {
+        var plus = p
+        var minus = p
+        plus[i] += h
+        minus[i] -= h
+        let slope = (objective(plus) - objective(minus)) / (2.0*h)
+        if not ((slope-grad[i]).abs() < 0.001) { return 3 }
+    }
+    step(p,grad,0.0625)
+    io.println(p[0],p[1],p[2],objective(p))
+    if objective(p) < loss { 0 } else { 4 }
+}

@@ -1,0 +1,60 @@
+import "std/diff" { Graph, Error, step }
+import "std/io"
+
+// One ReLU neuron, x = 2 and target = 1. Only the weight is regularised.
+// The two paths share w. The gradient must include both contributions.
+fn objective(p: &[2]f32) -> f32 {
+    let z = 2.0 * p[0] + p[1]
+    let y = if z > 0.0 { z } else { 0.0 }
+    let e = y - 1.0
+    e * e + 0.25 * p[0] * p[0]
+}
+
+fn gradient(p: &[2]f32, grad: &mut [2]f32) -> Result[f32, Error] {
+    var g = Graph[16].init()
+    let w = g.input(0)?
+    let b = g.input(1)?
+    let x = g.constant(2.0)?
+    let wx = g.mul(w, x)?
+    let z = g.add(wx, b)?
+    let y = g.relu(z)?
+    let target = g.constant(1.0)?
+    let e = g.sub(y, target)?
+    let loss = g.mul(e, e)?
+    let lambda = g.constant(0.25)?
+    let squared = g.mul(w, w)?
+    let penalty = g.mul(lambda, squared)?
+    let root = g.add(loss, penalty)?
+    g.value_and_grad(root, p, grad)
+}
+
+fn check(p: [2]f32, expected: [2]f32, smooth: bool) -> bool {
+    var grad = [99.0, 99.0]
+    let loss = gradient(p, grad) catch _ { return false }
+    io.println(loss, grad[0], grad[1])
+    if loss != objective(p) or grad != expected { return false }
+    if smooth {
+        let h = 0.0009765625
+        for i in 0..2 {
+            var plus = p
+            var minus = p
+            plus[i] += h
+            minus[i] -= h
+            let estimate = (objective(plus) - objective(minus)) / (2.0 * h)
+            if not ((estimate - grad[i]).abs() < 0.001) { return false }
+        }
+    }
+    true
+}
+
+fn main() -> i32 {
+    if not check([1.0, 0.0], [4.5, 2.0], true) { return 1 }
+    if not check([-1.0, 0.0], [-0.5, 0.0], true) { return 2 }
+    if not check([1.0, -2.0], [0.5, 0.0], false) { return 3 }
+    var p = [1.0, 0.0]
+    var grad = [0.0, 0.0]
+    let before = gradient(p, grad) catch _ { return 4 }
+    step(p, grad, 0.0625)
+    io.println(before, objective(p))
+    if objective(p) < before { 0 } else { 5 }
+}

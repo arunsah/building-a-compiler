@@ -1,0 +1,27 @@
+import "std/nn"
+import "std/random" { Rng }
+import "std/io"
+
+fn main() -> i32 {
+    let logits = [[1.0,1.0],[f32.NAN,1.0]]
+    let valid = [true,false]
+    let labels = [0usize,99]
+    var grad: [2,2]f32 = 7.0
+    let loss = nn.classification_into(logits,labels,valid,grad) catch _ { return 1 }
+    if grad != [[-0.5,0.5],[0.0,0.0]] { return 2 }
+    let old = grad
+    let all = [true,true]
+    if not nn.classification_into(logits,labels,all,grad).is_err() or grad != old { return 3 }
+    var r = Rng.new(0)
+    let x = [1.0,1.0,1.0,1.0]
+    var mask: [4]f32 = 0.0
+    var y: [4]f32 = 0.0
+    var dx: [4]f32 = 0.0
+    nn.dropout_into(x,y,mask,0.5,.Eval) with (rng = r) catch _ { return 4 }
+    if y != x or r.count() != 0 { return 5 }
+    nn.dropout_into(x,y,mask,0.5,.Train) with (rng = r) catch _ { return 6 }
+    nn.dropout_grad_into(x,mask,dx)
+    io.println(loss,y.sum())
+    if y != dx or r.count() != 4 { return 7 }
+    0
+}

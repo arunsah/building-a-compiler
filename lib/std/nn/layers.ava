@@ -1,0 +1,172 @@
+import "./nn.ava" { Error, cross_entropy64, cross_entropy_grad_into }
+import "std/random" { Rng }
+
+pub enum Mode { Train, Eval }
+pub enum Reduction { Sum, Mean }
+
+```
+## A padded batch
+
+Each row contains logits for one observation. A false entry in the mask
+excludes both the label and the row. Gradients of padding are zero.
+Validate the entire batch before writing. Mean divides by valid rows.
+```
+pub fn classification_into(logits: &[b?,c?]f32, labels: &[b?]usize, valid: &[b?]bool,
+                           grad: &mut [b?,c?]f32, reduction: Reduction = Reduction.Mean,
+                           smoothing: f32 = 0.0) -> Result[f32,Error] {
+    if not (smoothing >= 0.0 and smoothing <= 1.0) { return Result.Err(Error.Domain) }
+    var count = 0usize
+    var loss = 0.0f64
+    for i in 0..b {
+        if valid[i] {
+            let row = cross_entropy64(logits[i,..],labels[i],smoothing)?
+            loss += row
+            count += 1
+        }
+    }
+    let divisor = match reduction {
+        Reduction.Sum -> 1.0,
+        Reduction.Mean -> {
+            if count == 0 { return Result.Err(Error.Empty) }
+            count as f32
+        },
+    }
+    for i in 0..b {
+        if valid[i] {
+            cross_entropy_grad_into(logits[i,..],labels[i],grad[i,..],smoothing)?
+            for j in 0..c { grad[i,j] /= divisor }
+        } else {
+            for j in 0..c { grad[i,j] = 0.0 }
+        }
+    }
+    Result.Ok((loss/(divisor as f64)) as f32)
+}
+
+```
+## Inverted dropout
+
+Save the multiplier for each input and reuse it for the upstream gradient.
+Evaluation consumes no samples. Passing the same multiplier to another
+row shares the mask explicitly.
+```
+pub fn dropout_into(x: &[n?]f32, out: &mut [n?]f32, mask: &mut [n?]f32,
+                    p: f32, mode: Mode) -> Result[void,Error] with (rng: &mut Rng) {
+    if not (p >= 0.0 and p < 1.0) { return Result.Err(Error.Domain) }
+    for i in 0..n {
+        let m = match mode {
+            Mode.Train -> if rng.bernoulli(p) { 0.0 } else { 1.0/(1.0-p) },
+            Mode.Eval -> 1.0,
+        }
+        mask[i] = m
+        out[i] = m*x[i]
+    }
+    Result.Ok(())
+}
+pub fn dropout_grad_into(upstream: &[n?]f32, mask: &[n?]f32, out: &mut [n?]f32) {
+    for i in 0..n { out[i] = mask[i]*upstream[i] }
+}
+
+pub fn he_normal(weights: &mut [inputs?,outputs?]f32) -> Result[void,Error] with (rng: &mut Rng) {
+    if inputs == 0 { return Result.Err(Error.Empty) }
+    let σ = (2.0/(inputs as f32)).sqrt()
+    for i in 0..inputs {
+        for j in 0..outputs { weights[i,j] = rng.normal(std = σ) }
+    }
+    Result.Ok(())
+}
+
+pub fn affine_into(x: &[b?,n?]f32, w: &[n?,m?]f32, bias: &[m?]f32, y: &mut [b?,m?]f32) {
+    for i in 0..b {
+        for j in 0..m {
+            var s = bias[j]
+            for k in 0..n { s += x[i,k]*w[k,j] }
+            y[i,j] = s
+        }
+    }
+}
+
+```
+## Backward affine layer
+
+For Y = XW + b, add dY Wᵀ, Xᵀ dY and the batch sum of dY.
+Initialise the destinations to zero once before accumulating microbatches.
+```
+pub fn affine_grad_add(x: &[b?,n?]f32, w: &[n?,m?]f32, dy: &[b?,m?]f32,
+                      dx: &mut [b?,n?]f32, dw: &mut [n?,m?]f32, db: &mut [m?]f32) {
+    for i in 0..b {
+        for j in 0..m {
+            db[j] += dy[i,j]
+            for k in 0..n {
+                dx[i,k] += dy[i,j]*w[k,j]
+                dw[k,j] += x[i,k]*dy[i,j]
+            }
+        }
+    }
+}
+
+```
+## Sequence classification
+
+Classes occupy the final axis. An ignored position may have a sentinel
+label. The validation pass skips it before reading any logits.
+```
+pub fn sequence_into(x: &[b?,t?,c?]f32, target: &[b?,t?]usize, valid: &[b?,t?]bool,
+                     grad: &mut [b?,t?,c?]f32, smoothing: f32 = 0.0) -> Result[f32,Error] {
+    var total = 0.0f64
+    if not (smoothing >= 0.0 and smoothing <= 1.0) { return Result.Err(Error.Domain) }
+    var count = 0usize
+    for i in 0..b {
+        for j in 0..t {
+            if valid[i,j] {
+                let loss = cross_entropy64(x[i,j,..],target[i,j],smoothing)?
+                total += loss
+                count += 1
+            }
+        }
+    }
+    if count == 0 { return Result.Err(Error.Empty) }
+    for i in 0..b {
+        for j in 0..t {
+            if valid[i,j] {
+                cross_entropy_grad_into(x[i,j,..],target[i,j],grad[i,j,..],smoothing)?
+                for k in 0..c { grad[i,j,k] /= count as f32 }
+            } else {
+                for k in 0..c { grad[i,j,k] = 0.0 }
+            }
+        }
+    }
+    Result.Ok((total/(count as f64)) as f32)
+}
+
+```
+## Layer normalisation over one feature line
+
+The reciprocal standard deviation returned by the forward pass is
+saved with the normalised features. Supply the same pair to backward.
+```
+pub fn layer_norm_into(x: &[n?]f32, y: &mut [n?]f32, epsilon: f32 = 0.00001)
+    -> Result[f32,Error] {
+    if n == 0 { return Result.Err(Error.Empty) }
+    if not epsilon.is_finite() or epsilon <= 0.0 { return Result.Err(Error.Domain) }
+    var μ = 0.0f64
+    for v in x {
+        if not v.is_finite() { return Result.Err(Error.NonFinite) }
+        μ += v as f64
+    }
+    μ /= n as f64
+    var s = 0.0f64
+    for v in x { s += ((v as f64)-μ).square() }
+    let inv = 1.0f64/(s/(n as f64)+(epsilon as f64)).sqrt()
+    for i in 0..n { y[i] = (((x[i] as f64)-μ)*inv) as f32 }
+    Result.Ok(inv as f32)
+}
+pub fn layer_norm_grad_into(y: &[n?]f32, inv: f32, dy: &[n?]f32, dx: &mut [n?]f32) {
+    if n == 0 { return }
+    var total = 0.0
+    var dot = 0.0
+    for i in 0..n {
+        total += dy[i]
+        dot += dy[i]*y[i]
+    }
+    for i in 0..n { dx[i] = inv*(dy[i]-(total+y[i]*dot)/(n as f32)) }
+}

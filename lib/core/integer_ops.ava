@@ -2126,3 +2126,735 @@ impl isize {
         Result.Ok(Self.from_be_bytes(bytes))
     }
 }
+
+// End of generated methods.
+
+// Integer powers square only while there are exponent bits left.
+impl u8 {
+    pub fn max(self, other: Self, rest: Self...) -> Self {
+        var best = if self > other { self } else { other }
+        const for x in rest { if x > best { best = x } }
+        best
+    }
+    pub fn min(self, other: Self, rest: Self...) -> Self {
+        var best = if self < other { self } else { other }
+        const for x in rest { if x < best { best = x } }
+        best
+    }
+    pub fn clamp(self, low: Self, high: Self) -> Self { self.max(low).min(high) }
+    pub fn square(self) -> Self { self * self }
+    pub fn cube(self) -> Self { self * self * self }
+    pub fn pow(self, n: usize) -> Self { self.wrapping_pow(n) }
+    pub fn wrapping_pow(self, var n: usize) -> Self {
+        var value: Self = 1
+        var base = self
+        while n > 0 {
+            if (n & 1) != 0 { value = value.wrapping_mul(base) }
+            n >>= 1
+            if n > 0 { base = base.wrapping_mul(base) }
+        }
+        value
+    }
+    pub fn checked_pow(self, var n: usize) -> Result[Self, ArithmeticError] {
+        var value: Self = 1
+        var base = self
+        while n > 0 {
+            if (n & 1) != 0 { value = value.checked_mul(base)? }
+            n >>= 1
+            if n > 0 { base = base.checked_mul(base)? }
+        }
+        Result.Ok(value)
+    }
+    pub fn saturating_pow(self, var n: usize) -> Self {
+        var value: Self = 1
+        var base = self
+        while n > 0 {
+            if (n & 1) != 0 { value = value.saturating_mul(base) }
+            n >>= 1
+            if n > 0 { base = base.saturating_mul(base) }
+        }
+        value
+    }
+    pub fn gcd(self, var other: Self) -> Self {
+        var a = self
+        while other != 0 {
+            let r = a % other
+            a = other
+            other = r
+        }
+        a
+    }
+    pub fn checked_lcm(self, other: Self) -> Result[Self, ArithmeticError] {
+        if self == 0 { return Result.Ok(0) }
+        (self / self.gcd(other)).checked_mul(other)
+    }
+}
+impl u16 {
+    pub fn max(self, other: Self, rest: Self...) -> Self {
+        var best = if self > other { self } else { other }
+        const for x in rest { if x > best { best = x } }
+        best
+    }
+    pub fn min(self, other: Self, rest: Self...) -> Self {
+        var best = if self < other { self } else { other }
+        const for x in rest { if x < best { best = x } }
+        best
+    }
+    pub fn clamp(self, low: Self, high: Self) -> Self { self.max(low).min(high) }
+    pub fn square(self) -> Self { self * self }
+    pub fn cube(self) -> Self { self * self * self }
+    pub fn pow(self, n: usize) -> Self { self.wrapping_pow(n) }
+    pub fn wrapping_pow(self, var n: usize) -> Self {
+        var value: Self = 1
+        var base = self
+        while n > 0 {
+            if (n & 1) != 0 { value = value.wrapping_mul(base) }
+            n >>= 1
+            if n > 0 { base = base.wrapping_mul(base) }
+        }
+        value
+    }
+    pub fn checked_pow(self, var n: usize) -> Result[Self, ArithmeticError] {
+        var value: Self = 1
+        var base = self
+        while n > 0 {
+            if (n & 1) != 0 { value = value.checked_mul(base)? }
+            n >>= 1
+            if n > 0 { base = base.checked_mul(base)? }
+        }
+        Result.Ok(value)
+    }
+    pub fn saturating_pow(self, var n: usize) -> Self {
+        var value: Self = 1
+        var base = self
+        while n > 0 {
+            if (n & 1) != 0 { value = value.saturating_mul(base) }
+            n >>= 1
+            if n > 0 { base = base.saturating_mul(base) }
+        }
+        value
+    }
+    pub fn gcd(self, var other: Self) -> Self {
+        var a = self
+        while other != 0 {
+            let r = a % other
+            a = other
+            other = r
+        }
+        a
+    }
+    pub fn checked_lcm(self, other: Self) -> Result[Self, ArithmeticError] {
+        if self == 0 { return Result.Ok(0) }
+        (self / self.gcd(other)).checked_mul(other)
+    }
+}
+impl u32 {
+    pub fn max(self, other: Self, rest: Self...) -> Self {
+        var best = if self > other { self } else { other }
+        const for x in rest { if x > best { best = x } }
+        best
+    }
+    pub fn min(self, other: Self, rest: Self...) -> Self {
+        var best = if self < other { self } else { other }
+        const for x in rest { if x < best { best = x } }
+        best
+    }
+    pub fn clamp(self, low: Self, high: Self) -> Self { self.max(low).min(high) }
+    pub fn square(self) -> Self { self * self }
+    pub fn cube(self) -> Self { self * self * self }
+    pub fn pow(self, n: usize) -> Self { self.wrapping_pow(n) }
+    pub fn wrapping_pow(self, var n: usize) -> Self {
+        var value: Self = 1
+        var base = self
+        while n > 0 {
+            if (n & 1) != 0 { value = value.wrapping_mul(base) }
+            n >>= 1
+            if n > 0 { base = base.wrapping_mul(base) }
+        }
+        value
+    }
+    pub fn checked_pow(self, var n: usize) -> Result[Self, ArithmeticError] {
+        var value: Self = 1
+        var base = self
+        while n > 0 {
+            if (n & 1) != 0 { value = value.checked_mul(base)? }
+            n >>= 1
+            if n > 0 { base = base.checked_mul(base)? }
+        }
+        Result.Ok(value)
+    }
+    pub fn saturating_pow(self, var n: usize) -> Self {
+        var value: Self = 1
+        var base = self
+        while n > 0 {
+            if (n & 1) != 0 { value = value.saturating_mul(base) }
+            n >>= 1
+            if n > 0 { base = base.saturating_mul(base) }
+        }
+        value
+    }
+    pub fn gcd(self, var other: Self) -> Self {
+        var a = self
+        while other != 0 {
+            let r = a % other
+            a = other
+            other = r
+        }
+        a
+    }
+    pub fn checked_lcm(self, other: Self) -> Result[Self, ArithmeticError] {
+        if self == 0 { return Result.Ok(0) }
+        (self / self.gcd(other)).checked_mul(other)
+    }
+}
+impl u64 {
+    pub fn max(self, other: Self, rest: Self...) -> Self {
+        var best = if self > other { self } else { other }
+        const for x in rest { if x > best { best = x } }
+        best
+    }
+    pub fn min(self, other: Self, rest: Self...) -> Self {
+        var best = if self < other { self } else { other }
+        const for x in rest { if x < best { best = x } }
+        best
+    }
+    pub fn clamp(self, low: Self, high: Self) -> Self { self.max(low).min(high) }
+    pub fn square(self) -> Self { self * self }
+    pub fn cube(self) -> Self { self * self * self }
+    pub fn pow(self, n: usize) -> Self { self.wrapping_pow(n) }
+    pub fn wrapping_pow(self, var n: usize) -> Self {
+        var value: Self = 1
+        var base = self
+        while n > 0 {
+            if (n & 1) != 0 { value = value.wrapping_mul(base) }
+            n >>= 1
+            if n > 0 { base = base.wrapping_mul(base) }
+        }
+        value
+    }
+    pub fn checked_pow(self, var n: usize) -> Result[Self, ArithmeticError] {
+        var value: Self = 1
+        var base = self
+        while n > 0 {
+            if (n & 1) != 0 { value = value.checked_mul(base)? }
+            n >>= 1
+            if n > 0 { base = base.checked_mul(base)? }
+        }
+        Result.Ok(value)
+    }
+    pub fn saturating_pow(self, var n: usize) -> Self {
+        var value: Self = 1
+        var base = self
+        while n > 0 {
+            if (n & 1) != 0 { value = value.saturating_mul(base) }
+            n >>= 1
+            if n > 0 { base = base.saturating_mul(base) }
+        }
+        value
+    }
+    pub fn gcd(self, var other: Self) -> Self {
+        var a = self
+        while other != 0 {
+            let r = a % other
+            a = other
+            other = r
+        }
+        a
+    }
+    pub fn checked_lcm(self, other: Self) -> Result[Self, ArithmeticError] {
+        if self == 0 { return Result.Ok(0) }
+        (self / self.gcd(other)).checked_mul(other)
+    }
+}
+impl usize {
+    pub fn max(self, other: Self, rest: Self...) -> Self {
+        var best = if self > other { self } else { other }
+        const for x in rest { if x > best { best = x } }
+        best
+    }
+    pub fn min(self, other: Self, rest: Self...) -> Self {
+        var best = if self < other { self } else { other }
+        const for x in rest { if x < best { best = x } }
+        best
+    }
+    pub fn clamp(self, low: Self, high: Self) -> Self { self.max(low).min(high) }
+    pub fn square(self) -> Self { self * self }
+    pub fn cube(self) -> Self { self * self * self }
+    pub fn pow(self, n: usize) -> Self { self.wrapping_pow(n) }
+    pub fn wrapping_pow(self, var n: usize) -> Self {
+        var value: Self = 1
+        var base = self
+        while n > 0 {
+            if (n & 1) != 0 { value = value.wrapping_mul(base) }
+            n >>= 1
+            if n > 0 { base = base.wrapping_mul(base) }
+        }
+        value
+    }
+    pub fn checked_pow(self, var n: usize) -> Result[Self, ArithmeticError] {
+        var value: Self = 1
+        var base = self
+        while n > 0 {
+            if (n & 1) != 0 { value = value.checked_mul(base)? }
+            n >>= 1
+            if n > 0 { base = base.checked_mul(base)? }
+        }
+        Result.Ok(value)
+    }
+    pub fn saturating_pow(self, var n: usize) -> Self {
+        var value: Self = 1
+        var base = self
+        while n > 0 {
+            if (n & 1) != 0 { value = value.saturating_mul(base) }
+            n >>= 1
+            if n > 0 { base = base.saturating_mul(base) }
+        }
+        value
+    }
+    pub fn gcd(self, var other: Self) -> Self {
+        var a = self
+        while other != 0 {
+            let r = a % other
+            a = other
+            other = r
+        }
+        a
+    }
+    pub fn checked_lcm(self, other: Self) -> Result[Self, ArithmeticError] {
+        if self == 0 { return Result.Ok(0) }
+        (self / self.gcd(other)).checked_mul(other)
+    }
+}
+impl i8 {
+    pub fn max(self, other: Self, rest: Self...) -> Self {
+        var best = if self > other { self } else { other }
+        const for x in rest { if x > best { best = x } }
+        best
+    }
+    pub fn min(self, other: Self, rest: Self...) -> Self {
+        var best = if self < other { self } else { other }
+        const for x in rest { if x < best { best = x } }
+        best
+    }
+    pub fn clamp(self, low: Self, high: Self) -> Self { self.max(low).min(high) }
+    pub fn square(self) -> Self { self * self }
+    pub fn cube(self) -> Self { self * self * self }
+    pub fn pow(self, n: usize) -> Self { self.wrapping_pow(n) }
+    pub fn wrapping_pow(self, var n: usize) -> Self {
+        var value: Self = 1
+        var base = self
+        while n > 0 {
+            if (n & 1) != 0 { value = value.wrapping_mul(base) }
+            n >>= 1
+            if n > 0 { base = base.wrapping_mul(base) }
+        }
+        value
+    }
+    pub fn checked_pow(self, var n: usize) -> Result[Self, ArithmeticError] {
+        var value: Self = 1
+        var base = self
+        while n > 0 {
+            if (n & 1) != 0 { value = value.checked_mul(base)? }
+            n >>= 1
+            if n > 0 { base = base.checked_mul(base)? }
+        }
+        Result.Ok(value)
+    }
+    pub fn saturating_pow(self, var n: usize) -> Self {
+        var value: Self = 1
+        var base = self
+        while n > 0 {
+            if (n & 1) != 0 { value = value.saturating_mul(base) }
+            n >>= 1
+            if n > 0 { base = base.saturating_mul(base) }
+        }
+        value
+    }
+    pub fn unsigned_abs(self) -> u8 {
+        if self < 0 { 0u8 - (self as u8) } else { self as u8 }
+    }
+    pub fn abs(self) -> Self {
+        if self < 0 { self / -1 } else { self }
+    }
+}
+impl i16 {
+    pub fn max(self, other: Self, rest: Self...) -> Self {
+        var best = if self > other { self } else { other }
+        const for x in rest { if x > best { best = x } }
+        best
+    }
+    pub fn min(self, other: Self, rest: Self...) -> Self {
+        var best = if self < other { self } else { other }
+        const for x in rest { if x < best { best = x } }
+        best
+    }
+    pub fn clamp(self, low: Self, high: Self) -> Self { self.max(low).min(high) }
+    pub fn square(self) -> Self { self * self }
+    pub fn cube(self) -> Self { self * self * self }
+    pub fn pow(self, n: usize) -> Self { self.wrapping_pow(n) }
+    pub fn wrapping_pow(self, var n: usize) -> Self {
+        var value: Self = 1
+        var base = self
+        while n > 0 {
+            if (n & 1) != 0 { value = value.wrapping_mul(base) }
+            n >>= 1
+            if n > 0 { base = base.wrapping_mul(base) }
+        }
+        value
+    }
+    pub fn checked_pow(self, var n: usize) -> Result[Self, ArithmeticError] {
+        var value: Self = 1
+        var base = self
+        while n > 0 {
+            if (n & 1) != 0 { value = value.checked_mul(base)? }
+            n >>= 1
+            if n > 0 { base = base.checked_mul(base)? }
+        }
+        Result.Ok(value)
+    }
+    pub fn saturating_pow(self, var n: usize) -> Self {
+        var value: Self = 1
+        var base = self
+        while n > 0 {
+            if (n & 1) != 0 { value = value.saturating_mul(base) }
+            n >>= 1
+            if n > 0 { base = base.saturating_mul(base) }
+        }
+        value
+    }
+    pub fn unsigned_abs(self) -> u16 {
+        if self < 0 { 0u16 - (self as u16) } else { self as u16 }
+    }
+    pub fn abs(self) -> Self {
+        if self < 0 { self / -1 } else { self }
+    }
+}
+impl i32 {
+    pub fn min(self, other: Self, rest: Self...) -> Self {
+        var best = if self < other { self } else { other }
+        const for x in rest { if x < best { best = x } }
+        best
+    }
+    pub fn clamp(self, low: Self, high: Self) -> Self { self.max(low).min(high) }
+    pub fn square(self) -> Self { self * self }
+    pub fn cube(self) -> Self { self * self * self }
+    pub fn pow(self, n: usize) -> Self { self.wrapping_pow(n) }
+    pub fn wrapping_pow(self, var n: usize) -> Self {
+        var value: Self = 1
+        var base = self
+        while n > 0 {
+            if (n & 1) != 0 { value = value.wrapping_mul(base) }
+            n >>= 1
+            if n > 0 { base = base.wrapping_mul(base) }
+        }
+        value
+    }
+    pub fn checked_pow(self, var n: usize) -> Result[Self, ArithmeticError] {
+        var value: Self = 1
+        var base = self
+        while n > 0 {
+            if (n & 1) != 0 { value = value.checked_mul(base)? }
+            n >>= 1
+            if n > 0 { base = base.checked_mul(base)? }
+        }
+        Result.Ok(value)
+    }
+    pub fn saturating_pow(self, var n: usize) -> Self {
+        var value: Self = 1
+        var base = self
+        while n > 0 {
+            if (n & 1) != 0 { value = value.saturating_mul(base) }
+            n >>= 1
+            if n > 0 { base = base.saturating_mul(base) }
+        }
+        value
+    }
+    pub fn unsigned_abs(self) -> u32 {
+        if self < 0 { 0u32 - (self as u32) } else { self as u32 }
+    }
+    pub fn abs(self) -> Self {
+        if self < 0 { self / -1 } else { self }
+    }
+}
+impl i64 {
+    pub fn max(self, other: Self, rest: Self...) -> Self {
+        var best = if self > other { self } else { other }
+        const for x in rest { if x > best { best = x } }
+        best
+    }
+    pub fn min(self, other: Self, rest: Self...) -> Self {
+        var best = if self < other { self } else { other }
+        const for x in rest { if x < best { best = x } }
+        best
+    }
+    pub fn clamp(self, low: Self, high: Self) -> Self { self.max(low).min(high) }
+    pub fn square(self) -> Self { self * self }
+    pub fn cube(self) -> Self { self * self * self }
+    pub fn pow(self, n: usize) -> Self { self.wrapping_pow(n) }
+    pub fn wrapping_pow(self, var n: usize) -> Self {
+        var value: Self = 1
+        var base = self
+        while n > 0 {
+            if (n & 1) != 0 { value = value.wrapping_mul(base) }
+            n >>= 1
+            if n > 0 { base = base.wrapping_mul(base) }
+        }
+        value
+    }
+    pub fn checked_pow(self, var n: usize) -> Result[Self, ArithmeticError] {
+        var value: Self = 1
+        var base = self
+        while n > 0 {
+            if (n & 1) != 0 { value = value.checked_mul(base)? }
+            n >>= 1
+            if n > 0 { base = base.checked_mul(base)? }
+        }
+        Result.Ok(value)
+    }
+    pub fn saturating_pow(self, var n: usize) -> Self {
+        var value: Self = 1
+        var base = self
+        while n > 0 {
+            if (n & 1) != 0 { value = value.saturating_mul(base) }
+            n >>= 1
+            if n > 0 { base = base.saturating_mul(base) }
+        }
+        value
+    }
+    pub fn unsigned_abs(self) -> u64 {
+        if self < 0 { 0u64 - (self as u64) } else { self as u64 }
+    }
+    pub fn abs(self) -> Self {
+        if self < 0 { self / -1 } else { self }
+    }
+}
+impl isize {
+    pub fn max(self, other: Self, rest: Self...) -> Self {
+        var best = if self > other { self } else { other }
+        const for x in rest { if x > best { best = x } }
+        best
+    }
+    pub fn min(self, other: Self, rest: Self...) -> Self {
+        var best = if self < other { self } else { other }
+        const for x in rest { if x < best { best = x } }
+        best
+    }
+    pub fn clamp(self, low: Self, high: Self) -> Self { self.max(low).min(high) }
+    pub fn square(self) -> Self { self * self }
+    pub fn cube(self) -> Self { self * self * self }
+    pub fn pow(self, n: usize) -> Self { self.wrapping_pow(n) }
+    pub fn wrapping_pow(self, var n: usize) -> Self {
+        var value: Self = 1
+        var base = self
+        while n > 0 {
+            if (n & 1) != 0 { value = value.wrapping_mul(base) }
+            n >>= 1
+            if n > 0 { base = base.wrapping_mul(base) }
+        }
+        value
+    }
+    pub fn checked_pow(self, var n: usize) -> Result[Self, ArithmeticError] {
+        var value: Self = 1
+        var base = self
+        while n > 0 {
+            if (n & 1) != 0 { value = value.checked_mul(base)? }
+            n >>= 1
+            if n > 0 { base = base.checked_mul(base)? }
+        }
+        Result.Ok(value)
+    }
+    pub fn saturating_pow(self, var n: usize) -> Self {
+        var value: Self = 1
+        var base = self
+        while n > 0 {
+            if (n & 1) != 0 { value = value.saturating_mul(base) }
+            n >>= 1
+            if n > 0 { base = base.saturating_mul(base) }
+        }
+        value
+    }
+    pub fn unsigned_abs(self) -> usize {
+        if self < 0 { 0usize - (self as usize) } else { self as usize }
+    }
+    pub fn abs(self) -> Self {
+        if self < 0 { self / -1 } else { self }
+    }
+}
+
+// Directional division adjusts the truncated quotient only when there is
+// a remainder. This avoids forming a numerator that might overflow.
+impl i8 {
+    pub fn checked_abs(self) -> Result[Self, ArithmeticError] {
+        if self < 0 { return self.checked_mul(-1) }
+        Result.Ok(self)
+    }
+    pub fn saturating_abs(self) -> Self { self.checked_abs() ?? Self.MAX }
+    pub fn wrapping_abs(self) -> Self { if self < 0 { self.wrapping_mul(-1) } else { self } }
+    pub fn div_floor(self, d: Self) -> Self {
+        let q = self/d
+        if self%d != 0 and (self < 0) != (d < 0) { q-1 } else { q }
+    }
+    pub fn div_ceil(self, d: Self) -> Self {
+        let q = self/d
+        if self%d != 0 and (self < 0) == (d < 0) { q+1 } else { q }
+    }
+    pub fn wrapping_square(self) -> Self { self.wrapping_mul(self) }
+    pub fn saturating_square(self) -> Self { self.saturating_mul(self) }
+    pub fn checked_square(self) -> Result[Self, ArithmeticError] { self.checked_mul(self) }
+    pub fn wrapping_cube(self) -> Self { self.wrapping_mul(self).wrapping_mul(self) }
+    pub fn saturating_cube(self) -> Self { self.saturating_mul(self).saturating_mul(self) }
+    pub fn checked_cube(self) -> Result[Self, ArithmeticError] { self.checked_mul(self)?.checked_mul(self) }
+}
+impl i16 {
+    pub fn checked_abs(self) -> Result[Self, ArithmeticError] {
+        if self < 0 { return self.checked_mul(-1) }
+        Result.Ok(self)
+    }
+    pub fn saturating_abs(self) -> Self { self.checked_abs() ?? Self.MAX }
+    pub fn wrapping_abs(self) -> Self { if self < 0 { self.wrapping_mul(-1) } else { self } }
+    pub fn div_floor(self, d: Self) -> Self {
+        let q = self/d
+        if self%d != 0 and (self < 0) != (d < 0) { q-1 } else { q }
+    }
+    pub fn div_ceil(self, d: Self) -> Self {
+        let q = self/d
+        if self%d != 0 and (self < 0) == (d < 0) { q+1 } else { q }
+    }
+    pub fn wrapping_square(self) -> Self { self.wrapping_mul(self) }
+    pub fn saturating_square(self) -> Self { self.saturating_mul(self) }
+    pub fn checked_square(self) -> Result[Self, ArithmeticError] { self.checked_mul(self) }
+    pub fn wrapping_cube(self) -> Self { self.wrapping_mul(self).wrapping_mul(self) }
+    pub fn saturating_cube(self) -> Self { self.saturating_mul(self).saturating_mul(self) }
+    pub fn checked_cube(self) -> Result[Self, ArithmeticError] { self.checked_mul(self)?.checked_mul(self) }
+}
+impl i32 {
+    pub fn checked_abs(self) -> Result[Self, ArithmeticError] {
+        if self < 0 { return self.checked_mul(-1) }
+        Result.Ok(self)
+    }
+    pub fn saturating_abs(self) -> Self { self.checked_abs() ?? Self.MAX }
+    pub fn wrapping_abs(self) -> Self { if self < 0 { self.wrapping_mul(-1) } else { self } }
+    pub fn div_floor(self, d: Self) -> Self {
+        let q = self/d
+        if self%d != 0 and (self < 0) != (d < 0) { q-1 } else { q }
+    }
+    pub fn div_ceil(self, d: Self) -> Self {
+        let q = self/d
+        if self%d != 0 and (self < 0) == (d < 0) { q+1 } else { q }
+    }
+    pub fn wrapping_square(self) -> Self { self.wrapping_mul(self) }
+    pub fn saturating_square(self) -> Self { self.saturating_mul(self) }
+    pub fn checked_square(self) -> Result[Self, ArithmeticError] { self.checked_mul(self) }
+    pub fn wrapping_cube(self) -> Self { self.wrapping_mul(self).wrapping_mul(self) }
+    pub fn saturating_cube(self) -> Self { self.saturating_mul(self).saturating_mul(self) }
+    pub fn checked_cube(self) -> Result[Self, ArithmeticError] { self.checked_mul(self)?.checked_mul(self) }
+}
+impl i64 {
+    pub fn checked_abs(self) -> Result[Self, ArithmeticError] {
+        if self < 0 { return self.checked_mul(-1) }
+        Result.Ok(self)
+    }
+    pub fn saturating_abs(self) -> Self { self.checked_abs() ?? Self.MAX }
+    pub fn wrapping_abs(self) -> Self { if self < 0 { self.wrapping_mul(-1) } else { self } }
+    pub fn div_floor(self, d: Self) -> Self {
+        let q = self/d
+        if self%d != 0 and (self < 0) != (d < 0) { q-1 } else { q }
+    }
+    pub fn div_ceil(self, d: Self) -> Self {
+        let q = self/d
+        if self%d != 0 and (self < 0) == (d < 0) { q+1 } else { q }
+    }
+    pub fn wrapping_square(self) -> Self { self.wrapping_mul(self) }
+    pub fn saturating_square(self) -> Self { self.saturating_mul(self) }
+    pub fn checked_square(self) -> Result[Self, ArithmeticError] { self.checked_mul(self) }
+    pub fn wrapping_cube(self) -> Self { self.wrapping_mul(self).wrapping_mul(self) }
+    pub fn saturating_cube(self) -> Self { self.saturating_mul(self).saturating_mul(self) }
+    pub fn checked_cube(self) -> Result[Self, ArithmeticError] { self.checked_mul(self)?.checked_mul(self) }
+}
+impl isize {
+    pub fn checked_abs(self) -> Result[Self, ArithmeticError] {
+        if self < 0 { return self.checked_mul(-1) }
+        Result.Ok(self)
+    }
+    pub fn saturating_abs(self) -> Self { self.checked_abs() ?? Self.MAX }
+    pub fn wrapping_abs(self) -> Self { if self < 0 { self.wrapping_mul(-1) } else { self } }
+    pub fn div_floor(self, d: Self) -> Self {
+        let q = self/d
+        if self%d != 0 and (self < 0) != (d < 0) { q-1 } else { q }
+    }
+    pub fn div_ceil(self, d: Self) -> Self {
+        let q = self/d
+        if self%d != 0 and (self < 0) == (d < 0) { q+1 } else { q }
+    }
+    pub fn wrapping_square(self) -> Self { self.wrapping_mul(self) }
+    pub fn saturating_square(self) -> Self { self.saturating_mul(self) }
+    pub fn checked_square(self) -> Result[Self, ArithmeticError] { self.checked_mul(self) }
+    pub fn wrapping_cube(self) -> Self { self.wrapping_mul(self).wrapping_mul(self) }
+    pub fn saturating_cube(self) -> Self { self.saturating_mul(self).saturating_mul(self) }
+    pub fn checked_cube(self) -> Result[Self, ArithmeticError] { self.checked_mul(self)?.checked_mul(self) }
+}
+impl u8 {
+    pub fn div_floor(self, d: Self) -> Self { self/d }
+    pub fn div_ceil(self, d: Self) -> Self {
+        let q = self/d
+        if self%d != 0 { q+1 } else { q }
+    }
+    pub fn wrapping_square(self) -> Self { self.wrapping_mul(self) }
+    pub fn saturating_square(self) -> Self { self.saturating_mul(self) }
+    pub fn checked_square(self) -> Result[Self, ArithmeticError] { self.checked_mul(self) }
+    pub fn wrapping_cube(self) -> Self { self.wrapping_mul(self).wrapping_mul(self) }
+    pub fn saturating_cube(self) -> Self { self.saturating_mul(self).saturating_mul(self) }
+    pub fn checked_cube(self) -> Result[Self, ArithmeticError] { self.checked_mul(self)?.checked_mul(self) }
+}
+impl u16 {
+    pub fn div_floor(self, d: Self) -> Self { self/d }
+    pub fn div_ceil(self, d: Self) -> Self {
+        let q = self/d
+        if self%d != 0 { q+1 } else { q }
+    }
+    pub fn wrapping_square(self) -> Self { self.wrapping_mul(self) }
+    pub fn saturating_square(self) -> Self { self.saturating_mul(self) }
+    pub fn checked_square(self) -> Result[Self, ArithmeticError] { self.checked_mul(self) }
+    pub fn wrapping_cube(self) -> Self { self.wrapping_mul(self).wrapping_mul(self) }
+    pub fn saturating_cube(self) -> Self { self.saturating_mul(self).saturating_mul(self) }
+    pub fn checked_cube(self) -> Result[Self, ArithmeticError] { self.checked_mul(self)?.checked_mul(self) }
+}
+impl u32 {
+    pub fn div_floor(self, d: Self) -> Self { self/d }
+    pub fn div_ceil(self, d: Self) -> Self {
+        let q = self/d
+        if self%d != 0 { q+1 } else { q }
+    }
+    pub fn wrapping_square(self) -> Self { self.wrapping_mul(self) }
+    pub fn saturating_square(self) -> Self { self.saturating_mul(self) }
+    pub fn checked_square(self) -> Result[Self, ArithmeticError] { self.checked_mul(self) }
+    pub fn wrapping_cube(self) -> Self { self.wrapping_mul(self).wrapping_mul(self) }
+    pub fn saturating_cube(self) -> Self { self.saturating_mul(self).saturating_mul(self) }
+    pub fn checked_cube(self) -> Result[Self, ArithmeticError] { self.checked_mul(self)?.checked_mul(self) }
+}
+impl u64 {
+    pub fn div_floor(self, d: Self) -> Self { self/d }
+    pub fn div_ceil(self, d: Self) -> Self {
+        let q = self/d
+        if self%d != 0 { q+1 } else { q }
+    }
+    pub fn wrapping_square(self) -> Self { self.wrapping_mul(self) }
+    pub fn saturating_square(self) -> Self { self.saturating_mul(self) }
+    pub fn checked_square(self) -> Result[Self, ArithmeticError] { self.checked_mul(self) }
+    pub fn wrapping_cube(self) -> Self { self.wrapping_mul(self).wrapping_mul(self) }
+    pub fn saturating_cube(self) -> Self { self.saturating_mul(self).saturating_mul(self) }
+    pub fn checked_cube(self) -> Result[Self, ArithmeticError] { self.checked_mul(self)?.checked_mul(self) }
+}
+impl usize {
+    pub fn div_floor(self, d: Self) -> Self { self/d }
+    pub fn div_ceil(self, d: Self) -> Self {
+        let q = self/d
+        if self%d != 0 { q+1 } else { q }
+    }
+    pub fn wrapping_square(self) -> Self { self.wrapping_mul(self) }
+    pub fn saturating_square(self) -> Self { self.saturating_mul(self) }
+    pub fn checked_square(self) -> Result[Self, ArithmeticError] { self.checked_mul(self) }
+    pub fn wrapping_cube(self) -> Self { self.wrapping_mul(self).wrapping_mul(self) }
+    pub fn saturating_cube(self) -> Self { self.saturating_mul(self).saturating_mul(self) }
+    pub fn checked_cube(self) -> Result[Self, ArithmeticError] { self.checked_mul(self)?.checked_mul(self) }
+}

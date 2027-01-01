@@ -1,0 +1,20 @@
+import "std/io"
+
+struct Meter { offset: i32 }
+impl Meter {
+    fn total(self, first: i32, more: i32...) -> i32 {
+        var n = self.offset + first
+        const for x in more { n += x }
+        n
+    }
+}
+fn main() -> i32 {
+    let meter = Meter { offset = 1 }
+    let binary: fn(Meter,i32) -> i32 = Meter.total
+    let a = binary(meter,2)
+    let b = meter.total(2,3)
+    let c = Meter.total(meter,2,3,4)
+    let d = meter.total(2,3,4,5)
+    io.println(a,b,c,d)
+    if [a,b,c,d] == [3,6,10,15] { 0 } else { 1 }
+}

@@ -1,0 +1,21 @@
+import "./reduce.ava" { matmul }
+
+```
+## Square transforms
+
+Use matrix multiplication when composing transforms. Use the bare
+array product for element-wise multiplication. For rectangular operands
+use matmul(a,b) with the inferred result dimensions.
+```
+pub struct Matrix[const N: usize] { pub data: [N,N]f32 }
+pub trait MatrixProduct {
+    @operator("×", precedence = .multiplicative)
+    @operator("|*|", precedence = .multiplicative)
+    fn matmul(self, right: Self) -> Self
+}
+impl[const N: usize] MatrixProduct for Matrix[N] {
+    fn matmul(self, right: Self) -> Self {
+        Self { data = matmul(self.data,right.data) }
+    }
+}
+pub fn matrix[const N: usize](a: [N,N]f32) -> Matrix[N] { Matrix[N] { data = a } }

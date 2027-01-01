@@ -1,0 +1,21 @@
+import "std/math" { expr, Center, Scale, Shift, Multiply }
+import "std/memory" { Arena, AllocError, Inspect }
+import "std/io"
+struct Storage { header: u64 = 0, bytes: [24]u8 = 0 }
+
+fn attempt() -> Result[i32, AllocError] {
+    var storage = Storage {}
+    var arena = Arena.new(storage.bytes)
+    let a = [3.0, 5.0, 7.0]
+    let x = ((expr(a) - 1.0) / 2.0).eval() with (allocator = arena)?
+    let plan = (expr(a) - 1.0) / 2.0
+    var out: [3]f32 = 0.0
+    plan.eval_into(out) catch _ { return Result.Ok(5) }
+    let twice = (expr(a) - 1.0) / 2.0 * 2.0 + 1.0
+    if twice.sum() != 15.0 or plan.sum() != 6.0 or out != [1.0,2.0,3.0] { return Result.Ok(3) }
+    let y = plan.eval() with (allocator = arena)?
+    io.println(x[0], x[1], x[2], y[0], y[1], y[2], arena.used())
+    if arena.used() != 24 { return Result.Ok(1) }
+    Result.Ok(0)
+}
+fn main() -> i32 { attempt() catch _ { 2 } }

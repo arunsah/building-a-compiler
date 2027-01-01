@@ -250,9 +250,16 @@ small = scalar.read_text().split(MARKER)[0].rstrip() + '\n\n' + MARKER
 for signed in (False, True):
     for suffix in ['8', '16', '32', '64', 'size']:
         small += methods(('i' if signed else 'u') + suffix, 64 if suffix == 'size' else int(suffix), signed)
-scalar.write_text(small)
+end = "// End of generated methods."
+_, marker, tail = scalar.read_text().partition(end)
+if not marker:
+    raise ValueError(f"missing end marker for generated methods in {scalar}")
+scalar.write_text(small.rstrip() + "\n\n" + marker + tail)
 wide = CORE / 'wide.ava'
 src = wide.read_text().split(MARKER)[0].rstrip() + '\n\n'
 if IMPORT not in src:
     src = IMPORT + src
-wide.write_text(src + MARKER + methods('UInt', None, False) + methods('Int', None, True))
+_, marker, tail = wide.read_text().partition(end)
+if not marker:
+    raise ValueError(f"missing end marker for generated methods in {wide}")
+wide.write_text((src + MARKER + methods('UInt', None, False) + methods('Int', None, True)).rstrip() + "\n\n" + marker + tail)

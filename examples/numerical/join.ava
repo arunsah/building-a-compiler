@@ -1,0 +1,37 @@
+import "std/io"
+
+```
+## Changing the order of two alternatives
+
+Both paths select the i32 value. The other arm happens to fit in
+a byte. That fact cannot determine the width of later arithmetic.
+```
+fn main() -> i32 {
+    let a: u8 = 200
+    let b: i32 = 200
+    let c: i32 = 300
+    let x = if true { b } else { a }
+    let y = if false { a } else { b }
+    let p = [a,b]
+    let q = [b,a]
+    io.println(x+x,y+y,p[1]+p[1],q[0]+q[0])
+    if x+x != 400 or y+y != 400 or p[1]+p[1] != 400 or q[0]+q[0] != 400 { return 1 }
+    let rows = [[a,a],[b,c]]
+    let reverse = [[c,b],[a,a]]
+    if rows[1,1] != 300 or reverse[0,0] != 300 { return 2 }
+    let m = match true { true -> a, false -> b }
+    let n = match false { true -> b, false -> a }
+    if m+m != 400 or n+n != 400 { return 3 }
+    let narrow: [2]u8 = [a,b]
+    let small: u8 = if true { b } else { a }
+    if small != 200 or narrow[1] != 200 { return 4 }
+    let big = if false { a } else { c }
+    if big != 300 { return 5 }
+    let signed: i8 = -1
+    let triple = [a,signed,c]
+    let reordered = [c,signed,a]
+    if triple[1] != -1 or triple[0] != reordered[2] { return 6 }
+    let mixed = match 1 { 0 -> a, 1 -> signed, _ -> c }
+    if mixed != -1 { return 7 }
+    0
+}

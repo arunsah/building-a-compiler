@@ -1,0 +1,198 @@
+import "./diff.ava" { Error }
+
+```
+## Reverse mode over dense matrices
+
+One instruction per operation. Nodes are indices local to this tape.
+Inputs are copied once in logical order, so changing a source afterwards
+cannot affect the recorded pass. The two f32 buffers take 8 × Cells bytes.
+A shared parameter must reuse its node. Accumulate all incoming paths
+before visiting its producer. Construct a fresh tape for each forward pass.
+```
+enum Kind { Input, Add, Mul, Product, Relu, Sum }
+struct Node { kind: Kind, start: usize, rows: usize, cols: usize, a: usize, b: usize }
+impl Node {
+    fn at(self, i: usize, j: usize) -> usize {
+        let row = if self.rows == 1 { 0usize } else { i }
+        let col = if self.cols == 1 { 0usize } else { j }
+        self.start + row*self.cols + col
+    }
+}
+pub struct Tape[const Nodes: usize, const Cells: usize] {
+    nodes: [Nodes]Node, count: usize, used: usize,
+    values: [Cells]f32, adj: [Cells]f32, ready: bool,
+}
+impl[const Nodes: usize, const Cells: usize] Tape[Nodes,Cells] {
+    pub fn init() -> Self {
+        let nodes: [Nodes]Node = Node { kind = Kind.Input, start = 0, rows = 0, cols = 0, a = 0, b = 0 }
+        let zeros: [Cells]f32 = 0.0
+        Self { nodes, count = 0, used = 0, values = zeros, adj = zeros, ready = false }
+    }
+    fn reserve(self: &mut Self, kind: Kind, rows: usize, cols: usize, a: usize, b: usize)
+        -> Result[usize,Error] {
+        if rows == 0 or cols == 0 { return Result.Err(Error.Shape) }
+        if self.count >= Nodes or rows > (Cells-self.used)/cols { return Result.Err(Error.Full) }
+        let id = self.count
+        self.nodes[id] = Node { kind, start = self.used, rows, cols, a, b }
+        self.used += rows*cols
+        self.count += 1
+        self.ready = false
+        Result.Ok(id)
+    }
+    pub fn input(self: &mut Self, x: &[r?,c?]f32) -> Result[usize,Error] {
+        let id = self.reserve(Kind.Input,r,c,0,0)?
+        let node = self.nodes[id]
+        for i in 0..r {
+            for j in 0..c { self.values[node.at(i,j)] = x[i,j] }
+        }
+        Result.Ok(id)
+    }
+    fn binary(self: &mut Self, kind: Kind, a: usize, b: usize) -> Result[usize,Error] {
+        if a >= self.count or b >= self.count { return Result.Err(Error.Node) }
+        let x = self.nodes[a]
+        let y = self.nodes[b]
+        if (x.rows != y.rows and x.rows != 1 and y.rows != 1) or
+           (x.cols != y.cols and x.cols != 1 and y.cols != 1) { return Result.Err(Error.Shape) }
+        let id = self.reserve(kind,x.rows.max(y.rows),x.cols.max(y.cols),a,b)?
+        let z = self.nodes[id]
+        for i in 0..z.rows {
+            for j in 0..z.cols {
+                let left = self.values[x.at(i,j)]
+                let right = self.values[y.at(i,j)]
+                self.values[z.at(i,j)] = match kind {
+                    Kind.Add -> left+right,
+                    _ -> left*right,
+                }
+            }
+        }
+        Result.Ok(id)
+    }
+    pub fn add(self: &mut Self, a: usize, b: usize) -> Result[usize,Error] { self.binary(Kind.Add,a,b) }
+    pub fn mul(self: &mut Self, a: usize, b: usize) -> Result[usize,Error] { self.binary(Kind.Mul,a,b) }
+    pub fn matmul(self: &mut Self, a: usize, b: usize) -> Result[usize,Error] {
+        if a >= self.count or b >= self.count { return Result.Err(Error.Node) }
+        let x = self.nodes[a]
+        let y = self.nodes[b]
+        if x.cols != y.rows { return Result.Err(Error.Shape) }
+        let id = self.reserve(Kind.Product,x.rows,y.cols,a,b)?
+        let z = self.nodes[id]
+        for i in 0..z.rows {
+            for j in 0..z.cols {
+                var total = 0.0
+                for k in 0..x.cols { total += self.values[x.at(i,k)]*self.values[y.at(k,j)] }
+                self.values[z.at(i,j)] = total
+            }
+        }
+        Result.Ok(id)
+    }
+    pub fn relu(self: &mut Self, a: usize) -> Result[usize,Error] {
+        if a >= self.count { return Result.Err(Error.Node) }
+        let x = self.nodes[a]
+        let id = self.reserve(Kind.Relu,x.rows,x.cols,a,a)?
+        let z = self.nodes[id]
+        for k in 0..(x.rows*x.cols) {
+            let v = self.values[x.start+k]
+            self.values[z.start+k] = if v <= 0.0 { 0.0 } else { v }
+        }
+        Result.Ok(id)
+    }
+    pub fn sum(self: &mut Self, a: usize) -> Result[usize,Error] {
+        if a >= self.count { return Result.Err(Error.Node) }
+        let x = self.nodes[a]
+        let id = self.reserve(Kind.Sum,1,1,a,a)?
+        var total = 0.0
+        for k in 0..(x.rows*x.cols) { total += self.values[x.start+k] }
+        self.values[self.nodes[id].start] = total
+        Result.Ok(id)
+    }
+    pub fn gradient_into(self: &Self, id: usize, dst: &mut [r?,c?]f32) -> Result[void,Error] {
+        if id >= self.count or not self.ready { return Result.Err(Error.Node) }
+        let x = self.nodes[id]
+        if x.rows != r or x.cols != c { return Result.Err(Error.Shape) }
+        for i in 0..r {
+            for j in 0..c { dst[i,j] = self.adj[x.at(i,j)] }
+        }
+        Result.Ok(())
+    }
+    pub fn value_and_grad(self: &mut Self, root: usize) -> Result[f32,Error] {
+        let seed = [[1.0]]
+        self.backward(root,seed)?
+        Result.Ok(self.values[self.nodes[root].start])
+    }
+    pub fn backward(self: &mut Self, root: usize, seed: &[r?,c?]f32) -> Result[void,Error] {
+        if root >= self.count { return Result.Err(Error.Node) }
+        let output = self.nodes[root]
+        if output.rows != r or output.cols != c { return Result.Err(Error.Shape) }
+        for k in 0..self.used { self.adj[k] = 0.0 }
+        for i in 0..r {
+            for j in 0..c { self.adj[output.at(i,j)] = seed[i,j] }
+        }
+        var active: [Nodes]bool = false
+        active[root] = true
+        var cursor = root+1
+        while cursor > 0 {
+            cursor -= 1
+            if not active[cursor] { continue }
+            let z = self.nodes[cursor]
+            match z.kind { Kind.Input -> { continue }, _ -> () }
+            active[z.a] = true
+            active[z.b] = true
+            let x = self.nodes[z.a]
+            let y = self.nodes[z.b]
+            for i in 0..z.rows {
+                for j in 0..z.cols {
+                    let d = self.adj[z.at(i,j)]
+                    match z.kind {
+                        Kind.Input -> (),
+                        Kind.Sum -> {
+                            for k in 0..(x.rows*x.cols) { self.adj[x.start+k] += d }
+                        },
+                        Kind.Relu -> {
+                            let v = self.values[x.at(i,j)]
+                            self.adj[x.at(i,j)] += if v <= 0.0 { 0.0 } else { if v.is_nan() { v } else { d } }
+                        },
+                        Kind.Add -> {
+                            self.adj[x.at(i,j)] += d
+                            self.adj[y.at(i,j)] += d
+                        },
+                        Kind.Mul -> {
+                            self.adj[x.at(i,j)] += d*self.values[y.at(i,j)]
+                            self.adj[y.at(i,j)] += d*self.values[x.at(i,j)]
+                        },
+                        Kind.Product -> {
+                            for k in 0..x.cols {
+                                self.adj[x.at(i,k)] += d*self.values[y.at(k,j)]
+                                self.adj[y.at(k,j)] += d*self.values[x.at(i,k)]
+                            }
+                        },
+                    }
+                }
+            }
+        }
+        self.ready = true
+        Result.Ok(())
+    }
+}
+
+```
+## One scalar loss, one input gradient
+
+Consume the tape when a caller needs only one derivative. The supplied
+closure receives the input node and returns the loss node. The output
+buffer is written only after the reverse pass succeeds.
+```
+impl[const Nodes: usize, const Cells: usize] Tape[Nodes,Cells] {
+    pub fn differentiate(var self, x: &[r?,c?]f32, dst: &mut [r?,c?]f32,
+                         f: CallOnce(&mut Self, usize) -> Result[usize,Error]) -> Result[f32,Error] {
+        let input = self.input(x)?
+        let root = f(self,input)?
+        let value = self.value_and_grad(root)?
+        self.gradient_into(input,dst)?
+        Result.Ok(value)
+    }
+}
+
+// A recording has one owner. Passing it by value transfers its buffers.
+impl[const Nodes: usize, const Cells: usize] Drop for Tape[Nodes,Cells] {
+    fn drop(self: &mut Self) -> void {}
+}

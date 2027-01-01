@@ -1,3 +1,2 @@
-pub fn square(n: i32) -> i32 {
-    return n * n
-}
+pub fn square[T: Pointwise + Copy](n: T) -> T { n.times(n) }
+pub fn cube[T: Pointwise + Copy](n: T) -> T { n.times(n).times(n) }

@@ -1,0 +1,295 @@
+```
+## Sequential reduction
+
+Descend in logical axis order and carry one accumulator across row
+boundaries. Convert each half before adding. A row subtotal would change
+the answer for a matrix containing large cancelling values.
+```
+
+pub trait FloatSum {
+    fn accumulate(self: &Self, total: f32) -> f32
+    fn sum(self: &Self) -> f32
+}
+impl FloatSum for f16 {
+    fn accumulate(self: &Self, total: f32) -> f32 { total + (self as f32) }
+    fn sum(self: &Self) -> f32 { self as f32 }
+}
+impl FloatSum for bf16 {
+    fn accumulate(self: &Self, total: f32) -> f32 { total + (self as f32) }
+    fn sum(self: &Self) -> f32 { self as f32 }
+}
+impl FloatSum for f32 {
+    fn accumulate(self: &Self, total: f32) -> f32 { total + (self as f32) }
+    fn sum(self: &Self) -> f32 { self as f32 }
+}
+impl[const N: usize, T: FloatSum] FloatSum for [N]T {
+    fn accumulate(self: &Self, total: f32) -> f32 {
+        var result = total
+        for item in self { result = item.accumulate(result) }
+        result
+    }
+    fn sum(self: &Self) -> f32 { self.accumulate(0.0) }
+}
+
+pub trait DoubleSum {
+    fn accumulate(self: &Self, total: f64) -> f64
+    fn sum(self: &Self) -> f64
+}
+impl DoubleSum for f64 {
+    fn accumulate(self: &Self, total: f64) -> f64 { total + (self as f64) }
+    fn sum(self: &Self) -> f64 { self as f64 }
+}
+impl[const N: usize, T: DoubleSum] DoubleSum for [N]T {
+    fn accumulate(self: &Self, total: f64) -> f64 {
+        var result = total
+        for item in self { result = item.accumulate(result) }
+        result
+    }
+    fn sum(self: &Self) -> f64 { self.accumulate(0.0) }
+}
+
+pub trait QuadSum {
+    fn accumulate(self: &Self, total: f128) -> f128
+    fn sum(self: &Self) -> f128
+}
+impl QuadSum for f128 {
+    fn accumulate(self: &Self, total: f128) -> f128 { total + (self as f128) }
+    fn sum(self: &Self) -> f128 { self as f128 }
+}
+impl[const N: usize, T: QuadSum] QuadSum for [N]T {
+    fn accumulate(self: &Self, total: f128) -> f128 {
+        var result = total
+        for item in self { result = item.accumulate(result) }
+        result
+    }
+    fn sum(self: &Self) -> f128 { self.accumulate(0.0) }
+}
+
+pub trait SignedSum {
+    fn accumulate(self: &Self, total: i64) -> i64
+    fn sum(self: &Self) -> i64
+}
+impl SignedSum for i8 {
+    fn accumulate(self: &Self, total: i64) -> i64 { total + (self as i64) }
+    fn sum(self: &Self) -> i64 { self as i64 }
+}
+impl SignedSum for i16 {
+    fn accumulate(self: &Self, total: i64) -> i64 { total + (self as i64) }
+    fn sum(self: &Self) -> i64 { self as i64 }
+}
+impl SignedSum for i32 {
+    fn accumulate(self: &Self, total: i64) -> i64 { total + (self as i64) }
+    fn sum(self: &Self) -> i64 { self as i64 }
+}
+impl SignedSum for i64 {
+    fn accumulate(self: &Self, total: i64) -> i64 { total + (self as i64) }
+    fn sum(self: &Self) -> i64 { self as i64 }
+}
+impl SignedSum for isize {
+    fn accumulate(self: &Self, total: i64) -> i64 { total + (self as i64) }
+    fn sum(self: &Self) -> i64 { self as i64 }
+}
+impl[const N: usize, T: SignedSum] SignedSum for [N]T {
+    fn accumulate(self: &Self, total: i64) -> i64 {
+        var result = total
+        for item in self { result = item.accumulate(result) }
+        result
+    }
+    fn sum(self: &Self) -> i64 { self.accumulate(0) }
+}
+
+pub trait UnsignedSum {
+    fn accumulate(self: &Self, total: u64) -> u64
+    fn sum(self: &Self) -> u64
+}
+impl UnsignedSum for u8 {
+    fn accumulate(self: &Self, total: u64) -> u64 { total + (self as u64) }
+    fn sum(self: &Self) -> u64 { self as u64 }
+}
+impl UnsignedSum for u16 {
+    fn accumulate(self: &Self, total: u64) -> u64 { total + (self as u64) }
+    fn sum(self: &Self) -> u64 { self as u64 }
+}
+impl UnsignedSum for u32 {
+    fn accumulate(self: &Self, total: u64) -> u64 { total + (self as u64) }
+    fn sum(self: &Self) -> u64 { self as u64 }
+}
+impl UnsignedSum for u64 {
+    fn accumulate(self: &Self, total: u64) -> u64 { total + (self as u64) }
+    fn sum(self: &Self) -> u64 { self as u64 }
+}
+impl UnsignedSum for usize {
+    fn accumulate(self: &Self, total: u64) -> u64 { total + (self as u64) }
+    fn sum(self: &Self) -> u64 { self as u64 }
+}
+impl[const N: usize, T: UnsignedSum] UnsignedSum for [N]T {
+    fn accumulate(self: &Self, total: u64) -> u64 {
+        var result = total
+        for item in self { result = item.accumulate(result) }
+        result
+    }
+    fn sum(self: &Self) -> u64 { self.accumulate(0) }
+}
+
+// Array statistics. Count scalar leaves rather than the length of the
+// first axis. Indexing the first leaf makes empty extrema a static error.
+
+pub trait FloatBounds {
+    fn peak(self: &Self, upper: bool) -> f32
+}
+impl FloatBounds for f32 {
+    fn peak(self: &Self, upper: bool) -> f32 { self as f32 }
+}
+impl FloatBounds for f16 {
+    fn peak(self: &Self, upper: bool) -> f32 { self as f32 }
+}
+impl FloatBounds for bf16 {
+    fn peak(self: &Self, upper: bool) -> f32 { self as f32 }
+}
+impl[const N: usize, T: FloatBounds] FloatBounds for [N]T {
+    fn peak(self: &Self, upper: bool) -> f32 {
+        var best = self[0].peak(upper)
+        for i in 1..N {
+            let v = self[i].peak(upper)
+            best = if upper { best.max(v) } else { best.min(v) }
+        }
+        best
+    }
+}
+pub trait FloatStatistics {
+    fn max(self: &Self) -> f32
+    fn min(self: &Self) -> f32
+    fn mean(self: &Self) -> f32
+}
+impl[const N: usize, T: FloatBounds + FloatSum] FloatStatistics for [N]T {
+    fn max(self: &Self) -> f32 { self.peak(true) }
+    fn min(self: &Self) -> f32 { self.peak(false) }
+    fn mean(self: &Self) -> f32 { (self.sum() as f32)/(self.element_count() as f32) }
+}
+
+pub trait DoubleBounds {
+    fn peak(self: &Self, upper: bool) -> f64
+}
+impl DoubleBounds for f64 {
+    fn peak(self: &Self, upper: bool) -> f64 { self as f64 }
+}
+impl[const N: usize, T: DoubleBounds] DoubleBounds for [N]T {
+    fn peak(self: &Self, upper: bool) -> f64 {
+        var best = self[0].peak(upper)
+        for i in 1..N {
+            let v = self[i].peak(upper)
+            best = if upper { best.max(v) } else { best.min(v) }
+        }
+        best
+    }
+}
+pub trait DoubleStatistics {
+    fn max(self: &Self) -> f64
+    fn min(self: &Self) -> f64
+    fn mean(self: &Self) -> f64
+}
+impl[const N: usize, T: DoubleBounds + DoubleSum] DoubleStatistics for [N]T {
+    fn max(self: &Self) -> f64 { self.peak(true) }
+    fn min(self: &Self) -> f64 { self.peak(false) }
+    fn mean(self: &Self) -> f64 { (self.sum() as f64)/(self.element_count() as f64) }
+}
+
+pub trait SignedBounds {
+    fn mean_total(self: &Self) -> i128
+    fn peak(self: &Self, upper: bool) -> i64
+}
+impl SignedBounds for i8 {
+    fn mean_total(self: &Self) -> i128 { self as i128 }
+    fn peak(self: &Self, upper: bool) -> i64 { self as i64 }
+}
+impl SignedBounds for i16 {
+    fn mean_total(self: &Self) -> i128 { self as i128 }
+    fn peak(self: &Self, upper: bool) -> i64 { self as i64 }
+}
+impl SignedBounds for i32 {
+    fn mean_total(self: &Self) -> i128 { self as i128 }
+    fn peak(self: &Self, upper: bool) -> i64 { self as i64 }
+}
+impl SignedBounds for i64 {
+    fn mean_total(self: &Self) -> i128 { self as i128 }
+    fn peak(self: &Self, upper: bool) -> i64 { self as i64 }
+}
+impl SignedBounds for isize {
+    fn mean_total(self: &Self) -> i128 { self as i128 }
+    fn peak(self: &Self, upper: bool) -> i64 { self as i64 }
+}
+impl[const N: usize, T: SignedBounds] SignedBounds for [N]T {
+    fn mean_total(self: &Self) -> i128 {
+        var s = 0i128
+        for x in self { s += x.mean_total() }
+        s
+    }
+    fn peak(self: &Self, upper: bool) -> i64 {
+        var best = self[0].peak(upper)
+        for i in 1..N {
+            let v = self[i].peak(upper)
+            best = if upper { best.max(v) } else { best.min(v) }
+        }
+        best
+    }
+}
+pub trait SignedStatistics {
+    fn max(self: &Self) -> i64
+    fn min(self: &Self) -> i64
+    fn mean(self: &Self) -> f64
+}
+impl[const N: usize, T: SignedBounds + SignedSum] SignedStatistics for [N]T {
+    fn max(self: &Self) -> i64 { self.peak(true) }
+    fn min(self: &Self) -> i64 { self.peak(false) }
+    fn mean(self: &Self) -> f64 { (self.mean_total() as f64)/(self.element_count() as f64) }
+}
+
+pub trait UnsignedBounds {
+    fn mean_total(self: &Self) -> u128
+    fn peak(self: &Self, upper: bool) -> u64
+}
+impl UnsignedBounds for u8 {
+    fn mean_total(self: &Self) -> u128 { self as u128 }
+    fn peak(self: &Self, upper: bool) -> u64 { self as u64 }
+}
+impl UnsignedBounds for u16 {
+    fn mean_total(self: &Self) -> u128 { self as u128 }
+    fn peak(self: &Self, upper: bool) -> u64 { self as u64 }
+}
+impl UnsignedBounds for u32 {
+    fn mean_total(self: &Self) -> u128 { self as u128 }
+    fn peak(self: &Self, upper: bool) -> u64 { self as u64 }
+}
+impl UnsignedBounds for u64 {
+    fn mean_total(self: &Self) -> u128 { self as u128 }
+    fn peak(self: &Self, upper: bool) -> u64 { self as u64 }
+}
+impl UnsignedBounds for usize {
+    fn mean_total(self: &Self) -> u128 { self as u128 }
+    fn peak(self: &Self, upper: bool) -> u64 { self as u64 }
+}
+impl[const N: usize, T: UnsignedBounds] UnsignedBounds for [N]T {
+    fn mean_total(self: &Self) -> u128 {
+        var s = 0u128
+        for x in self { s += x.mean_total() }
+        s
+    }
+    fn peak(self: &Self, upper: bool) -> u64 {
+        var best = self[0].peak(upper)
+        for i in 1..N {
+            let v = self[i].peak(upper)
+            best = if upper { best.max(v) } else { best.min(v) }
+        }
+        best
+    }
+}
+pub trait UnsignedStatistics {
+    fn max(self: &Self) -> u64
+    fn min(self: &Self) -> u64
+    fn mean(self: &Self) -> f64
+}
+impl[const N: usize, T: UnsignedBounds + UnsignedSum] UnsignedStatistics for [N]T {
+    fn max(self: &Self) -> u64 { self.peak(true) }
+    fn min(self: &Self) -> u64 { self.peak(false) }
+    fn mean(self: &Self) -> f64 { (self.mean_total() as f64)/(self.element_count() as f64) }
+}

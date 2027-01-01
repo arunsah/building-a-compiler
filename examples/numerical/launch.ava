@@ -1,0 +1,13 @@
+import "std/process" { Context }
+import "std/memory" { AppAllocator }
+import "std/random/launch" as random
+import "std/random" { normal_owned }
+import "std/io"
+
+fn main(ctx: &Context) -> i32 with (allocator: &mut AppAllocator) {
+    var rng = random.application(ctx) catch _ { return 1 }
+    let shape = [2usize,2]
+    let weights = normal_owned(shape) with (allocator = allocator, rng = rng) catch _ { return 2 }
+    io.println(rng.seed(),rng.count(),weights[1,1])
+    if rng.count() == 4 { 0 } else { 3 }
+}

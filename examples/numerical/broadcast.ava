@@ -1,0 +1,37 @@
+import "std/testing" { assert_eq }
+import "std/numeric" { Error }
+import "std/math" { fits, broadcast_add_into as add }
+fn main() -> i32 {
+    let a = [[10.0], [20.0]]
+    let b = [[1.0, 2.0, 3.0]]
+    var out: [2, 6]f32 = -1.0
+    add(a, &b[.., ..].reversed(axis = 1), &mut out[.., ..].step_by(2, axis = 1)) catch _ { return 1 }
+    if out != [[13.0, -1.0, 12.0, -1.0, 11.0, -1.0], [23.0, -1.0, 22.0, -1.0, 21.0, -1.0]] { return 2 }
+    0
+}
+test "reverse the row and preserve gaps in a strided output" { assert_eq(main(), 0) }
+test "align trailing axes and check all axes, even after a zero" {
+    let images = [32usize, 224, 224, 3]
+    let channels = [3usize]
+    assert_eq(fits(images, channels, images), true)
+    assert_eq(fits(channels, images, images), true)
+    let nchw = [32usize, 3, 224, 224]
+    assert_eq(fits(nchw, channels, nchw), false)
+    let column = [3usize, 1, 1]
+    assert_eq(fits(nchw, column, nchw), true)
+    let empty = [0usize, 3]
+    let row = [1usize, 3]
+    assert_eq(fits(empty, row, empty), true)
+    assert_eq(fits(empty, row, row), false)
+    let bad = [2usize, 0]
+    let wrong = [3usize, 1]
+    assert_eq(fits(bad, wrong, bad), false)
+}
+test "shape failure happens before any output write" {
+    let a: [2, 3]f32 = 0.0
+    let b: [2, 2]f32 = 1.0
+    var out: [2, 3]f32 = 7.0
+    let saved = out
+    assert_eq(add(a, b, out), Result.Err(Error.Shape))
+    assert_eq(out, saved)
+}

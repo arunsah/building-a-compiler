@@ -427,3 +427,6 @@ impl[P] Split[P] {
         Option.Some(text.between(start, text.count))
     }
 }
+
+// The checker supplies a string literal without evaluating the operand.
+pub builtin "type.name" fn type_name[T]() -> str

@@ -1,0 +1,130 @@
+import "std/memory" { Allocator, AllocError, filled }
+import "std/numeric" { Error }
+import "./tensor.ava" { Binary }
+
+````
+## Fused scalar operations on a borrowed line
+
+```ava
+let p = (expr(a) - mean) / scale
+p.eval_into(out)?
+```
+
+Each expression owns its preceding operation and one scalar. The input
+remains borrowed until the last use of the expression. A single traversal
+evaluates the operations in their written order. Each step rounds to f32.
+````
+pub struct Input { data: &[?]f32 }
+pub struct Plan[T] { base: T, scalar: f32, op: Binary }
+pub trait Signal {
+    fn length(self: &Self) -> usize
+    fn at(self: &Self, i: usize) -> f32
+}
+impl Signal for Input {
+    fn length(self: &Self) -> usize { let data = self.data; data.len() }
+    fn at(self: &Self, i: usize) -> f32 { let data = self.data; data[i] }
+}
+impl[T: Signal] Signal for Plan[T] {
+    fn length(self: &Self) -> usize { self.base.length() }
+    fn at(self: &Self, i: usize) -> f32 {
+        let v = self.base.at(i)
+        match self.op {
+            Binary.Add -> v + self.scalar,
+            Binary.Subtract -> v - self.scalar,
+            Binary.Multiply -> v * self.scalar,
+            Binary.Divide -> v / self.scalar,
+            Binary.Maximum -> v.max(self.scalar),
+            Binary.Minimum -> v.min(self.scalar),
+        }
+    }
+}
+impl[T: Signal] Plan[T] {
+    pub fn eval_into(self: &Self, out: &mut [?]f32) -> Result[void, Error] {
+        if out.len() != self.length() { return Result.Err(Error.Shape) }
+        for i in 0..out.len() { out[i] = self.at(i) }
+        Result.Ok(())
+    }
+    pub fn sum(self: &Self) -> f32 {
+        var total = 0.0
+        for i in 0..self.length() { total += self.at(i) }
+        total
+    }
+    pub fn eval[A: Allocator](self: &Self) -> Result[[?]f32, AllocError] with (allocator: &mut A) {
+        var out = filled([self.length()], 0.0)?
+        for i in 0..out.len() { out[i] = self.at(i) }
+        Result.Ok(out)
+    }
+}
+pub fn expr(a: &[?]f32) -> Input { Input { data = &a } }
+
+pub trait Center[R] {
+    type Output
+    @operator("-")
+    fn apply_subtract(self, rhs: R) -> Self.Output
+}
+impl Center[f32] for Input {
+    type Output = Plan[Input]
+    fn apply_subtract(self, rhs: f32) -> Plan[Input] {
+        Plan[Input] { base = self, scalar = rhs, op = Binary.Subtract }
+    }
+}
+impl[T: Signal] Center[f32] for Plan[T] {
+    type Output = Plan[Plan[T]]
+    fn apply_subtract(self, rhs: f32) -> Plan[Plan[T]] {
+        Plan[Plan[T]] { base = self, scalar = rhs, op = Binary.Subtract }
+    }
+}
+
+pub trait Scale[R] {
+    type Output
+    @operator("/")
+    fn apply_divide(self, rhs: R) -> Self.Output
+}
+impl Scale[f32] for Input {
+    type Output = Plan[Input]
+    fn apply_divide(self, rhs: f32) -> Plan[Input] {
+        Plan[Input] { base = self, scalar = rhs, op = Binary.Divide }
+    }
+}
+impl[T: Signal] Scale[f32] for Plan[T] {
+    type Output = Plan[Plan[T]]
+    fn apply_divide(self, rhs: f32) -> Plan[Plan[T]] {
+        Plan[Plan[T]] { base = self, scalar = rhs, op = Binary.Divide }
+    }
+}
+
+pub trait Shift[R] {
+    type Output
+    @operator("+")
+    fn apply_add(self, rhs: R) -> Self.Output
+}
+impl Shift[f32] for Input {
+    type Output = Plan[Input]
+    fn apply_add(self, rhs: f32) -> Plan[Input] {
+        Plan[Input] { base = self, scalar = rhs, op = Binary.Add }
+    }
+}
+impl[T: Signal] Shift[f32] for Plan[T] {
+    type Output = Plan[Plan[T]]
+    fn apply_add(self, rhs: f32) -> Plan[Plan[T]] {
+        Plan[Plan[T]] { base = self, scalar = rhs, op = Binary.Add }
+    }
+}
+
+pub trait Multiply[R] {
+    type Output
+    @operator("*")
+    fn apply_multiply(self, rhs: R) -> Self.Output
+}
+impl Multiply[f32] for Input {
+    type Output = Plan[Input]
+    fn apply_multiply(self, rhs: f32) -> Plan[Input] {
+        Plan[Input] { base = self, scalar = rhs, op = Binary.Multiply }
+    }
+}
+impl[T: Signal] Multiply[f32] for Plan[T] {
+    type Output = Plan[Plan[T]]
+    fn apply_multiply(self, rhs: f32) -> Plan[Plan[T]] {
+        Plan[Plan[T]] { base = self, scalar = rhs, op = Binary.Multiply }
+    }
+}

@@ -1,0 +1,48 @@
+import "std/io"
+import "std/nn/optim" { Owners, Store, Adam, Problem }
+import "std/diff" { Graph, Error }
+
+```
+## Fit a line
+
+The two observations (−1, −1) and (1, 3) lie on y = 2x + 1.
+Record one graph and replay it at each revision of the model.
+The same nodes for w and b contribute to both predictions.
+```
+fn record(g: &mut Graph[24]) -> Result[usize,Error] {
+    let w = g.input(0)?
+    let b = g.input(1)?
+    let xs = [-1.0,1.0]
+    let ys = [-1.0,3.0]
+    var total = g.constant(0.0)?
+    for i in 0..2 {
+        let x = g.constant(xs[i])?
+        let t = g.constant(ys[i])?
+        let wx = g.mul(w,x)?
+        let y = g.add(wx,b)?
+        let e = g.sub(y,t)?
+        let square = g.mul(e,e)?
+        total = g.add(total,square)?
+    }
+    let half = g.constant(0.5)?
+    g.mul(total,half)
+}
+fn train() -> Result[i32,Problem] {
+    var ids = Owners.init()
+    var model = Store[2].init(ids,[0.0,0.0])?
+    var opt = Adam[2].init(model)
+    var g = Graph[24].init()
+    let root = record(g) catch _ { return Result.Ok(1) }
+    var grad: [2]f32 = 0.0
+    let steps = 8usize
+    for i in 0..=steps {
+        let rev = model.revision()
+        let p = model.data()
+        let loss = g.value_and_grad(root,p,grad) catch _ { return Result.Ok(2) }
+        if i == 0 or i == steps { io.println(i,loss,p[0],p[1]) }
+        if i == steps { return Result.Ok(if loss < 0.5 { 0 } else { 3 }) }
+        opt.step(model,rev,grad,rate = 0.25)?
+    }
+    Result.Ok(4)
+}
+fn main() -> i32 { train() catch _ { 5 } }

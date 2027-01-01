@@ -1350,3 +1350,598 @@ impl Equal for f128 {
         self.to_bits() == other.to_bits() or (self.abs().to_bits() == 0 and other.abs().to_bits() == 0)
     }
 }
+
+// End of generated methods.
+
+```
+## Elementary functions
+
+Reduce exp to a short interval about zero and log to a mantissa near one.
+The split ln(2) keeps the small residual when the exponent is large.
+Scale in two stages near the subnormal and overflow boundaries.
+```
+impl f64 {
+    fn scale_two(self, var k: i32) -> Self {
+        var v = self
+        if k > 1023 { v *= 2.0; k -= 1 }
+        if k < -1022 { v *= Self.from_bits(0x3c90000000000000); k += 54 }
+        v * Self.from_bits(((k + 1023) as u64) << 52)
+    }
+
+    // Split the exponent in base two first. Multiplying a large integer
+    // by a rounded ln(2) can otherwise move an exact power across overflow.
+    fn binary_exponential(self) -> Self {
+        if self.is_nan() { return self }
+        if self >= 1024.0 { return Self.INFINITY }
+        if self <= -1075.0 { return 0.0 }
+        let k = self as i32
+        ((self - (k as f64))*0.6931471805599453).exponential(false).scale_two(k)
+    }
+
+    fn real_power(self, exponent: Self) -> Self {
+        if exponent == 0.0 or self == 1.0 { return 1.0 }
+        if self.is_nan() or exponent.is_nan() { return Self.NAN }
+        let a = self.abs()
+        if exponent.is_infinite() {
+            if a == 1.0 { return 1.0 }
+            return if (a > 1.0) == (exponent > 0.0) { Self.INFINITY } else { 0.0 }
+        }
+        // Every finite binary64 value outside the i64 range is an even integer.
+        let n = exponent.try_to_i64() catch _ { 0 }
+        let large = exponent.abs() >= 9223372036854775808.0
+        let integer = large or (n as f64) == exponent
+        let negative = self.is_sign_negative() and integer and (n & 1) != 0
+        if a == 0.0 or a.is_infinite() {
+            let z = if a.is_infinite() == (exponent > 0.0) { Self.INFINITY } else { 0.0f64 }
+            return if negative { -z } else { z }
+        }
+        if self < 0.0 and not integer { return Self.NAN }
+        if a == 2.0 {
+            let y = exponent.binary_exponential()
+            return if negative { -y } else { y }
+        }
+        if integer and not large and n >= -64 and n <= 64 {
+            var v = 1.0f64
+            var count = if n < 0 { -n } else { n }
+            var factor = if n < 0 { 1.0f64/self } else { self }
+            while count > 0 {
+                if (count & 1) != 0 { v *= factor }
+                count >>= 1
+                if count != 0 { factor *= factor }
+            }
+            return v
+        }
+        let y = (exponent * a.logarithm()).exponential(false)
+        if negative { -y } else { y }
+    }
+
+    fn exponential(self, minus_one: bool) -> Self {
+        if self.is_nan() { return self }
+        if self > 710.0 { return Self.INFINITY }
+        if self < -746.0 { return if minus_one { -1.0 } else { 0.0 } }
+        if self == 0.0 { return if minus_one { self } else { 1.0 } }
+        let n = self * 1.4426950408889634
+        let k = (if n < 0.0 { n - 0.5 } else { n + 0.5 }) as i32
+        let t = k as f64
+        let r = (self - t * 0.6931471803691238) - t * 0.00000000019082149292705877
+        var term = r
+        var sum = r
+        for i in 2..=17 {
+            term *= r / (i as f64)
+            if sum + term == sum { break }
+            sum += term
+        }
+        if minus_one and k == 0 { return sum }
+        let result = (1.0f64 + sum).scale_two(k)
+        if minus_one { result - 1.0 } else { result }
+    }
+
+    fn logarithm(self) -> Self {
+        if self < 0.0 { return Self.NAN }
+        if self == 0.0 { return Self.NEG_INFINITY }
+        if not self.is_finite() { return self }
+        var x = self
+        var k = -1023
+        if x < Self.MIN_POSITIVE { x *= 18014398509481984.0; k -= 54 }
+        k += (x.to_bits() >> 52) as i32
+        var m = Self.from_bits((x.to_bits() & 0xfffffffffffff) | 0x3ff0000000000000)
+        if m > 1.4142135623730951 { m *= 0.5; k += 1 }
+        let y = (m - 1.0) / (m + 1.0)
+        var term = y
+        var sum = y
+        for i in 1..=13 {
+            term *= y * y
+            let next = sum + term / ((2*i + 1) as f64)
+            if next == sum { break }
+            sum = next
+        }
+        (k as f64) * 0.6931471805599453 + 2.0 * sum
+    }
+
+    fn root(self) -> Self {
+        if self < 0.0 { return Self.NAN }
+        if self == 0.0 or not self.is_finite() { return self }
+        var x = self
+        let tiny = x < Self.MIN_POSITIVE
+        if tiny { x *= 18014398509481984.0 }
+        var y = Self.from_bits((x.to_bits() >> 1) + 0x1ff8000000000000)
+        for i in 0..6 {
+            let next = 0.5 * (y + x / y)
+            if next == y { break }
+            y = next
+        }
+        if tiny { y / 134217728.0 } else { y }
+    }
+
+    fn precise_log1p(self) -> Self {
+        let y = 1.0 + self
+        if y == 1.0 { return self }
+        if y <= 0.0 or not y.is_finite() { return y.logarithm() }
+        y.logarithm() + (self - (y - 1.0)) / y
+    }
+}
+
+// Scalar convenience methods use the same binary64 work precision.
+impl f16 {
+    fn pair_max(self, other: Self) -> Self {
+        if self.is_nan() or other.is_nan() { return Self.NAN }
+        if self > other or (self == other and not self.is_sign_negative()) { self } else { other }}
+    pub fn max(self, other: Self, rest: Self...) -> Self {
+        var best = self.pair_max(other)
+        const for x in rest { best = best.pair_max(x) }
+        best
+    }
+    fn pair_min(self, other: Self) -> Self {
+        if self.is_nan() or other.is_nan() { return Self.NAN }
+        if self < other or (self == other and self.is_sign_negative()) { self } else { other }}
+    pub fn min(self, other: Self, rest: Self...) -> Self {
+        var best = self.pair_min(other)
+        const for x in rest { best = best.pair_min(x) }
+        best
+    }
+    pub fn clamp_min(self, low: Self) -> Self { self.max(low) }
+    pub fn clamp_max(self, high: Self) -> Self { self.min(high) }
+    pub fn clamp(self, low: Self, high: Self) -> Self { self.max(low).min(high) }
+    pub fn square(self) -> Self { self * self }
+    pub fn cube(self) -> Self { self * self * self }
+    pub fn exp(self) -> Self { (self as f64).exponential(false) as f16 }
+    pub fn expm1(self) -> Self { (self as f64).exponential(true) as f16 }
+    pub fn log(self) -> Self { (self as f64).logarithm() as f16 }
+    pub fn log1p(self) -> Self { (self as f64).precise_log1p() as f16 }
+    pub fn sqrt(self) -> Self { (self as f64).root() as f16 }
+    pub fn tanh(self) -> Self {
+        let t = (-2.0f64 * (self.abs() as f64)).exponential(true)
+        let v = (-t / (2.0 + t)) as f16
+        if self.is_sign_negative() { -v } else { v }
+    }
+    pub fn hypot(self, other: Self) -> Self {
+        let x = self.abs()
+        let y = other.abs()
+        if x.is_infinite() or y.is_infinite() { return Self.INFINITY }
+        let m = x.max(y)
+        if m == 0.0 { return m }
+        let r = x.min(y) / m
+        m * (r*r + 1.0).sqrt()
+    }
+    pub fn pow(self, exponent: Self) -> Self {
+        (self as f64).real_power(exponent as f64) as f16
+    }
+}
+impl bf16 {
+    fn pair_max(self, other: Self) -> Self {
+        if self.is_nan() or other.is_nan() { return Self.NAN }
+        if self > other or (self == other and not self.is_sign_negative()) { self } else { other }}
+    pub fn max(self, other: Self, rest: Self...) -> Self {
+        var best = self.pair_max(other)
+        const for x in rest { best = best.pair_max(x) }
+        best
+    }
+    fn pair_min(self, other: Self) -> Self {
+        if self.is_nan() or other.is_nan() { return Self.NAN }
+        if self < other or (self == other and self.is_sign_negative()) { self } else { other }}
+    pub fn min(self, other: Self, rest: Self...) -> Self {
+        var best = self.pair_min(other)
+        const for x in rest { best = best.pair_min(x) }
+        best
+    }
+    pub fn clamp_min(self, low: Self) -> Self { self.max(low) }
+    pub fn clamp_max(self, high: Self) -> Self { self.min(high) }
+    pub fn clamp(self, low: Self, high: Self) -> Self { self.max(low).min(high) }
+    pub fn square(self) -> Self { self * self }
+    pub fn cube(self) -> Self { self * self * self }
+    pub fn exp(self) -> Self { (self as f64).exponential(false) as bf16 }
+    pub fn expm1(self) -> Self { (self as f64).exponential(true) as bf16 }
+    pub fn log(self) -> Self { (self as f64).logarithm() as bf16 }
+    pub fn log1p(self) -> Self { (self as f64).precise_log1p() as bf16 }
+    pub fn sqrt(self) -> Self { (self as f64).root() as bf16 }
+    pub fn tanh(self) -> Self {
+        let t = (-2.0f64 * (self.abs() as f64)).exponential(true)
+        let v = (-t / (2.0 + t)) as bf16
+        if self.is_sign_negative() { -v } else { v }
+    }
+    pub fn hypot(self, other: Self) -> Self {
+        let x = self.abs()
+        let y = other.abs()
+        if x.is_infinite() or y.is_infinite() { return Self.INFINITY }
+        let m = x.max(y)
+        if m == 0.0 { return m }
+        let r = x.min(y) / m
+        m * (r*r + 1.0).sqrt()
+    }
+    pub fn pow(self, exponent: Self) -> Self {
+        (self as f64).real_power(exponent as f64) as bf16
+    }
+}
+impl f32 {
+    fn pair_max(self, other: Self) -> Self {
+        if self.is_nan() or other.is_nan() { return Self.NAN }
+        if self > other or (self == other and not self.is_sign_negative()) { self } else { other }}
+    pub fn max(self, other: Self, rest: Self...) -> Self {
+        var best = self.pair_max(other)
+        const for x in rest { best = best.pair_max(x) }
+        best
+    }
+    fn pair_min(self, other: Self) -> Self {
+        if self.is_nan() or other.is_nan() { return Self.NAN }
+        if self < other or (self == other and self.is_sign_negative()) { self } else { other }}
+    pub fn min(self, other: Self, rest: Self...) -> Self {
+        var best = self.pair_min(other)
+        const for x in rest { best = best.pair_min(x) }
+        best
+    }
+    pub fn clamp_min(self, low: Self) -> Self { self.max(low) }
+    pub fn clamp_max(self, high: Self) -> Self { self.min(high) }
+    pub fn clamp(self, low: Self, high: Self) -> Self { self.max(low).min(high) }
+    pub fn square(self) -> Self { self * self }
+    pub fn cube(self) -> Self { self * self * self }
+    pub fn exp(self) -> Self { (self as f64).exponential(false) as f32 }
+    pub fn expm1(self) -> Self { (self as f64).exponential(true) as f32 }
+    pub fn log(self) -> Self { (self as f64).logarithm() as f32 }
+    pub fn log1p(self) -> Self { (self as f64).precise_log1p() as f32 }
+    pub fn sqrt(self) -> Self { (self as f64).root() as f32 }
+    pub fn tanh(self) -> Self {
+        let t = (-2.0f64 * (self.abs() as f64)).exponential(true)
+        let v = (-t / (2.0 + t)) as f32
+        if self.is_sign_negative() { -v } else { v }
+    }
+    pub fn hypot(self, other: Self) -> Self {
+        let x = self.abs()
+        let y = other.abs()
+        if x.is_infinite() or y.is_infinite() { return Self.INFINITY }
+        let m = x.max(y)
+        if m == 0.0 { return m }
+        let r = x.min(y) / m
+        m * (r*r + 1.0).sqrt()
+    }
+    pub fn pow(self, exponent: Self) -> Self {
+        (self as f64).real_power(exponent as f64) as f32
+    }
+}
+impl f64 {
+    fn pair_max(self, other: Self) -> Self {
+        if self.is_nan() or other.is_nan() { return Self.NAN }
+        if self > other or (self == other and not self.is_sign_negative()) { self } else { other }}
+    pub fn max(self, other: Self, rest: Self...) -> Self {
+        var best = self.pair_max(other)
+        const for x in rest { best = best.pair_max(x) }
+        best
+    }
+    fn pair_min(self, other: Self) -> Self {
+        if self.is_nan() or other.is_nan() { return Self.NAN }
+        if self < other or (self == other and self.is_sign_negative()) { self } else { other }}
+    pub fn min(self, other: Self, rest: Self...) -> Self {
+        var best = self.pair_min(other)
+        const for x in rest { best = best.pair_min(x) }
+        best
+    }
+    pub fn clamp_min(self, low: Self) -> Self { self.max(low) }
+    pub fn clamp_max(self, high: Self) -> Self { self.min(high) }
+    pub fn clamp(self, low: Self, high: Self) -> Self { self.max(low).min(high) }
+    pub fn square(self) -> Self { self * self }
+    pub fn cube(self) -> Self { self * self * self }
+    pub fn exp(self) -> Self { (self as f64).exponential(false) as f64 }
+    pub fn expm1(self) -> Self { (self as f64).exponential(true) as f64 }
+    pub fn log(self) -> Self { (self as f64).logarithm() as f64 }
+    pub fn log1p(self) -> Self { (self as f64).precise_log1p() as f64 }
+    pub fn sqrt(self) -> Self { (self as f64).root() as f64 }
+    pub fn tanh(self) -> Self {
+        let t = (-2.0f64 * (self.abs() as f64)).exponential(true)
+        let v = (-t / (2.0 + t)) as f64
+        if self.is_sign_negative() { -v } else { v }
+    }
+    pub fn hypot(self, other: Self) -> Self {
+        let x = self.abs()
+        let y = other.abs()
+        if x.is_infinite() or y.is_infinite() { return Self.INFINITY }
+        let m = x.max(y)
+        if m == 0.0 { return m }
+        let r = x.min(y) / m
+        m * (r*r + 1.0).sqrt()
+    }
+    pub fn pow(self, exponent: Self) -> Self {
+        (self as f64).real_power(exponent as f64) as f64
+    }
+}
+
+// Trigonometric kernels. Angles are in radians.
+impl f64 {
+    fn integral(self) -> Self {
+        if self.abs() >= 4503599627370496.0 or not self.is_finite() { return self }
+        let v = (self as i64) as f64
+        if v == 0.0 and self.is_sign_negative() { -0.0 } else { v }
+    }
+    fn nearest(self) -> Self {
+        let v = self.integral()
+        if v == self or not self.is_finite() { return self }
+        let d = (self-v).abs()
+        if d < 0.5 or (d == 0.5 and ((v as i64) & 1) == 0) { return v }
+        if self < 0.0 { v-1.0 } else { v+1.0 }
+    }
+
+    // Multiply the 53-bit significand by floor(2^1152 × 2/π).
+    // Limbs are little-endian. Even for the largest exponent we retain
+    // more than 120 fractional bits before rounding to the nearest quadrant.
+    fn quadrant(self) -> (u32, f64) {
+        if self <= 0.7853981633974483 { return (0u32,self) }
+        if self < 1024.0 {
+            let q = (self*0.6366197723675814).nearest()
+            let r = (self-q*1.5707963267341256)-q*0.00000000006077100506506192
+            return ((q as u32) & 3,r)
+        }
+        let limbs = [
+            0x1f8d5d08u32, 0x6bfb5fb1u32, 0x8a5292eau32, 0x3d0739f7u32,
+            0xebe5f17bu32, 0x7527bac7u32, 0x9e5fea2du32, 0x4f463f66u32,
+            0x27cb09b7u32, 0x6d367ecfu32, 0x5a0a6d1fu32, 0xef2f118bu32,
+            0xde05980fu32, 0x1ff897ffu32, 0xbdf9283bu32, 0x9c845f8bu32,
+            0x835339f4u32, 0x3991d639u32, 0xb45f7e41u32, 0xe99c7026u32,
+            0x2ebb4484u32, 0xe88235f5u32, 0xb129a73eu32, 0xfe1deb1cu32,
+            0x09d1921cu32, 0x06492eeau32, 0x424dd2e0u32, 0xb7246e3au32,
+            0xdebbc561u32, 0xfe5163abu32, 0x3c439041u32, 0xdb629599u32,
+            0xf534ddc0u32, 0xfc2757d1u32, 0x4e441529u32, 0xa2f9836eu32
+        ]
+        let m = (self.to_bits() & 0xfffffffffffff) | 0x10000000000000
+        let halves = [m as u32, (m >> 32) as u32]
+        var product: [38]u32 = 0
+        for j in 0..2 {
+            var carry = 0u64
+            for i in 0..36 {
+                let v = (limbs[i] as u64)*(halves[j] as u64)+(product[i+j] as u64)+carry
+                product[i+j] = v as u32
+                carry = v >> 32
+            }
+            product[36+j] = carry as u32
+        }
+        let pos = 2227usize - ((self.to_bits() >> 52) as usize)
+        var q = 0u32
+        for i in 0..2 {
+            let k = pos+i
+            q |= ((product[k/32] >> (k%32)) & 1) << i
+        }
+        let up = ((product[(pos-1)/32] >> ((pos-1)%32)) & 1) != 0
+        var frac = 0.0f64
+        for i in 0..120 {
+            let k = pos-120+i
+            let bit = ((product[k/32] >> (k%32)) & 1) != 0
+            frac = (frac + (if bit != up { 1.0f64 } else { 0.0f64 }))*0.5
+        }
+        if up { return ((q+1)&3,-frac*1.5707963267948966) }
+        (q,frac*1.5707963267948966)
+    }
+    fn circular(self, cosine: bool) -> Self {
+        if not self.is_finite() { return Self.NAN }
+        if self == 0.0 { return if cosine { 1.0 } else { self } }
+        let pair = self.abs().quadrant()
+        let q = (pair.0 + (if cosine { 1u32 } else { 0u32 })) & 3
+        let x = pair.1
+        let even = (q & 1) == 1
+        var term = if even { 1.0f64 } else { x }
+        var sum = term
+        for i in 1..=10 {
+            let k = if even { 2*i } else { 2*i+1 }
+            term *= -x*x/((k*(k-1)) as f64)
+            if sum+term == sum { break }
+            sum += term
+        }
+        if (q >= 2) != (self < 0.0 and not cosine) { -sum } else { sum }
+    }
+}
+
+impl f16 {
+    pub const PI: Self = 3.14159265358979323846
+    pub const TAU: Self = 6.28318530717958647693
+    pub const E: Self = 2.71828182845904523536
+    pub fn sin(self) -> Self {
+        let x = self as f64
+        (x.circular(false)) as f16
+    }
+    pub fn cos(self) -> Self {
+        let x = self as f64
+        (x.circular(true)) as f16
+    }
+    pub fn tan(self) -> Self {
+        let x = self as f64
+        (x.circular(false)/x.circular(true)) as f16
+    }
+    pub fn trunc(self) -> Self {
+        let x = self as f64
+        (x.integral()) as f16
+    }
+    pub fn round(self) -> Self {
+        let x = self as f64
+        (x.nearest()) as f16
+    }
+    pub fn floor(self) -> Self {
+        let x = self as f64
+        (if x < x.integral() { x.integral()-1.0 } else { x.integral() }) as f16
+    }
+    pub fn ceil(self) -> Self {
+        let x = self as f64
+        (if x > x.integral() { x.integral()+1.0 } else { x.integral() }) as f16
+    }
+    pub fn ln(self) -> Self {
+        let x = self as f64
+        (x.logarithm()) as f16
+    }
+    pub fn log2(self) -> Self {
+        let x = self as f64
+        (x.logarithm()*1.4426950408889634) as f16
+    }
+    pub fn log10(self) -> Self {
+        let x = self as f64
+        (x.logarithm()*0.4342944819032518) as f16
+    }
+    pub fn exp2(self) -> Self {
+        let x = self as f64
+        x.binary_exponential() as f16
+    }
+}
+
+impl bf16 {
+    pub const PI: Self = 3.14159265358979323846
+    pub const TAU: Self = 6.28318530717958647693
+    pub const E: Self = 2.71828182845904523536
+    pub fn sin(self) -> Self {
+        let x = self as f64
+        (x.circular(false)) as bf16
+    }
+    pub fn cos(self) -> Self {
+        let x = self as f64
+        (x.circular(true)) as bf16
+    }
+    pub fn tan(self) -> Self {
+        let x = self as f64
+        (x.circular(false)/x.circular(true)) as bf16
+    }
+    pub fn trunc(self) -> Self {
+        let x = self as f64
+        (x.integral()) as bf16
+    }
+    pub fn round(self) -> Self {
+        let x = self as f64
+        (x.nearest()) as bf16
+    }
+    pub fn floor(self) -> Self {
+        let x = self as f64
+        (if x < x.integral() { x.integral()-1.0 } else { x.integral() }) as bf16
+    }
+    pub fn ceil(self) -> Self {
+        let x = self as f64
+        (if x > x.integral() { x.integral()+1.0 } else { x.integral() }) as bf16
+    }
+    pub fn ln(self) -> Self {
+        let x = self as f64
+        (x.logarithm()) as bf16
+    }
+    pub fn log2(self) -> Self {
+        let x = self as f64
+        (x.logarithm()*1.4426950408889634) as bf16
+    }
+    pub fn log10(self) -> Self {
+        let x = self as f64
+        (x.logarithm()*0.4342944819032518) as bf16
+    }
+    pub fn exp2(self) -> Self {
+        let x = self as f64
+        x.binary_exponential() as bf16
+    }
+}
+
+impl f32 {
+    pub const PI: Self = 3.14159265358979323846
+    pub const TAU: Self = 6.28318530717958647693
+    pub const E: Self = 2.71828182845904523536
+    pub fn sin(self) -> Self {
+        let x = self as f64
+        (x.circular(false)) as f32
+    }
+    pub fn cos(self) -> Self {
+        let x = self as f64
+        (x.circular(true)) as f32
+    }
+    pub fn tan(self) -> Self {
+        let x = self as f64
+        (x.circular(false)/x.circular(true)) as f32
+    }
+    pub fn trunc(self) -> Self {
+        let x = self as f64
+        (x.integral()) as f32
+    }
+    pub fn round(self) -> Self {
+        let x = self as f64
+        (x.nearest()) as f32
+    }
+    pub fn floor(self) -> Self {
+        let x = self as f64
+        (if x < x.integral() { x.integral()-1.0 } else { x.integral() }) as f32
+    }
+    pub fn ceil(self) -> Self {
+        let x = self as f64
+        (if x > x.integral() { x.integral()+1.0 } else { x.integral() }) as f32
+    }
+    pub fn ln(self) -> Self {
+        let x = self as f64
+        (x.logarithm()) as f32
+    }
+    pub fn log2(self) -> Self {
+        let x = self as f64
+        (x.logarithm()*1.4426950408889634) as f32
+    }
+    pub fn log10(self) -> Self {
+        let x = self as f64
+        (x.logarithm()*0.4342944819032518) as f32
+    }
+    pub fn exp2(self) -> Self {
+        let x = self as f64
+        x.binary_exponential() as f32
+    }
+}
+
+impl f64 {
+    pub const PI: Self = 3.14159265358979323846
+    pub const TAU: Self = 6.28318530717958647693
+    pub const E: Self = 2.71828182845904523536
+    pub fn sin(self) -> Self {
+        let x = self as f64
+        (x.circular(false)) as f64
+    }
+    pub fn cos(self) -> Self {
+        let x = self as f64
+        (x.circular(true)) as f64
+    }
+    pub fn tan(self) -> Self {
+        let x = self as f64
+        (x.circular(false)/x.circular(true)) as f64
+    }
+    pub fn trunc(self) -> Self {
+        let x = self as f64
+        (x.integral()) as f64
+    }
+    pub fn round(self) -> Self {
+        let x = self as f64
+        (x.nearest()) as f64
+    }
+    pub fn floor(self) -> Self {
+        let x = self as f64
+        (if x < x.integral() { x.integral()-1.0 } else { x.integral() }) as f64
+    }
+    pub fn ceil(self) -> Self {
+        let x = self as f64
+        (if x > x.integral() { x.integral()+1.0 } else { x.integral() }) as f64
+    }
+    pub fn ln(self) -> Self {
+        let x = self as f64
+        (x.logarithm()) as f64
+    }
+    pub fn log2(self) -> Self {
+        let x = self as f64
+        (x.logarithm()*1.4426950408889634) as f64
+    }
+    pub fn log10(self) -> Self {
+        let x = self as f64
+        (x.logarithm()*0.4342944819032518) as f64
+    }
+    pub fn exp2(self) -> Self {
+        let x = self as f64
+        x.binary_exponential() as f64
+    }
+}

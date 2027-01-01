@@ -70,7 +70,7 @@ From the directory containing `hello.ava`, run one command at a time.
 
 | Command | What you should see |
 |---|---|
-| `ava --version` | The compiler version, for example `Ava 0.70.0`. |
+| `ava --version` | The compiler version, for example `Ava 0.70.1`. |
 | `ava info` | Version, host, native target and library directory. |
 | `ava check hello.ava` | `check ok`. The program has not run yet. |
 | `ava run hello.ava` | `Hello, World!`. The program supplies the shell exit status. |
@@ -160,8 +160,9 @@ Replace `answer.ava` with one complete program at a time. Use `./ava run answer.
 | I want to… | Start here |
 |---|---|
 | Run a program | [First program](#your-first-program) · [Hello, World!](#hello-world) · [Try an expression](#try-an-expression) · [Commands](#commands) |
-| Learn the basics | [Values and types](#values-and-types) · [Decisions and loops](#decisions-and-loops) · [Functions](#functions) |
+| Learn the basics | [Values and types](#values-and-types) · [Inspect a type](#inspect-a-type) · [Integer widths](#choose-an-integer-width) · [Decisions and loops](#decisions-and-loops) · [Functions](#functions) |
 | Work with data | [Arrays and views](#arrays-and-views) · [Text](#text) · [Structures](#structures) · [Enums and pattern matching](#enums-and-pattern-matching) |
+| Compute and train | [Scalar maths](#choose-the-calculation) · [Array operations](#multiply-and-reduce-arrays) · [Random samples](#initialise-weights-and-replay-a-run) · [Gradients](#differentiate-a-loss) |
 | Choose a collection | [List](#list-and-arraylist) · [Map](#map-and-hashmap) · [Set](#set-and-hashset) · [Stack](#stack-and-arraystack) · [Queue](#queue-and-arrayqueue) · [Deque](#deque-and-arraydeque) · [Heaps](#priorityqueue-and-heappriorityqueue) · [Trees](#treemap-and-treeset) |
 | Handle missing values and errors | [Option](#option-and-a-missing-value) · [Result](#return-an-error) |
 | Read and write | [Console input](#console-input) · [Files](#files-and-stored-data) · [Word count](#count-words-in-a-file) · [Check a function](#check-a-function) |
@@ -379,6 +380,86 @@ u8 = 255
 Result[u8, ArithmeticError] = Result.Err(ArithmeticError.Overflow)
 ```
 
+`checked_add` returns a `Result`. Use `??` to choose a fallback. For example, `250u8.checked_add(1) ?? 1` gives 251. Change the increment to 10 and the sum no longer fits in a byte, so you get 1. The same operator works for a missing [Option](#option-and-a-missing-value).
+
+To let the caller decide, use `?` in a function that returns a compatible `Result`. It gives you the value on success and returns the error early on failure.
+
+<!-- ava: run id=values/checked-caller -->
+```ava
+import "std/io"
+
+fn add_one(n: u8) -> Result[u8, ArithmeticError] {
+    let total = n.checked_add(1)?
+    Result.Ok(total)
+}
+
+fn main() {
+    io.println(add_one(250) ?? 1)
+    io.println(add_one(255) ?? 1)
+}
+```
+
+**Output**
+
+```text
+251
+1
+```
+
+#### Print a Result without unwrapping it
+
+<!-- ava: run id=values/print-result -->
+```ava
+import "std/io"
+import "std/fmt" { debug }
+
+fn main() {
+    io.println(debug(250u8.checked_add(1)))
+    io.println(debug(u4096.MAX.checked_add(1)))
+}
+```
+
+**Output**
+
+```text
+Result.Ok(251)
+Result.Err(ArithmeticError.Overflow)
+```
+
+Use `debug` to see the variant and its payload. The following forms choose what happens next.
+
+| Expression | When the value is absent or the operation fails |
+|---|---|
+| `option ?? 1` | Use 1 for `None`. |
+| `option ?? { return 0 }` | Leave the function on `None`. |
+| `result ?? 1` | Use 1 for `Err`. |
+| `result ?? { return }` | Leave a unit function on `Err`. |
+| `result catch _ { 1 }` | Discard the error and use 1. |
+| `result catch err { ... }` | Bind the error to `err` for the handler. |
+| `result?` | Return the error to the caller. The enclosing function needs a compatible result type. |
+
+The fallback runs only on `None` or `Err`. Use `catch err` when the reason matters. In a command-line program, `?? { return 1 }` in an `i32` main signals failure to the shell.
+
+<!-- ava: run id=values/early-return -->
+```ava
+import "std/io" *
+
+fn main() {
+    let a = 250u8.checked_add(1) ?? { return }
+    println(a)
+    let b = 250u8.checked_add(10) ?? { return }
+    println(b)
+}
+```
+
+**Output**
+
+```text
+251
+```
+
+The second addition fails and returns from `main` before the second print. On the original v0.70.0 checkpoint, use `catch _ { return }` for this case.
+
 #### Infer a floating type
 
 <!-- ava: eval-type id=values/float -->
@@ -391,6 +472,8 @@ Result[u8, ArithmeticError] = Result.Err(ArithmeticError.Overflow)
 ```text
 f32 = 3.0
 ```
+
+Try `./ava eval --type 'f32.MAX'` for the largest finite `f32`. The exact maximum of `f16` is 65504. Its short decimal spelling, `65500.0`, rounds back to that same half-precision value. Try `./ava eval --type 'f16.MAX as f32'` to see `65504.0`.
 
 #### Keep a wide product
 
@@ -406,6 +489,32 @@ UInt[128usize] = 1267650600228229401496703205376
 ```
 
 `UInt[128usize]` is the full spelling of `u128`. Try `./ava eval --type "Option.None"`. The missing element type is ambiguous. Give it explicitly with `Option[i32].None`.
+
+#### Choose an integer width
+
+The short names use `i` for signed and `u` for unsigned, followed by 8, 16, 32, 64, 128, 256, 512, 1024, 2048 or 4096. For other multiples of 64 through 4096, write the width in brackets, as in `UInt[192]` or `Int[320]`.
+
+<!-- ava: run id=values/wide-arithmetic -->
+```ava
+import "std/io"
+
+fn main() {
+    let big: u4096 = 0x10000000000000000
+    io.println(size_of[u4096](), big * 2 + 1)
+}
+```
+
+**Output**
+
+```text
+512 36893488147419103233
+```
+
+The first number is the storage size in bytes. The second is twice 2 to the power of 64, plus one. Arithmetic stays at the chosen width. Try `./ava eval --type 'u4096.MAX.checked_add(1)'` to see the overflow reported. A double-width result would require 8192 bits, beyond the supported limit.
+
+The limit applies to signed and unsigned integers. A short literal in a `u4096` still occupies 512 bytes. Use `size_of[UInt[192]]()` to check another width. It gives 24. These integers have fixed storage and do not grow as you calculate.
+
+For numbers written as text, `u256.parse("FF", 16)` returns a `Result` containing 255. The supported bases are 2, 8, 10 and 16. Base64 encodes a sequence of bytes. Decoding those bytes and choosing their byte order are separate steps from parsing an integer.
 
 #### Ask for the shape
 
@@ -484,6 +593,83 @@ cannot assign to immutable binding 'n'
 ```
 
 Look for the assignment and the original binding. Use `var n = 41` to permit updates.
+
+#### Inspect a type
+
+<!-- ava: run id=values/type-name -->
+```ava
+import "std/io"
+
+fn label[T](value: T) -> str { type_name[T]() }
+
+fn main() {
+    let image: [480, 640, 3]u8 = 0
+    io.println(type_name(image), size_of[[480, 640, 3]u8]())
+    io.println(label(42), type_name(1..4))
+}
+```
+
+**Output**
+
+```text
+[480, 640, 3]u8 921600
+i32 Range[usize]
+```
+
+`type_name(expression)` checks the expression without evaluating it or copying its value. `type_name[T]()` asks directly about a type. Both return a `str` for display. Use the result for diagnostics, since aliases and generic arguments can appear in their expanded form. An ordinary function such as `label` still evaluates its arguments.
+
+#### Combine integer types
+
+<!-- ava: run id=values/join -->
+```ava
+import "std/io"
+
+fn main() {
+    let a: u8 = 200
+    let b: i32 = 200
+    let x = if true { b } else { a }
+    let y = if false { a } else { b }
+    io.println(type_name(x), x+x, type_name(y), y+y)
+    io.println(type_name([a,b]), type_name([b,a]))
+    let bytes: [2]u8 = [a,b]
+    io.println(bytes[1])
+}
+```
+
+**Output**
+
+```text
+i32 400 i32 400
+[2]i32 [2]i32
+200
+```
+
+When one integer type can hold the entire other type, Ava can use the wider type in either order. Here every byte fits in an `i32`. The last declaration explicitly asks for bytes, so Ava checks that the immutable value of `b` fits. Change it to 300 and only that declaration fails. For mixed signed and unsigned values with no clear common operand type, choose a safe destination explicitly.
+
+#### Give a type another name
+
+<!-- ava: run id=values/type-alias -->
+```ava
+import "std/io"
+
+type Byte = u8
+type Row = [3]Byte
+
+fn main() {
+    let x: Byte = 42
+    let y: u8 = x
+    let row: Row = [1, 2, 3]
+    io.println(y, row[2])
+}
+```
+
+**Output**
+
+```text
+42 3
+```
+
+`Byte` and `u8` name the same type. Assigning `x` to `y` needs no conversion.
 
 #### Choose a numeric type
 
@@ -664,8 +850,8 @@ Indices start at zero. Change 42 in the array to 43. The length check lets us le
 ```ava
 fn main() {
     var total = 0
-    for n in 1i32..4 { total += n }
-    for n in 1i32..=4 { total += n }
+    for n in 1..4 { total += n }
+    for n in 1..=4 { total += n }
     total
 }
 ```
@@ -676,7 +862,9 @@ fn main() {
 16
 ```
 
-The suffix on `1i32` gives each loop an i32 item. With two untyped endpoints the item would be `usize`. The first range excludes 4. The second includes it.
+The first range excludes 4 and adds 6. The second includes 4 and adds 10. Try `./ava check --type '1..4'`. Both ranges yield `usize`. A negative literal endpoint changes the default to `i32`, as in `-2..=2`. The accumulator stays `i32`. Each loop has constant endpoints, so the compiler can prove that every item fits the accumulator type. The addition itself still uses `i32` arithmetic.
+
+A byte can take every value from `0..256`. Change the range to `0..=256` and the last value no longer fits. For dynamic bounds use a checked conversion such as `u8.try_from(n)`.
 
 <!-- ava: eval id=flow/reverse -->
 ```ava
@@ -787,6 +975,31 @@ fn main() -> i32 {
 
 Every byte fits in a `u16`. Moving the addition inside `read` makes it wrap to 14 before the caller sees it.
 
+#### Can every source value fit?
+
+<!-- ava: run id=integers/signed-conversion -->
+```ava
+import "std/io"
+
+fn main() {
+    let pixel: u8 = 255
+    let signed: i16 = pixel
+    let delta: i8 = -1
+    let offset: i16 = delta
+    io.println(signed + offset)
+    io.println(u8.try_from(offset) catch _ { 0 })
+}
+```
+
+**Output**
+
+```text
+254
+0
+```
+
+Every `u8` and every `i8` fits in an `i16`. In the other direction, `u8.try_from(offset)` checks the actual value. Here −1 cannot fit, so the handler supplies 0. Choose a fallback only when it makes sense for your data.
+
 #### Compare signed and unsigned values
 
 <!-- ava: eval id=integers/order -->
@@ -804,7 +1017,36 @@ fn main() -> i32 {
 42
 ```
 
-A negative signed integer precedes every unsigned integer. Give a negative literal a signed suffix when comparing it with an unsigned value.
+A negative signed integer precedes every unsigned integer. Both `./ava eval --type '-1i32 < 1u32'` and `./ava eval --type '-1 < 1u32'` give `true`. Assigning `-1` to a `u8` is an error. Use `u8.MAX` when you mean 255.
+
+#### Combine signed and unsigned numbers
+
+<!-- ava: run id=integers/mixed -->
+```ava
+import "std/io"
+
+fn channel(n: i32) -> u8 {
+    if n < 0 or n > 255 { return 0 }
+    n
+}
+
+fn main() {
+    let offset: i32 = -10
+    let count: u32 = 100
+    let sum: i64 = offset + count
+    io.println(sum, offset + 20u8, channel(255), channel(256))
+}
+```
+
+**Output**
+
+```text
+90 10 255 0
+```
+
+For ordinary machine integers, Ava uses the operand type that can represent the other type in full. Every `u8` fits in `i32`. Neither `i32` nor `u32` contains the other, so the explicit `i64` destination selects a width for the sum. Without it the compiler asks you to resolve the mismatch. Two `u8` operands still add at byte width.
+
+A literal, an immutable binding with a known value, a bounded range or a simple guard on an immutable integer can justify a conversion where the destination is known. The guard in `channel` leaves only 0 through 255. Mutable variables can change, so use `try_from` if their declared type is too wide.
 
 ### Functions
 
@@ -1259,13 +1501,13 @@ fn main() -> i32 {
 
 Use a signed coordinate before subtracting. Change `x` to 2 to find 20. Use `get(y, x)` to check both axes of a matrix.
 
-#### Why does a signed subscript fail?
+#### When does a signed subscript fail?
 
 <!-- ava: reject id=integers/index at=4:9 -->
 ```ava
 fn main() -> i32 {
     let row = [10, 20, 30]
-    let i: i32 = 0
+    let i: i32 = -1
     row[i]
 }
 ```
@@ -1276,7 +1518,7 @@ fn main() -> i32 {
 expected 'usize' as an array index, found 'i32'
 ```
 
-Use `row.get(i)` for a possible miss. If every position is nonnegative by construction, choose an unsigned cursor such as `usize` or `u16`.
+Change −1 to 0 and the immutable index is known to fit `usize`. Bounds checks still apply. Use `row.get(i)` for a possible miss. If every position is nonnegative by construction, choose an unsigned cursor such as `usize` or `u16`.
 
 #### Multiply a row by a column
 
@@ -1451,6 +1693,161 @@ fn main() -> i32 {
 ```
 
 The first score is `1 + 3 + 2`. Change `axis` to 0 and predict which scores change. The result still has the correct shape.
+
+### Numerical programming
+
+#### Choose the calculation
+
+<!-- ava: run id=math/scalars -->
+```ava
+import "std/io"
+import "std/math"
+
+fn main() {
+    let a = 2.0.pow(3.0)
+    io.println(a, a.max(1.0, 9.0), f32.min(a, 5.0, 7.0))
+    io.println(math.max(2, 4, 3, 1), 3.0.hypot(4.0))
+    io.println((-5).div_floor(2), (-5).div_ceil(2), 2.5.round())
+}
+```
+
+**Output**
+
+```text
+8.0 9.0 5.0
+4 5.0
+-3 -2 2.0
+```
+
+You can leave out the math import when using just methods. In a call such as `a.max(b, c)`, all three values participate equally. A stored method such as `let choose: fn(i32, i32) -> i32 = i32.max` uses the two required arguments.
+
+| Task | Try this |
+|---|---|
+| Integer powers | `2i8.pow(7)` wraps to −128. `checked_pow` returns a Result. `saturating_pow` gives 127. The exponent is a nonnegative `usize`. |
+| Signed magnitude | `i8.MIN.unsigned_abs()` gives 128u8. Ordinary `abs()` diagnoses the unrepresentable signed answer. Use `checked_abs`, `wrapping_abs` or `saturating_abs` to choose a policy. |
+| Divide and count | `17usize.div_ceil(8)` gives 3 groups. `12u32.gcd(18)` gives 6. `checked_lcm` reports overflow. |
+| Limit a value | `x.clamp(low, high)` assumes ordered bounds. Floating extrema propagate NaN. For equal zeros the minimum takes −0 and the maximum takes +0. |
+| Work near zero | Use `x.expm1()` for eˣ − 1 and `x.log1p()` for ln(1 + x). `log()` and `ln()` are natural logarithms. |
+| Angles and rounding | `sin`, `cos` and `tan` take radians. Try `f64.PI.cos()`. Choose `trunc`, `floor`, `ceil` or `round` (nearest, ties to even). |
+
+The elementary functions work on `f16`, `bf16`, `f32` and `f64`. The default stays `f32`. The portable implementation uses binary64 internally for roots, exponentials, logarithms and angles. Treat the result as an approximation. For instance, the stored approximation to π has a small nonzero sine.
+
+#### Multiply and reduce arrays
+
+<!-- ava: run id=math/arrays -->
+```ava
+import "std/io"
+import "std/math"
+
+fn main() {
+    let x = [[1.0, 2.0], [3.0, 4.0]]
+    let w = [[1.0], [2.0]]
+    let y = math.matmul(x, w)
+    io.println(y[0, 0], y[1, 0], (x * x).sum())
+    io.println(x.min(), x.max(), x.mean(), math.sum(x[.., 1]))
+    let pixels = [255u8, 255, 0, 1]
+    io.println(pixels.sum(), type_name(pixels.sum()))
+}
+```
+
+**Output**
+
+```text
+5.0 11.0 30.0
+1.0 4.0 2.5 6.0
+511 u64
+```
+
+The two rows give 1 × 1 + 2 × 2 and 3 × 1 + 4 × 2. The product `x * x` squares each element. Matching fixed arrays also support `+`, `-` and `/`. Equality still compares the complete values. For square transforms, `import "std/math" { matrix, MatrixProduct }` enables `matrix(a) × matrix(b)`.
+
+A fixed array sums in logical order across every axis. Half and bfloat inputs accumulate in `f32`. Machine integers accumulate in `i64` or `u64` with fixed-width arithmetic. Machine integer means accumulate exactly in `i128` or `u128`, then divide in `f64`. Reshaping the same elements leaves the mean unchanged. Use nonempty arrays for extrema and means. For a rank-one `f32` view, `math.sum(line)` returns `f32` and `math.mean(line)` returns `Option[f32]` because the view can be empty. Pass a strided column with `math.sum(x[.., 1])`.
+
+Try `let v = [16777216.0, 1.0, -16777216.0, 1.0]`. Both `math.sum(v)` and `math.sum(v, .Pairwise)` give 1.0. The intermediate additions round. `math.sum(v, .Compensated)` keeps a correction and gives 2.0. `math.sum64(v)` widens before adding and returns 2.0 as an f64.
+
+For large inputs, reuse a destination with `math.matmul_into(x, w, out)`. Use `math.matmul_half_into` for f16 inputs and an f32 destination. The [tensor example](examples/numerical/tensor.ava) broadcasts channel weights, forms a mask and sums two axes through a stepped view. The [expression example](examples/numerical/expression.ava) computes `(expr(a) - mean) / scale` in a single pass with `eval_into`, `sum` or an allocating `eval`.
+
+#### Initialise weights and replay a run
+
+<!-- ava: run id=math/stream -->
+```ava
+import "std/io"
+import "std/random" { Rng, Sample }
+
+fn main() {
+    var rng = Rng.new(seed = 42)
+    var weights: [2, 2]f32 = 0.0
+    weights.normal(mean = 0.0, std = 0.01) with (rng = rng)
+    io.println(rng.seed(), rng.count(), weights[1, 1])
+}
+```
+
+**Output**
+
+```text
+42 4 0.011995026
+```
+
+A scalar initializer repeats one value. The fill draws one sample per coordinate, last axis first. `rng.unit()` draws in [0, 1), `rng.below(10)` returns an integer from 0 through 9, and `rng.normal()` draws a standard normal. Use `rng.derive("dropout")` to separate dropout from initialisation. These streams are for simulation.
+
+<!-- ava: run id=math/replay -->
+```ava
+import "std/io"
+import "std/random" as random
+
+fn main() {
+    var rng = random.Rng.new(42)
+    let saved = random.snapshot(rng)
+    let first = rng.next()
+    var replay = random.resume(saved) catch _ { return }
+    io.println(first, replay.next())
+}
+```
+
+**Output**
+
+```text
+2632642643 2632642643
+```
+
+The snapshot stores the seed, position and algorithm version. Resuming an unsupported version returns an error. The [stream example](examples/numerical/streams.ava) replays samples into a different array.
+
+To set a seed at launch, import `Rng` from `"std/random/launch"`, keep `Sample` from `"std/random"`, and declare `fn main() with (rng: &mut Rng)`. Omit the local generator and the explicit `with` on the fill. The launcher creates one stream. `--seed` on run or eval overrides `AVA_SEED`. An unset seed requests fresh bytes from the operating system. An explicit `Rng.new` always uses its own seed. Both seed inputs require decimal digits in the `u64` range.
+
+If your application already takes an allocator, use `fn main(ctx: &Context) -> i32 with (allocator: &mut AppAllocator)` and create a stream with `var rng = random.application(ctx) catch _ { return 1 }`. The [allocator example](examples/numerical/launch.ava) shows the imports and passes both contexts to an allocating operation.
+
+```sh
+./ava run examples/numerical/default.ava --seed 42
+AVA_SEED=42 ./ava run examples/numerical/default.ava
+```
+
+#### Differentiate a loss
+
+<!-- ava: run id=math/loss -->
+```ava
+import "std/io"
+import "std/nn"
+
+fn main() -> i32 {
+    let scores = [1000.0, 1000.0, -1000.0]
+    var gradient: [3]f32 = 0.0
+    let loss = nn.cross_entropy(scores, 2) catch _ { return 1 }
+    nn.cross_entropy_grad_into(scores, 2, gradient) catch _ { return 2 }
+    io.println(loss, gradient[0], gradient[1], gradient[2])
+    0
+}
+```
+
+**Output**
+
+```text
+2000.6931 0.5 0.5 -1.0
+```
+
+Pass the raw scores and the zero-based correct class. The calculation subtracts the largest score before exponentiation. Class 2 is very unlikely. Its negative gradient tells us that increasing its score would lower the loss.
+
+The [stability example](examples/numerical/stability.ava) checks a small derivative with a large incoming gradient. At 10, `f32` rounds tanh to 1. Computing the slope from that rounded value would give zero. The manual derivative and both scalar differentiation modes preserve the slope. A log input at or below zero gives a NaN gradient. Check that the loss and gradients are finite before updating parameters.
+
+Use `nn.relu(x)` for a forward value and `nn.relu_grad(x, upstream)` for its contribution to the gradient. At zero we choose slope zero. The [tape](examples/numerical/tape.ava) automates a matrix backward pass. The [training program](examples/numerical/fit.ava) fits a line with Adam. The [nested model](examples/numerical/model.ava) trains two layers with a shared weight. Run `./ava run examples/numerical/fit.ava` and compare the first and last losses. The [numerical examples](examples/numerical/README.md) cover shared weights, masking, mixed precision and failure handling.
 
 ### Text
 
@@ -5068,6 +5465,10 @@ Use `import "std/io"` to call `io.println`, or `import "std/sort" { binary_searc
 | [Recover a refused item](#recover-a-refused-item) | `std/collections/fixed` | `append_or_return` gives you the rejected item when the list is full. |
 | [Break a tie](#order-the-results-by-count-and-then-spelling) | `std/order` | Compare the second field only if the first comparison finds equal values. |
 | [Sort and search](#sort-and-search) | `std/sort` | Use the same ordering for `sort` and `binary_search`. |
+| [Multiply and reduce](#multiply-and-reduce-arrays) | `std/math` | Use `math.matmul(a, b)` for fixed f32 matrices and `math.matmul_into(a, b, out)` for views. |
+| [Replay a sample](#initialise-weights-and-replay-a-run) | `std/random` | `Rng.new(42)` starts a stream. Import `Sample` for array fills. |
+| [Differentiate a loss](#differentiate-a-loss) | `std/nn` | `nn.cross_entropy` takes logits and a class index. |
+| [Train a model](examples/numerical/model.ava) | `std/nn/optim` | Share one `Owners` issuer among interacting stores. Take a fresh revision for each update. |
 | [Import a calculation](#import-a-library-function) | `std/math` | `factorial(5)` gives 120. |
 | [Find a slope](#check-the-slope-of-a-square) | `std/diff` | `value_and_grad` writes into the gradient array you supply. |
 | [Check a pointer](#keep-the-pointed-to-integer-live) | `std/ptr` | `ptr.from_mut` needs a live target for the duration of access. |
@@ -5164,7 +5565,7 @@ From the companion root, choose new output paths. `test` executes trusted progra
 
 Look in the raw Markdown just above each example for `id=`. Use the complete name to select one case or the part before the slash for a group.
 
-The standalone guide uses the companion compiler v0.70.0. Keep the compiler and its `lib` directory too if you want to run the programs offline. To check or extract examples offline, also keep `tools/avadoc/` and the source page. You can give `test` and `extract` the exported `Ava.md` in place of `README.md`. The optional links to additional examples require a connection. The code is available under the MIT licence. Copyright 2026 Arun Sah.
+Use the compiler and library from the same checkout as this guide. The new integer conversions, `type_name` and `Result` fallback with `??` were added after v0.70.0. Keep the compiler and its `lib` directory too if you want to run the programs offline. To check or extract examples offline, also keep `tools/avadoc/` and the source page. You can give `test` and `extract` the exported `Ava.md` in place of `README.md`. The optional links to additional examples require a connection. The code is available under the MIT licence. Copyright 2026 Arun Sah.
 
 <!-- ava:guide end -->
 

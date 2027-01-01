@@ -1,0 +1,21 @@
+import "std/nn"
+import "std/io"
+fn main() -> i32 {
+    let x = [1000.0,1000.0,-1000.0]
+    var g: [3]f32 = 0.0
+    let loss = nn.cross_entropy(x,2) catch _ { return 1 }
+    nn.cross_entropy_grad_into(x,2,g) catch _ { return 2 }
+    io.println(loss,g[0],g[1],g[2])
+    if not ((loss-2000.6931).abs() <= 0.0002) or g != [0.5,0.5,-1.0] { return 3 }
+    if nn.binary_cross_entropy(-1000.0,1.0) != 1000.0 { return 4 }
+    let h = 0.0009765625
+    let z = 0.75
+    let approx = (nn.gelu(z+h) - nn.gelu(z-h))/(2.0*h)
+    if not ((approx-nn.gelu_grad(z,1.0)).abs() <= 0.0001) { return 5 }
+    let confident = [20.0,0.0]
+    let tiny = nn.cross_entropy(confident,0) catch _ { return 6 }
+    var d: [2]f32 = 0.0
+    nn.cross_entropy_grad_into(confident,0,d) catch _ { return 7 }
+    if not (tiny > 0.0 and d[0] < 0.0 and d[1] > 0.0) { return 8 }
+    0
+}

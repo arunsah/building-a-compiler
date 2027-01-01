@@ -1,0 +1,118 @@
+import "std/numeric" { Error }
+import "./broadcast.ava" { fits }
+
+```
+## Rank-independent kernels
+
+Pass a logical one-dimensional view plus extents in outer-to-inner order.
+The view can itself be stepped or reversed. Shape and count checks finish
+before the first write. Coordinate calculations need no temporary array.
+```
+pub enum Binary { Add, Subtract, Multiply, Divide, Maximum, Minimum }
+pub enum Comparison { Eq, Ne, Lt, Le, Gt, Ge }
+
+fn count(dims: &[?]usize) -> Result[usize,Error] {
+    for d in dims { if d == 0 { return Result.Ok(0) } }
+    var n = 1usize
+    for d in dims { n = n.checked_mul(d) catch _ { return Result.Err(Error.Overflow) } }
+    Result.Ok(n)
+}
+
+fn project(index: usize, extents: &[?]usize, out: &[?]usize) -> usize {
+    var position = 0usize
+    var stride = 1usize
+    var remaining = index
+    for i in 0..extents.len() {
+        let extent = extents[extents.len()-1-i]
+        let width = out[out.len()-1-i]
+        if extent != 1 { position += (remaining % width)*stride }
+        stride *= extent
+        remaining /= width
+    }
+    position
+}
+
+fn validate(a: &[?]usize, b: &[?]usize, d: &[?]usize, na: usize, nb: usize, n: usize)
+    -> Result[void,Error] {
+    if not fits(a,b,d) { return Result.Err(Error.Shape) }
+    if count(a)? != na or count(b)? != nb or count(d)? != n { return Result.Err(Error.Count) }
+    Result.Ok(())
+}
+pub fn broadcast_into(a: &[?]f32, left: &[?]usize, b: &[?]f32, right: &[?]usize,
+                      out: &mut [?]f32, shape: &[?]usize, op: Binary) -> Result[void,Error] {
+    validate(left,right,shape,a.len(),b.len(),out.len())?
+    for i in 0..out.len() {
+        let x = a[project(i,left,shape)]
+        let y = b[project(i,right,shape)]
+        out[i] = match op {
+            Binary.Add -> x+y, Binary.Subtract -> x-y,
+            Binary.Multiply -> x*y, Binary.Divide -> x/y,
+            Binary.Maximum -> x.max(y), Binary.Minimum -> x.min(y),
+        }
+    }
+    Result.Ok(())
+}
+pub fn compare_into(a: &[?]f32, left: &[?]usize, b: &[?]f32, right: &[?]usize,
+                    out: &mut [?]bool, shape: &[?]usize, op: Comparison) -> Result[void,Error] {
+    validate(left,right,shape,a.len(),b.len(),out.len())?
+    for i in 0..out.len() {
+        let x = a[project(i,left,shape)]
+        let y = b[project(i,right,shape)]
+        out[i] = match op {
+            Comparison.Eq -> x == y, Comparison.Ne -> x != y,
+            Comparison.Lt -> x < y, Comparison.Le -> x <= y,
+            Comparison.Gt -> x > y, Comparison.Ge -> x >= y,
+        }
+    }
+    Result.Ok(())
+}
+
+fn selected(axis: usize, rank: usize, axes: &[?]isize) -> bool {
+    for x in axes {
+        if x == (axis as isize) or x == (axis as isize)-(rank as isize) { return true }
+    }
+    false
+}
+
+```
+## Summing several axes
+
+Axes refer to the original shape. Repeating an axis, even through a
+negative alias, is an error. An empty list of axes preserves the shape.
+A scalar result occupies one output slot.
+```
+pub fn sum_axes_into(a: &[?]f32, shape: &[?]usize, axes: &[?]isize,
+                     out: &mut [?]f32, result: &[?]usize, keepdims: bool = false)
+    -> Result[void,Error] {
+    let rank = shape.len()
+    var used = 0usize
+    var j = 0usize
+    for k in 0..rank {
+        let reduce = selected(k,rank,axes)
+        if reduce { used += 1 }
+        if reduce and not keepdims { continue }
+        let expected = if reduce { 1usize } else { shape[k] }
+        if j >= result.len() or result[j] != expected { return Result.Err(Error.Shape) }
+        j += 1
+    }
+    if used != axes.len() { return Result.Err(Error.Axis) }
+    if j != result.len() { return Result.Err(Error.Shape) }
+    if count(shape)? != a.len() or count(result)? != out.len() { return Result.Err(Error.Count) }
+    for x in &mut out { x = 0.0 }
+    for i in 0..a.len() {
+        var at = 0usize
+        var stride = 1usize
+        var q = i
+        for k in 0..rank {
+            let axis = rank-1-k
+            let d = shape[axis]
+            if not selected(axis,rank,axes) {
+                at += (q%d)*stride
+                stride *= d
+            }
+            q /= d
+        }
+        out[at] += a[i]
+    }
+    Result.Ok(())
+}

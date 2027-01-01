@@ -1,0 +1,20 @@
+import "std/nn"
+import "std/io"
+
+fn main() -> i32 {
+    let x: [1,3,2]f16 = [[[257.0,1.0],[1.0,1.0],[f16.NAN,0.0]]]
+    let y: [1,3,2]f16 = 1.0
+    let mask = [[true,true,false]]
+    var g: [1,3,2]f32 = 0.0
+    let batch = nn.regression_into(x,y,mask,g) catch _ { return 1 }
+    io.println(batch.loss,batch.count,g[0,0,0])
+    if batch.loss != 16384.0 or batch.count != 4 or g[0,0,0] != 128.0 { return 2 }
+    let a = nn.regression_into(x,y,mask,g,.Absolute,.Sum) catch _ { return 3 }
+    if a.loss != 256.0 or g[0,0,0] != 1.0 { return 4 }
+    let old = g
+    let empty = [[false,false,false]]
+    if not nn.regression_into(x,y,empty,g).is_err() or old != g { return 5 }
+    let h = nn.regression_into(x,y,mask,g,nn.Loss.Huber(1.0),.Sum) catch _ { return 6 }
+    if h.loss != 255.5 { return 7 }
+    0
+}

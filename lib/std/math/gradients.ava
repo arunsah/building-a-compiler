@@ -1,0 +1,11 @@
+```
+## Keep small slopes when tanh rounds to one
+
+For t = exp(−2|x|), sech²(x) = 4t / (1 + t)². Apply the incoming
+gradient before rounding to f32. A large upstream value can make a
+very small local slope significant.
+```
+pub fn tanh_backward(x: f32, upstream: f32) -> f32 {
+    let t = (-2.0f64 * (x as f64).abs()).exp()
+    (4.0f64 * (upstream as f64) * t / (1.0f64 + t).square()) as f32
+}

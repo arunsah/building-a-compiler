@@ -1,7 +1,13 @@
+import "std/math/gradients.ava" { tanh_backward }
+
 @derive(Equal)
 pub enum Error { Full, Node, Parameter, Shape }
 
 enum Op {
+    Relu(usize),
+    Exp(usize),
+    Log(usize),
+    Tanh(usize),
     Input(usize),
     Constant(f32),
     Add(usize, usize),
@@ -31,6 +37,22 @@ impl[const N: usize] Graph[N] {
         Result.Ok(i)
     }
 
+    pub fn relu(self: &mut Self, a: usize) -> Result[usize, Error] {
+        if a >= self.count { return Result.Err(Error.Node) }
+        self.push(Op.Relu(a))
+    }
+    pub fn exp(self: &mut Self, a: usize) -> Result[usize, Error] {
+        if a >= self.count { return Result.Err(Error.Node) }
+        self.push(Op.Exp(a))
+    }
+    pub fn log(self: &mut Self, a: usize) -> Result[usize, Error] {
+        if a >= self.count { return Result.Err(Error.Node) }
+        self.push(Op.Log(a))
+    }
+    pub fn tanh(self: &mut Self, a: usize) -> Result[usize, Error] {
+        if a >= self.count { return Result.Err(Error.Node) }
+        self.push(Op.Tanh(a))
+    }
     pub fn input(self: &mut Self, index: usize) -> Result[usize, Error] {
         self.push(Op.Input(index))
     }
@@ -63,6 +85,10 @@ impl[const N: usize] Graph[N] {
             cursor -= 1
             if not active[cursor] { continue }
             match self.ops[cursor] {
+                Op.Relu(a) -> { active[a] = true },
+                Op.Exp(a) -> { active[a] = true },
+                Op.Log(a) -> { active[a] = true },
+                Op.Tanh(a) -> { active[a] = true },
                 Op.Input(k) -> {
                     if k >= params.len() { return Result.Err(Error.Parameter) }
                 },
@@ -77,6 +103,10 @@ impl[const N: usize] Graph[N] {
         for i in 0usize..(root + 1) {
             if not active[i] { continue }
             value[i] = match self.ops[i] {
+                Op.Relu(a) -> if value[a] <= 0.0 { 0.0 } else { value[a] },
+                Op.Exp(a) -> value[a].exp(),
+                Op.Log(a) -> value[a].log(),
+                Op.Tanh(a) -> value[a].tanh(),
                 Op.Input(k) -> params[k],
                 Op.Constant(x) -> x,
                 Op.Add(a, b) -> value[a] + value[b],
@@ -95,6 +125,10 @@ impl[const N: usize] Graph[N] {
             if not active[cursor] { continue }
             let d = adj[cursor]
             match self.ops[cursor] {
+                Op.Relu(a) -> { adj[a] += if value[a] <= 0.0 { 0.0 } else { if value[a].is_nan() { value[a] } else { d } } },
+                Op.Exp(a) -> { adj[a] += d*value[cursor] },
+                Op.Log(a) -> { adj[a] += if value[a] > 0.0 { d/value[a] } else { f32.NAN } },
+                Op.Tanh(a) -> { adj[a] += tanh_backward(value[a],d) },
                 Op.Input(k) -> { grad[k] += d },
                 Op.Constant(_) -> (),
                 Op.Add(a, b) -> { adj[a] += d; adj[b] += d },

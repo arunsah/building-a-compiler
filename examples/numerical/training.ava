@@ -1,0 +1,103 @@
+import "std/io"
+import "std/nn"
+
+````
+## A shared bias in a padded batch
+
+The input has shape [batch, time, feature]. Each feature uses one bias
+across all valid positions. The target is zero.
+
+```text
+valid positions = 3 + 1
+scalar errors   = 4 × 2
+∂L/∂b           = [1.5, 0.0]
+```
+
+Skip padding before reading a residual. Include every valid contribution
+before dividing by the number of scalar errors.
+````
+fn loss(bias: &[2]f32, grad: &mut [2]f32) -> f32 {
+    let x: [2,3,2]f16 = [
+        [[1.0, -1.0], [1.0, -1.0], [1.0, -1.0]],
+        [[3.0, 3.0], [99.0, 99.0], [99.0, 99.0]]
+    ]
+    let valid = [[true,true,true],[true,false,false]]
+    var total = 0.0
+    var n = 0usize
+    var sums: [2]f32 = 0.0
+    for b in 0..2 {
+        for t in 0..3 {
+            if not valid[b,t] { continue }
+            for j in 0..2 {
+                let r = (x[b,t,j] as f32) + bias[j]
+                total += r * r
+                sums[j] += 2.0 * r
+                n += 1
+            }
+        }
+    }
+    for j in 0..2 { grad[j] = sums[j] / (n as f32) }
+    total / (n as f32)
+}
+
+enum Mode { Train, Eval }
+struct Gate { keep: [2]bool }
+impl Gate {
+    @call fn forward(self: &Self, x: &[2]f32) -> [2]f32 with (mode: Mode) {
+        var y: [2]f32 = 0.0
+        for i in 0..2 {
+            y[i] = match mode {
+                Mode.Eval -> x[i],
+                Mode.Train -> if self.keep[i] { 2.0*x[i] } else { 0.0 },
+            }
+        }
+        y
+    }
+}
+
+fn main() -> i32 {
+    let bias = [0.0,0.0]
+    var grad: [2]f32 = 0.0
+    let value = loss(bias,grad)
+    io.println(value,grad[0],grad[1])
+    if value != 3.0 or grad != [1.5,0.0] { return 1 }
+    let h = 0.00390625
+    var tmp: [2]f32 = 0.0
+    for i in 0..2 {
+        var plus = bias
+        var minus = bias
+        plus[i] += h
+        minus[i] -= h
+        let d = (loss(plus,tmp) - loss(minus,tmp)) / (2.0*h)
+        if not ((d - grad[i]).abs() < 0.001) { return 2 }
+    }
+    var low = 1.0f16
+    var brain = 1.0bf16
+    var master = 1.0
+    for i in 0..16 {
+        let Δw = 0.0001220703125
+        low = ((low as f32) - Δw) as f16
+        brain = ((brain as f32) - Δw) as bf16
+        master -= Δw
+    }
+    io.println(low,brain,master,master as f16,master as bf16)
+    if low != 1.0f16 or brain != 1.0bf16 or master != 0.998046875 { return 3 }
+    for i in 0..16 { master -= 0.0001220703125 }
+    io.println(master, (master as bf16) as f32)
+    if (master as bf16) as f32 != 0.99609375 { return 6 }
+    let tiny = 1.0f32 / 67108864.0
+    let early = tiny as f16
+    let scaled = (tiny * 1024.0) as f16
+    let recovered = (scaled as f32) / 1024.0
+    io.println(early, recovered, recovered == tiny)
+    if early != 0.0f16 or recovered != tiny { return 7 }
+    let gate = Gate { keep = [true,false] }
+    let x = [3.0,4.0]
+    let y = gate(x) with (mode = Mode.Train)
+    let z = gate(x) with (mode = Mode.Eval)
+    let dx = gate([5.0,7.0]) with (mode = Mode.Train)
+    io.println(y[0],y[1],z[0],z[1],dx[0],dx[1])
+    if y != [6.0,0.0] or z != x or dx != [10.0,0.0] { return 4 }
+    if nn.relu_grad(0.0,1.0) != 0.0 { return 5 }
+    0
+}

@@ -1,0 +1,71 @@
+import "std/io"
+import "std/random" { Rng }
+import "std/nn/optim" { Key, Owners, Problem, Store }
+import "std/diff" { Graph, Error }
+
+````
+## Train a nested model with tied weights
+
+```text
+encoder.inner.weight ─┐
+                      ├─ slot 0
+head.weight ──────────┘
+```
+
+Both uses of the weight contribute to its derivative. The store steps
+each slot once. The objective is (w × (w × 3 + b₁) + b₂ − 10)².
+````
+struct Layer { weight: Key, bias: Key }
+struct Block { inner: Layer }
+struct Model { encoder: Block, head: Layer }
+struct Network { model: Model, store: Store[3] }
+
+fn create(ids: &mut Owners) -> Result[Network,Problem] with (rng: &mut Rng) {
+    let initial = [rng.uniform(1.9,2.1),1.0,-1.0]
+    let store = Store[3].init(ids,initial)?
+    let weight = store.key(0)?
+    let inner = Layer { weight, bias = store.key(1)? }
+    let head = Layer { weight, bias = store.key(2)? }
+    let model = Model { encoder = Block { inner }, head }
+    Result.Ok(Network { model, store })
+}
+
+fn layer(g: &mut Graph[16], input: usize, w: usize, b: usize) -> Result[usize,Error] {
+    let weight = g.input(w)?
+    let bias = g.input(b)?
+    let v = g.mul(weight,input)?
+    g.add(v,bias)
+}
+fn train(net: &mut Network, rate: f32) -> Result[f32,Problem] {
+    let first = net.model.encoder.inner
+    let second = net.model.head
+    let a = net.store.resolve(first.weight)?
+    let b = net.store.resolve(first.bias)?
+    let c = net.store.resolve(second.weight)?
+    let d = net.store.resolve(second.bias)?
+    let rev = net.store.revision()
+    var graph = Graph[16].init()
+    let x = graph.constant(3.0) catch _ { return Result.Err(Problem.Exhausted) }
+    let h = layer(graph,x,a,b) catch _ { return Result.Err(Problem.Exhausted) }
+    let y = layer(graph,h,c,d) catch _ { return Result.Err(Problem.Exhausted) }
+    let t = graph.constant(10.0) catch _ { return Result.Err(Problem.Exhausted) }
+    let e = graph.sub(y,t) catch _ { return Result.Err(Problem.Exhausted) }
+    let root = graph.mul(e,e) catch _ { return Result.Err(Problem.Exhausted) }
+    var grad: [3]f32 = 0.0
+    let values = net.store.data()
+    let loss = graph.value_and_grad(root,values[..],grad) catch _ {
+        return Result.Err(Problem.Slot)
+    }
+    net.store.sgd(rev,grad,rate)?
+    Result.Ok(loss)
+}
+fn main() -> i32 {
+    var ids = Owners.init()
+    var init = Rng.new(42)
+    var net = create(ids) with (rng = init) catch _ { return 1 }
+    let before = train(net,0.00390625) catch _ { return 2 }
+    var after = before
+    for i in 0..6 { after = train(net,0.00390625) catch _ { return 3 } }
+    io.println(before,after)
+    if after < 0.001 and after < before { 0 } else { 4 }
+}

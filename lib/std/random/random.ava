@@ -1,0 +1,140 @@
+pub import "./generator.ava" { Rng }
+
+```
+## Filling a tensor
+
+Use a single stream across nested axes. The last coordinate changes
+fastest. Supply a nonnegative standard deviation and finite bounds.
+```
+pub trait Sample {
+    fn normal(self: &mut Self, mean: f32, std: f32) -> void with (rng: &mut Rng)
+    fn uniform(self: &mut Self, low: f32, high: f32) -> void with (rng: &mut Rng)
+}
+impl Sample for f32 {
+    fn normal(self: &mut Self, mean: f32, std: f32) -> void with (rng: &mut Rng) {
+        self = rng.normal(mean,std)
+    }
+    fn uniform(self: &mut Self, low: f32, high: f32) -> void with (rng: &mut Rng) {
+        self = rng.uniform(low,high)
+    }
+}
+impl Sample for f16 {
+    fn normal(self: &mut Self, mean: f32, std: f32) -> void with (rng: &mut Rng) {
+        self = rng.normal(mean,std) as f16
+    }
+    fn uniform(self: &mut Self, low: f32, high: f32) -> void with (rng: &mut Rng) {
+        // Direct half fills take endpoints representable in the target type.
+        let a = low as f16
+        let b = high as f16
+        if not a.is_finite() or not b.is_finite() or a >= b or (a as f32) != low or (b as f32) != high {
+            self = f16.NAN
+            return
+        }
+        let v = rng.uniform(a as f32,b as f32) as f16
+        if v < b { self = v; return }
+        if b == 0.0 { self = f16.from_bits(0x8001); return }
+        self = if b > 0.0 { f16.from_bits(b.to_bits()-1) } else { f16.from_bits(b.to_bits()+1) }
+    }
+}
+impl Sample for bf16 {
+    fn normal(self: &mut Self, mean: f32, std: f32) -> void with (rng: &mut Rng) {
+        self = rng.normal(mean,std) as bf16
+    }
+    fn uniform(self: &mut Self, low: f32, high: f32) -> void with (rng: &mut Rng) {
+        // Direct half fills take endpoints representable in the target type.
+        let a = low as bf16
+        let b = high as bf16
+        if not a.is_finite() or not b.is_finite() or a >= b or (a as f32) != low or (b as f32) != high {
+            self = bf16.NAN
+            return
+        }
+        let v = rng.uniform(a as f32,b as f32) as bf16
+        if v < b { self = v; return }
+        if b == 0.0 { self = bf16.from_bits(0x8001); return }
+        self = if b > 0.0 { bf16.from_bits(b.to_bits()-1) } else { bf16.from_bits(b.to_bits()+1) }
+    }
+}
+impl[const N: usize, T: Sample] Sample for [N]T {
+    fn normal(self: &mut Self, mean: f32, std: f32) -> void with (rng: &mut Rng) {
+        for x in &mut self { x.normal(mean,std) }
+    }
+    fn uniform(self: &mut Self, low: f32, high: f32) -> void with (rng: &mut Rng) {
+        for x in &mut self { x.uniform(low,high) }
+    }
+}
+
+pub enum Problem { Domain, Version }
+pub struct Snapshot { pub version: u32, pub seed: u64, pub position: u64 }
+pub fn snapshot(rng: &Rng) -> Snapshot {
+    Snapshot { version = 1, seed = rng.seed(), position = rng.count() }
+}
+pub fn resume(saved: Snapshot) -> Result[Rng, Problem] {
+    if saved.version != 1 { return Result.Err(Problem.Version) }
+    Result.Ok(Rng.restore(saved.seed,saved.position))
+}
+pub fn shuffle[T: Copy](values: &mut [?]T) -> void with (rng: &mut Rng) {
+    var n = values.len()
+    while n > 1 {
+        let j = rng.below(n)
+        n -= 1
+        let x = values[n]
+        values[n] = values[j]
+        values[j] = x
+    }
+}
+pub fn normal_into(out: &mut [?]f32, mean: f32 = 0.0, std: f32 = 1.0)
+    -> Result[void,Problem] with (rng: &mut Rng) {
+    if not mean.is_finite() or not std.is_finite() or std < 0.0 { return Result.Err(Problem.Domain) }
+    for v in &mut out { v = rng.normal(mean,std) }
+    Result.Ok(())
+}
+pub fn uniform_into(out: &mut [?]f32, low: f32 = 0.0, high: f32 = 1.0)
+    -> Result[void,Problem] with (rng: &mut Rng) {
+    if not low.is_finite() or not high.is_finite() or low >= high { return Result.Err(Problem.Domain) }
+    for v in &mut out { v = rng.uniform(low,high) }
+    Result.Ok(())
+}
+pub fn normal[const N: usize](mean: f32 = 0.0, std: f32 = 1.0)
+    -> Result[[N]f32,Problem] with (rng: &mut Rng) {
+    var values: [N]f32 = 0.0
+    normal_into(values,mean,std)?
+    Result.Ok(values)
+}
+
+pub fn normal_matrix[const M: usize, const N: usize](mean: f32 = 0.0, std: f32 = 1.0)
+    -> Result[[M,N]f32,Problem] with (rng: &mut Rng) {
+    if not mean.is_finite() or not std.is_finite() or std < 0.0 { return Result.Err(Problem.Domain) }
+    var values: [M,N]f32 = 0.0
+    values.normal(mean,std)
+    Result.Ok(values)
+}
+
+pub fn normal_channels_into(out: &mut [r?,c?]f32, mean: &[c?]f32, std: &[c?]f32)
+    -> Result[void,Problem] with (rng: &mut Rng) {
+    for j in 0..c {
+        if not mean[j].is_finite() or not std[j].is_finite() or std[j] < 0.0 {
+            return Result.Err(Problem.Domain)
+        }
+    }
+    for i in 0..r {
+        for j in 0..c { out[i,j] = rng.normal(mean[j],std[j]) }
+    }
+    Result.Ok(())
+}
+
+```
+## Sample without replacement
+
+The selected values occupy the first k positions. The remainder stays
+in the same array. No auxiliary allocation or repeated index search.
+```
+pub fn choose[T: Copy](values: &mut [?]T, k: usize) -> Result[void,Problem] with (rng: &mut Rng) {
+    if k > values.len() { return Result.Err(Problem.Domain) }
+    for i in 0..k {
+        let j = i + rng.below(values.len()-i)
+        let v = values[i]
+        values[i] = values[j]
+        values[j] = v
+    }
+    Result.Ok(())
+}

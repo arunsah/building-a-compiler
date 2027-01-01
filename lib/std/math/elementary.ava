@@ -1,0 +1,205 @@
+```
+## Floating-point array methods
+
+These methods map the scalar operation over a fixed array. Choose a
+destination kernel for very large inputs. Each element here has the
+same precision as the corresponding scalar result.
+```
+pub trait Elementary {
+    fn element_sqrt(self) -> Self
+    fn element_exp(self) -> Self
+    fn element_expm1(self) -> Self
+    fn element_log(self) -> Self
+    fn element_log1p(self) -> Self
+    fn element_sin(self) -> Self
+    fn element_cos(self) -> Self
+    fn element_tan(self) -> Self
+    fn element_tanh(self) -> Self
+    fn element_abs(self) -> Self
+    fn element_round(self) -> Self
+    fn element_floor(self) -> Self
+    fn element_ceil(self) -> Self
+    fn element_square(self) -> Self
+}
+impl Elementary for f16 {
+    fn element_sqrt(self) -> Self { self.sqrt() }
+    fn element_exp(self) -> Self { self.exp() }
+    fn element_expm1(self) -> Self { self.expm1() }
+    fn element_log(self) -> Self { self.log() }
+    fn element_log1p(self) -> Self { self.log1p() }
+    fn element_sin(self) -> Self { self.sin() }
+    fn element_cos(self) -> Self { self.cos() }
+    fn element_tan(self) -> Self { self.tan() }
+    fn element_tanh(self) -> Self { self.tanh() }
+    fn element_abs(self) -> Self { self.abs() }
+    fn element_round(self) -> Self { self.round() }
+    fn element_floor(self) -> Self { self.floor() }
+    fn element_ceil(self) -> Self { self.ceil() }
+    fn element_square(self) -> Self { self.square() }
+}
+impl Elementary for bf16 {
+    fn element_sqrt(self) -> Self { self.sqrt() }
+    fn element_exp(self) -> Self { self.exp() }
+    fn element_expm1(self) -> Self { self.expm1() }
+    fn element_log(self) -> Self { self.log() }
+    fn element_log1p(self) -> Self { self.log1p() }
+    fn element_sin(self) -> Self { self.sin() }
+    fn element_cos(self) -> Self { self.cos() }
+    fn element_tan(self) -> Self { self.tan() }
+    fn element_tanh(self) -> Self { self.tanh() }
+    fn element_abs(self) -> Self { self.abs() }
+    fn element_round(self) -> Self { self.round() }
+    fn element_floor(self) -> Self { self.floor() }
+    fn element_ceil(self) -> Self { self.ceil() }
+    fn element_square(self) -> Self { self.square() }
+}
+impl Elementary for f32 {
+    fn element_sqrt(self) -> Self { self.sqrt() }
+    fn element_exp(self) -> Self { self.exp() }
+    fn element_expm1(self) -> Self { self.expm1() }
+    fn element_log(self) -> Self { self.log() }
+    fn element_log1p(self) -> Self { self.log1p() }
+    fn element_sin(self) -> Self { self.sin() }
+    fn element_cos(self) -> Self { self.cos() }
+    fn element_tan(self) -> Self { self.tan() }
+    fn element_tanh(self) -> Self { self.tanh() }
+    fn element_abs(self) -> Self { self.abs() }
+    fn element_round(self) -> Self { self.round() }
+    fn element_floor(self) -> Self { self.floor() }
+    fn element_ceil(self) -> Self { self.ceil() }
+    fn element_square(self) -> Self { self.square() }
+}
+impl Elementary for f64 {
+    fn element_sqrt(self) -> Self { self.sqrt() }
+    fn element_exp(self) -> Self { self.exp() }
+    fn element_expm1(self) -> Self { self.expm1() }
+    fn element_log(self) -> Self { self.log() }
+    fn element_log1p(self) -> Self { self.log1p() }
+    fn element_sin(self) -> Self { self.sin() }
+    fn element_cos(self) -> Self { self.cos() }
+    fn element_tan(self) -> Self { self.tan() }
+    fn element_tanh(self) -> Self { self.tanh() }
+    fn element_abs(self) -> Self { self.abs() }
+    fn element_round(self) -> Self { self.round() }
+    fn element_floor(self) -> Self { self.floor() }
+    fn element_ceil(self) -> Self { self.ceil() }
+    fn element_square(self) -> Self { self.square() }
+}
+impl[const N: usize, T: Elementary + Copy] Elementary for [N]T {
+    fn element_sqrt(self) -> Self {
+        var out = self
+        for i in 0..N { out[i] = self[i].element_sqrt() }
+        out
+    }
+    fn element_exp(self) -> Self {
+        var out = self
+        for i in 0..N { out[i] = self[i].element_exp() }
+        out
+    }
+    fn element_expm1(self) -> Self {
+        var out = self
+        for i in 0..N { out[i] = self[i].element_expm1() }
+        out
+    }
+    fn element_log(self) -> Self {
+        var out = self
+        for i in 0..N { out[i] = self[i].element_log() }
+        out
+    }
+    fn element_log1p(self) -> Self {
+        var out = self
+        for i in 0..N { out[i] = self[i].element_log1p() }
+        out
+    }
+    fn element_sin(self) -> Self {
+        var out = self
+        for i in 0..N { out[i] = self[i].element_sin() }
+        out
+    }
+    fn element_cos(self) -> Self {
+        var out = self
+        for i in 0..N { out[i] = self[i].element_cos() }
+        out
+    }
+    fn element_tan(self) -> Self {
+        var out = self
+        for i in 0..N { out[i] = self[i].element_tan() }
+        out
+    }
+    fn element_tanh(self) -> Self {
+        var out = self
+        for i in 0..N { out[i] = self[i].element_tanh() }
+        out
+    }
+    fn element_abs(self) -> Self {
+        var out = self
+        for i in 0..N { out[i] = self[i].element_abs() }
+        out
+    }
+    fn element_round(self) -> Self {
+        var out = self
+        for i in 0..N { out[i] = self[i].element_round() }
+        out
+    }
+    fn element_floor(self) -> Self {
+        var out = self
+        for i in 0..N { out[i] = self[i].element_floor() }
+        out
+    }
+    fn element_ceil(self) -> Self {
+        var out = self
+        for i in 0..N { out[i] = self[i].element_ceil() }
+        out
+    }
+    fn element_square(self) -> Self {
+        var out = self
+        for i in 0..N { out[i] = self[i].element_square() }
+        out
+    }
+}
+pub fn sqrt[T: Elementary](x: T) -> T { x.element_sqrt() }
+pub fn exp[T: Elementary](x: T) -> T { x.element_exp() }
+pub fn expm1[T: Elementary](x: T) -> T { x.element_expm1() }
+pub fn log[T: Elementary](x: T) -> T { x.element_log() }
+pub fn log1p[T: Elementary](x: T) -> T { x.element_log1p() }
+pub fn sin[T: Elementary](x: T) -> T { x.element_sin() }
+pub fn cos[T: Elementary](x: T) -> T { x.element_cos() }
+pub fn tan[T: Elementary](x: T) -> T { x.element_tan() }
+pub fn tanh[T: Elementary](x: T) -> T { x.element_tanh() }
+pub fn abs[T: Elementary](x: T) -> T { x.element_abs() }
+pub fn round[T: Elementary](x: T) -> T { x.element_round() }
+pub fn floor[T: Elementary](x: T) -> T { x.element_floor() }
+pub fn ceil[T: Elementary](x: T) -> T { x.element_ceil() }
+
+pub trait ArrayMath {
+    fn sqrt(self) -> Self
+    fn exp(self) -> Self
+    fn expm1(self) -> Self
+    fn log(self) -> Self
+    fn log1p(self) -> Self
+    fn sin(self) -> Self
+    fn cos(self) -> Self
+    fn tan(self) -> Self
+    fn tanh(self) -> Self
+    fn abs(self) -> Self
+    fn round(self) -> Self
+    fn floor(self) -> Self
+    fn ceil(self) -> Self
+    fn square(self) -> Self
+}
+impl[const N: usize, T: Elementary + Copy] ArrayMath for [N]T {
+    fn sqrt(self) -> Self { self.element_sqrt() }
+    fn exp(self) -> Self { self.element_exp() }
+    fn expm1(self) -> Self { self.element_expm1() }
+    fn log(self) -> Self { self.element_log() }
+    fn log1p(self) -> Self { self.element_log1p() }
+    fn sin(self) -> Self { self.element_sin() }
+    fn cos(self) -> Self { self.element_cos() }
+    fn tan(self) -> Self { self.element_tan() }
+    fn tanh(self) -> Self { self.element_tanh() }
+    fn abs(self) -> Self { self.element_abs() }
+    fn round(self) -> Self { self.element_round() }
+    fn floor(self) -> Self { self.element_floor() }
+    fn ceil(self) -> Self { self.element_ceil() }
+    fn square(self) -> Self { self.element_square() }
+}

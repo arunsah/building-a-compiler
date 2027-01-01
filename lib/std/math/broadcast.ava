@@ -1,0 +1,43 @@
+import "std/numeric" { Error }
+
+// Rank-independent check for a proposed output. Missing leading axes have extent 1.
+pub fn fits(a: &[?]usize, b: &[?]usize, out: &[?]usize) -> bool {
+    if out.len() < a.len() or out.len() < b.len() { return false }
+    if out.len() != a.len() and out.len() != b.len() { return false }
+    for k in 0..out.len() {
+        let x = if k < a.len() { a[a.len() - 1 - k] } else { 1usize }
+        let y = if k < b.len() { b[b.len() - 1 - k] } else { 1usize }
+        if x != y and x != 1 and y != 1 { return false }
+        if out[out.len() - 1 - k] != (if x == 1 { y } else { x }) { return false }
+    }
+    true
+}
+
+// Rank-two kernel. Singleton axes reuse an input element without copying it.
+pub fn broadcast_add_into(a: &[?, ?]f32, b: &[?, ?]f32, out: &mut [?, ?]f32) -> Result[void, Error] {
+    let x = a.shape()
+    let y = b.shape()
+    let d = out.shape()
+    if not fits(x, y, d) { return Result.Err(Error.Shape) }
+    for i in 0..d[0] {
+        let ai = if x[0] == 1 { 0usize } else { i }
+        let bi = if y[0] == 1 { 0usize } else { i }
+        for j in 0..d[1] {
+            let aj = if x[1] == 1 { 0usize } else { j }
+            let bj = if y[1] == 1 { 0usize } else { j }
+            out[i, j] = a[ai, aj] + b[bi, bj]
+        }
+    }
+    Result.Ok(())
+}
+// Both inputs have the same logical channels. The destination may have gaps.
+pub fn normalize_into(image: &[h?, w?, c?]f32, mean: &[c?]f32, scale: &[c?]f32,
+                  out: &mut [h?, w?, c?]f32) {
+    for y in 0..h {
+        for x in 0..w {
+            for k in 0..c {
+                out[y, x, k] = (image[y, x, k] - mean[k]) / scale[k]
+            }
+        }
+    }
+}

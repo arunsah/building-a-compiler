@@ -1,0 +1,8 @@
+import "std/random/launch" as random
+import "std/process" { Context }
+import "std/io"
+fn main(ctx: &Context) -> i32 {
+    var rng = random.application(ctx) catch _ { return 1 }
+    io.println(rng.seed(),rng.next())
+    0
+}

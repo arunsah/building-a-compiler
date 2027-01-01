@@ -36,5 +36,8 @@ fn main() -> i32 {
     if not agrees(decimal(-42i8, digits = 5, group = 3), "-00_042") { return 12 }
     if not agrees(binary(42u16, prefix = true), "0b101010") { return 13 }
     if not agrees(octal(42u128), "52") { return 14 }
+    if not agrees(binary(u8.MAX), "11111111") { return 15 }
+    if not agrees(binary(i16.MIN), "-1000000000000000") { return 16 }
+    if not agrees(hex(u128.MAX), "ffffffffffffffffffffffffffffffff") { return 17 }
     42
 }

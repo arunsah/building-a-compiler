@@ -1,0 +1,11 @@
+import "std/diff" { Dual, Arithmetic, grad }
+import "std/io"
+fn objective[T: Arithmetic](x: T) -> T where T: Copy { x*x + (x+x) }
+fn ordinary(x: f32) -> f32 { x*x + 2.0*x }
+fn main() -> i32 {
+    let slope = grad(objective, 3.0)
+    let offset = Dual { value = 2.0, Δ = 0.0 }
+    let other = grad(fn(x) { x*x + offset*x }, 3.0)
+    io.println(ordinary(3.0), slope, other)
+    if slope == 8.0 and other == 8.0 { 0 } else { 1 }
+}

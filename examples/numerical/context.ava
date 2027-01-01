@@ -1,0 +1,9 @@
+import "std/io"
+import "std/random/launch" { Rng }
+import "std/random" { Sample }
+
+fn main() with (rng: &mut Rng) {
+    var weights: [2,3]f32 = 0.0
+    weights.uniform(low = -1.0, high = 1.0)
+    io.println(rng.seed(),rng.count())
+}

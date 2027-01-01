@@ -514,8 +514,9 @@ impl[T: Integer] Display for Radix[T] {
     fn display(self: &Self, out: &mut Formatter) -> Result[void, FormatError] {
         let negative = self.value.negative()
         let bits = self.value.integer_bits()
-        if bits > 4096 or bits == 0 { return Result.Err(FormatError.Invalid) }
-        var words: [128]u32 = 0
+        if bits > 4096 or bits == 0 or bits > size_of[T]() * 8 { return Result.Err(FormatError.Invalid) }
+        // Two u32 limbs per input word, including the sub-word integer types.
+        var words: [(size_of[T]() + 7) / 8 * 2]u32 = 0
         var carry = negative
         let length = (bits + 63) / 64
         for i in 0..length {
@@ -531,7 +532,7 @@ impl[T: Integer] Display for Radix[T] {
             if self.base == 8 { out.write("0o")? }
             if self.base == 2 { out.write("0b")? }
         }
-        var buf: [4096]u8 = 0
+        var buf: [size_of[T]() * 8]u8 = 0
         var start = buf.len()
         let alpha = if self.uppercase { 55u64 } else { 87u64 }
         var used = 2 * length
@@ -545,6 +546,7 @@ impl[T: Integer] Display for Radix[T] {
                 words[j] = q as u32
                 r = v - q * self.base
             }
+            if start == 0 { return Result.Err(FormatError.Invalid) }
             start -= 1
             buf[start] = (if r < 10 { 48u64 + r } else { alpha + r }) as u8
             while used > 0 and words[used - 1] == 0 { used -= 1 }

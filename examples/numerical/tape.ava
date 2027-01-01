@@ -1,0 +1,30 @@
+import "std/diff" { Tape, Error }
+import "std/io"
+fn example() -> Result[i32,Error] {
+    var tape = Tape[8,24].init()
+    var x = [[1.0,2.0],[2.0,1.0]]
+    let w = [[1.0],[1.0]]
+    let b = [[0.0]]
+    let a = tape.input(x)?
+    let weight = tape.input(w)?
+    let bias = tape.input(b)?
+    let product = tape.matmul(a,weight)?
+    let z = tape.add(product,bias)?
+    let y = tape.relu(z)?
+    let square = tape.mul(y,y)?
+    let loss = tape.sum(square)?
+    x[0,0] = 100.0
+    let value = tape.value_and_grad(loss)?
+    var dw: [2,1]f32 = 0.0
+    var db: [1,1]f32 = 0.0
+    tape.gradient_into(weight,dw)?
+    tape.gradient_into(bias,db)?
+    io.println(value,dw[0,0],dw[1,0],db[0,0])
+    if value != 18.0 or dw != [[18.0],[18.0]] or db != [[12.0]] { return Result.Ok(1) }
+    let seed = [[1.0],[0.0]]
+    tape.backward(y,seed)?
+    tape.gradient_into(weight,dw)?
+    if dw != [[1.0],[2.0]] or not tape.sum(y).is_err() { return Result.Ok(2) }
+    Result.Ok(0)
+}
+fn main() -> i32 { example() catch _ { 3 } }

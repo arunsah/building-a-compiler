@@ -723,3 +723,127 @@ impl[const Bits: usize] Int[Bits] {
         Result.Ok(Self.from_be_bytes(bytes))
     }
 }
+
+// End of generated methods.
+
+// Integer powers square only while there are exponent bits left.
+impl[const Bits: usize] Int[Bits] {
+    pub fn max(self, other: Self) -> Self { if self >= other { self } else { other } }
+    pub fn min(self, other: Self) -> Self { if self <= other { self } else { other } }
+    pub fn clamp(self, low: Self, high: Self) -> Self { self.max(low).min(high) }
+    pub fn square(self) -> Self { self * self }
+    pub fn cube(self) -> Self { self * self * self }
+    pub fn pow(self, n: usize) -> Self { self.wrapping_pow(n) }
+    pub fn wrapping_pow(self, var n: usize) -> Self {
+        var value: Self = 1
+        var base = self
+        while n > 0 {
+            if (n & 1) != 0 { value = value.wrapping_mul(base) }
+            n >>= 1
+            if n > 0 { base = base.wrapping_mul(base) }
+        }
+        value
+    }
+    pub fn checked_pow(self, var n: usize) -> Result[Self, ArithmeticError] {
+        var value: Self = 1
+        var base = self
+        while n > 0 {
+            if (n & 1) != 0 { value = value.checked_mul(base)? }
+            n >>= 1
+            if n > 0 { base = base.checked_mul(base)? }
+        }
+        Result.Ok(value)
+    }
+    pub fn saturating_pow(self, var n: usize) -> Self {
+        var value: Self = 1
+        var base = self
+        while n > 0 {
+            if (n & 1) != 0 { value = value.saturating_mul(base) }
+            n >>= 1
+            if n > 0 { base = base.saturating_mul(base) }
+        }
+        value
+    }
+}
+impl[const Bits: usize] UInt[Bits] {
+    pub fn max(self, other: Self) -> Self { if self >= other { self } else { other } }
+    pub fn min(self, other: Self) -> Self { if self <= other { self } else { other } }
+    pub fn clamp(self, low: Self, high: Self) -> Self { self.max(low).min(high) }
+    pub fn square(self) -> Self { self * self }
+    pub fn cube(self) -> Self { self * self * self }
+    pub fn pow(self, n: usize) -> Self { self.wrapping_pow(n) }
+    pub fn wrapping_pow(self, var n: usize) -> Self {
+        var value: Self = 1
+        var base = self
+        while n > 0 {
+            if (n & 1) != 0 { value = value.wrapping_mul(base) }
+            n >>= 1
+            if n > 0 { base = base.wrapping_mul(base) }
+        }
+        value
+    }
+    pub fn checked_pow(self, var n: usize) -> Result[Self, ArithmeticError] {
+        var value: Self = 1
+        var base = self
+        while n > 0 {
+            if (n & 1) != 0 { value = value.checked_mul(base)? }
+            n >>= 1
+            if n > 0 { base = base.checked_mul(base)? }
+        }
+        Result.Ok(value)
+    }
+    pub fn saturating_pow(self, var n: usize) -> Self {
+        var value: Self = 1
+        var base = self
+        while n > 0 {
+            if (n & 1) != 0 { value = value.saturating_mul(base) }
+            n >>= 1
+            if n > 0 { base = base.saturating_mul(base) }
+        }
+        value
+    }
+}
+
+impl[const Bits: usize] Int[Bits] {
+    pub fn wrapping_abs(self) -> Self { if self < 0 { self.negate() } else { self } }
+    pub fn unsigned_abs(self) -> UInt[Bits] { self.wrapping_abs().to_unsigned[Bits]() }
+    pub fn checked_abs(self) -> Result[Self, ArithmeticError] {
+        if self == Self.MIN { return Result.Err(ArithmeticError.Overflow) }
+        Result.Ok(self.wrapping_abs())
+    }
+    pub fn saturating_abs(self) -> Self { self.checked_abs() ?? Self.MAX }
+    pub fn abs(self) -> Self {
+        // Use the same quotient overflow diagnostic as machine integers.
+        if self == Self.MIN { return self / -1 }
+        self.wrapping_abs()
+    }
+    pub fn div_floor(self, d: Self) -> Self {
+        let (q,r) = self.div_rem(d)
+        if r != 0 and (self < 0) != (d < 0) { q-1 } else { q }
+    }
+    pub fn div_ceil(self, d: Self) -> Self {
+        let (q,r) = self.div_rem(d)
+        if r != 0 and (self < 0) == (d < 0) { q+1 } else { q }
+    }
+}
+impl[const Bits: usize] UInt[Bits] {
+    pub fn div_floor(self, d: Self) -> Self { self/d }
+    pub fn div_ceil(self, d: Self) -> Self {
+        let (q,r) = self.div_rem(d)
+        if r != 0 { q+1 } else { q }
+    }
+    pub fn gcd(self, other: Self) -> Self {
+        var a = self
+        var b = other
+        while b != 0 {
+            let r = a%b
+            a = b
+            b = r
+        }
+        a
+    }
+    pub fn checked_lcm(self, other: Self) -> Result[Self, ArithmeticError] {
+        if self == 0 { return Result.Ok(0) }
+        (self / self.gcd(other)).checked_mul(other)
+    }
+}

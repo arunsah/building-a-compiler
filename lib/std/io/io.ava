@@ -33,6 +33,9 @@ impl TextSink[Error] for Console {
     }
 }
 
+// Terminate with failure after reporting an unrecoverable launch error.
+pub fn fail() -> void { failed() }
+
 fn failed() -> void {
     // Even stderr may be unavailable. Never recurse into the same formatter.
     stop_program(1)

@@ -1,0 +1,10 @@
+import "std/io"
+import "std/random/launch" { Rng }
+import "std/random" { Sample }
+
+fn main() -> i32 with (rng: &mut Rng) {
+    var weights: [2,2]f32 = 0.0
+    weights.normal(mean = 0.0, std = 0.01)
+    io.println(rng.seed(),rng.count(),weights[1,1])
+    if rng.count() == 4 { 0 } else { 1 }
+}

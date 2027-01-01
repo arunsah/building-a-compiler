@@ -1,0 +1,22 @@
+import "std/io"
+import "std/math" { checked_square_into }
+fn main() -> i32 {
+    let src = [2u8, 3, 16, 4]
+    var dst: [4]u8 = 77
+    checked_square_into(src, dst) catch err {
+        io.println(err.index, err.completed, dst[0], dst[1], dst[2], dst[3])
+        if err.completed != 0 or err.index != 2 { return 1 }
+    }
+    if dst != [77u8, 77, 77, 77] { return 2 }
+    checked_square_into(src, dst, on_error = .KeepProgress) catch err {
+        io.println(err.index, err.completed, dst[0], dst[1], dst[2], dst[3])
+        if err.completed != 2 or err.index != 2 { return 3 }
+    }
+    if dst != [4u8, 9, 77, 77] { return 4 }
+    var gaps: [8]u8 = 77
+    checked_square_into(src, &mut gaps[..].step_by(2), on_error = .KeepProgress) catch err {
+        if err.completed != 2 { return 5 }
+    }
+    if gaps != [4u8, 77, 9, 77, 77, 77, 77, 77] { return 6 }
+    0
+}

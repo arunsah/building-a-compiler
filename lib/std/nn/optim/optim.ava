@@ -1,0 +1,162 @@
+```
+## One update per parameter
+
+A model owns its f32 master values. Layer paths carry small keys. Use
+one Owners counter for all models whose keys could meet. Replacing a
+slot changes its generation. A normal update changes only the revision.
+Compute gradients at one revision and reject stale updates.
+
+AdamW applies decoupled decay. Set decay to zero for Adam. The two
+moments belong to the optimiser, so prediction needs only a Store.
+```
+pub enum Problem { Exhausted, Owner, Slot, Stale, NonFinite, Domain }
+pub struct Owners { next: usize }
+impl Drop for Owners { fn drop(self: &mut Self) -> void {} }
+impl Owners {
+    pub fn init() -> Self { Self { next = 0 } }
+    fn issue(self: &mut Self) -> Result[usize, Problem] {
+        if self.next == usize.MAX { return Result.Err(Problem.Exhausted) }
+        self.next += 1
+        Result.Ok(self.next)
+    }
+}
+pub struct Key { owner: usize, slot: usize, generation: usize }
+pub struct Revision { owner: usize, version: usize }
+pub struct Store[const N: usize] {
+    owner: usize, version: usize, generation: [N]usize,
+    values: [N]f32, trainable: [N]bool,
+}
+impl[const N: usize] Drop for Store[N] { fn drop(self: &mut Self) -> void {} }
+impl[const N: usize] Store[N] {
+    pub fn init(owners: &mut Owners, initial: [N]f32) -> Result[Self,Problem] {
+        for v in initial {
+            if not v.is_finite() { return Result.Err(Problem.NonFinite) }
+        }
+        let id = owners.issue()?
+        let generation: [N]usize = 0
+        let flags: [N]bool = true
+        Result.Ok(Self { owner = id, version = 0, generation, values = initial, trainable = flags })
+    }
+    pub fn key(self: &Self, slot: usize) -> Result[Key,Problem] {
+        if slot >= N { return Result.Err(Problem.Slot) }
+        Result.Ok(Key { owner = self.owner, slot, generation = self.generation[slot] })
+    }
+    pub fn resolve(self: &Self, k: Key) -> Result[usize,Problem] {
+        if k.owner != self.owner { return Result.Err(Problem.Owner) }
+        if k.slot >= N { return Result.Err(Problem.Slot) }
+        if k.generation != self.generation[k.slot] { return Result.Err(Problem.Stale) }
+        Result.Ok(k.slot)
+    }
+    pub fn get(self: &Self, k: Key) -> Result[f32,Problem] {
+        let i = self.resolve(k)?
+        Result.Ok(self.values[i])
+    }
+    pub fn revision(self: &Self) -> Revision { Revision { owner = self.owner, version = self.version } }
+    pub fn data(self: &Self) -> &[N]f32 { &self.values }
+    pub fn replace(self: &mut Self, k: Key, value: f32) -> Result[Key,Problem] {
+        let i = self.resolve(k)?
+        if self.version == usize.MAX { return Result.Err(Problem.Exhausted) }
+        if not value.is_finite() { return Result.Err(Problem.NonFinite) }
+        self.version += 1
+        self.generation[i] += 1
+        self.values[i] = value
+        self.key(i)
+    }
+    pub fn train(self: &mut Self, k: Key, enabled: bool) -> Result[void,Problem] {
+        let i = self.resolve(k)?
+        if self.version == usize.MAX { return Result.Err(Problem.Exhausted) }
+        self.version += 1
+        self.trainable[i] = enabled
+        Result.Ok(())
+    }
+    fn validate(self: &Self, rev: Revision, rate: f32, scale: f32) -> Result[void,Problem] {
+        if rev.owner != self.owner { return Result.Err(Problem.Owner) }
+        if rev.version != self.version { return Result.Err(Problem.Stale) }
+        if self.version == usize.MAX { return Result.Err(Problem.Exhausted) }
+        if not rate.is_finite() or rate < 0.0 or not scale.is_finite() or scale <= 0.0 {
+            return Result.Err(Problem.Domain)
+        }
+        Result.Ok(())
+    }
+    pub fn sgd(self: &mut Self, rev: Revision, grad: &[N]f32, rate: f32,
+               scale: f32 = 1.0) -> Result[void,Problem] {
+        self.validate(rev,rate,scale)?
+        for i in 0..N {
+            if self.trainable[i] {
+                let next = self.values[i] - rate*(grad[i]/scale)
+                if not next.is_finite() { return Result.Err(Problem.NonFinite) }
+            }
+        }
+        for i in 0..N {
+            if self.trainable[i] { self.values[i] -= rate*(grad[i]/scale) }
+        }
+        self.version += 1
+        Result.Ok(())
+    }
+}
+
+pub struct Adam[const N: usize] {
+    owner: usize, generations: [N]usize,
+    m: [N]f32, v: [N]f32, steps: [N]usize,
+}
+impl[const N: usize] Adam[N] {
+    pub fn init(store: &Store[N]) -> Self {
+        let zeros: [N]f32 = 0.0
+        let counts: [N]usize = 0
+        Self { owner = store.owner, generations = store.generation, m = zeros, v = zeros, steps = counts }
+    }
+
+    // Replay the same arithmetic in the commit pass. No model-sized
+    // temporary, and a failed late coordinate cannot change earlier slots.
+    pub fn step(self: &mut Self, store: &mut Store[N], rev: Revision, grad: &[N]f32,
+                rate: f32, decay: f32 = 0.0, scale: f32 = 1.0) -> Result[void,Problem] {
+        store.validate(rev,rate,scale)?
+        if self.owner != store.owner { return Result.Err(Problem.Owner) }
+        if not decay.is_finite() or decay < 0.0 { return Result.Err(Problem.Domain) }
+        for pass in 0..2 {
+            for i in 0..N {
+                if self.generations[i] != store.generation[i] { return Result.Err(Problem.Stale) }
+                if not store.trainable[i] { continue }
+                let g = grad[i]/scale
+                let t = self.steps[i]+1
+                let m = self.m[i] + (g-self.m[i])*0.1
+                let v = self.v[i] + (g*g-self.v[i])*0.001
+                let a = m / (1.0-0.9.pow(t as f32))
+                let b = v / (1.0-0.999.pow(t as f32))
+                let w = store.values[i]
+                let next = w - rate*(a/(b.sqrt()+0.00000001) + decay*w)
+                if not v.is_finite() or not next.is_finite() { return Result.Err(Problem.NonFinite) }
+                if pass == 1 {
+                    self.m[i] = m
+                    self.v[i] = v
+                    self.steps[i] = t
+                    store.values[i] = next
+                }
+            }
+        }
+        store.version += 1
+        Result.Ok(())
+    }
+}
+
+```
+## Gradient clipping
+
+Combine the loss scale and the number of valid observations in divisor.
+Compute the norm in f64 to avoid overflowing when squaring f32 values.
+Return the original unscaled norm. Failure leaves the buffer untouched.
+```
+pub fn clip_norm(grad: &mut [?]f32, limit: f32, divisor: f32 = 1.0) -> Result[f64,Problem] {
+    if not limit.is_finite() or limit < 0.0 or not divisor.is_finite() or divisor <= 0.0 {
+        return Result.Err(Problem.Domain)
+    }
+    var sum = 0.0f64
+    for x in grad {
+        if not x.is_finite() { return Result.Err(Problem.NonFinite) }
+        sum += ((x as f64)/(divisor as f64)).square()
+    }
+    let norm = sum.sqrt()
+    let factor = if norm > (limit as f64) { (limit as f64)/norm } else { 1.0f64 }
+    for v in &mut grad { v = (((v as f64)/(divisor as f64))*factor) as f32 }
+    Result.Ok(norm)
+}

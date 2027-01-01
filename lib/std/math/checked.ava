@@ -1,0 +1,30 @@
+@derive(Equal)
+pub enum OnError { Preserve, KeepProgress }
+pub struct Failure { pub index: usize, pub completed: usize, pub cause: ArithmeticError }
+
+```
+## Checked byte squares
+
+Preserve validates every input before the first write. KeepProgress
+saves the valid prefix and reports the number of outputs written.
+Indices are logical positions even for reversed and stepped views.
+```
+pub fn checked_square_into(src: &[n?]u8, dst: &mut [n?]u8,
+                           on_error: OnError = OnError.Preserve) -> Result[void, Failure] {
+    if on_error == OnError.Preserve {
+        for i in 0..n {
+            let _ = src[i].checked_square() catch err {
+                return Result.Err(Failure { index = i, completed = 0, cause = err })
+            }
+        }
+        for i in 0..n { dst[i] = src[i].square() }
+    } else {
+        for i in 0..n {
+            let value = src[i].checked_square() catch err {
+                return Result.Err(Failure { index = i, completed = i, cause = err })
+            }
+            dst[i] = value
+        }
+    }
+    Result.Ok(())
+}

@@ -1,0 +1,32 @@
+import "std/random" { Rng, Sample }
+import "std/io"
+fn main() -> i32 {
+    var r = Rng.new(seed = 0)
+    let x = r.words_at(0)
+    if x != [0x6627e8d5u32,0xe169c58du32,0xbc57ac4cu32,0x9b00dbd8u32] { return 1 }
+    var a = r.derive("weights")
+    var w: [2,2]f32 = 0.0
+    w.normal(mean = 0.0, std = 1.0) with (rng = r)
+    if w[1,1] != r.normal_at(3) { return 3 }
+    if r.derive("Aa").seed() == r.derive("BB").seed() { return 4 }
+    if r.between(4,4).is_some() or r.count() != 4 { return 5 }
+    let v = r.between(-10,5) ?? { return 6 }
+    if v < -10 or v >= 5 { return 7 }
+    let y = a.normal()
+    let z = a.unit()
+    io.println(y,z)
+    if y != a.normal_at(0) or z != a.unit_at(1) { return 2 }
+    var low: [2,2]bf16 = 0.0
+    low.uniform(-1.0,1.0) with (rng = r)
+    if low.max() >= 1.0 or low.min() < -1.0 { return 8 }
+    var half: [2]f16 = 0.0
+    half.normal(0.0,0.01) with (rng = r)
+    if not half.sum().is_finite() { return 9 }
+    let position = r.count()
+    half.uniform(1.0001,1.0009) with (rng = r)
+    if not half[0].is_nan() or r.count() != position { return 10 }
+    if r.bernoulli(-0.2) or r.bernoulli(f32.NAN) or r.count() != position { return 11 }
+    if r.try_bernoulli(2.0).is_some() or r.count() != position { return 12 }
+    if not (r.try_bernoulli(1.0) ?? false) or r.count() != position+1 { return 13 }
+    0
+}

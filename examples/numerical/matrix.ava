@@ -1,0 +1,12 @@
+import "std/math" { matrix, MatrixProduct }
+import "std/io"
+fn main() -> i32 {
+    let a = matrix([[1.0,2.0],[0.0,1.0]])
+    let b = matrix([[2.0,1.0],[3.0,4.0]])
+    let p = a × b
+    let q = a.matmul(b)
+    let r = a |*| b
+    io.println(p.data[0,1])
+    if p.data != q.data or q.data != r.data or p.data[0,1] != 9.0 { return 1 }
+    0
+}

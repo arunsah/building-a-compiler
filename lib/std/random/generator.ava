@@ -1,0 +1,131 @@
+````
+## Replaying a stream
+
+Each sample has a 64-bit position. Rejection retries use a separate
+64-bit block number so they never shift neighbouring samples.
+A copy of the cursor is a snapshot. Pass a mutable reference to advance it.
+
+```ava
+var r = random.Rng.new(seed = 42)
+let first = r.unit()
+let same = r.unit_at(0)
+```
+
+Philox4x32-10, round constants and test vectors from Random123
+(https://github.com/DEShawResearch/random123). This stream is for simulation.
+````
+pub struct Rng { key: u64, position: u64 }
+
+fn block(index: u64, retry: u64, key: u64) -> [4]u32 {
+    var a = [index as u32, (index >> 32) as u32, retry as u32, (retry >> 32) as u32]
+    var k = key as u32
+    var h = (key >> 32) as u32
+    for i in 0..10 {
+        let p = (a[0] as u64) * 0xd2511f53u64
+        let q = (a[2] as u64) * 0xcd9e8d57u64
+        a = [((q >> 32) as u32) ^ a[1] ^ k, q as u32,
+             ((p >> 32) as u32) ^ a[3] ^ h, p as u32]
+        k += 0x9e3779b9u32
+        h += 0xbb67ae85u32
+    }
+    a
+}
+fn fraction(word: u32) -> f32 { ((word >> 8) as f32) / 16777216.0 }
+
+impl Rng {
+    pub fn new(seed: u64) -> Self { Self { key = seed, position = 0 } }
+    pub fn seed(self: &Self) -> u64 { self.key }
+    pub fn count(self: &Self) -> u64 { self.position }
+    pub fn restore(seed: u64, position: u64) -> Self { Self { key = seed, position } }
+    pub fn derive(self: &Self, name: str) -> Self {
+        // Mix the parent key at each level. A simple XOR would collapse
+        // nested paths such as weights/weights back to the parent key.
+        var hash = 14695981039346656037u64
+        for c in name.chars() {
+            let bytes = c.encode_utf8()
+            for i in 0..bytes.1 { hash = (hash ^ (bytes.0[i] as u64))*1099511628211u64 }
+        }
+        let data = block(hash, 1, self.key)
+        Self.new(((data[0] as u64) << 32) | (data[1] as u64))
+    }
+    pub fn words_at(self: &Self, index: u64) -> [4]u32 { block(index,0,self.key) }
+    pub fn unit_at(self: &Self, index: u64) -> f32 {
+        let words = block(index,0,self.key)
+        fraction(words[0])
+    }
+    fn take(self: &mut Self) -> u64 {
+        let index = self.position
+        self.position += 1
+        index
+    }
+    pub fn next(self: &mut Self) -> u32 {
+        let i = self.take()
+        let words = block(i,0,self.key)
+        words[0]
+    }
+    pub fn next64(self: &mut Self) -> u64 {
+        let i = self.take()
+        let words = block(i,0,self.key)
+        ((words[0] as u64) << 32) | (words[1] as u64)
+    }
+    pub fn between(self: &mut Self, low: i32, high: i32) -> Option[i32] {
+        if high <= low { return Option.None }
+        let width = ((high as i64)-(low as i64)) as usize
+        Option.Some(((low as i64)+(self.below(width) as i64)) as i32)
+    }
+    pub fn unit(self: &mut Self) -> f32 { fraction(self.next()) }
+    pub fn unit64(self: &mut Self) -> f64 {
+        let i = self.take()
+        let words = block(i,0,self.key)
+        let bits = ((words[0] as u64) << 21) | ((words[1] as u64) >> 11)
+        (bits as f64) / 9007199254740992.0
+    }
+    pub fn below(self: &mut Self, n: usize) -> usize requires n > 0 {
+        let i = self.take()
+        let cut = (0usize - n) % n
+        var retry = 0u64
+        loop {
+            let words = block(i,retry,self.key)
+            let raw = ((words[0] as usize) << 32) | (words[1] as usize)
+            if raw >= cut { return raw % n }
+            retry += 1
+        }
+    }
+    pub fn try_bernoulli(self: &mut Self, p: f32) -> Option[bool] {
+        if not (p >= 0.0 and p <= 1.0) { return Option.None }
+        Option.Some(self.unit64() < (p as f64))
+    }
+    pub fn bernoulli(self: &mut Self, p: f32) -> bool {
+        self.try_bernoulli(p) ?? false
+    }
+
+    // Marsaglia polar transform. One sample per counter, no spare to lose
+    // at a batch boundary. Work in f64 until the completed sample.
+    pub fn normal_at(self: &Self, index: u64) -> f32 {
+        var retry = 0u64
+        loop {
+            let words = block(index,retry,self.key)
+            let x = (words[0] as f64) / 2147483648.0 - 1.0
+            let y = (words[1] as f64) / 2147483648.0 - 1.0
+            let r = x*x + y*y
+            if r < 1.0 and r > 0.0 { return (x * (-2.0 * r.log() / r).sqrt()) as f32 }
+            retry += 1
+        }
+    }
+    pub fn normal(self: &mut Self, mean: f32 = 0.0, std: f32 = 1.0) -> f32 {
+        if not mean.is_finite() or not std.is_finite() or std < 0.0 { return f32.NAN }
+        let i = self.take()
+        mean + std * self.normal_at(i)
+    }
+}
+
+impl Rng {
+    pub fn uniform(self: &mut Self, low: f32, high: f32) -> f32 {
+        if not low.is_finite() or not high.is_finite() or low >= high { return f32.NAN }
+        let u = self.unit() as f64
+        let x = ((low as f64)*(1.0-u) + (high as f64)*u) as f32
+        if x < high { return x }
+        if high == 0.0 { return f32.from_bits(0x80000001) }
+        if high > 0.0 { f32.from_bits(high.to_bits()-1) } else { f32.from_bits(high.to_bits()+1) }
+    }
+}

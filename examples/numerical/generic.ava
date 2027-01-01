@@ -1,0 +1,16 @@
+import "std/io"
+import "std/nn" { Activations }
+import "std/diff" { Dual, grad }
+
+fn polynomial[T: Pointwise + Copy](x: T) -> T {
+    x.times(x).plus(x.plus(x))
+}
+fn main() -> i32 {
+    let x: [2,2]f16 = [[-2.0,0.0],[1.0,2.0]]
+    let y = x.relu()
+    let z = y.sigmoid()
+    let slope = grad(polynomial,3.0)
+    io.println(polynomial(3),polynomial(3.0),slope,y.sum())
+    if slope != 8.0 or z[0,0] != 0.5f16 or y.sum() != 3.0 { return 1 }
+    0
+}

@@ -1,0 +1,37 @@
+import "std/nn/optim" { Owners, Store, Problem, Key }
+import "std/io"
+
+struct Layer { w: Key, b: Key }
+struct Block { inner: Layer }
+struct Model { encoder: Block, head: Layer }
+
+fn forward(l: Layer, x: f32) -> Result[f32,Problem] with (store: &Store[3]) {
+    let w = store.get(l.w)?
+    let b = store.get(l.b)?
+    Result.Ok(w*x+b)
+}
+fn fit() -> Result[i32,Problem] {
+    var ids = Owners.init()
+    var s = Store[3].init(ids,[2.0,1.0,-1.0])?
+    let other = Store[3].init(ids,[4.0,1.0,-1.0])?
+    let w = s.key(0)?
+    let inner = Layer { w, b = s.key(1)? }
+    let net = Model { encoder = Block { inner }, head = Layer { w, b = s.key(2)? } }
+    let h = forward(net.encoder.inner,3.0) with (store = s)?
+    let y = forward(net.head,h) with (store = s)?
+    if y != 13.0 or not other.get(w).is_err() { return Result.Ok(1) }
+    let rev = s.revision()
+    let bad = [78.0,12.0,f32.NAN]
+    if not s.sgd(rev,bad,0.00390625).is_err() or s.get(w)? != 2.0 { return Result.Ok(2) }
+    let d = 2.0*(y-10.0)
+    let dh = d*s.get(w)?
+    let g = [d*h + dh*3.0,dh,d]
+    s.sgd(rev,g,0.00390625)?
+    if not s.sgd(rev,g,0.00390625).is_err() { return Result.Ok(3) }
+    let updated = s.get(w)?
+    let new_key = s.replace(w,3.0)?
+    if not s.get(w).is_err() or s.get(new_key)? != 3.0 { return Result.Ok(4) }
+    io.println(y,g[0],updated)
+    Result.Ok(if updated == 1.6953125 { 0 } else { 5 })
+}
+fn main() -> i32 { fit() catch _ { 6 } }
