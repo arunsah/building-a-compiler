@@ -14,6 +14,27 @@ builtin "memory.take" fn take[T](data: *mut T) -> T
 @derive(Equal)
 pub enum AllocError { InvalidAlignment, Overflow, Full, NotContiguous, WrongLayout }
 
+// Byte counts for known capacities. Use the checked functions below
+// when the multiplier is read at runtime.
+pub const KB: usize = 1000usize
+pub const MB: usize = 1000usize * KB
+pub const GB: usize = 1000usize * MB
+pub const KiB: usize = 1024usize
+pub const MiB: usize = 1024usize * KiB
+pub const GiB: usize = 1024usize * MiB
+
+fn scaled_bytes(count: usize, unit: usize) -> Result[usize, AllocError] {
+    if count > (0usize - 1) / unit { return Result.Err(AllocError.Overflow) }
+    Result.Ok(count * unit)
+}
+
+pub fn kb(n: usize) -> Result[usize, AllocError] { scaled_bytes(n, KB) }
+pub fn mb(n: usize) -> Result[usize, AllocError] { scaled_bytes(n, MB) }
+pub fn gb(n: usize) -> Result[usize, AllocError] { scaled_bytes(n, GB) }
+pub fn kib(n: usize) -> Result[usize, AllocError] { scaled_bytes(n, KiB) }
+pub fn mib(n: usize) -> Result[usize, AllocError] { scaled_bytes(n, MiB) }
+pub fn gib(n: usize) -> Result[usize, AllocError] { scaled_bytes(n, GiB) }
+
 @derive(Equal)
 pub struct Layout { bytes: usize, alignment: usize }
 
@@ -1718,12 +1739,13 @@ pub unsafe fn shared_bytes(anchor: &usize, data: *u8, count: usize) -> &[?]u8 {
 @move_only
 pub struct AppAllocator { workspace: Arena, pages: PageAllocator }
 
+unsafe fn application_capacity() -> usize { 0usize }
 unsafe fn application_buffer(size: usize) -> *mut u8 { null }
 
 impl AppAllocator {
     // Only the launcher owns the backing store until the last dependent drop.
     pub unsafe fn start() -> Self {
-        let capacity = 8388608usize
+        let capacity = unsafe { application_capacity() }
         let data = unsafe { application_buffer(capacity) }
         let workspace = Arena {
             data, capacity, used = 0, contiguous = true, policy = Policy { release = retain },

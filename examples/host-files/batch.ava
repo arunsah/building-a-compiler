@@ -1,0 +1,15 @@
+import "std/io"
+import "std/memory" { Allocator, AppAllocator, AllocError, repeated }
+
+fn main() -> i32 with (allocator: &mut AppAllocator) {
+    let layout = repeated[f32](12usize * 512 * 512) catch _ { return 1 }
+    io.println("bytes", layout.size())
+    let block = allocator.reserve(layout) catch err {
+        if err != AllocError.Full { return 2 }
+        io.println("full")
+        return 0
+    }
+    io.println("reserved")
+    drop(block)
+    0
+}

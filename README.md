@@ -1,10 +1,10 @@
 # Building a Compiler
 
-This is the companion to [Building a Compiler](https://arunsah.com/building-a-compiler/) by [Arun Sah](https://arunsah.com/). The book is complete in 68 lessons. We build the Ava compiler in C, then use Ava to check the examples in [the guide below](#a-short-guide-to-ava). You can run Ava programs on macOS and Linux and build native executables for Linux x86-64.
+This is the companion to [Building a Compiler](https://arunsah.com/building-a-compiler/) by [Arun Sah](https://arunsah.com/). We build the Ava compiler in C, then use Ava to check the examples in [the guide below](#a-short-guide-to-ava). You can run Ava programs on macOS and Linux and build native executables for Linux x86-64.
 
 ## Run a program
 
-These instructions use the current companion compiler. See [what changed since Lesson 68](CHANGELOG.md). For a book exercise, use the tag and commands linked from that lesson. The [final book checkpoint](https://github.com/arunsah/building-a-compiler/tree/v0.68.0) has its own README.
+These instructions use the current companion compiler. See [what changed since Lesson 68](CHANGELOG.md). For a book exercise, use the tag and commands linked from that lesson. The [Lesson 68 checkpoint](https://github.com/arunsah/building-a-compiler/tree/v0.68.0) has its own README.
 
 Use a terminal on the machine where you want to run Ava. With VS Code Remote SSH, open a terminal on the remote machine.
 
@@ -70,7 +70,7 @@ From the directory containing `hello.ava`, run one command at a time.
 
 | Command | What you should see |
 |---|---|
-| `ava --version` | The compiler version, for example `Ava 0.68.1`. |
+| `ava --version` | The compiler version, for example `Ava 0.69.0`. |
 | `ava info` | Version, host, native target and library directory. |
 | `ava check hello.ava` | `check ok`. The program has not run yet. |
 | `ava run hello.ava` | `Hello, World!`. The program supplies the shell exit status. |
@@ -89,6 +89,20 @@ You can also try these tools from the repository root.
 | `ava test examples/testing/math --list` | Five tests, each with a file, line and name. Remove `--list` to run them. |
 | `ava bench examples/benchmarks/sequence.ava --check` | `check ok` checks the benchmark without timing it. |
 | `ava verify examples/verification/digits.ava decode` | Ask the [optional verifier](tools/README.md) to check a function with Z3. |
+
+### Should I use macOS or Linux?
+
+On macOS, start with `ava run hello.ava`. You can work through the guide locally without starting a Linux VM. On both systems, `ava run` and `ava eval` execute Ava IR in the interpreter. Use `run` to see what the program prints and `eval` when you also want its return value.
+
+Try `ava info`. The **host** is where you are running the compiler. The **target** is where the executable produced by `ava build` can run. On an Apple silicon Mac you will see `Darwin arm64` as the host and `x86_64-linux` as the target.
+
+| What you want to try | Where to run it |
+|---|---|
+| Expressions, loops, collections or a numerical calculation | Use `ava run` or `ava eval` on either host. |
+| Generated code | Use `ava show ir hello.ava` or `ava show asm hello.ava` on either host. |
+| The native executable, calls to linked C code or a benchmark timing | Run on Linux x86-64. You can build there or copy the executable from macOS. |
+
+For a deterministic calculation, use the same compiler, libraries and inputs on both machines. You should get the same answer. Files, environment variables and child processes come from the machine running the program. Try the [image batch example](examples/host-files/batch.ava) to see how [available memory](#request-storage-once-at-entry) can change the answer even on the same Linux machine.
 
 ### Build an executable
 
@@ -2232,7 +2246,103 @@ fn main() -> i32 with (allocator: &mut AppAllocator) {
 42
 ```
 
-`AppAllocator` lives until `main` has released its local owners. The interpreter supplies an 8 MiB arena. Native Linux uses a page provider.
+`AppAllocator` lives until `main` has released its local owners. The interpreter provides an 8 MiB application arena by default. Dropping an owner retires its allocation. Its space stays reserved for this invocation. Fixed arrays, views and pointer records draw on a separate 64 MiB interpreter allowance.
+
+Use `--arena` to size the application arena and `--vm-memory` for the interpreter. For example, try `ava info --arena 16MiB --vm-memory 128MiB`. Both `run` and `eval` accept these options. A command-line size overrides `AVA_ARENA_SIZE` or `AVA_VM_MEMORY` respectively. Use positive byte counts up to 4294967295, or append KB, MB, GB, KiB, MiB or GiB. These limits cover accounted storage. The whole compiler process uses additional memory.
+
+From the companion repository root, try `examples/host-files/batch.ava`. Twelve 512 × 512 grayscale images with one `f32` per pixel need 12 MiB. The program asks for that much storage without loading any images.
+
+```sh
+./ava run examples/host-files/batch.ava --arena 8MiB
+```
+
+With `--arena 8MiB` on macOS and Linux the interpreter prints `bytes 12582912` and then `full`. Rerun the same file with `--arena 16MiB` to see `reserved`. Alternatively, change `12usize` to `4usize` in a copy. The smaller request fits. For larger datasets, allocate a smaller buffer once and reuse it across batches.
+
+On Linux x86-64, compare the original request with the native program.
+
+```sh
+./ava build examples/host-files/batch.ava -o batch && ./batch
+```
+
+The native allocator requests pages from Linux. It prints `reserved` on the second line if the request succeeds. Allocation can still fail, so handle the error in either mode.
+
+#### Express a memory size
+
+Use `KB`, `MB` and `GB` for powers of 1,000 and `KiB`, `MiB` and `GiB` for powers of 1,024. For input read at runtime use `memory.kb`, `mb`, `gb`, `kib`, `mib` or `gib`. They return `AllocError.Overflow` if the product cannot fit in a `usize`.
+
+<!-- ava: run id=memory/units -->
+```ava
+import "std/io"
+import "std/memory"
+import "std/memory" { MiB }
+
+fn main() {
+    let bytes = memory.mib(96) catch _ { return }
+    io.println(256 * MiB, bytes / MiB)
+}
+```
+
+**Output**
+
+```text
+268435456 96
+```
+
+#### Compare three camera frames
+
+Each grayscale frame has 32 × 32 pixels. Keep the last frame and borrow the unused space for the next frame and its change mask. The child ends on return, so a third frame needs no additional storage.
+
+<!-- ava: run id=memory/camera -->
+```ava
+import "std/array"
+import "std/io"
+import "std/memory" { Arena, AllocError, KiB }
+
+const pixels: usize = 32usize * 32usize
+
+fn changes(work: &mut Arena, previous: &mut [?]u8, first: usize)
+    -> Result[usize, AllocError]
+{
+    var temp = work.scratch()
+    var frame = array.filled([pixels], 0u8) with (allocator = temp)?
+    var mask = array.filled([pixels], 0u8) with (allocator = temp)?
+
+    var count = 0usize
+    for i in 0..pixels {
+        if i >= first { frame[i] = 255u8 }
+        if frame[i] != previous[i] { mask[i] = 1u8 }
+        previous[i] = frame[i]
+    }
+    for i in 0..pixels { count += mask[i] as usize }
+    Result.Ok(count)
+}
+
+fn demo() -> Result[void, AllocError] {
+    var bytes: [3 * KiB]u8 = 0
+    var work = Arena.new(bytes)
+    var previous = array.filled([pixels], 0u8) with (allocator = work)?
+    for first in [768usize, 256usize, 256usize] {
+        let n = changes(work, previous, first)?
+        io.println("changed", n, "parent bytes", work.used())
+    }
+    Result.Ok(())
+}
+
+fn main() -> i32 {
+    demo() catch _ { io.println("allocation failed"); return 1 }
+    0
+}
+```
+
+**Output**
+
+```text
+changed 256 parent bytes 1024
+changed 512 parent bytes 1024
+changed 0 parent bytes 1024
+```
+
+Remove `temp` and allocate both buffers from `work`. The first frame then uses all 3 KiB and the next allocation fails. A scratch scope recovers storage. Changes to `previous` survive.
 
 #### Observe the first grant
 
@@ -5015,7 +5125,7 @@ From the companion root, choose new output paths. `test` executes trusted progra
 
 Look in the raw Markdown just above each example for `id=`. Use the complete name to select one case or the part before the slash for a group.
 
-The standalone guide uses the companion compiler v0.68.1. Keep the compiler and its `lib` directory too if you want to run the programs offline. To check or extract examples offline, also keep `tools/avadoc/` and the source page. You can give `test` and `extract` the exported `Ava.md` in place of `README.md`. The optional links to additional examples require a connection. The code is available under the MIT licence. Copyright 2026 Arun Sah.
+The standalone guide uses the companion compiler v0.69.0. Keep the compiler and its `lib` directory too if you want to run the programs offline. To check or extract examples offline, also keep `tools/avadoc/` and the source page. You can give `test` and `extract` the exported `Ava.md` in place of `README.md`. The optional links to additional examples require a connection. The code is available under the MIT licence. Copyright 2026 Arun Sah.
 
 <!-- ava:guide end -->
 
@@ -5023,9 +5133,9 @@ The standalone guide uses the companion compiler v0.68.1. Keep the compiler and 
 
 Begin with the [preface](https://arunsah.com/building-a-compiler/preface/). Use [generics](#imports-and-generic-functions), [traits](#traits-and-operators) and [closures](#remember-a-running-total) above for the basics. For larger variants see the [generic](examples/generics/README.md), [trait](examples/traits/README.md) and [closure](examples/closures/README.md) directories. The [examples](examples/README.md) include [entry points](examples/execution/README.md), [program arguments](examples/process/README.md) and [profiles](examples/profiles/README.md). Try `./ava eval examples/sum-even.ava` and `./ava show ir examples/sum-even.ava` to follow the same calculation at two levels.
 
-Use the [list of all 68 checkpoints](https://arunsah.com/building-a-compiler/checkpoints.tsv) to find the code for a lesson. For example, `git switch --detach v0.4.0` selects Lesson 4. Rebuild the compiler when switching versions and use the matching library. From Lesson 6 through Lesson 60, `run` displays the result. Use `eval` for that purpose from Lesson 61 onward.
+Use the [list of lesson checkpoints](https://arunsah.com/building-a-compiler/checkpoints.tsv) to find the code for a lesson. For example, `git switch --detach v0.4.0` selects Lesson 4. Rebuild the compiler when switching versions and use the matching library. From Lesson 6 through Lesson 60, `run` displays the result. Use `eval` for that purpose from Lesson 61 onward.
 
-[Lesson 68](https://arunsah.com/building-a-compiler/can-we-trust-the-examples-in-our-documentation/) is the final lesson. Its [compiler and library](https://github.com/arunsah/building-a-compiler/tree/v0.68.0) are tagged `v0.68.0`. The [epilogue](https://arunsah.com/building-a-compiler/epilogue/) looks back at what we built and asks how much of the compiler we can now write in Ava.
+[Lesson 68](https://arunsah.com/building-a-compiler/can-we-trust-the-examples-in-our-documentation/) introduced the documentation verifier. Its [compiler and library](https://github.com/arunsah/building-a-compiler/tree/v0.68.0) are tagged `v0.68.0`. The [epilogue](https://arunsah.com/building-a-compiler/epilogue/) looks back at what we built and asks how much of the compiler we can now write in Ava.
 
 Building the compiler and running the guide need no Python. See [Optional tools](tools/README.md) for proof, build reuse, offline packages and table generation.
 

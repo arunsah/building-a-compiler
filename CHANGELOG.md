@@ -1,6 +1,12 @@
 # Changelog
 
-This file records changes since the [final book checkpoint](https://github.com/arunsah/building-a-compiler/tree/v0.68.0). For the code that goes with an earlier lesson, use the [list of lesson checkpoints](https://arunsah.com/building-a-compiler/checkpoints.tsv).
+This file records changes since the [Lesson 68 checkpoint](https://github.com/arunsah/building-a-compiler/tree/v0.68.0). For the code that goes with an earlier lesson, use the [list of lesson checkpoints](https://arunsah.com/building-a-compiler/checkpoints.tsv).
+
+## v0.69.0
+
+- `ava run` and `ava eval` accept `--arena` and `--vm-memory`. Use `ava info` to check the effective sizes and their sources. The default 8 MiB application arena now has its own allowance outside the 64 MiB interpreter storage budget.
+- Use `std/memory` decimal and binary byte constants or checked conversions such as `memory.mib(n)`. See `examples/units` and `examples/limits`.
+- Inferred function bodies now see the declared integer types of constants. A division such as `4194304usize / MiB` has the same meaning inside a print call and in a typed return expression.
 
 ## v0.68.1
 

@@ -1,0 +1,15 @@
+import "std/io"
+import "./scale.ava" { block }
+
+const KiB: usize = 1024
+const MiB: usize = 1024 * KiB
+
+fn count(unit: usize) -> usize { 4194304usize / unit }
+fn explicit() -> usize { 4194304usize / MiB }
+fn inferred() { 4194304usize / MiB }
+
+fn main() {
+    let local: usize = MiB
+    io.println(4194304usize / MiB, 4194304usize / block)
+    io.println(count(local), count(MiB), explicit(), inferred())
+}

@@ -1,0 +1,2 @@
+pub const unit: usize = 1024
+pub const block: usize = 1024 * unit

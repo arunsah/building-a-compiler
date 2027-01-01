@@ -1,0 +1,45 @@
+import "std/io"
+import "std/memory"
+import "std/memory" { KiB, MiB, AllocError }
+import "std/testing" { assert_eq }
+
+const limit: usize = 256 * MiB
+
+fn batch(images: usize) -> Result[usize, AllocError] {
+    // Each 512 by 512 grayscale frame uses one f32 per pixel.
+    let frame = memory.repeated[f32](512 * 512)?
+    if frame.size() != MiB { return Result.Err(AllocError.WrongLayout) }
+    memory.mib(images)
+}
+
+fn main() {
+    let bytes = batch(96) catch _ { return }
+    io.println("budget", limit / MiB, "MiB")
+    io.println("images", bytes / KiB, "KiB")
+    io.println("bytes left", limit - bytes)
+}
+
+fn boundaries(scale: fn(usize) -> Result[usize, AllocError], unit: usize) -> bool {
+    let last = (0usize - 1) / unit
+    scale(0) == Result.Ok(0usize) and
+        scale(1) == Result.Ok(unit) and
+        scale(last) == Result.Ok(last * unit) and
+        scale(last + 1) == Result.Err(AllocError.Overflow)
+}
+
+test "decimal byte counts" {
+    assert_eq(boundaries(memory.kb, 1000), true)
+    assert_eq(boundaries(memory.mb, 1000000), true)
+    assert_eq(boundaries(memory.gb, 1000000000), true)
+}
+
+test "binary byte counts" {
+    assert_eq(boundaries(memory.kib, 1024), true)
+    assert_eq(boundaries(memory.mib, 1048576), true)
+    assert_eq(boundaries(memory.gib, 1073741824), true)
+}
+
+test "the unit matters" {
+    assert_eq(100 * memory.MiB - 100 * memory.MB, 4857600usize)
+    assert_eq(batch(96) catch _ { 0usize }, 100663296usize)
+}

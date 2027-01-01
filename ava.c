@@ -1859,7 +1859,7 @@ typedef enum {
 // The native body remains ordinary, checked Ava. Only the interpreter
 // substitutes these operations, at a call with the same verified signature.
 typedef enum {
-    HOST_NONE, HOST_READ, HOST_WRITE, HOST_STOP, HOST_APP,
+    HOST_NONE, HOST_READ, HOST_WRITE, HOST_STOP, HOST_APP, HOST_APP_SIZE,
     HOST_OPEN, HOST_MKDIR, HOST_UNLINK, HOST_RENAME, HOST_SYNC, HOST_MODE, HOST_ENTRIES, HOST_CWD, HOST_STAT, HOST_FSTAT, HOST_RESOLVE, HOST_CLOSE, HOST_PID, HOST_CHILD
 } HostOperation;
 
@@ -3146,6 +3146,8 @@ typedef struct {
     int bench_batch, bench_warmup, bench_samples; // -1 means inherit from the source.
     bool bench_raw;
     struct ProgramHost *host;
+    size_t arena_bytes, vm_bytes;
+    const char *arena_origin, *vm_origin;
     const char *profile_path; // Borrowed from argv for one run.
     size_t *schedule; // Indices in Program.cases, in command-line selection order.
     size_t schedule_count, filtered;
@@ -22305,6 +22307,7 @@ static HostOperation host_operation(const Compilation *c, const Function *fn) {
         {"close", PROVIDER_OS_IO, HOST_CLOSE},
         {"process_id", PROVIDER_FILES, HOST_PID},
         {"application_buffer", PROVIDER_MEMORY, HOST_APP},
+        {"application_capacity", PROVIDER_MEMORY, HOST_APP_SIZE},
     };
     for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
         if (spelling_equals(src, &fn->name, names[i].name) &&
@@ -22365,6 +22368,8 @@ static bool host_signature(const TypeTable *t, HostOperation op, const Signature
         }
         return true;
     }
+    if (op == HOST_APP_SIZE)
+        return sig->is_unsafe && sig->count == 0 && sig->result == TYPE_USIZE;
     if (op == HOST_APP) {
         const TypeEntry *ret = pointer_for(t, sig->result);
         return sig->is_unsafe && sig->count == 1 && sig->parameters[0] == TYPE_USIZE &&
@@ -22583,7 +22588,7 @@ extern char **environ;
 static bool plan_invocation(Compilation *c, const Function *entry) {
     const char *file = c->sources.items[entry->name.source_id].path;
     if (entry->parameter_count > entry->ordinary_parameter_count &&
-        (!intern_array(c, TYPE_U8, 8388608, entry->name, &c->app_storage) ||
+        (!intern_array(c, TYPE_U8, c->arena_bytes, entry->name, &c->app_storage) ||
          !intern_reference(&c->types, c->app_storage, true, &c->app_loan))) return false;
     // select_launcher has already validated the shared input and its provider.
     const TypeEntry *loan = reference_for(c, entry->parameters[0].type_kind);
@@ -25287,7 +25292,9 @@ static bool check_module_initialisers(Compilation *compilation,
     return true;
 }
 
-static bool check_module_constants(Compilation *compilation) {
+// Inferred function bodies can read constants before the normal pass over
+// initialisers. Give those uses the same declared types as later callers.
+static bool declare_module_constants(Compilation *compilation) {
     Program *program = &compilation->program;
     if (program->constant_count == 0) return true;
 
@@ -25308,6 +25315,11 @@ static bool check_module_constants(Compilation *compilation) {
             return false;
     }
 
+    return true;
+}
+
+static bool check_module_constants(Compilation *compilation) {
+    if (!compilation->program.constant_count) return true;
     const Modules *modules = &compilation->modules;
     for (size_t i = 0; i < modules->order.count; i++) {
         size_t id = modules->order.items[i];
@@ -29640,7 +29652,7 @@ typedef struct {
     Value *values;
     Value *locals;
     unsigned char *bytes;
-    size_t byte_count;
+    size_t byte_count, charge;
     Value *components; // Scalar leaves of this frame's aggregate results and locals.
     View *views;
     size_t view_count;
@@ -29680,6 +29692,7 @@ typedef struct {
     ExecutionMode mode;
     bool checking_sizes; // Only the private interpreter used for type requests.
     size_t remaining;
+    size_t vm_limit, launch_arena;
     size_t live_bytes; // Compact storage, views and the pointer table.
     PointerRegion *regions;
     size_t issued, region_capacity;
@@ -29695,7 +29708,7 @@ static void pop_frame(Interpreter *vm) {
     Frame *frame = current_frame(vm);
     for (uint32_t id = frame->last_region; id; id = vm->regions[id - 1].previous)
         vm->regions[id - 1].live = false;
-    vm->live_bytes -= frame->byte_count;
+    vm->live_bytes -= frame->charge;
     free(frame->bytes);
     free(frame->views);
     free(frame->components);
@@ -29717,6 +29730,19 @@ static bool place_aggregate(Value *slot, TypeId type, const AggregateType *shape
 // This is an interpreter resource limit, independent of target stack policy.
 enum { VM_BYTE_LIMIT = 64 * 1024 * 1024 };
 
+// Non-application interpreters keep their own fixed budget.
+static size_t vm_available(const Interpreter *vm) {
+    return (vm->vm_limit ? vm->vm_limit : VM_BYTE_LIMIT) - vm->live_bytes;
+}
+
+static void vm_refusal(const Interpreter *vm, size_t extra) {
+    size_t limit = vm->vm_limit ? vm->vm_limit : VM_BYTE_LIMIT;
+    fprintf(stderr, "interpreter array storage limit exceeded: requested %zu %s, "
+            "%zu live, limit %zu %s\n", extra, extra == 1 ? "byte" : "bytes",
+            vm->live_bytes, limit, limit == 1 ? "byte" : "bytes");
+    if (vm->vm_limit) fputs("help: increase --vm-memory for this invocation\n", stderr);
+}
+
 static bool place_value(Frame *frame, Value *slot, TypeId type, size_t *used) {
     const TypeTable *types = frame->function->owner->types;
     if (!stores_array(types, type)) {
@@ -29724,7 +29750,7 @@ static bool place_value(Frame *frame, Value *slot, TypeId type, size_t *used) {
         return !shape || place_aggregate(slot, type, shape, used);
     }
     size_t size = byte_size(types, type);
-    if (size > VM_BYTE_LIMIT - frame->byte_count) {
+    if (size > SIZE_MAX - frame->byte_count) {
         fputs("interpreter array storage limit exceeded\n", stderr);
         return false;
     }
@@ -29825,13 +29851,17 @@ static bool push_frame(Interpreter *vm, const IrFunction *function,
         free(frame.values);
         return false;
     }
-    size_t available = VM_BYTE_LIMIT - vm->live_bytes;
-    bool fits = frame.byte_count <= available &&
-                frame.view_count <= (available - frame.byte_count) / sizeof(View);
+    // The synthetic application buffer has one independent allowance. Charge
+    // only that slot to it, never a callee, a view, or argument storage.
+    size_t arena = vm->count == 0 ? vm->launch_arena : 0;
+    size_t available = vm_available(vm);
+    size_t charge = frame.byte_count - arena;
+    bool fits = charge <= available &&
+                frame.view_count <= (available - charge) / sizeof(View);
     if (fits && frame.byte_count) frame.bytes = calloc(frame.byte_count, 1);
     if (fits && frame.view_count) frame.views = calloc(frame.view_count, sizeof(View));
     if (!fits || (frame.byte_count && !frame.bytes) || (frame.view_count && !frame.views)) {
-        if (!fits) fputs("interpreter array storage limit exceeded\n", stderr);
+        if (!fits) vm_refusal(vm, charge + frame.view_count * sizeof(View));
         else perror("calloc");
         free(frame.bytes);
         free(frame.views);
@@ -29840,7 +29870,7 @@ static bool push_frame(Interpreter *vm, const IrFunction *function,
         free(frame.values);
         return false;
     }
-    frame.byte_count += frame.view_count * sizeof(View);
+    frame.charge = charge + frame.view_count * sizeof(View);
 
     if (call) {
         // Obtain the caller after realloc, while it is still the top frame.
@@ -29858,7 +29888,7 @@ static bool push_frame(Interpreter *vm, const IrFunction *function,
         frame.return_destination = call->result;
         frame.call_site = call->token;
     }
-    vm->live_bytes += frame.byte_count;
+    vm->live_bytes += frame.charge;
     vm->frames[vm->count++] = frame;
     return true;
 }
@@ -30882,7 +30912,10 @@ static bool issue_region(Interpreter *vm, Value path, size_t extent, bool grant,
     if (vm->issued == INT32_MAX) return false;
     if (vm->issued == vm->region_capacity) {
         size_t extra = vm->issued ? vm->issued : 8;
-        if (extra > (VM_BYTE_LIMIT - vm->live_bytes) / sizeof(PointerRegion)) return false;
+        if (extra > vm_available(vm) / sizeof(PointerRegion)) {
+            vm_refusal(vm, extra * sizeof(PointerRegion));
+            return false;
+        }
         PointerRegion *items = realloc(vm->regions, (vm->issued + extra) * sizeof *items);
         if (!items) return false;
         vm->regions = items;
@@ -31478,6 +31511,10 @@ static bool serve_guest(Interpreter *vm, const Source *src, const IrInstruction 
         *bits = (uint64_t)file_service(vm, fn->service, call);
         return true;
     }
+    if (fn->service == HOST_APP_SIZE) {
+        *bits = vm->launch_arena;
+        return true;
+    }
     if (fn->service == HOST_APP) {
         Frame *f = &vm->frames[0];
         size_t slot = f->function->local_count - 2;
@@ -31987,7 +32024,7 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
             if (callee->service) {
                 if (!serve_guest(vm, source, &instruction, callee, &bits)) return false;
                 if (vm->host->stopped) return true;
-                if (callee->service == HOST_APP) {
+                if (callee->service == HOST_APP || callee->service == HOST_APP_SIZE) {
                     values[instruction.result] = (Value){.type = type, .bits = bits};
                     continue;
                 }
@@ -32122,12 +32159,16 @@ static bool execute_with_input(const Sources *sources, const IrFunction *program
     if (host) { host->stopped = false; host->status = 0; }
     Interpreter vm = {.mode = EXEC_RUNTIME, .remaining = CONST_INSTRUCTION_LIMIT,
                       .profile = profile, .host = host};
+    if (invocation) {
+        vm.vm_limit = invocation->vm_bytes;
+        if (invocation->app_loan) vm.launch_arena = invocation->arena_bytes;
+    }
     if (program->initialiser) {
         vm.mode = probing_let(program) ? EXEC_PROBE : EXEC_REQUIRED;
     }
 
     bool ok = push_frame(&vm, program, NULL, NULL);
-    if (ok && invocation && !enter_process(&vm, invocation)) {
+    if (ok && invocation && invocation->launch_storage && !enter_process(&vm, invocation)) {
         fputs("ava: cannot prepare interpreter launch storage\n", stderr);
         ok = false;
     }
@@ -48808,7 +48849,7 @@ static bool run_with_profile(const Compilation *c, const IrProgram *ir, SavedVal
     }
     ok = ir->launcher ? run_process(c, ir, result, counts)
                       : execute_with_input(&c->sources, &ir->functions[ir->main_index],
-                                           result, NULL, counts, c->host);
+                                           result, c, counts, c->host);
     // Version 1 has an integer result. Keep all 32 bits, including the sign.
     if (ok && path && (!c->host || !c->host->stopped)) {
         Value value = result->value;
@@ -50813,7 +50854,8 @@ static int process_program(Compilation *compilation, ParsedAction action,
         if (!check_drop_requirement(compilation) || !check_equal_requirement(compilation)) return 1;
         if (!collect_signatures(compilation) || !check_external_members(compilation)) return 1;
         if (!generate_derived_methods(compilation)) return 1;
-        if (!check_implementations(compilation) || !register_operations(compilation)) return 1;
+        if (!check_implementations(compilation) || !declare_module_constants(compilation) ||
+            !register_operations(compilation)) return 1;
         if (!prepare_rules(compilation)) return 1;
         // Concrete derived bodies already exist even when never called.
         for (size_t i = 0; i < program->structure_count; i++) {
@@ -51164,7 +51206,7 @@ static int show_source(const Source *file) {
     return 0;
 }
 
-#define AVA_VERSION "0.68.1"
+#define AVA_VERSION "0.69.0"
 
 static void print_usage(FILE *out) {
     fputs("Usage: ava check SOURCE_FILE\n"
@@ -51195,6 +51237,7 @@ static void print_usage(FILE *out) {
           "  ava build hello.ava -o greeting\n"
           "  ava show ir hello.ava\n"
           "  ava test examples/testing/math --list\n"
+          "Memory (run, eval, info): --arena SIZE, --vm-memory SIZE (for example 16MiB)\n"
           "Libraries: --lib-root DIR, AVA_LIB_ROOT, AVA_HOME/lib, then the installed lib directory.\n",
           out);
 }
@@ -51933,6 +51976,12 @@ static int process_suite(Compilation *c, const char *path, CaseKind kind) {
     return ok ? c->suite_status : 2;
 }
 
+static void show_capacity(FILE *out, const char *label, size_t n, const char *origin) {
+    size_t unit = n % 1048576 == 0 ? 1048576 : n % 1024 == 0 ? 1024 : 1;
+    fprintf(out, "%-10s %zu %s (%s)\n", label, n / unit,
+            unit == 1048576 ? "MiB" : unit == 1024 ? "KiB" : n == 1 ? "byte" : "bytes", origin);
+}
+
 static void show_info(FILE *out, const Compilation *c) {
     struct utsname host;
     fprintf(out, "Ava " AVA_VERSION "\n");
@@ -51941,6 +51990,8 @@ static void show_info(FILE *out, const Compilation *c) {
     char *root = c->lib_root ? NULL : default_library_root();
     if (c->lib_root || root) fprintf(out, "libraries  %s\n", c->lib_root ? c->lib_root : root);
     free(root);
+    show_capacity(out, "arena", c->arena_bytes, c->arena_origin);
+    show_capacity(out, "vm-memory", c->vm_bytes, c->vm_origin);
     if (c->libraries.packages) fprintf(out, "packages   %s\n", c->libraries.packages);
 }
 
@@ -51969,6 +52020,8 @@ static int command_help(const char *command) {
     for (size_t i = 0; i < sizeof commands / sizeof commands[0]; i++) {
         if (string_equals(command, commands[i].name)) {
             puts(commands[i].help);
+            if (!strcmp(command, "run") || !strcmp(command, "eval") || !strcmp(command, "info"))
+                puts("Memory: --arena 8MiB (AVA_ARENA_SIZE), --vm-memory 64MiB (AVA_VM_MEMORY)");
             return 0;
         }
     }
@@ -52094,6 +52147,43 @@ static bool take_option(int argc, char **argv, int *index, const char **value) {
     return true;
 }
 
+// Match the library's decimal and binary multipliers. Each interpreted
+// region has a 32-bit extent, even when the host has wider size_t.
+static bool parse_capacity(const char *value, const char *source, size_t *out) {
+    static const struct { const char *suffix; size_t unit; } units[] = {
+        {"", 1}, {"KB", 1000}, {"MB", 1000000}, {"GB", 1000000000},
+        {"KiB", 1024}, {"MiB", 1048576}, {"GiB", 1073741824}
+    };
+    const char *p = value;
+    size_t n = 0;
+    while (*p >= '0' && *p <= '9') {
+        unsigned d = (unsigned)(*p++ - '0');
+        if (n > (UINT32_MAX - d) / 10) goto invalid;
+        n = n * 10 + d;
+    }
+    for (size_t i = 0; i < sizeof units / sizeof units[0]; i++) {
+        if (strcmp(p, units[i].suffix)) continue;
+        if (!n || n > UINT32_MAX / units[i].unit) break;
+        *out = n * units[i].unit;
+        return true;
+    }
+invalid:
+    fprintf(stderr, "ava: invalid size '%s' for %s (1..4294967295 bytes, "
+            "optional KB, MB, GB, KiB, MiB or GiB)\n", value, source);
+    return false;
+}
+
+static bool memory_options(Compilation *c, const char *arena, const char *vm) {
+    c->arena_origin = "--arena";
+    c->vm_origin = "--vm-memory";
+    if (!arena) arena = getenv(c->arena_origin = "AVA_ARENA_SIZE");
+    if (!vm) vm = getenv(c->vm_origin = "AVA_VM_MEMORY");
+    if (!arena || !*arena) { c->arena_origin = "default"; arena = "8MiB"; }
+    if (!vm || !*vm) { c->vm_origin = "default"; vm = "64MiB"; }
+    return parse_capacity(arena, c->arena_origin, &c->arena_bytes) &&
+           parse_capacity(vm, c->vm_origin, &c->vm_bytes);
+}
+
 // Read options once and keep the positional arguments in their original order.
 static bool read_options(Compilation *compilation, int *argc, char **argv) {
     const char *requested = NULL;
@@ -52102,8 +52192,15 @@ static bool read_options(Compilation *compilation, int *argc, char **argv) {
     int count = 2;
     bool suite = string_equals(argv[1], "test") || string_equals(argv[1], "bench");
     bool options = true;
+    const char *arena = NULL, *vm = NULL;
     compilation->interpreting = string_equals(argv[1], "run") || string_equals(argv[1], "eval");
+    bool sizes = compilation->interpreting || !strcmp(argv[1], "info");
     for (int i = 2; i < *argc; i++) {
+        if (options && sizes && (!strcmp(argv[i], "--arena") || !strcmp(argv[i], "--vm-memory"))) {
+            const char **setting = !strcmp(argv[i], "--arena") ? &arena : &vm;
+            if (!take_option(*argc, argv, &i, setting)) return false;
+            continue;
+        }
         if (options && string_equals(argv[i], "--")) {
             if (compilation->interpreting && count == 3) {
                 compilation->application_args = argv + i + 1;
@@ -52313,6 +52410,7 @@ static bool read_options(Compilation *compilation, int *argc, char **argv) {
         const char *root = getenv("AVA_LIB_ROOT");
         if (root && *root) compilation->lib_root = root;
     }
+    if (sizes && !memory_options(compilation, arena, vm)) return false;
     compilation->target = target;
     argv[count] = NULL;
     *argc = count;
