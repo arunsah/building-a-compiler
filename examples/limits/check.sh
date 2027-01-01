@@ -12,7 +12,7 @@ reject() {
 batch=examples/host-files/batch.ava
 motion=examples/limits/motion.ava
 "$ava" info >"$d/info"
-grep -F '8 MiB (default)' "$d/info"
+grep -F '256 MiB (default)' "$d/info"
 grep -F '64 MiB (default)' "$d/info"
 for value in 0 -1 +2 1.5MiB 1M 1Mi 2KiBB 4GiB 4294967296 184467440737095516160; do
     reject 'invalid size' "$ava" info --arena "$value"

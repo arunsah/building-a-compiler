@@ -1,0 +1,25 @@
+import "std/memory" { AppAllocator, AllocError, Allocator, repeated, MiB }
+import "std/array"
+import "std/io"
+struct Packet { header: [2]u8, sample: &u8 }
+fn packed(a: &u8) -> Packet { Packet { header = [1, 2], sample = &a } }
+fn probe() -> Result[i32, AllocError] with (allocator: &mut AppAllocator) {
+    var prior = array.filled([16], 41u8)?
+    let view = &prior[1..16]
+    for n in 0..300 {
+        let layout = repeated[u8](8)?
+        let block = allocator.reserve(layout)?
+        drop(block)
+    }
+    let large = allocator.reserve(repeated[u8](12 * MiB)?)?
+    let extra = array.filled([16], 1u8)?
+    let p = packed(view[14])
+    let sample = p.sample
+    let sum = sample + extra[15]
+    io.println("sum", sum)
+    drop(large)
+    Result.Ok(sum as i32)
+}
+fn main() -> i32 with (allocator: &mut AppAllocator) {
+    probe() catch _ { -2 }
+}

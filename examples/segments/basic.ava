@@ -1,0 +1,17 @@
+import "std/memory" { Allocator, Arena, AllocError, Resettable, Layout, SegmentedArena }
+import "std/io"
+
+fn main() -> i32 {
+    var bytes: [4096]u8 = 0
+    var parent = Arena.new(bytes)
+    var work = SegmentedArena.new(initial = 8, limit = 1024) with (allocator = parent)
+    let eight = Layout.new(8, 1) catch _ { return 1 }
+    let a = work.reserve(eight) catch _ { return 2 }
+    let b = work.reserve(eight) catch _ { return 3 }
+    io.println(work.capacity(), work.used(), work.segments())
+    drop(a)
+    drop(b)
+    work.reset()
+    work.trim() catch _ { return 4 }
+    0
+}

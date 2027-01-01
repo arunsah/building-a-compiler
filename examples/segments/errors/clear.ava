@@ -1,0 +1,13 @@
+import "std/memory" { Arena, SegmentedArena, Resettable }
+import "std/collections" { ArrayList }
+
+fn main() -> i32 {
+    var storage: [256]u8 = 0
+    var parent = Arena.new(storage)
+    var work = SegmentedArena.new() with (allocator = parent)
+    var list = ArrayList[i32].init() with (allocator = work)
+    list.append(42) catch _ { return 1 }
+    list.clear()
+    work.reset()
+    list.capacity() as i32
+}

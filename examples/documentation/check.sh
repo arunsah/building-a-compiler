@@ -59,10 +59,10 @@ doc guide README.md -o "$t/Ava.md"
 doc guide README.md -o "$t/B.md"
 cmp "$t/Ava.md" "$t/B.md"
 reject guide README.md -o "$t/Ava.md"
-test "$(doc check "$t/Ava.md")" = '202 classified'
+test "$(doc check "$t/Ava.md")" = '203 classified'
 doc extract "$t/Ava.md" -o "$t/one" --include-errors
 doc extract README.md -o "$t/two" --include-errors
-test "$(wc -l <"$t/two/index.txt" | tr -d ' ')" = 197
+test "$(wc -l <"$t/two/index.txt" | tr -d ' ')" = 198
 # A reader can copy a collection example alone, without the surrounding page.
 for id in collections.readings collections.inventory apps.route apps.image numeric.scores; do
     "$ava" run "$t/one/$id/answer.ava" > "$t/observed"

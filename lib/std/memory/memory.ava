@@ -1734,10 +1734,338 @@ pub unsafe fn shared_bytes(anchor: &usize, data: *u8, count: usize) -> &[?]u8 {
     unsafe { borrow_bytes(data, count) }
 }
 
-// The application owns one provider. The native implementation delegates
-// to pages. During interpretation the launcher supplies a bounded arena.
+// Each backing grant contains a private header, alignment padding and a
+// contiguous payload. Nothing in a header points into the arena owning it.
+// The chain can grow while the caller retains views into earlier grants.
+struct Segment {
+    next: *mut Segment = null,
+    route: *mut Route,
+    bytes: usize,
+    prefix: usize,
+    used: usize = 0,
+}
+
+pub struct SegmentInfo {
+    pub backing: usize,
+    pub capacity: usize,
+    pub used: usize,
+}
+
+// The root owns the chain. Scratch scopes share the chain and restore a
+// saved cursor. The exclusive suffix loan protects it through nested calls.
+struct SegmentChain {
+    first: *mut Segment = null,
+    last: *mut Segment = null,
+    count: usize = 0,
+    backing: usize = 0,
+    capacity: usize = 0,
+    high: usize = 0,
+    limit: usize,
+    initial: usize,
+    target: usize,
+}
+
+struct Cursor {
+    at: *mut Segment = null,
+    offset: usize = 0,
+    prefix: usize = 0,
+}
+
 @move_only
-pub struct AppAllocator { workspace: Arena, pages: PageAllocator }
+pub struct SegmentedArena {
+    source: ReservationSource,
+    chain: SegmentChain,
+    borrowed: *mut SegmentChain = null,
+    mark: Cursor = Cursor {},
+    current: Cursor = Cursor {},
+    inherited: usize = 0,
+    used: usize = 0,
+    gaps: usize = 0,
+    failures: usize = 0,
+    generation: usize = 1,
+    peak: usize = 0,
+    policy: Policy,
+    empty: u8 = 0,
+}
+
+fn segment_padding(p: *mut Segment, h: Segment, a: usize) -> usize {
+    let data = unsafe { p as *mut u8 }
+    let residue = (base_address(data) % a + (h.prefix + h.used) % a) % a
+    (a - residue) % a
+}
+
+impl SegmentedArena {
+    // initial is the first payload target. limit includes headers and
+    // padding. A zero initial requests the exact minimum on each growth.
+    pub fn new[A](initial: usize = 8388608usize, limit: usize = 268435456usize) -> Self
+        with (allocator: &mut A)
+        where A: Allocator
+    {
+        Self.from_source(ReservationSource.capture(allocator), initial, limit)
+    }
+
+    fn from_source(source: ReservationSource, initial: usize, limit: usize) -> Self {
+        let target = if initial < limit { initial } else { limit }
+        Self {
+            source, policy = Policy { release = retain },
+            chain = SegmentChain { limit, initial = target, target },
+        }
+    }
+
+    fn table(self: &mut Self) -> *mut SegmentChain {
+        if self.borrowed != null { return self.borrowed }
+        ptr.from_mut(self.chain)
+    }
+
+    fn snapshot(self: &Self) -> SegmentChain {
+        if self.borrowed == null { return self.chain }
+        unsafe { *self.borrowed }
+    }
+
+    pub fn segments(self: &Self) -> usize { self.snapshot().count }
+    pub fn backing(self: &Self) -> usize { self.snapshot().backing }
+    pub fn capacity(self: &Self) -> usize { self.snapshot().capacity - self.mark.prefix - self.mark.offset }
+    pub fn used(self: &Self) -> usize { self.used }
+
+    // Aggregate spare capacity includes tails skipped by earlier requests.
+    // Only the current segment and later ones can serve the next grant.
+    pub fn largest_fit(self: &Self, alignment: usize = 1usize) -> Result[usize, AllocError] {
+        let layout = Layout.new(0, alignment)?
+        var p = self.current.at
+        if p == null { p = self.snapshot().first }
+        var largest = 0usize
+        while p != null {
+            let h = unsafe { *p }
+            let padding = segment_padding(p, h, layout.alignment)
+            let left = h.bytes - h.prefix - h.used
+            if padding <= left and left - padding > largest { largest = left - padding }
+            p = h.next
+        }
+        Result.Ok(largest)
+    }
+
+    pub fn segment(self: &Self, index: usize) -> Option[SegmentInfo] {
+        var p = self.snapshot().first
+        var i = 0usize
+        while p != null {
+            let h = unsafe { *p }
+            if i == index {
+                return Option.Some(SegmentInfo {
+                    backing = h.bytes, capacity = h.bytes - h.prefix, used = h.used,
+                })
+            }
+            p = h.next
+            i += 1
+        }
+        Option.None
+    }
+
+    pub fn scratch(self: &mut Self) -> Self {
+        let table = self.table()
+        // The child calls the same provider with the same state, but does
+        // not own the chain. It may use that authority only under the loan.
+        let source = ReservationSource { state = self.source.state, request = self.source.request }
+        Self {
+            source, policy = Policy { release = retain },
+            borrowed = table, chain = SegmentChain { limit = 0, initial = 0, target = 0 },
+            mark = self.current, current = self.current, inherited = self.inherited + self.used,
+        }
+    }
+}
+
+fn segment_storage(source: &mut ReservationSource, want: usize, need: usize, a: usize)
+    -> Result[MemoryBlock, AllocError]
+{
+    let layout = Layout.new(want, a)?
+    var block = source.reserve(layout) catch error {
+        // An upstream budget may admit the allocation but not our preferred
+        // growth size. Retry the exact size only on a capacity refusal.
+        if error != AllocError.Full or want == need { return Result.Err(error) }
+        let exact = Layout.new(need, a)?
+        let small = source.reserve(exact)?
+        if small.layout != exact { return Result.Err(AllocError.WrongLayout) }
+        return Result.Ok(small)
+    }
+    if block.layout != layout { return Result.Err(AllocError.WrongLayout) }
+    Result.Ok(block)
+}
+
+fn grow_chain(table: *mut SegmentChain, source: &mut ReservationSource, layout: Layout)
+    -> Result[Cursor, AllocError]
+{
+    let c = unsafe { *table }
+    let alignment = align_of[Segment]()
+    let a = if alignment > layout.alignment { alignment } else { layout.alignment }
+    let header = size_of[Segment]()
+    let prefix = checked_sum(header, (a - header % a) % a)?
+    let need = checked_sum(prefix, layout.bytes)?
+    // All offsets within this grant must also fit isize.
+    let max_block = (0usize - 1) / 2
+    if need > max_block { return Result.Err(AllocError.Overflow) }
+    let budget = c.limit - c.backing
+    let left = if budget < max_block { budget } else { max_block }
+    if need > left { return Result.Err(AllocError.Full) }
+    let available = left - prefix
+    let target = if c.target < available { c.target } else { available }
+    let want = if target > layout.bytes { target + prefix } else { need }
+    var block = segment_storage(source, want, need, a)?
+    let bytes = block.layout.bytes
+    let p = unsafe { block.data as *mut Segment }
+    // SAFETY: this aligned backing grant fits both header and payload.
+    // Transfer its only release obligation before publishing the link.
+    initialise[Segment](p, Segment { route = block.policy, bytes, prefix })
+    block.policy = null
+    let next = if c.target > c.limit - c.target { c.limit } else { c.target * 2 }
+    unsafe {
+        if c.last == null { (*table).first = p } else { (*c.last).next = p }
+        (*table).last = p
+        (*table).count += 1
+        (*table).capacity += bytes - prefix
+        (*table).backing += bytes
+        (*table).target = next
+    }
+    Result.Ok(Cursor { at = p, prefix = c.capacity })
+}
+
+impl Allocator for SegmentedArena {
+    fn reserve(self: &mut Self, layout: Layout) -> Result[MemoryBlock, AllocError] {
+        if layout.bytes == 0 {
+            let data = grant(ptr.from_mut(self.empty), 0)
+            return Result.Ok(reservation(self.policy, data, layout, 0))
+        }
+        let table = self.table()
+        var cursor = self.current
+        if cursor.at == null { cursor.at = unsafe { (*table).first } }
+        var padding = 0usize
+        while cursor.at != null {
+            let h = unsafe { *cursor.at }
+            padding = segment_padding(cursor.at, h, layout.alignment)
+            let left = h.bytes - h.prefix - h.used
+            if padding <= left and layout.bytes <= left - padding { break }
+            cursor.prefix += h.bytes - h.prefix
+            cursor.at = h.next
+        }
+        if cursor.at == null {
+            cursor = grow_chain(table, self.source, layout) catch error {
+                self.failures += 1
+                return Result.Err(error)
+            }
+            padding = 0
+        }
+        let h = unsafe { *cursor.at }
+        let start = h.used + padding
+        // SAFETY: start lies in the unoccupied tail of exactly one grant.
+        let data = unsafe { (cursor.at as *mut u8).offset((h.prefix + start) as isize) }
+        let result = grant(data, layout.bytes)
+        cursor.offset = start + layout.bytes
+        unsafe { (*cursor.at).used = cursor.offset }
+        self.current = cursor
+        self.used += padding + layout.bytes
+        self.gaps += padding
+        if self.used > self.peak { self.peak = self.used }
+        let total = self.inherited + self.used
+        if total > unsafe { (*table).high } { unsafe { (*table).high = total } }
+        Result.Ok(reservation(self.policy, result, layout, cursor.prefix + start))
+    }
+}
+
+impl Resettable for SegmentedArena {
+    fn reset(self: &mut Self) -> void {
+        var p = self.mark.at
+        if p == null { p = self.snapshot().first }
+        var offset = self.mark.offset
+        while p != null {
+            unsafe { (*p).used = offset }
+            offset = 0
+            p = unsafe { (*p).next }
+        }
+        self.current = self.mark
+        self.used = 0
+        self.gaps = 0
+        self.policy.held = 0
+        self.generation += 1
+    }
+}
+
+impl SegmentedArena {
+    fn release_all(self: &mut Self) -> Result[void, ReleaseError] {
+        var failure = 0i64
+        var p = self.chain.first
+        while p != null {
+            // Copy every field we still need before retiring the backing
+            // grant. A failed terminal release also consumes its ticket.
+            let h = unsafe { *p }
+            let data = unsafe { p as *mut u8 }
+            p = h.next
+            // Only the interpreted launch provider issues a route-free root.
+            // Retiring that grant returns the whole region to the interpreter.
+            if h.route == null { retire(data); continue }
+            finish(data, h.route, h.bytes) catch err {
+                if failure == 0 { failure = err.status }
+            }
+        }
+        self.chain.first = null
+        self.chain.last = null
+        self.chain.count = 0
+        self.chain.backing = 0
+        self.chain.capacity = 0
+        self.chain.target = self.chain.initial
+        if failure != 0 { return Result.Err(ReleaseError { status = failure }) }
+        Result.Ok(())
+    }
+
+    // A scratch child borrows the chain. Only an idle root may give it up.
+    pub fn trim(self: &mut Self) -> Result[void, ReleaseError] {
+        if self.borrowed != null { return Result.Err(ReleaseError { status = -16 }) }
+        self.reset()
+        self.release_all()
+    }
+}
+
+impl Drop for SegmentedArena {
+    fn drop(self: &mut Self) -> void {
+        if self.borrowed != null { self.reset() }
+        else { let _ = self.release_all() }
+    }
+}
+
+impl Inspect for SegmentedArena {
+    fn stats(self: &Self) -> Stats {
+        let capacity = self.capacity()
+        let high = if self.borrowed == null { self.chain.high } else { self.peak }
+        Stats {
+            live = self.used - self.gaps - self.policy.held,
+            failures = self.failures, retirements = self.policy.retired,
+            capacity = Option.Some(capacity), reserved = Option.Some(self.used),
+            available = Option.Some(capacity - self.used),
+            retained = Option.Some(self.policy.held), gaps = Option.Some(self.gaps),
+            peak_reserved = Option.Some(high), generation = Option.Some(self.generation),
+        }
+    }
+
+    fn print(self: &Self, writer: io.Handle) -> Result[void, io.Error] {
+        self.stats().print(writer)
+    }
+}
+
+// The application owns one provider. The native implementation delegates
+// to pages. During interpretation use either a fixed loan or independent VM segments.
+@move_only
+pub struct AppAllocator {
+    workspace: Arena,
+    pages: PageAllocator,
+    segments: SegmentedArena,
+}
+
+unsafe fn application_segment(bytes: usize) -> *mut u8 { null }
+
+// The private launcher service returns a whole root grant. Its unique
+// terminal operation is retirement, with no route into a movable provider.
+fn request_segment(state: *mut u8, layout: Layout) -> Result[MemoryBlock, AllocError] {
+    let data = unsafe { application_segment(layout.bytes) }
+    if data == null { return Result.Err(AllocError.Full) }
+    Result.Ok(MemoryBlock { data, policy = null, layout, start = 0, observed = null })
+}
 
 unsafe fn application_capacity() -> usize { 0usize }
 unsafe fn application_buffer(size: usize) -> *mut u8 { null }
@@ -1750,12 +2078,15 @@ impl AppAllocator {
         let workspace = Arena {
             data, capacity, used = 0, contiguous = true, policy = Policy { release = retain },
         }
-        Self { workspace, pages = PageAllocator.new() }
+        let source = ReservationSource { state = null, request = request_segment }
+        let segments = SegmentedArena.from_source(source, 8 * MiB, capacity)
+        Self { workspace, pages = PageAllocator.new(), segments }
     }
 }
 impl Allocator for AppAllocator {
     fn reserve(self: &mut Self, layout: Layout) -> Result[MemoryBlock, AllocError] {
-        if self.workspace.data == null { return self.pages.reserve(layout) }
+        if self.workspace.capacity == 0 { return self.pages.reserve(layout) }
+        if self.workspace.data == null { return self.segments.reserve(layout) }
         self.workspace.reserve(layout)
     }
 }
@@ -1766,7 +2097,8 @@ impl Deallocator for AppAllocator {
 }
 impl Inspect for AppAllocator {
     fn stats(self: &Self) -> Stats {
-        if self.workspace.data == null { return self.pages.stats() }
+        if self.workspace.capacity == 0 { return self.pages.stats() }
+        if self.workspace.data == null { return self.segments.stats() }
         self.workspace.stats()
     }
     fn print(self: &Self, writer: io.Handle) -> Result[void, io.Error] {

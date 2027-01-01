@@ -1,0 +1,10 @@
+import "std/memory" { Arena, SegmentedArena, Box, Resettable }
+
+fn main() -> i32 {
+    var storage: [256]u8 = 0
+    var parent = Arena.new(storage)
+    var work = SegmentedArena.new() with (allocator = parent)
+    let item = Box[i32].new(42) with (allocator = work) catch _ { return 1 }
+    work.reset()
+    item.value()
+}

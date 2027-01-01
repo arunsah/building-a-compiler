@@ -1,0 +1,171 @@
+import "std/array"
+import "std/memory" { Allocator, Arena, AllocError, Resettable, Layout, SegmentedArena, Inspect, Traced, Box }
+import "std/testing" { assert_eq }
+
+fn attempt(work: &mut SegmentedArena, n: usize) -> Result[i32, AllocError] {
+    var tmp = work.scratch()
+    let x = array.filled([6], 19u8) with (allocator = tmp)?
+    {
+        var inner = tmp.scratch()
+        let y = array.filled([n], 23u8) with (allocator = inner)?
+        if x[5] + y[n - 1] != 42 { return Result.Ok(-1) }
+    }
+    let z = array.filled([n], 23u8) with (allocator = tmp)?
+    Result.Ok((x[0] + z[0]) as i32)
+}
+
+fn main() -> i32 {
+    var bytes: [2048]u8 = 0
+    var parent = Traced[Arena].new(Arena.new(bytes))
+    var work = SegmentedArena.new(initial = 8, limit = 176) with (allocator = parent)
+    let prefix = array.filled([3], 7u8) with (allocator = work) catch _ { return 1 }
+    if attempt(work, 33) != Result.Err(AllocError.Full) { return 2 }
+    if work.used() != 3 or work.segments() != 2 { return 3 }
+    for i in 0..4 {
+        if attempt(work, 20) != Result.Ok(42) { return 4 }
+        if work.used() != 3 or prefix[2] != 7 { return 5 }
+        if parent.grants() != 3 or parent.live() != 176 { return 6 }
+    }
+    if work.stats().peak_reserved != Option.Some(29usize) { return 7 }
+    drop(prefix)
+    work.reset()
+    if work.stats().generation != Option.Some(2usize) { return 8 }
+    if work.segments() != 3 or work.capacity() != 56 { return 9 }
+    let a = array.filled([8], 19u8) with (allocator = work) catch _ { return 10 }
+    let b = array.filled([16], 23u8) with (allocator = work) catch _ { return 11 }
+    let result = (a[7] + b[15]) as i32
+    drop(a)
+    drop(b)
+    work.trim() catch _ { return 12 }
+    if work.backing() != 0 or work.segments() != 0 or parent.retired() != 3 { return 13 }
+    result
+}
+
+test "nested scratch restores the previous offset, including during error propagation" {
+    assert_eq(main(), 42)
+}
+
+test "zero grants are free, padding counts and active heads survive failed growth"
+    -> Result[void, AllocError]
+{
+    var bytes: [256]u8 = 0
+    var parent = Arena.new(bytes[1..])
+    var work = SegmentedArena.new(initial = 8, limit = 48) with (allocator = parent)
+    let z = work.reserve(Layout.new(0, 8)?)?
+    assert_eq(parent.used(), 0usize)
+    assert_eq(work.segments(), 0usize)
+    let first = work.reserve(Layout.new(1, 1)?)?
+    let second = work.reserve(Layout.new(4, 4)?)?
+    assert_eq(first.offset(), 0usize)
+    assert_eq(second.offset(), 4usize)
+    assert_eq(work.stats().gaps, Option.Some(3usize))
+    assert_eq(work.stats().live, 5usize)
+    assert_eq(work.reserve(Layout.new(1, 1)?).err(), Option.Some(AllocError.Full))
+    let info = work.segment(0) ?? { return Result.Err(AllocError.Full) }
+    assert_eq(info.used, 8usize)
+    assert_eq(info.capacity, 8usize)
+    assert_eq(info.backing, 48usize)
+    assert_eq(work.stats().failures, 1usize)
+    Result.Ok(())
+}
+
+test "retry the exact grant when the backing provider has less than the target"
+    -> Result[void, AllocError]
+{
+    var bytes: [44]u8 = 0
+    var parent = Traced[Arena].new(Arena.new(bytes))
+    var work = SegmentedArena.new() with (allocator = parent)
+    let b = Box[i32].new(42) with (allocator = work)?
+    assert_eq(b.value(), 42)
+    assert_eq(parent.failures(), 1usize)
+    assert_eq(parent.grants(), 1usize)
+    assert_eq(work.used(), 4usize)
+    assert_eq(work.backing(), 44usize)
+    Result.Ok(())
+}
+
+test "a direct outlier leaves the next ordinary doubling modest"
+    -> Result[void, AllocError]
+{
+    var bytes: [1024]u8 = 0
+    var parent = Arena.new(bytes)
+    var work = SegmentedArena.new(initial = 8, limit = 244) with (allocator = parent)
+    let huge = array.filled([96], 19u8) with (allocator = work)?
+    let step = array.filled([16], 23u8) with (allocator = work)?
+    let tight = array.filled([4], 77u8) with (allocator = work)?
+    assert_eq(work.capacity(), 124usize)
+    assert_eq(work.backing(), 244usize)
+    assert_eq(huge[95] + step[15], 42u8)
+    assert_eq(tight[3], 77u8)
+    Result.Ok(())
+}
+
+test "an empty budget, impossible header and unavailable index leave an empty root"
+    -> Result[void, AllocError]
+{
+    var bytes: [128]u8 = 0
+    var parent = Arena.new(bytes)
+    var work = SegmentedArena.new(limit = 0) with (allocator = parent)
+    let empty = work.reserve(Layout.new(0, 8)?)?
+    assert_eq(work.reserve(Layout.new(1, 1)?).err(), Option.Some(AllocError.Full))
+    assert_eq(work.reserve(Layout.new(0usize - 1, 1)?).err(), Option.Some(AllocError.Overflow))
+    assert_eq(work.segment(0).is_none(), true)
+    assert_eq(parent.used(), 0usize)
+    Result.Ok(())
+}
+
+test "a retaining parent keeps its charge when an independent child trims"
+    -> Result[void, AllocError]
+{
+    var bytes: [512]u8 = 0
+    var parent = Arena.new(bytes)
+    var outer = SegmentedArena.new(initial = 128, limit = 256) with (allocator = parent)
+    var inner = SegmentedArena.new(initial = 8, limit = 64) with (allocator = outer)
+    let item = Box[i32].new(42) with (allocator = inner)?
+    assert_eq(item.value(), 42)
+    drop(item)
+    inner.trim() catch _ { return Result.Err(AllocError.Full) }
+    assert_eq(inner.backing(), 0usize)
+    assert_eq(outer.used(), 48usize)
+    assert_eq(outer.stats().retained, Option.Some(48usize))
+    assert_eq(outer.backing(), 168usize)
+    drop(inner)
+    outer.reset()
+    assert_eq(outer.used(), 0usize)
+    assert_eq(parent.used(), 168usize)
+    Result.Ok(())
+}
+
+test "a failed request does not skip the old tail"
+    -> Result[void, AllocError]
+{
+    var bytes: [64]u8 = 0
+    var parent = Arena.new(bytes)
+    var work = SegmentedArena.new(initial = 8, limit = 256) with (allocator = parent)
+    let x = Box[i32].new(19) with (allocator = work)?
+    assert_eq(work.reserve(Layout.new(32, 1)?).err(), Option.Some(AllocError.Full))
+    let y = Box[i32].new(23) with (allocator = work)?
+    assert_eq(x.value() + y.value(), 42)
+    assert_eq(work.capacity(), 8usize)
+    Result.Ok(())
+}
+
+test "aggregate spare payload differs from the largest contiguous fit"
+    -> Result[void, AllocError]
+{
+    var bytes: [256]u8 = 0
+    var parent = Arena.new(bytes)
+    var work = SegmentedArena.new(initial = 8, limit = 176) with (allocator = parent)
+    for n in [3usize, 4usize, 6usize, 20usize] {
+        let b = work.reserve(Layout.new(n, 1)?)?
+    }
+    assert_eq(work.capacity(), 56usize)
+    assert_eq(work.used(), 33usize)
+    assert_eq(work.stats().available, Option.Some(23usize))
+    assert_eq(work.largest_fit()?, 12usize)
+    assert_eq(work.largest_fit(8)?, 8usize)
+    assert_eq(work.largest_fit(3).err(), Option.Some(AllocError.InvalidAlignment))
+    work.reset()
+    assert_eq(work.largest_fit()?, 32usize)
+    Result.Ok(())
+}

@@ -1,0 +1,20 @@
+import "std/array"
+import "std/io"
+import "std/memory" { AppAllocator, AllocError, MiB, Allocator, repeated }
+
+fn check_growth() -> Result[void, AllocError] with (allocator: &mut AppAllocator) {
+    var first = array.filled([16], 9u8)?
+    first[7] = 42u8
+    let old = &first[4..12]
+    // Force a new region, then use the original view and the new owner.
+    let large = allocator.reserve(repeated[u8](9 * MiB)?)?
+    var next = array.filled([8], 0u8)?
+    next[7] = 23u8
+    io.println(old[3], next[7])
+    Result.Ok(())
+}
+
+fn main() -> i32 with (allocator: &mut AppAllocator) {
+    check_growth() catch _ { return 1 }
+    0
+}

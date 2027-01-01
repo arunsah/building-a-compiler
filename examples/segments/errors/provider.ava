@@ -1,0 +1,10 @@
+import "std/memory" { Arena, SegmentedArena, Resettable }
+
+fn main() {
+    var storage: [1024]u8 = 0
+    var pool = Arena.new(storage)
+    var parent = SegmentedArena.new() with (allocator = pool)
+    var child = SegmentedArena.new() with (allocator = parent)
+    parent.reset()
+    let _ = child.capacity()
+}

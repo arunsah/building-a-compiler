@@ -1859,7 +1859,7 @@ typedef enum {
 // The native body remains ordinary, checked Ava. Only the interpreter
 // substitutes these operations, at a call with the same verified signature.
 typedef enum {
-    HOST_NONE, HOST_READ, HOST_WRITE, HOST_STOP, HOST_APP, HOST_APP_SIZE,
+    HOST_NONE, HOST_READ, HOST_WRITE, HOST_STOP, HOST_APP, HOST_APP_SIZE, HOST_SEGMENT,
     HOST_OPEN, HOST_MKDIR, HOST_UNLINK, HOST_RENAME, HOST_SYNC, HOST_MODE, HOST_ENTRIES, HOST_CWD, HOST_STAT, HOST_FSTAT, HOST_RESOLVE, HOST_CLOSE, HOST_PID, HOST_CHILD
 } HostOperation;
 
@@ -2889,7 +2889,8 @@ typedef struct {
 // frame-table address survives a call. ID zero is reserved for null.
 typedef struct {
     Value path;
-    uint32_t origin, extent, previous;
+    uint32_t origin, extent, previous, parent;
+    struct Backing *backing; // Only live interpreter segment roots own bytes.
     bool live;
     bool grant; // Each issued reservation has a distinct retirement.
 } PointerRegion;
@@ -3146,6 +3147,7 @@ typedef struct {
     int bench_batch, bench_warmup, bench_samples; // -1 means inherit from the source.
     bool bench_raw;
     struct ProgramHost *host;
+    bool growing, shared_budget;
     size_t arena_bytes, vm_bytes;
     const char *arena_origin, *vm_origin;
     const char *profile_path; // Borrowed from argv for one run.
@@ -22308,6 +22310,7 @@ static HostOperation host_operation(const Compilation *c, const Function *fn) {
         {"process_id", PROVIDER_FILES, HOST_PID},
         {"application_buffer", PROVIDER_MEMORY, HOST_APP},
         {"application_capacity", PROVIDER_MEMORY, HOST_APP_SIZE},
+        {"application_segment", PROVIDER_MEMORY, HOST_SEGMENT},
     };
     for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
         if (spelling_equals(src, &fn->name, names[i].name) &&
@@ -22370,7 +22373,7 @@ static bool host_signature(const TypeTable *t, HostOperation op, const Signature
     }
     if (op == HOST_APP_SIZE)
         return sig->is_unsafe && sig->count == 0 && sig->result == TYPE_USIZE;
-    if (op == HOST_APP) {
+    if (op == HOST_APP || op == HOST_SEGMENT) {
         const TypeEntry *ret = pointer_for(t, sig->result);
         return sig->is_unsafe && sig->count == 1 && sig->parameters[0] == TYPE_USIZE &&
                ret && ret->referent == TYPE_U8 && ret->writable;
@@ -22588,7 +22591,7 @@ extern char **environ;
 static bool plan_invocation(Compilation *c, const Function *entry) {
     const char *file = c->sources.items[entry->name.source_id].path;
     if (entry->parameter_count > entry->ordinary_parameter_count &&
-        (!intern_array(c, TYPE_U8, c->arena_bytes, entry->name, &c->app_storage) ||
+        (!intern_array(c, TYPE_U8, c->growing ? 1 : c->arena_bytes, entry->name, &c->app_storage) ||
          !intern_reference(&c->types, c->app_storage, true, &c->app_loan))) return false;
     // select_launcher has already validated the shared input and its provider.
     const TypeEntry *loan = reference_for(c, entry->parameters[0].type_kind);
@@ -29663,6 +29666,13 @@ typedef struct {
     IrCalculation *pending;
 } Frame;
 
+// A segment is a one-slot storage owner, never an active call. Its
+// identity is the founding region index plus FRAME_LIMIT, never reused.
+typedef struct Backing {
+    Frame storage;
+    Value slot;
+} Backing;
+
 // A failed interpreter operation is a runner error unless the operation
 // explicitly identifies a recoverable fault or unsupported execution.
 typedef enum {
@@ -29693,6 +29703,8 @@ typedef struct {
     bool checking_sizes; // Only the private interpreter used for type requests.
     size_t remaining;
     size_t vm_limit, launch_arena;
+    size_t app_limit, app_used, protected_bytes;
+    bool growing, shared_budget;
     size_t live_bytes; // Compact storage, views and the pointer table.
     PointerRegion *regions;
     size_t issued, region_capacity;
@@ -29732,7 +29744,8 @@ enum { VM_BYTE_LIMIT = 64 * 1024 * 1024 };
 
 // Non-application interpreters keep their own fixed budget.
 static size_t vm_available(const Interpreter *vm) {
-    return (vm->vm_limit ? vm->vm_limit : VM_BYTE_LIMIT) - vm->live_bytes;
+    size_t ceiling = vm->vm_limit ? vm->vm_limit : VM_BYTE_LIMIT;
+    return ceiling - vm->live_bytes - (vm->shared_budget ? vm->app_used : 0);
 }
 
 static void vm_refusal(const Interpreter *vm, size_t extra) {
@@ -29740,7 +29753,22 @@ static void vm_refusal(const Interpreter *vm, size_t extra) {
     fprintf(stderr, "interpreter array storage limit exceeded: requested %zu %s, "
             "%zu live, limit %zu %s\n", extra, extra == 1 ? "byte" : "bytes",
             vm->live_bytes, limit, limit == 1 ? "byte" : "bytes");
-    if (vm->vm_limit) fputs("help: increase --vm-memory for this invocation\n", stderr);
+    if (vm->shared_budget)
+        fprintf(stderr, "application backing: %zu bytes. Increase --memory for this invocation.\n", vm->app_used);
+    else if (vm->vm_limit) fputs("help: increase --vm-memory for this invocation\n", stderr);
+}
+
+static Frame *storage_owner(Interpreter *vm, uint32_t id) {
+    if (id < vm->count) return &vm->frames[id];
+    if (id < FRAME_LIMIT || id - FRAME_LIMIT >= vm->issued) return NULL;
+    Backing *b = vm->regions[id - FRAME_LIMIT].backing;
+    return b ? &b->storage : NULL;
+}
+
+// A dynamic root uses the launcher's byte-array type for layout only.
+// Its actual extent comes from the backing grant.
+static size_t root_bytes(const TypeTable *types, const Frame *home, Value path, TypeId type) {
+    return path.owner >= FRAME_LIMIT ? home->byte_count : byte_size(types, type);
 }
 
 static bool place_value(Frame *frame, Value *slot, TypeId type, size_t *used) {
@@ -29784,6 +29812,12 @@ static bool prepare_components(Frame *frame) {
         TypeId type = fn->local_types[i];
         if (type == TYPE_UNIT) frame->locals[i].type = TYPE_UNIT;
         if (!place_value(frame, &frame->locals[i], type, &used)) return false;
+    }
+    // The two highest bits of a packed loan's owner key identify its kind.
+    const size_t slots = (UINT32_C(1) << 30) / FRAME_LIMIT;
+    if (fn->local_count > slots || frame->view_count > slots) {
+        fputs("interpreter frame has too many slots for a packed reference\n", stderr);
+        return false;
     }
     if (used == 0) return true;
     frame->components = calloc(used, sizeof *frame->components);
@@ -30170,15 +30204,28 @@ static void transfer_field(Frame *f, unsigned char *p, Value *v, TypeId id, bool
     }
     const AggregateType *shape = aggregate_for(types, id);
     if (ir_ref(f->function->owner, id)) {
-        // A packed field gets one target word. Preserve the frame as well
-        // as the slot and offset. Never store a pointer into a growable frame.
+        // A compact loan occupies one target word. The low half is its
+        // byte offset. The high half names a segment, literal or frame slot.
+        // No address into either growable interpreter table escapes.
+        const uint32_t segment = UINT32_C(1) << 31, literal = UINT32_C(1) << 30;
         if (load) {
             uint64_t word = read_bits(p, n);
-            *v = (Value){.type = id, .owner = (uint32_t)(word >> 54),
-                         .ref = {.slot = (word >> 32) & 0x3fffff, .offset = (uint32_t)word}};
+            uint32_t key = (uint32_t)(word >> 32);
+            *v = (Value){.type = id, .ref = {.offset = (uint32_t)word}};
+            if (key & segment) v->owner = FRAME_LIMIT + (key ^ segment);
+            else if (key & literal) {
+                v->owner = UINT32_MAX;
+                v->ref.slot = key ^ literal;
+            } else {
+                v->owner = key % FRAME_LIMIT;
+                v->ref.slot = key / FRAME_LIMIT;
+            }
         } else {
-            assert(v->owner < FRAME_LIMIT && v->ref.slot < (1u << 22) && v->ref.offset <= UINT32_MAX);
-            write_bits(p, n, (uint64_t)v->owner << 54 | (uint64_t)v->ref.slot << 32 | v->ref.offset);
+            uint32_t key;
+            if (v->owner == UINT32_MAX) key = literal | (uint32_t)v->ref.slot;
+            else if (v->owner >= FRAME_LIMIT) key = segment | (v->owner - FRAME_LIMIT);
+            else key = (uint32_t)v->ref.slot * FRAME_LIMIT + v->owner;
+            write_bits(p, n, (uint64_t)key << 32 | v->ref.offset);
         }
         return;
     }
@@ -30424,14 +30471,14 @@ static const PointerRegion *live_region(const Interpreter *, uint64_t);
 // Decode the compact owner in its home frame. A grant is a checked place,
 // never a host address, and retirement invalidates its identity.
 static bool dense_view(Interpreter *vm, Value parent, TypeId owner, TypeId view, View *out, size_t rank) {
-    if (parent.owner >= vm->count) return false;
-    Frame *home = &vm->frames[parent.owner];
+    Frame *home = storage_owner(vm, parent.owner);
+    if (!home) return false;
     if (parent.ref.slot >= home->function->local_count) return false;
     Value root = home->locals[parent.ref.slot];
     const TypeTable *types = home->function->owner->types;
     bool prefix = buffer_element(types, owner) != 0;
     bool packed = stores_array(types, root.type);
-    size_t capacity = packed ? byte_size(types, root.type) : cell_count(types, root.type);
+    size_t capacity = packed ? root_bytes(types, home, parent, root.type) : cell_count(types, root.type);
     size_t span = packed ? byte_size(types, owner) : cell_count(types, owner);
     if (parent.ref.offset > capacity || span > capacity - parent.ref.offset) return false;
     size_t address = 0, length = 0;
@@ -30605,11 +30652,11 @@ static bool transfer_view(Interpreter *vm, const View *axes, Value address, Type
     }
     if (address.owner == UINT32_MAX)
         return load && type == TYPE_U8 && literal_byte(types, address, dest);
-    if (address.owner >= vm->count) return false;
-    Frame *owner = &vm->frames[address.owner];
+    Frame *owner = storage_owner(vm, address.owner);
+    if (!owner) return false;
     if (address.ref.slot >= owner->function->local_count) return false;
     Value root = owner->locals[address.ref.slot];
-    size_t capacity = byte_size(types, root.type);
+    size_t capacity = root_bytes(types, owner, address, root.type);
     if (address.ref.offset > capacity || bytes > capacity - address.ref.offset) return false;
     unsigned char *cell = owner->bytes + root.first + address.ref.offset;
     if (load) memcpy(dest, cell, bytes);
@@ -30728,9 +30775,10 @@ static bool query_view(Interpreter *vm, const IrInstruction *op) {
                 cells[option->ranges[field].first] = make_value(TYPE_U8, byte);
                 return true;
             }
-            Frame *owner = &vm->frames[address.owner];
+            Frame *owner = storage_owner(vm, address.owner);
+            if (!owner) return false;
             Value root = owner->locals[address.ref.slot];
-            size_t size = byte_size(types, root.type);
+            size_t size = root_bytes(types, owner, address, root.type);
             if (address.ref.offset > size || byte_size(types, payload) > size - address.ref.offset) return false;
             Value item = {.type = payload, .first = out->first + option->ranges[field].first};
             transfer_field(frame, owner->bytes + root.first + address.ref.offset, &item, payload, true);
@@ -30782,15 +30830,16 @@ static bool resolve_location(Interpreter *vm, IrLocation loc, TypeId selected,
         *address = path;
         return true;
     }
-    if (path.owner >= vm->count) return false;
-    Frame *home = &vm->frames[path.owner];
+    Frame *home = storage_owner(vm, path.owner);
+    if (!home) return false;
     size_t slot = path.ref.slot;
-    if (slot >= home->function->local_count ||
-        (write && home->function->local_readonly[slot])) return false;
-    TypeId root = home->function->local_types[slot];
+    bool segment = path.owner >= FRAME_LIMIT;
+    if (segment ? slot != 0 : (slot >= home->function->local_count ||
+        (write && home->function->local_readonly[slot]))) return false;
+    TypeId root = segment ? home->locals[0].type : home->function->local_types[slot];
     if (root != home->locals[slot].type || (!loc.depth && parent != selected)) return false;
     bool compact = stores_array(types, root);
-    size_t capacity = compact ? byte_size(types, root) : cell_count(types, root);
+    size_t capacity = compact ? root_bytes(types, home, path, root) : cell_count(types, root);
     // A fixed suffix of a strided view can span gaps or run backwards.
     // Its individual transfers are checked against the owner below.
     if (loc.through_reference && view_element(types, loc.root_type) &&
@@ -30816,7 +30865,7 @@ static void transfer_location(Interpreter *vm, Value path, Value *value, TypeId 
         *value = make_value(TYPE_U8, item->text->bytes[path.ref.offset]);
         return;
     }
-    Frame *owner = &vm->frames[path.owner];
+    Frame *owner = storage_owner(vm, path.owner);
     Value *root = &owner->locals[path.ref.slot];
     const TypeTable *types = owner->function->owner->types;
     if (stores_array(types, root->type)) {
@@ -30897,8 +30946,8 @@ static bool issue_region(Interpreter *vm, Value path, size_t extent, bool grant,
         *word = TEXT_BIT | ((uint64_t)path.ref.slot << 32) | path.ref.offset;
         return true;
     }
-    if (extent > UINT32_MAX || path.owner >= vm->count) return false;
-    Frame *owner = &vm->frames[path.owner];
+    Frame *owner = storage_owner(vm, path.owner);
+    if (extent > UINT32_MAX || !owner) return false;
     // Repeated exposures of the same place in a loop can share a grant.
     uint32_t id = owner->last_region;
     if (id && !grant && !vm->regions[id - 1].grant) {
@@ -30948,7 +30997,11 @@ static const PointerRegion *live_region(const Interpreter *vm, uint64_t word) {
     uint32_t id = (uint32_t)(word >> 32);
     if (!id || id > vm->issued) return NULL;
     const PointerRegion *region = &vm->regions[id - 1];
-    return region->live && (uint32_t)word <= region->extent ? region : NULL;
+    for (const PointerRegion *p = region; p; p = p->parent ? &vm->regions[p->parent - 1] : NULL)
+        if (!p->live) return NULL;
+    if (region->path.owner >= FRAME_LIMIT &&
+        !vm->regions[region->path.owner - FRAME_LIMIT].backing) return NULL;
+    return (uint32_t)word <= region->extent ? region : NULL;
 }
 
 // Never perform arithmetic on the encoded word. Even the magnitude of
@@ -31018,7 +31071,7 @@ static bool access_pointer(Interpreter *vm, const Source *source, const IrInstru
     if (!width) return true;
     // Typed grants name a bounded part of a compact byte buffer. The
     // existing field transfer handles nested values, tags and padding.
-    Frame *owner = &vm->frames[path.owner];
+    Frame *owner = storage_owner(vm, path.owner);
     if (stores_array(types, owner->locals[path.ref.slot].type))
         path.ref.offset += offset + within;
     else
@@ -31372,11 +31425,11 @@ static bool host_bytes(Interpreter *vm, Value handle, bool input, unsigned char 
         *data = s->bytes + offset;
         return true;
     }
-    if (base.owner >= vm->count) return false;
-    Frame *home = &vm->frames[base.owner];
+    Frame *home = storage_owner(vm, base.owner);
+    if (!home) return false;
     if (slot >= home->function->local_count) return false;
     Value root = home->locals[slot];
-    size_t capacity = byte_size(types, root.type);
+    size_t capacity = root_bytes(types, home, base, root.type);
     if (!stores_array(types, root.type) || offset > capacity || *len > capacity - offset ||
         root.first > home->byte_count || capacity > home->byte_count - root.first) return false;
     *data = home->bytes + root.first + offset;
@@ -31394,11 +31447,11 @@ static unsigned char *guest_span(Interpreter *vm, uint64_t word, bool writing, s
     if (word & TEXT_BIT)
         return writing ? NULL : types->strings[r->path.ref.slot].text->bytes + offset;
     const TypeEntry *loan = type_entry(types, r->path.type);
-    if (!loan || (writing && !loan->exclusive) || r->path.owner >= vm->count) return NULL;
-    Frame *f = &vm->frames[r->path.owner];
+    Frame *f = storage_owner(vm, r->path.owner);
+    if (!loan || (writing && !loan->exclusive) || !f) return NULL;
     if (r->path.ref.slot >= f->function->local_count) return NULL;
     Value slot = f->locals[r->path.ref.slot];
-    size_t n = byte_size(types, slot.type);
+    size_t n = root_bytes(types, f, r->path, slot.type);
     offset += r->path.ref.offset;
     if (!stores_array(types, slot.type) || offset > n || *room > n - offset ||
         slot.first > f->byte_count || n > f->byte_count - slot.first) return NULL;
@@ -31511,11 +31564,40 @@ static bool serve_guest(Interpreter *vm, const Source *src, const IrInstruction 
         *bits = (uint64_t)file_service(vm, fn->service, call);
         return true;
     }
+    if (fn->service == HOST_SEGMENT) {
+        size_t n = values[call->arguments[0].index].bits;
+        *bits = 0;
+        if (!vm->growing || !vm->app_loan || !n || n > vm->app_limit - vm->app_used) return true;
+        size_t extra = vm->issued == vm->region_capacity ? (vm->issued ? vm->issued : 8) : 0;
+        size_t meta = sizeof(Backing) + extra * sizeof(PointerRegion);
+        if (meta > vm_available(vm)) return true;
+        size_t live = vm->live_bytes + meta;
+        size_t reserve = live > vm->protected_bytes ? live : vm->protected_bytes;
+        if (vm->shared_budget && n > vm->vm_limit - vm->app_used - reserve) return true;
+        if (n > SIZE_MAX - sizeof(Backing)) return true;
+        Backing *b = calloc(1, sizeof(Backing) + n);
+        if (!b) return true;
+        Frame *launch = &vm->frames[0];
+        b->slot.type = launch->locals[launch->function->local_count - 2].type;
+        b->storage = (Frame){.function = launch->function, .locals = &b->slot,
+                             .bytes = (unsigned char *)(b + 1), .byte_count = n};
+        Value root = {.type = vm->app_loan, .ref = {.slot = launch->function->local_count - 2}};
+        if (!issue_region(vm, root, n, true, bits)) { free(b); return true; }
+        size_t index = vm->issued - 1;
+        PointerRegion *reg = &vm->regions[index];
+        reg->backing = b;
+        reg->path.owner = (uint32_t)(FRAME_LIMIT + index);
+        reg->path.ref.slot = 0;
+        vm->app_used += n;
+        vm->live_bytes += sizeof(Backing);
+        return true;
+    }
     if (fn->service == HOST_APP_SIZE) {
-        *bits = vm->launch_arena;
+        *bits = vm->app_limit;
         return true;
     }
     if (fn->service == HOST_APP) {
+        if (vm->growing) { *bits = 0; return true; }
         Frame *f = &vm->frames[0];
         size_t slot = f->function->local_count - 2;
         size_t n = values[call->arguments[0].index].bits;
@@ -31830,16 +31912,24 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
             if (instruction.opcode == IR_RETIRE) {
                 if (!region->grant || (uint32_t)word)
                     return pointer_fault(vm, source, instruction.token, "expected an original reservation");
-                vm->regions[(word >> 32) - 1].live = false;
+                PointerRegion *retired = &vm->regions[(word >> 32) - 1];
+                retired->live = false;
+                if (retired->backing) {
+                    vm->app_used -= retired->extent;
+                    vm->live_bytes -= sizeof(Backing);
+                    free(retired->backing);
+                    retired->backing = NULL;
+                }
                 continue;
             }
             uint64_t size = values[instruction.right].bits;
             Value path = region->path;
-            if (size > region->extent - (uint32_t)word || region->grant)
+            if (size > region->extent - (uint32_t)word)
                 return pointer_fault(vm, source, instruction.token, "invalid reservation extent");
             path.ref.offset += (uint32_t)word;
             if (!issue_region(vm, path, size, true, &bits))
                 return pointer_fault(vm, source, instruction.token, "reservation limit exceeded");
+            vm->regions[(bits >> 32) - 1].parent = (uint32_t)(word >> 32);
             values[instruction.result] = (Value){.type = type, .bits = bits};
             continue;
         }
@@ -32024,7 +32114,8 @@ static bool interpret_ir(const Sources *sources, Interpreter *vm, SavedValue *re
             if (callee->service) {
                 if (!serve_guest(vm, source, &instruction, callee, &bits)) return false;
                 if (vm->host->stopped) return true;
-                if (callee->service == HOST_APP || callee->service == HOST_APP_SIZE) {
+                if (callee->service == HOST_APP || callee->service == HOST_APP_SIZE ||
+                    callee->service == HOST_SEGMENT) {
                     values[instruction.result] = (Value){.type = type, .bits = bits};
                     continue;
                 }
@@ -32161,7 +32252,14 @@ static bool execute_with_input(const Sources *sources, const IrFunction *program
                       .profile = profile, .host = host};
     if (invocation) {
         vm.vm_limit = invocation->vm_bytes;
-        if (invocation->app_loan) vm.launch_arena = invocation->arena_bytes;
+        vm.growing = invocation->growing;
+        vm.shared_budget = invocation->shared_budget;
+        vm.app_limit = invocation->arena_bytes;
+        if (vm.shared_budget) {
+            vm.protected_bytes = vm.vm_limit / 8;
+            if (vm.protected_bytes > 16 * 1048576) vm.protected_bytes = 16 * 1048576;
+        }
+        if (invocation->app_loan && !vm.growing) vm.launch_arena = vm.app_limit;
     }
     if (program->initialiser) {
         vm.mode = probing_let(program) ? EXEC_PROBE : EXEC_REQUIRED;
@@ -32181,6 +32279,7 @@ static bool execute_with_input(const Sources *sources, const IrFunction *program
     }
     if (!ok) print_call_trace(sources, &vm);
     if (host) finish_files(&host->files);
+    for (size_t i = 0; i < vm.issued; i++) free(vm.regions[i].backing);
     while (vm.count > 0) pop_frame(&vm);
     free(vm.regions);
     free(vm.frames);
@@ -50057,7 +50156,7 @@ static bool check_providers(Compilation *c, const IrProgram *ir) {
         // contract. Only its constructors retain actual arguments.
         s->trusted = true;
         const Source *src = &c->sources.items[f->name.source_id];
-        if (spelling_equals(src, &f->name, "reset")) s->effects.invalidates = origin_bit(0, false);
+        if (spelling_equals(src, &f->name, "reset") || spelling_equals(src, &f->name, "trim")) s->effects.invalidates = origin_bit(0, false);
         // The trusted buffer exposes only a dense live prefix. Its
         // constructor retains the request source, never the vacant slots.
         if ((memory_type(&a, f->result_kind, "Buffer") || memory_type(&a, f->result_kind, "RingBuffer")) && s->result.count == 2 &&
@@ -51206,7 +51305,7 @@ static int show_source(const Source *file) {
     return 0;
 }
 
-#define AVA_VERSION "0.69.0"
+#define AVA_VERSION "0.70.0"
 
 static void print_usage(FILE *out) {
     fputs("Usage: ava check SOURCE_FILE\n"
@@ -51237,7 +51336,7 @@ static void print_usage(FILE *out) {
           "  ava build hello.ava -o greeting\n"
           "  ava show ir hello.ava\n"
           "  ava test examples/testing/math --list\n"
-          "Memory (run, eval, info): --arena SIZE, --vm-memory SIZE (for example 16MiB)\n"
+          "Memory (run, eval, info): --memory SIZE or --arena SIZE, --vm-memory SIZE (e.g. 16MiB)\n"
           "Libraries: --lib-root DIR, AVA_LIB_ROOT, AVA_HOME/lib, then the installed lib directory.\n",
           out);
 }
@@ -51990,8 +52089,12 @@ static void show_info(FILE *out, const Compilation *c) {
     char *root = c->lib_root ? NULL : default_library_root();
     if (c->lib_root || root) fprintf(out, "libraries  %s\n", c->lib_root ? c->lib_root : root);
     free(root);
-    show_capacity(out, "arena", c->arena_bytes, c->arena_origin);
-    show_capacity(out, "vm-memory", c->vm_bytes, c->vm_origin);
+    if (c->growing) fputs("allocator  segmented (lazy, 8 MiB initial target)\n", out);
+    if (c->shared_budget) show_capacity(out, "combined", c->vm_bytes, c->vm_origin);
+    else {
+        show_capacity(out, c->growing ? "arena-max" : "arena", c->arena_bytes, c->arena_origin);
+        show_capacity(out, "vm-memory", c->vm_bytes, c->vm_origin);
+    }
     if (c->libraries.packages) fprintf(out, "packages   %s\n", c->libraries.packages);
 }
 
@@ -52021,7 +52124,7 @@ static int command_help(const char *command) {
         if (string_equals(command, commands[i].name)) {
             puts(commands[i].help);
             if (!strcmp(command, "run") || !strcmp(command, "eval") || !strcmp(command, "info"))
-                puts("Memory: --arena 8MiB (AVA_ARENA_SIZE), --vm-memory 64MiB (AVA_VM_MEMORY)");
+                puts("Memory: --memory 512MiB (AVA_MEMORY) or --arena 8MiB (AVA_ARENA_SIZE), --vm-memory 64MiB (AVA_VM_MEMORY)");
             return 0;
         }
     }
@@ -52173,15 +52276,34 @@ invalid:
     return false;
 }
 
-static bool memory_options(Compilation *c, const char *arena, const char *vm) {
-    c->arena_origin = "--arena";
-    c->vm_origin = "--vm-memory";
-    if (!arena) arena = getenv(c->arena_origin = "AVA_ARENA_SIZE");
-    if (!vm) vm = getenv(c->vm_origin = "AVA_VM_MEMORY");
-    if (!arena || !*arena) { c->arena_origin = "default"; arena = "8MiB"; }
-    if (!vm || !*vm) { c->vm_origin = "default"; vm = "64MiB"; }
-    return parse_capacity(arena, c->arena_origin, &c->arena_bytes) &&
-           parse_capacity(vm, c->vm_origin, &c->vm_bytes);
+static const char *memory_env(const char *name) {
+    const char *s = getenv(name);
+    return s && *s ? s : NULL;
+}
+
+static bool memory_options(Compilation *c, const char *arena, const char *vm, const char *total) {
+    const char *a = memory_env("AVA_ARENA_SIZE"), *v = memory_env("AVA_VM_MEMORY");
+    const char *m = memory_env("AVA_MEMORY");
+    if (total && (arena || vm)) {
+        fputs("ava: --memory cannot be combined with --arena or --vm-memory\n", stderr);
+        return false;
+    }
+    if (!total && !arena && !vm && m && (a || v)) {
+        fputs("ava: AVA_MEMORY conflicts with AVA_ARENA_SIZE or AVA_VM_MEMORY\n", stderr);
+        return false;
+    }
+    if (total || (m && !arena && !vm)) {
+        c->shared_budget = c->growing = true;
+        c->vm_origin = total ? "--memory" : "AVA_MEMORY";
+        if (!parse_capacity(total ? total : m, c->vm_origin, &c->vm_bytes)) return false;
+        c->arena_bytes = c->vm_bytes;
+        return true;
+    }
+    c->growing = !arena && !a;
+    c->arena_origin = arena ? "--arena" : a ? "AVA_ARENA_SIZE" : "default";
+    c->vm_origin = vm ? "--vm-memory" : v ? "AVA_VM_MEMORY" : "default";
+    return parse_capacity(arena ? arena : a ? a : "256MiB", c->arena_origin, &c->arena_bytes) &&
+           parse_capacity(vm ? vm : v ? v : "64MiB", c->vm_origin, &c->vm_bytes);
 }
 
 // Read options once and keep the positional arguments in their original order.
@@ -52192,12 +52314,13 @@ static bool read_options(Compilation *compilation, int *argc, char **argv) {
     int count = 2;
     bool suite = string_equals(argv[1], "test") || string_equals(argv[1], "bench");
     bool options = true;
-    const char *arena = NULL, *vm = NULL;
+    const char *arena = NULL, *vm = NULL, *total = NULL;
     compilation->interpreting = string_equals(argv[1], "run") || string_equals(argv[1], "eval");
     bool sizes = compilation->interpreting || !strcmp(argv[1], "info");
     for (int i = 2; i < *argc; i++) {
-        if (options && sizes && (!strcmp(argv[i], "--arena") || !strcmp(argv[i], "--vm-memory"))) {
-            const char **setting = !strcmp(argv[i], "--arena") ? &arena : &vm;
+        if (options && sizes && (!strcmp(argv[i], "--arena") || !strcmp(argv[i], "--vm-memory") ||
+                                 !strcmp(argv[i], "--memory"))) {
+            const char **setting = !strcmp(argv[i], "--arena") ? &arena : !strcmp(argv[i], "--memory") ? &total : &vm;
             if (!take_option(*argc, argv, &i, setting)) return false;
             continue;
         }
@@ -52410,7 +52533,7 @@ static bool read_options(Compilation *compilation, int *argc, char **argv) {
         const char *root = getenv("AVA_LIB_ROOT");
         if (root && *root) compilation->lib_root = root;
     }
-    if (sizes && !memory_options(compilation, arena, vm)) return false;
+    if (sizes && !memory_options(compilation, arena, vm, total)) return false;
     compilation->target = target;
     argv[count] = NULL;
     *argc = count;

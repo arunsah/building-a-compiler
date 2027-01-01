@@ -2,6 +2,12 @@
 
 This file records changes since the [Lesson 68 checkpoint](https://github.com/arunsah/building-a-compiler/tree/v0.68.0). For the code that goes with an earlier lesson, use the [list of lesson checkpoints](https://arunsah.com/building-a-compiler/checkpoints.tsv).
 
+## v0.70.0
+
+- Application storage grows on demand during interpretation. The initial payload target is 8 MiB and the backing ceiling defaults to 256 MiB. Specify `--arena 8MiB` to reproduce the previous fixed capacity. The independent VM default remains 64 MiB.
+- Use `--memory` or `AVA_MEMORY` for one shared allowance. `ava info` reports the selected mode. Native Linux programs still obtain pages.
+- `std/memory` adds `SegmentedArena` with stable grants, nested scratch storage, reset, trim and inspection. Try `examples/segments` and `examples/growth`.
+
 ## v0.69.0
 
 - `ava run` and `ava eval` accept `--arena` and `--vm-memory`. Use `ava info` to check the effective sizes and their sources. The default 8 MiB application arena now has its own allowance outside the 64 MiB interpreter storage budget.

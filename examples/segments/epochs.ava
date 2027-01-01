@@ -1,0 +1,40 @@
+import "std/memory" { Arena, Traced, SegmentedArena, AllocError }
+import "std/array"
+import "std/io"
+
+// Fit a constant prediction to two observations. The gradient of half
+// the mean squared error is the mean of the two residuals.
+fn step(work: &mut SegmentedArena, targets: &[?]f32, weight: &mut f32)
+    -> Result[void, AllocError]
+{
+    var tmp = work.scratch()
+    let prediction = array.filled([2], weight + 0.0) with (allocator = tmp)?
+    var residual = array.filled([2], 0.0) with (allocator = tmp)?
+    for i in 0usize..2usize {
+        residual[i] = prediction[i] - targets[i]
+    }
+    let gradient = (residual[0] + residual[1]) / 2.0
+    weight -= 0.5 * gradient
+    Result.Ok(())
+}
+
+fn main() -> i32 {
+    var bytes: [1024]u8 = 0
+    var parent = Traced[Arena].new(Arena.new(bytes))
+    var model = SegmentedArena.new(initial = 4, limit = 128) with (allocator = parent)
+    var work = SegmentedArena.new(initial = 8, limit = 256) with (allocator = parent)
+    var parameters = array.filled([1], 0.0) with (allocator = model) catch _ { return 1 }
+    var batch = array.filled([2], 0.0) with (allocator = work) catch _ { return 2 }
+    batch[0] = 19.0
+    batch[1] = 23.0
+
+    for i in 1usize..=1000usize {
+        step(work, batch, parameters[0]) catch _ { return 3 }
+        if i == 1 or i == 1000 {
+            io.println("iteration", i, "weight", parameters[0], "grants", parent.grants())
+        }
+        if work.used() != 8 or parent.grants() != 3 { return 4 }
+    }
+    if parameters[0] != 21.0 { return 5 }
+    0
+}

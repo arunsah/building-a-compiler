@@ -1,0 +1,23 @@
+import "std/memory" { Arena, Allocator, SegmentedArena, Traced, Layout, AllocError, Inspect }
+import "std/io"
+
+fn compare(initial: usize) -> Result[void, AllocError] {
+    var bytes: [512]u8 = 0
+    var parent = Traced[Arena].new(Arena.new(bytes))
+    var work = SegmentedArena.new(initial = initial, limit = 512) with (allocator = parent)
+    for n in [3usize, 4usize, 6usize, 20usize] {
+        let block = work.reserve(Layout.new(n, 1)?)?
+        drop(block)
+    }
+    let stats = work.stats()
+    io.println(initial, parent.grants(), work.backing(), work.capacity(), work.used(),
+               stats.peak_reserved ?? 0usize, stats.gaps ?? 0usize, work.largest_fit()?)
+    Result.Ok(())
+}
+
+fn main() -> i32 {
+    for initial in [56usize, 8usize, 0usize] {
+        compare(initial) catch _ { return 1 }
+    }
+    0
+}

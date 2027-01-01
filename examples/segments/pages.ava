@@ -1,0 +1,17 @@
+import "std/memory" { PageAllocator, SegmentedArena, Box, Resettable }
+
+fn main() -> i32 {
+    var pages = PageAllocator.new()
+    var work = SegmentedArena.new(initial = 4, limit = 128) with (allocator = pages)
+    let a = Box[i32].new(19) with (allocator = work) catch _ { return 1 }
+    let b = Box[i32].new(23) with (allocator = work) catch _ { return 2 }
+    if work.segments() != 2 or pages.attempts() != 0 { return 3 }
+    let answer = a.value() + b.value()
+    drop(a)
+    drop(b)
+    work.reset()
+    if work.capacity() != 12 or pages.attempts() != 0 { return 4 }
+    work.trim() catch _ { return 5 }
+    if work.capacity() != 0 or pages.confirmed() != 2 { return 6 }
+    answer
+}

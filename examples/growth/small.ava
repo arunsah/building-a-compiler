@@ -1,0 +1,37 @@
+import "std/array"
+import "std/io"
+import "std/memory" { SegmentedArena, AppAllocator, AllocError, MiB }
+
+const pixels: usize = 32usize * 32usize
+
+fn changes(work: &mut SegmentedArena, previous: &mut [?]u8, first: usize)
+    -> Result[usize, AllocError]
+{
+    var temp = work.scratch()
+    var frame = array.filled([pixels], 0u8) with (allocator = temp)?
+    var mask = array.filled([pixels], 0u8) with (allocator = temp)?
+
+    var count = 0usize
+    for i in 0..pixels {
+        if i >= first { frame[i] = 255u8 }
+        if frame[i] != previous[i] { mask[i] = 1u8 }
+        previous[i] = frame[i]
+    }
+    for i in 0..pixels { count += mask[i] as usize }
+    Result.Ok(count)
+}
+
+fn demo() -> Result[void, AllocError] with (allocator: &mut AppAllocator) {
+    var work = SegmentedArena.new(initial = 1024, limit = 128 * MiB)
+    var previous = array.filled([pixels], 0u8) with (allocator = work)?
+    for first in [pixels * 3 / 4, pixels / 4, pixels / 4] {
+        let n = changes(work, previous, first)?
+        io.println("changed", n, "parent bytes", work.used(), "segments", work.segments())
+    }
+    Result.Ok(())
+}
+
+fn main() -> i32 with (allocator: &mut AppAllocator) {
+    demo() catch _ { io.println("allocation failed"); return 1 }
+    0
+}

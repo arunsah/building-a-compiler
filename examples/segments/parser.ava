@@ -1,0 +1,46 @@
+import "std/memory" { Arena, AllocError, SegmentedArena }
+import "std/array"
+import "std/testing" { assert_eq }
+
+// Try two-digit subtraction, then addition. Discarding a temporary token
+// buffer cannot rewind a parser cursor owned by the caller.
+fn attempt(work: &mut SegmentedArena, text: &[?]u8, cursor: &mut usize, op: u8)
+    -> Result[Option[i32], AllocError]
+{
+    if cursor > text.len() or text.len() - cursor < 5 { return Result.Ok(.None) }
+    var temp = work.scratch()
+    var digits = array.filled([4], 0u8) with (allocator = temp)?
+    for i in 0usize..4usize {
+        if i == 2 {
+            let found = text[cursor]
+            cursor += 1
+            if found != op { return Result.Ok(.None) }
+        }
+        let byte = text[cursor]
+        if byte < 48 or byte > 57 { return Result.Ok(.None) }
+        digits[i] = byte - 48
+        cursor += 1
+    }
+    let a = (digits[0] * 10 + digits[1]) as i32
+    let b = (digits[2] * 10 + digits[3]) as i32
+    Result.Ok(.Some(if op == 45 { a - b } else { a + b }))
+}
+
+fn main() -> i32 {
+    var bytes: [256]u8 = 0
+    var parent = Arena.new(bytes)
+    var work = SegmentedArena.new(initial = 4, limit = 44) with (allocator = parent)
+    let text: [5]u8 = [49, 57, 43, 50, 51]
+    var cursor = 0usize
+    let saved = cursor
+    let first = attempt(work, text, cursor, 45) catch _ { return 1 }
+    if first != Option.None or cursor != 3 or work.used() != 0 { return 2 }
+    cursor = saved
+    let second = attempt(work, text, cursor, 43) catch _ { return 3 }
+    if work.segments() != 1 or cursor != 5 { return 4 }
+    second ?? { return 5 }
+}
+
+test "a failed parse restores scratch but leaves the cursor to its caller" {
+    assert_eq(main(), 42)
+}

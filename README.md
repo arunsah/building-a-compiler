@@ -70,7 +70,7 @@ From the directory containing `hello.ava`, run one command at a time.
 
 | Command | What you should see |
 |---|---|
-| `ava --version` | The compiler version, for example `Ava 0.69.0`. |
+| `ava --version` | The compiler version, for example `Ava 0.70.0`. |
 | `ava info` | Version, host, native target and library directory. |
 | `ava check hello.ava` | `check ok`. The program has not run yet. |
 | `ava run hello.ava` | `Hello, World!`. The program supplies the shell exit status. |
@@ -2246,9 +2246,13 @@ fn main() -> i32 with (allocator: &mut AppAllocator) {
 42
 ```
 
-`AppAllocator` lives until `main` has released its local owners. The interpreter provides an 8 MiB application arena by default. Dropping an owner retires its allocation. Its space stays reserved for this invocation. Fixed arrays, views and pointer records draw on a separate 64 MiB interpreter allowance.
+`AppAllocator` lives until `main` has released its local owners. When a program asks for an application allocator the interpreter grows it in segments. The initial target is 8 MiB, obtained on demand. The default ceiling is 256 MiB of backing storage including headers. Fixed arrays, views and pointer records have a separate 64 MiB VM allowance.
 
-Use `--arena` to size the application arena and `--vm-memory` for the interpreter. For example, try `ava info --arena 16MiB --vm-memory 128MiB`. Both `run` and `eval` accept these options. A command-line size overrides `AVA_ARENA_SIZE` or `AVA_VM_MEMORY` respectively. Use positive byte counts up to 4294967295, or append KB, MB, GB, KiB, MiB or GiB. These limits cover accounted storage. The whole compiler process uses additional memory.
+For a shared allowance try `ava run train.ava --memory 512MiB` or set `AVA_MEMORY`. The interpreter protects one eighth of this allowance up to 16 MiB for VM storage. The VM may use more if space remains. A larger application request can still fail. Use `ava info` to see which mode is active.
+
+For independent control, `--arena` requests a **fixed** arena and `--vm-memory` sets the VM limit. Using only the VM option leaves automatic growth enabled unless the environment also fixes the arena. Keep `--memory` separate from these two flags. A command-line mode overrides a conflicting environment mode. Without flags, choose either `AVA_MEMORY` or the independent variables.
+
+For example, try `ava info --arena 16MiB --vm-memory 128MiB`. Both `run` and `eval` accept these options. A command-line size overrides `AVA_ARENA_SIZE` or `AVA_VM_MEMORY` respectively. Use positive byte counts up to 4294967295, or append KB, MB, GB, KiB, MiB or GiB. These limits cover accounted storage. The whole compiler process uses additional memory.
 
 From the companion repository root, try `examples/host-files/batch.ava`. Twelve 512 × 512 grayscale images with one `f32` per pixel need 12 MiB. The program asks for that much storage without loading any images.
 
@@ -2256,7 +2260,7 @@ From the companion repository root, try `examples/host-files/batch.ava`. Twelve 
 ./ava run examples/host-files/batch.ava --arena 8MiB
 ```
 
-With `--arena 8MiB` on macOS and Linux the interpreter prints `bytes 12582912` and then `full`. Rerun the same file with `--arena 16MiB` to see `reserved`. Alternatively, change `12usize` to `4usize` in a copy. The smaller request fits. For larger datasets, allocate a smaller buffer once and reuse it across batches.
+With `--arena 8MiB` on macOS and Linux the interpreter prints `bytes 12582912` and then `full`. Rerun with `--arena 16MiB` or use the default growing allocator in a clean shell to see `reserved`. Alternatively, change `12usize` to `4usize` in a copy. The smaller request fits. For larger datasets, allocate a smaller buffer once and reuse it across batches.
 
 On Linux x86-64, compare the original request with the native program.
 
@@ -2343,6 +2347,41 @@ changed 0 parent bytes 1024
 ```
 
 Remove `temp` and allocate both buffers from `work`. The first frame then uses all 3 KiB and the next allocation fails. A scratch scope recovers storage. Changes to `previous` survive.
+
+#### Grow, reuse and release segments
+
+Choose the backing provider once. A segment holds its own header plus aligned allocations. The initial target is a payload size. The limit counts the entire backing grant.
+
+<!-- ava: run id=memory/segments -->
+```ava
+import "std/memory" { Allocator, Arena, AllocError, Resettable, Layout, SegmentedArena }
+import "std/io"
+
+fn main() -> i32 {
+    var bytes: [4096]u8 = 0
+    var parent = Arena.new(bytes)
+    var work = SegmentedArena.new(initial = 8, limit = 1024) with (allocator = parent)
+    let eight = Layout.new(8, 1) catch _ { return 1 }
+    let a = work.reserve(eight) catch _ { return 2 }
+    let b = work.reserve(eight) catch _ { return 3 }
+    io.println(work.capacity(), work.used(), work.segments())
+    drop(a)
+    drop(b)
+    work.reset()
+    work.trim() catch _ { return 4 }
+    0
+}
+```
+
+**Output**
+
+```text
+24 16 2
+```
+
+The first segment holds 8 payload bytes and the second holds 16. The two grants occupy 16 in total. After dependent owners have ended, `reset()` rewinds the cursors for reuse. `trim()` attempts to return the segments to the backing provider. A retaining provider may keep those bytes. Use `work.scratch()` for temporary space above an existing prefix. Ending that scope recovers space, but changes to earlier values remain.
+
+Use `work.segment(0)` for the first segment, `work.backing()` for the whole chain and `work.largest_fit()` for the largest payload that fits a remaining contiguous tail. Aggregate free space may exceed that amount.
 
 #### Observe the first grant
 
@@ -5125,7 +5164,7 @@ From the companion root, choose new output paths. `test` executes trusted progra
 
 Look in the raw Markdown just above each example for `id=`. Use the complete name to select one case or the part before the slash for a group.
 
-The standalone guide uses the companion compiler v0.69.0. Keep the compiler and its `lib` directory too if you want to run the programs offline. To check or extract examples offline, also keep `tools/avadoc/` and the source page. You can give `test` and `extract` the exported `Ava.md` in place of `README.md`. The optional links to additional examples require a connection. The code is available under the MIT licence. Copyright 2026 Arun Sah.
+The standalone guide uses the companion compiler v0.70.0. Keep the compiler and its `lib` directory too if you want to run the programs offline. To check or extract examples offline, also keep `tools/avadoc/` and the source page. You can give `test` and `extract` the exported `Ava.md` in place of `README.md`. The optional links to additional examples require a connection. The code is available under the MIT licence. Copyright 2026 Arun Sah.
 
 <!-- ava:guide end -->
 
@@ -5135,7 +5174,7 @@ Begin with the [preface](https://arunsah.com/building-a-compiler/preface/). Use 
 
 Use the [list of lesson checkpoints](https://arunsah.com/building-a-compiler/checkpoints.tsv) to find the code for a lesson. For example, `git switch --detach v0.4.0` selects Lesson 4. Rebuild the compiler when switching versions and use the matching library. From Lesson 6 through Lesson 60, `run` displays the result. Use `eval` for that purpose from Lesson 61 onward.
 
-[Lesson 68](https://arunsah.com/building-a-compiler/can-we-trust-the-examples-in-our-documentation/) introduced the documentation verifier. Its [compiler and library](https://github.com/arunsah/building-a-compiler/tree/v0.68.0) are tagged `v0.68.0`. The [epilogue](https://arunsah.com/building-a-compiler/epilogue/) looks back at what we built and asks how much of the compiler we can now write in Ava.
+[Lesson 68](https://arunsah.com/building-a-compiler/can-we-trust-the-examples-in-our-documentation/) introduced the documentation verifier. Its [compiler and library](https://github.com/arunsah/building-a-compiler/tree/v0.68.0) are tagged `v0.68.0`. Lessons 69 and 70 revisit the command line and put the allocator to work comparing camera frames. Run [the small version](examples/growth/small.ava) before [the 4K example](examples/growth/camera.ava). The [epilogue](https://arunsah.com/building-a-compiler/epilogue/) looks back at what we built and asks how much of the compiler we can now write in Ava.
 
 Building the compiler and running the guide need no Python. See [Optional tools](tools/README.md) for proof, build reuse, offline packages and table generation.
 

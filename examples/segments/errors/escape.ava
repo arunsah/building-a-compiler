@@ -1,0 +1,11 @@
+import "std/memory" { Arena, SegmentedArena }
+
+fn escape() -> SegmentedArena {
+    var storage: [256]u8 = 0
+    var parent = Arena.new(storage)
+    SegmentedArena.new() with (allocator = parent)
+}
+
+fn main() {
+    let _ = escape()
+}
