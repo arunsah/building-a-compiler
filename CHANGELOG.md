@@ -1,0 +1,26 @@
+# Changelog
+
+This file records changes since the [final book checkpoint](https://github.com/arunsah/building-a-compiler/tree/v0.68.0). For the code that goes with an earlier lesson, use the [list of lesson checkpoints](https://arunsah.com/building-a-compiler/checkpoints.tsv).
+
+## v0.68.1
+
+### Build and run
+
+- `ava build hello.ava` writes `hello` beside the source. Use `ava build hello.ava -o greeting` to choose another path. `ava link` also accepts `-o`.
+- On Linux x86-64, try `ava build hello.ava && ./hello`. The compiler now sets execute permissions according to your `umask`. You can repeat the command after each edit.
+- A successful build or link can replace an existing executable with a matching ELF header. Ava writes a temporary file in the destination directory and renames it after the write succeeds. A failed build leaves the previous program in place. Use `&&` to avoid running that old copy by mistake.
+- Choose a different output name if the destination is a symlink, directory or file with a different header. Object and raw binary emission still require fresh output paths.
+
+### Inspect the compiler
+
+- `ava --help` shows examples. Use `ava build --help` for one command or `ava --version` for the version.
+- `ava info` and `ava eval` without an input show the compiler version, host, target and library directory. With an input, `ava eval --info` sends those details to standard error so standard output still contains the program’s output and result.
+
+### Find libraries
+
+- Ava uses the first available setting in this order — `--lib-root DIR`, `AVA_LIB_ROOT`, `$AVA_HOME/lib`, then the installation’s `lib/` directory. Empty environment variables are ignored. An incorrect nonempty override must be fixed or unset.
+- The [setup walkthrough](README.md#run-a-program) covers Bash, Zsh and running Ava from a separate project directory.
+
+## v0.68.0
+
+[Lesson 68](https://arunsah.com/building-a-compiler/can-we-trust-the-examples-in-our-documentation/) introduced the documentation checker written in Ava. Its [original README](https://github.com/arunsah/building-a-compiler/blob/v0.68.0/README.md) uses positional output names, fresh files and a separate permission step.

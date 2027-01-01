@@ -29,6 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 #include <poll.h>
 #include <signal.h>
@@ -3172,7 +3173,9 @@ typedef struct {
     FeatureSetting features[FEATURE_COUNT];
     BuildOptions build;
     ObjectPaths objects;
-    const char *lib_root; // Borrowed from argv when --lib-root is present.
+    const char *lib_root; // Borrowed from argv or the environment.
+    const char *output_name;
+    bool eval_info;
 } Compilation;
 
 // No optional features are enabled by the baseline profile.
@@ -7123,6 +7126,8 @@ static char *join_path(const char *parent, const char *child) {
 }
 
 static char *default_library_root(void) {
+    const char *home = getenv("AVA_HOME");
+    if (home && *home) return join_path(home, "lib");
     char *path = executable_path();
     if (!path) {
         fputs("cannot locate ava, specify --lib-root DIR\n", stderr);
@@ -46120,6 +46125,61 @@ static bool check_link_contracts(const LinkObject *objects, size_t count) {
     return ok;
 }
 
+static FILE *open_staged(const char *path, char **temporary);
+static bool discard_staged(char *name);
+
+// An implicit output name can coincide with an unrelated file. Only replace
+// a regular executable of the same ELF class, byte order, type and machine.
+// Ava source files and relocatable input objects cannot have this header.
+static bool executable_destination(const char *path, const ByteBuffer *image) {
+    struct stat info;
+    if (lstat(path, &info) != 0) {
+        if (errno == ENOENT) return true;
+        perror(path);
+        return false;
+    }
+    if (S_ISREG(info.st_mode)) {
+        unsigned char header[20];
+        FILE *file = fopen(path, "rb");
+        if (!file) { perror(path); return false; }
+        size_t n = fread(header, 1, sizeof header, file);
+        fclose(file);
+        if (n == sizeof header && image->count >= n && !memcmp(header, image->bytes, n)) {
+            char *exe = executable_path();
+            struct stat compiler;
+            bool safe = exe && !stat(exe, &compiler) &&
+                        (info.st_dev != compiler.st_dev || info.st_ino != compiler.st_ino);
+            free(exe);
+            if (safe) return true;
+        }
+    }
+    fprintf(stderr, "ava: refusing to replace '%s', choose another output with -o\n", path);
+    return false;
+}
+
+// Stage beside the destination. A failed link, write, mode change or close
+// leaves the previous program untouched. Only final executables get execute bits.
+static bool write_executable(const char *path, const ByteBuffer *image) {
+    if (!executable_destination(path, image)) return false;
+    char *temporary = NULL;
+    FILE *out = open_staged(path, &temporary);
+    bool ok = out != NULL;
+    if (out) {
+        mode_t mask = umask(0);
+        umask(mask);
+        if (fwrite(image->bytes, 1, image->count, out) != image->count ||
+            fflush(out) || fchmod(fileno(out), 0777 & ~mask)) {
+            perror(path);
+            ok = false;
+        }
+        if (fclose(out)) { perror(path); ok = false; }
+    }
+    if (ok && rename(temporary, path)) { perror(path); ok = false; }
+    if (!ok) discard_staged(temporary);
+    else free(temporary);
+    return ok;
+}
+
 static bool link_objects(const Source *generated, const Sources *files,
                          const char *output_path) {
     size_t first_disk = generated ? 1 : 0;
@@ -46169,7 +46229,7 @@ static bool link_objects(const Source *generated, const Sources *files,
         ok = patch_object(objects, &globals, &layout, i, &image);
     }
     if (ok) ok = finish_image(&image, objects, count, &groups, &layout);
-    if (ok) ok = write_binary(output_path, &image);
+    if (ok) ok = write_executable(output_path, &image);
 
     free(image.bytes);
     free(got.items);
@@ -51104,10 +51164,12 @@ static int show_source(const Source *file) {
     return 0;
 }
 
-static int usage(void) {
+#define AVA_VERSION "0.68.1"
+
+static void print_usage(FILE *out) {
     fputs("Usage: ava check SOURCE_FILE\n"
           "       ava run SOURCE_FILE [--profile FILE] [-- ARG...]\n"
-          "       ava eval [--type] [--expr|--file] INPUT [--profile FILE] [-- ARG...]\n"
+          "       ava eval [--info] [--type] [--expr|--file] INPUT [--profile FILE] [-- ARG...]\n"
           "       ava check --type [--expr|--file] INPUT\n"
           "       ava test PATH [--fail-fast] [--steps N] [--filter TEXT | --exact LABEL]\n"
           "       ava verify SOURCE_FILE FUNCTION [--induct | --unroll N] [--smt-dir DIR]\n"
@@ -51115,16 +51177,30 @@ static int usage(void) {
           "                      [--batch N] [--warmup N] [--samples N] [--raw]\n"
           "       ava {test|bench} PATH {--list|--check} [--filter TEXT | --exact LABEL]\n"
           "       ava emit {bin|obj} SOURCE_FILE OUTPUT_FILE\n"
-          "       ava build SOURCE_FILE [OBJECT_FILE ...] OUTPUT_FILE\n"
-          "       ava link OBJECT_FILE [OBJECT_FILE ...] OUTPUT_FILE\n"
+          "       ava build SOURCE_FILE [OBJECT_FILE ...] [-o OUTPUT_FILE]\n"
+          "       ava link OBJECT_FILE [OBJECT_FILE ...] -o OUTPUT_FILE\n"
+          "       ava info | --version | --help | COMMAND --help\n"
           "       ava show {source|tokens|modules|dependencies|syntax|ast|signatures|names|calls|link-names|interface|typed|layout|eval-ir|ir|proof|target-ir|mir|asm|bytes} SOURCE_FILE\n"
           "       ava show {target|config}\n"
           "run uses the application exit status. eval prints the full return value.\n"
           "Options: --target NAME, --arch ARCH, --os OS, --cpu-features LIST\n"
           "         --packages DIR, --reproducible\n"
           "         --contracts=on|off, --no-prelude, --enable NAME, --lib-root DIR, --library NAME=PATH\n"
-          "         --as-library [--module NAME] (check, show and emit obj only)\n",
-          stderr);
+          "         --as-library [--module NAME] (check, show and emit obj only)\n"
+          "Examples:\n"
+          "  ava check hello.ava\n"
+          "  ava run hello.ava\n"
+          "  ava eval --type '6 * 7'\n"
+          "  ava build hello.ava\n"
+          "  ava build hello.ava -o greeting\n"
+          "  ava show ir hello.ava\n"
+          "  ava test examples/testing/math --list\n"
+          "Libraries: --lib-root DIR, AVA_LIB_ROOT, AVA_HOME/lib, then the installed lib directory.\n",
+          out);
+}
+
+static int usage(void) {
+    print_usage(stderr);
     return 1;
 }
 
@@ -51857,8 +51933,85 @@ static int process_suite(Compilation *c, const char *path, CaseKind kind) {
     return ok ? c->suite_status : 2;
 }
 
+static void show_info(FILE *out, const Compilation *c) {
+    struct utsname host;
+    fprintf(out, "Ava " AVA_VERSION "\n");
+    if (uname(&host) == 0) fprintf(out, "host       %s %s\n", host.sysname, host.machine);
+    fprintf(out, "target     %s\n", c->target->name);
+    char *root = c->lib_root ? NULL : default_library_root();
+    if (c->lib_root || root) fprintf(out, "libraries  %s\n", c->lib_root ? c->lib_root : root);
+    free(root);
+    if (c->libraries.packages) fprintf(out, "packages   %s\n", c->libraries.packages);
+}
+
+static int command_help(const char *command) {
+    static const struct { const char *name, *help; } commands[] = {
+        {"build", "ava build SOURCE [OBJECT ...] [-o OUTPUT]\n"
+                  "Without -o, hello.ava produces hello beside the source.\n"
+                  "  ava build hello.ava\n  ava build hello.ava -o greeting\n"
+                  "  ava build main.ava helper.o -o app\n"
+                  "Run ./hello on Linux x86-64. Rebuilding replaces the executable."},
+        {"run", "ava run SOURCE [--profile FILE] [-- ARG...]\n"
+                "  ava run hello.ava\n  ava run main.ava -- input.txt\n"
+                "The application supplies the exit status."},
+        {"eval", "ava eval [--info] [--type] [--expr|--file] INPUT [--profile FILE] [-- ARG...]\n"
+                 "  ava eval --type '6 * 7'\n  ava eval hello.ava\n"
+                 "Print the return value. --info writes compiler details to stderr."},
+        {"check", "ava check SOURCE\n  ava check hello.ava\n  ava check --type '6 * 7'"},
+        {"info", "ava info [--lib-root DIR] [--packages DIR]\nShow version, host, target and library paths."},
+        {"link", "ava link OBJECT [OBJECT ...] -o OUTPUT\n  ava link main.o helper.o -o app"},
+        {"emit", "ava emit {bin|obj} SOURCE OUTPUT\n  ava emit obj hello.ava hello.o"},
+        {"show", "ava show VIEW [SOURCE]\n  ava show target\n  ava show config\n  ava show ir hello.ava"},
+        {"test", "ava test PATH [--list|--check] [--filter TEXT]\n  ava test examples/testing/math --list"},
+        {"bench", "ava bench PATH [--list|--check] [--samples N]\n  ava bench examples/benchmarks/sequence.ava --check"},
+        {"verify", "ava verify SOURCE FUNCTION [--induct | --unroll N]\n  ava verify examples/verification/digits.ava decode"}
+    };
+    for (size_t i = 0; i < sizeof commands / sizeof commands[0]; i++) {
+        if (string_equals(command, commands[i].name)) {
+            puts(commands[i].help);
+            return 0;
+        }
+    }
+    return usage();
+}
+
+static int build_command(Compilation *c, int argc, char **argv) {
+    const char *source = argv[2], *output = c->output_name;
+    char *derived = NULL;
+    // Lesson scripts also pass a final positional output. A trailing .o
+    // is an input. Use -o to disambiguate unusual file names.
+    if (!output && argc > 3) {
+        const char *last = argv[argc - 1];
+        size_t n = strlen(last);
+        if (n < 2 || strcmp(last + n - 2, ".o")) output = argv[--argc];
+    }
+    if (!output) {
+        size_t n = strlen(source);
+        const char *slash = strrchr(source, '/');
+        if (strlen(slash ? slash + 1 : source) <= 4 || strcmp(source + n - 4, ".ava")) {
+            fputs("ava: specify -o OUTPUT for a source without a .ava stem\n", stderr);
+            return 1;
+        }
+        derived = strndup(source, n - 4);
+        if (!derived) { perror("strndup"); return 1; }
+        output = derived;
+    }
+    c->objects = (ObjectPaths){argv + 3, (size_t)argc - 3};
+    int status = process_source_file(c, source, BUILD_PROGRAM, output);
+    free(derived);
+    return status;
+}
+
 static int dispatch(Compilation *compilation, int argc, char *argv[]) {
     const char *command = argv[1];
+    if (argc == 2 && (string_equals(command, "info") ||
+                      (string_equals(command, "eval") && !compilation->show_type &&
+                       !compilation->force_file && !compilation->force_expr && !compilation->profile_path))) {
+        show_info(stdout, compilation);
+        if (string_equals(command, "eval")) puts("Try: ava eval --type '6 * 7'");
+        return 0;
+    }
+    if (compilation->eval_info) show_info(stderr, compilation);
     if (string_equals(command, "test") || string_equals(command, "bench")) {
         if (argc != 3) {
             fputs("expected one file or directory\n", stderr);
@@ -51915,13 +52068,11 @@ static int dispatch(Compilation *compilation, int argc, char *argv[]) {
         }
         return usage();
     }
-    if (argc >= 4 && string_equals(command, "build")) {
-        compilation->objects = (ObjectPaths){argv + 3, (size_t)argc - 4};
-        return process_source_file(compilation, argv[2], BUILD_PROGRAM, argv[argc - 1]);
-    }
-    if (argc >= 4 && string_equals(command, "link")) {
-        size_t count = (size_t)argc - 3;
-        return link_files(NULL, argv + 2, count, argv[argc - 1]) ? 0 : 1;
+    if (argc >= 3 && string_equals(command, "build"))
+        return build_command(compilation, argc, argv);
+    if (string_equals(command, "link") && argc >= (compilation->output_name ? 3 : 4)) {
+        const char *out = compilation->output_name ? compilation->output_name : argv[--argc];
+        return link_files(NULL, argv + 2, (size_t)argc - 2, out) ? 0 : 1;
     }
     return usage();
 }
@@ -51967,6 +52118,16 @@ static bool read_options(Compilation *compilation, int *argc, char **argv) {
                 compilation->force_file = !strcmp(argv[i], "--file");
                 compilation->force_expr = !compilation->force_file;
             } else { fputs("ava: duplicate or conflicting query options\n", stderr); return false; }
+        } else if (options && !strcmp(argv[1], "eval") && !strcmp(argv[i], "--info")) {
+            if (compilation->eval_info) { fputs("duplicate --info option\n", stderr); return false; }
+            compilation->eval_info = true;
+        } else if (options && (!strcmp(argv[1], "build") || !strcmp(argv[1], "link")) &&
+                   !strcmp(argv[i], "-o")) {
+            if (!take_option(*argc, argv, &i, &compilation->output_name)) return false;
+            if (!strcmp(compilation->output_name, "-o")) {
+                fputs("ava: expected an output path after -o\n", stderr);
+                return false;
+            }
         } else if (options && compilation->interpreting && string_equals(argv[i], "--profile")) {
             if (!take_option(*argc, argv, &i, &compilation->profile_path)) return false;
         } else if (options && suite && string_equals(argv[i], "--fail-fast")) {
@@ -52148,6 +52309,10 @@ static bool read_options(Compilation *compilation, int *argc, char **argv) {
         fprintf(stderr, "--os %s is incompatible with target %s\n", os, target->name);
         return false;
     }
+    if (!compilation->lib_root) {
+        const char *root = getenv("AVA_LIB_ROOT");
+        if (root && *root) compilation->lib_root = root;
+    }
     compilation->target = target;
     argv[count] = NULL;
     *argc = count;
@@ -52184,6 +52349,16 @@ static int run_verifier(int argc, char **argv) {
 
 int main(int argc, char *argv[]) {
     if (argc < 2) return usage();
+    if (argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) {
+        print_usage(stdout);
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--version")) {
+        puts("Ava " AVA_VERSION);
+        return 0;
+    }
+    if (argc == 3 && (!strcmp(argv[2], "--help") || !strcmp(argv[2], "-h")))
+        return command_help(argv[1]);
     if (string_equals(argv[1], "verify")) return run_verifier(argc, argv);
 
     ProgramHost host = {.transfer = console_transfer, .filesystem = true};

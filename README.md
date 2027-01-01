@@ -4,14 +4,138 @@ This is the companion to [Building a Compiler](https://arunsah.com/building-a-co
 
 ## Run a program
 
-Use a C17 compiler from the repository root. Keep `unicode_data.h` and `lib/` with the compiler sources. Leave the resulting `ava` executable beside `lib/`.
+These instructions use the current companion compiler. See [what changed since Lesson 68](CHANGELOG.md). For a book exercise, use the tag and commands linked from that lesson. The [final book checkpoint](https://github.com/arunsah/building-a-compiler/tree/v0.68.0) has its own README.
+
+Use a terminal on the machine where you want to run Ava. With VS Code Remote SSH, open a terminal on the remote machine.
+
+### 1. Check your tools
+
+You need Git and a C17 compiler.
 
 ```sh
+git --version
+cc --version
+```
+
+If either command is missing, install the tools with `sudo apt update && sudo apt install git build-essential` on Ubuntu or Debian, or `xcode-select --install` on macOS.
+
+### 2. Get the source and build the compiler
+
+If you already have a checkout, open its directory and skip to the `cc` command.
+
+```sh
+mkdir -p "$HOME/dev"
+cd "$HOME/dev"
+git clone https://github.com/arunsah/building-a-compiler.git
+cd building-a-compiler
 cc -std=c17 -Wall -Wextra -Werror -pedantic ava.c -o ava
 ./ava run examples/console/hello.ava
 ```
 
-The second command prints `Hello, World!`. To make it your own, save the first program below as `answer.ava` and run `./ava run answer.ava`. Use the compiler built from this checkout. Earlier tags have their own commands.
+You should see `Hello, World!`. You can now [start the guide](#a-short-guide-to-ava) or set up the shorter `ava` command.
+
+### 3. Run Ava from any directory
+
+Stay in the directory where you built `ava`. Check your shell with `echo "$SHELL"` and run **one** of the following blocks once. The first command saves the current directory in your shell’s search path. The second loads the change in this terminal.
+
+#### Bash (common on Linux)
+
+```sh
+printf '\nexport PATH="%s:$PATH"\n' "$PWD" >> ~/.bashrc
+source ~/.bashrc
+```
+
+#### Zsh (the default on macOS)
+
+```sh
+printf '\nexport PATH="%s:$PATH"\n' "$PWD" >> ~/.zshrc
+source ~/.zshrc
+```
+
+Try the compiler from a new project directory.
+
+```sh
+mkdir -p "$HOME/dev/hello-ava"
+cp -i examples/console/hello.ava "$HOME/dev/hello-ava/"
+cd "$HOME/dev/hello-ava"
+which ava
+ava run hello.ava
+```
+
+`which ava` should show the executable you just built. The last command should print `Hello, World!` again. Save the first program below as `answer.ava` here and run `ava run answer.ava`. Throughout the guide, use `ava` in place of `./ava` when working outside the checkout. Paths such as `examples/` and `tools/` are relative to the repository root.
+
+### Try the commands on Hello World
+
+From the directory containing `hello.ava`, run one command at a time.
+
+| Command | What you should see |
+|---|---|
+| `ava --version` | The compiler version, for example `Ava 0.68.1`. |
+| `ava info` | Version, host, native target and library directory. |
+| `ava check hello.ava` | `check ok`. The program has not run yet. |
+| `ava run hello.ava` | `Hello, World!`. The program supplies the shell exit status. |
+| `ava eval hello.ava` | The greeting and then `()`, the result of this `main`. |
+| `ava eval --type '6 * 7'` | `i32 = 42`. No source file is needed. |
+| `ava show ir hello.ava` | The instructions the interpreter executes. |
+| `ava --help` | Commands, options and examples. |
+| `ava build --help` | Just the build instructions. |
+
+Try `ava eval` on its own to see the compiler settings and an example. Use `ava eval --info --type '6 * 7'` to include those settings with a calculation. The settings go to standard error so that a program reading standard output still receives only `i32 = 42`.
+
+You can also try these tools from the repository root.
+
+| Command | What to look for |
+|---|---|
+| `ava test examples/testing/math --list` | Five tests, each with a file, line and name. Remove `--list` to run them. |
+| `ava bench examples/benchmarks/sequence.ava --check` | `check ok` checks the benchmark without timing it. |
+| `ava verify examples/verification/digits.ava decode` | Ask the [optional verifier](tools/README.md) to check a function with Z3. |
+
+### Build an executable
+
+In your project directory, `ava build` writes the executable beside the source and drops the final `.ava`. Use `-o` to choose a different name or directory. To link an additional object, use a command like `ava build main.ava helper.o -o app`.
+
+```sh
+ava build hello.ava
+ava build hello.ava -o greeting
+```
+
+Both commands produce Linux x86-64 executables. On **Linux x86-64**, try changing the greeting and rebuilding.
+
+```sh
+ava build hello.ava && ./hello
+```
+
+The compiler sets execute permissions according to your shell’s `umask`. A successful build replaces an existing matching ELF executable. If compilation fails, the previous executable stays in place. The `&&` keeps the shell from running that old copy by mistake.
+
+| If you see | What to check |
+|---|---|
+| `hello: command not found` | Run `./hello`. A bare name is looked up on `PATH`. |
+| `Permission denied` | Check `ls -l hello`. If the owner lacks execute permission, try `chmod u+x hello`. If the directory disallows execution, build on an executable filesystem. |
+| `refusing to replace` | Check the destination. Use `-o` to avoid an unrelated file, directory or symbolic link. |
+| `-o: No such file or directory` or `File exists` | Check `which ava`. With the book compiler, use `ava build hello.ava greeting` with a fresh name, then `chmod u+x greeting`. |
+
+On macOS or another host, use `ava run hello.ava` to run the program locally. To see how the object file and executable differ, try `ava emit obj hello.ava hello.o` followed by `ava link hello.o -o greeting`. Pick a fresh name for the object file.
+
+### Where Ava finds its libraries
+
+Only the directory containing `ava` belongs on `PATH`. For most installations you can leave both environment variables unset. Run `ava info` to see the selected library directory.
+
+Ava takes the first setting available, in this order.
+
+1. `--lib-root DIR` for a single command.
+2. `AVA_LIB_ROOT` for the directory containing `core/`, `std/`, `os/` and `arch/`.
+3. `$AVA_HOME/lib` if you set `AVA_HOME` to the installation directory.
+4. `lib/` beside the actual executable, or beside `bin/` for an installation with `bin/ava`.
+
+An empty variable is ignored. A nonempty path that points to the wrong installation needs to be corrected or unset. For example, if you keep the compiler under `$HOME/ava/bin` and the libraries elsewhere, you could put the following in your shell configuration.
+
+```sh
+export AVA_HOME="$HOME/ava"
+export PATH="$AVA_HOME/bin:$PATH"
+export AVA_LIB_ROOT="$HOME/shared/ava/lib"
+```
+
+Try `ava info` and `ava check hello.ava`. To return to automatic discovery, run `unset AVA_LIB_ROOT AVA_HOME`. Keep project dependencies separate from the compiler installation. Use [`--library NAME=PATH`](examples/libraries/README.md) to add a named library and [`--packages DIR`](examples/packages/README.md) to choose an offline package store.
 
 <!-- ava:guide begin -->
 
@@ -51,7 +175,9 @@ fn main() {
 Hello, World!
 ```
 
-Change `World` to your name. The import makes the `io` module available. `println` adds a newline. A program that finishes without a number exits successfully.
+Change `World` to your name. The import makes the `io` module available. With `fn main()` you can finish without a return statement. The program exits successfully.
+
+Now replace the line inside `main` with `io.println("Hello", "world...", "1234", 4567, 3.141)`. Run it again. You should see `Hello world... 1234 4567 3.141`. The arguments can have different types. Each must implement `Display`. `println` puts a space between arguments and adds a newline at the end.
 
 #### Insert a value into a message
 
@@ -4870,7 +4996,8 @@ Extract `start/answer` as described below. Edit the copy to match this program. 
 | `./ava run answer.ava` | Execute once and use the application’s status. |
 | `./ava show ir answer.ava` | Inspect the instructions. |
 | `./ava show asm answer.ava` | Read the target assembly. |
-| `./ava build answer.ava answer` | Create a Linux x86-64 executable. On that target, use `chmod +x answer` before running `./answer`. |
+| `./ava build answer.ava` | Create a Linux x86-64 executable named `answer`. |
+| `./ava build answer.ava -o result` | Name the executable `result`. On Linux x86-64 run `./result`. |
 
 Use `--` before arguments for the application. Add `--profile FILE` before that separator to record interpreter counts in a new file. The profile records an integer. Unit maps to zero.
 
@@ -4888,7 +5015,7 @@ From the companion root, choose new output paths. `test` executes trusted progra
 
 Look in the raw Markdown just above each example for `id=`. Use the complete name to select one case or the part before the slash for a group.
 
-The standalone guide uses the companion compiler through Lesson 68. Keep the compiler and its `lib` directory too if you want to run the programs offline. To check or extract examples offline, also keep `tools/avadoc/` and the source page. You can give `test` and `extract` the exported `Ava.md` in place of `README.md`. The optional links to additional examples require a connection. The code is available under the MIT licence. Copyright 2026 Arun Sah.
+The standalone guide uses the companion compiler v0.68.1. Keep the compiler and its `lib` directory too if you want to run the programs offline. To check or extract examples offline, also keep `tools/avadoc/` and the source page. You can give `test` and `extract` the exported `Ava.md` in place of `README.md`. The optional links to additional examples require a connection. The code is available under the MIT licence. Copyright 2026 Arun Sah.
 
 <!-- ava:guide end -->
 
